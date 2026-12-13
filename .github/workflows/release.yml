@@ -23,4 +23,5 @@ jobs:
           tar -czf janri-linux-x86_64.tar.gz -C target/release janri
       - uses: softprops/action-gh-release@v2
         with:
+          name: "Janri ${{ github.ref_name }}"
           files: janri-linux-x86_64.tar.gz
