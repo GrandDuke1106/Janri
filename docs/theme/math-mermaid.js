@@ -12,6 +12,23 @@ window.MathJax = {
 };
 
 document.addEventListener("DOMContentLoaded", function () {
+  // Restore underscores inside $...$ / $$...$$ that CommonMark turned into <em>...</em>
+  document.querySelectorAll("#content p, #content li, #content td, #content th, #content blockquote").forEach(function (el) {
+    const html = el.innerHTML;
+    if (html.indexOf("$") === -1 || html.indexOf("<em>") === -1) return;
+    const parts = html.split(/(<code\b[^>]*>[\s\S]*?<\/code>)/gi);
+    let changed = false;
+    for (let i = 0; i < parts.length; i += 2) {
+      const fixed = parts[i].replace(/(\$\$[\s\S]*?\$\$|\$[^$\n]+?\$)/g, function (mathSeg) {
+        if (mathSeg.indexOf("<em>") === -1) return mathSeg;
+        changed = true;
+        return mathSeg.replace(/<\/?em>/g, "_");
+      });
+      parts[i] = fixed;
+    }
+    if (changed) el.innerHTML = parts.join("");
+  });
+
   const mermaidBlocks = document.querySelectorAll("pre code.language-mermaid");
   if (mermaidBlocks.length > 0) {
     mermaidBlocks.forEach(function (codeEl) {
