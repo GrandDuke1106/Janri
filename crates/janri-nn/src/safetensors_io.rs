@@ -146,19 +146,19 @@ impl JanriWeights {
             let raw = view.data();
             match view.dtype() {
                 Dtype::F32 => {
-                    for (dst, chunk) in pt.data.iter_mut().zip(raw.chunks_exact(4)) {
-                        *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    for (dst, &chunk) in pt.data.iter_mut().zip(raw.as_chunks::<4>().0) {
+                        *dst = f32::from_le_bytes(chunk);
                     }
                 }
                 Dtype::BF16 => {
-                    for (dst, chunk) in pt.data.iter_mut().zip(raw.chunks_exact(2)) {
-                        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    for (dst, &chunk) in pt.data.iter_mut().zip(raw.as_chunks::<2>().0) {
+                        let bits = u16::from_le_bytes(chunk);
                         *dst = bf16::from_bits(bits).to_f32();
                     }
                 }
                 Dtype::F16 => {
-                    for (dst, chunk) in pt.data.iter_mut().zip(raw.chunks_exact(2)) {
-                        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    for (dst, &chunk) in pt.data.iter_mut().zip(raw.as_chunks::<2>().0) {
+                        let bits = u16::from_le_bytes(chunk);
                         *dst = half::f16::from_bits(bits).to_f32();
                     }
                 }

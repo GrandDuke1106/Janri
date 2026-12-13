@@ -27,12 +27,10 @@ clap = { version = "4.5", features = ["derive", "env"] }
 crossbeam-channel = "0.5.15"
 flate2 = "1.1.1"
 half = { version = "2.4", features = ["bytemuck", "serde"] }
-ndarray = "0.16.1"
 parking_lot = "0.12.4"
 rand = "0.9.1"
 rand_chacha = "0.9.0"
 rayon = "1.10.0"
-rustc-hash = "2.1.1"
 safetensors = "0.4"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"

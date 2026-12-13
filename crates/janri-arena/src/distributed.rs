@@ -1884,7 +1884,7 @@ fn flush_dist_dup_aivat(
                 &rws[..len],
                 anchor_gating,
             );
-            for chunk in outs.chunks_exact(4) {
+            for chunk in outs.as_chunks::<4>().0 {
                 let (idx, c_seat) = quad_slots[q_cursor];
                 q_cursor += 1;
                 let (du, dth) = score_aivat_quad_outputs(chunk, c_seat);
@@ -2290,8 +2290,8 @@ pub fn evaluate_duplicate_4seat_distributed(
     let raw_outcomes: Vec<SingleDuplicateGameResult> = {
         let mut st = coord.shared.0.lock();
         let mut flat = Vec::with_capacity(4 * n);
-        for ws_idx in 0..n {
-            let quad = st.dup_completed[ws_idx]
+        for (ws_idx, slot) in st.dup_completed.iter_mut().enumerate().take(n) {
+            let quad = slot
                 .take()
                 .unwrap_or_else(|| panic!("duplicate wall_set {ws_idx} missing at finalize"));
             flat.extend(quad);

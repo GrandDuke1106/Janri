@@ -132,8 +132,7 @@ pub fn encode_oracle_obs_into(
         let base_ch = 8 * opp_idx;
         let base_g = 8 * opp_idx;
 
-        for t in 0..34usize {
-            let c = opp.hand.counts[t];
+        for (t, &c) in opp.hand.counts.iter().enumerate() {
             for k in 0..4usize {
                 if c > (k as u8) {
                     set_ora(spatial, base_ch + k, t, 1.0);

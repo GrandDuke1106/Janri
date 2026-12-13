@@ -32,11 +32,11 @@
 
 ## 2. 推理与后处理消融复式评测表（零重训直接可测）
 
-以下三组对比均基于同一套训练产出的模型检查点，无需从头重训残缺对照网络。待 `Janri v2.0` 全周期长程训练完成后，统一在 **4 座对称复式牌山（固定起始种子 `20261211`，$N = 2,500$ 个独立牌山簇 = $10,000$ 场配对半庄）** 上使用 `janri eval-duplicate` 实测并更新净胜顺位效用差 $\Delta \bar{D} = \bar{D}_{\text{Full}} - \bar{D}_{\text{Variant}}$（`± 1.96 SE`）：
+以下三组对比均基于同一套训练产出的模型检查点，无需从头重训残缺对照网络。待 `Janri v2` 全周期长程训练完成后，统一在 **4 座对称复式牌山（固定起始种子 `20261211`，$N = 2,500$ 个独立牌山簇 = $10,000$ 场配对半庄）** 上使用 `janri eval-duplicate` 实测并更新净胜顺位效用差 $\Delta \bar{D} = \bar{D}_{\text{Full}} - \bar{D}_{\text{Variant}}$（`± 1.96 SE`）：
 
 | 对比编号 | 评测因子 (`Full` vs `Variant`) | 评测规则集 | 净胜顺位效用差 $\Delta \bar{D}$ (`± 1.96 SE`) | 平台等价分差 | 复测方式说明 |
 | :---: | :--- | :---: | :---: | :---: | :--- |
-| **`E1-OS`** | `AdaRMSNorm` 注入真实 $\Delta w$ vs 强制 $\Delta w = \mathbf{0}$ | `riichi.dev OpenSkill` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `janri eval-duplicate --challenger janri_v2_soup.safetensors --anchor janri_v2_soup.safetensors --ruleset riichi-dev-openskill --anchor-zero-cond` |
-| **`E1-ML`** | `AdaRMSNorm` 注入真实 $\Delta w$ vs 强制 $\Delta w = \mathbf{0}$ | `Official M-League` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `janri eval-duplicate --challenger janri_v2_soup.safetensors --anchor janri_v2_soup.safetensors --ruleset m-league --anchor-zero-cond` |
-| **`E2`** | `EMA(0.9999)` Greedy Model Soup (`janri_v2_soup`) vs 尾段单检查点 (`janri_v2_rnad`) | `Tenhou` / `OpenSkill` / `M-League` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `janri eval-duplicate --challenger janri_v2_soup.safetensors --anchor janri_v2_rnad.safetensors` |
-| **`E3`** | 开启 `PublicObs` 选择性盲后验搜索 (`48` 世界) vs 纯前向网络 (`0` 搜索) | `Tenhou` & `Official M-League` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `janri eval-duplicate --challenger janri_v2_soup.safetensors --anchor janri_v2_soup.safetensors --challenger-search-worlds 48`（同时输出实测 `search_trigger_rate`） |
+| **`E1-OS`** | `AdaRMSNorm` 注入真实 $\Delta w$ vs 强制 $\Delta w = \mathbf{0}$ | `riichi.dev OpenSkill` | `Training in progress (v2)` | `Training in progress (v2)` | `janri eval-duplicate --challenger janri_v2_soup.safetensors --anchor janri_v2_soup.safetensors --ruleset riichi-dev-openskill --anchor-zero-cond` |
+| **`E1-ML`** | `AdaRMSNorm` 注入真实 $\Delta w$ vs 强制 $\Delta w = \mathbf{0}$ | `Official M-League` | `Training in progress (v2)` | `Training in progress (v2)` | `janri eval-duplicate --challenger janri_v2_soup.safetensors --anchor janri_v2_soup.safetensors --ruleset m-league --anchor-zero-cond` |
+| **`E2`** | `EMA(0.9999)` Greedy Model Soup (`janri_v2_soup`) vs 尾段单检查点 (`janri_v2_rnad`) | `Tenhou` / `OpenSkill` / `M-League` | `Training in progress (v2)` | `Training in progress (v2)` | `janri eval-duplicate --challenger janri_v2_soup.safetensors --anchor janri_v2_rnad.safetensors` |
+| **`E3`** | 开启 `PublicObs` 选择性盲后验搜索 (`48` 世界) vs 纯前向网络 (`0` 搜索) | `Tenhou` & `Official M-League` | `Training in progress (v2)` | `Training in progress (v2)` | `janri eval-duplicate --challenger janri_v2_soup.safetensors --anchor janri_v2_soup.safetensors --challenger-search-worlds 48`（同时输出实测 `search_trigger_rate`） |

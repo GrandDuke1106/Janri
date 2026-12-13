@@ -4,6 +4,7 @@ description = "High-speed PublicObs (96x34 + 64D) and compile-time non-spoiler H
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 janri-core = { version = "1.0.0", path = "../janri-core" }

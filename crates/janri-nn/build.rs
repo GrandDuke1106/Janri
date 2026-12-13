@@ -148,6 +148,7 @@ fn compile_libtorch_bridge() {
         .flag_if_supported("-O3")
         .flag_if_supported("-Wno-unused-parameter")
         .flag_if_supported("-Wno-deprecated-declarations")
+        .flag_if_supported("-Wno-dangling-reference")
         .compile("janri_libtorch_bridge");
 
     println!("cargo:lib_dir={}", lib_dir.display());

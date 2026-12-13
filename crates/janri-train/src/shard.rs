@@ -154,17 +154,21 @@ impl ShardRecord {
             off += 8;
         }
         for (dst, &s) in buf[off..off + PUBLIC_SPATIAL_FLOATS * 4]
-            .chunks_exact_mut(4)
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
             .zip(self.pub_obs.spatial.iter())
         {
-            dst.copy_from_slice(&s.to_le_bytes());
+            *dst = s.to_le_bytes();
         }
         off += PUBLIC_SPATIAL_FLOATS * 4;
         for (dst, &g) in buf[off..off + PUBLIC_GLOBAL_DIM * 4]
-            .chunks_exact_mut(4)
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
             .zip(self.pub_obs.global.iter())
         {
-            dst.copy_from_slice(&g.to_le_bytes());
+            *dst = g.to_le_bytes();
         }
         writer.write_all(&buf)?;
         Ok(())
@@ -219,20 +223,20 @@ impl ShardRecord {
         }
 
         let mut spatial = [0.0f32; PUBLIC_SPATIAL_FLOATS];
-        for (dst, src) in spatial
+        for (dst, &src) in spatial
             .iter_mut()
-            .zip(buf[off..off + PUBLIC_SPATIAL_FLOATS * 4].chunks_exact(4))
+            .zip(buf[off..off + PUBLIC_SPATIAL_FLOATS * 4].as_chunks::<4>().0)
         {
-            *dst = f32::from_le_bytes(src.try_into().unwrap());
+            *dst = f32::from_le_bytes(src);
         }
         off += PUBLIC_SPATIAL_FLOATS * 4;
 
         let mut global = [0.0f32; PUBLIC_GLOBAL_DIM];
-        for (dst, src) in global
+        for (dst, &src) in global
             .iter_mut()
-            .zip(buf[off..off + PUBLIC_GLOBAL_DIM * 4].chunks_exact(4))
+            .zip(buf[off..off + PUBLIC_GLOBAL_DIM * 4].as_chunks::<4>().0)
         {
-            *dst = f32::from_le_bytes(src.try_into().unwrap());
+            *dst = f32::from_le_bytes(src);
         }
 
         Ok(Some(Self {

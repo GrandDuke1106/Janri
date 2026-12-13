@@ -3,9 +3,9 @@
 本章节记录 `Janri` 从第一代离线基座模型 (`janri_v1_offline`) 到在线强化学习 (`janri_v1_ppo`)、第二代多规则零人类锚点纳什动力学 (`janri_v2_rnad`)、`EMA(0.9999)` 贪心模型汤 (`janri_v2_soup`) 直至挂载选择性盲后验搜索 (`+ Search 48 Worlds`) 的代际实力阶梯，并深入剖析单一权重在 `AdaRMSNorm(x, Δw)` 驱动下跨三大竞技规则体系的战术风格自适应迁移规律。
 
 > **评测锚点与回填状态说明**：
-> - 所有对局均严格采用前一节定义的 **4 座对称复式牌山 (`1v3` 轮换，固定起始种子 `20261211`)** 执行评测；其中 **`Janri v1.0` (`M1: janri_v1_ppo` vs `B0: janri_v1_offline`) 已按最高规格完成每规则 $N = 25,000$ 个独立牌山簇 = $100,000$ 场配对半庄（三大规则合计 $300,000$ 场半庄，超过 $328$ 万小局）实测回填**。
+> - 所有对局均严格采用前一节定义的 **4 座对称复式牌山 (`1v3` 轮换，固定起始种子 `20261211`)** 执行评测；其中 **`Janri v1` (`M1: janri_v1_ppo` vs `B0: janri_v1_offline`) 已按最高规格完成每规则 $N = 25,000$ 个独立牌山簇 = $100,000$ 场配对半庄（三大规则合计 $300,000$ 场半庄，超过 $328$ 万小局）实测回填**。
 > - 统一基准锚点（Baseline Anchor $B_0$）锁定为 **`janri_v1_offline.safetensors`**（定义其自身相对得分为 `0.00`）。
-> - 表中标注为 `Training in progress (v2.0)` 的 `Janri v2` (`M2` / `M3` / `M4`) 复式对局指标单元当前正在执行 `3,072,000` 场多规则 `R-NaD + Soup` 长程训练，待收官后将直接通过 `janri eval-duplicate --markdown-out <FILE>` 导出的无偏统计与 `<details>` 双方战术详表原样更新。
+> - 表中标注为 `Training in progress (v2)` 的 `Janri v2` (`M2` / `M3` / `M4`) 复式对局指标单元当前正在执行 `3,072,000` 场多规则 `R-NaD + Soup` 长程训练，待收官后将直接通过 `janri eval-duplicate --markdown-out <FILE>` 导出的无偏统计与 `<details>` 双方战术详表原样更新。
 
 ---
 
@@ -19,9 +19,9 @@
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`B0`: `janri_v1_offline`** | 纯前向 (`0` 搜索) | `0.0000` (Anchor) | `0.00 pt/game` (Anchor) | `25.00% / 25.00%` | 12 层花色等变骨干 + 独立 `kan_select_head` + 收缩 `AdvHead` |
 | **`M1`: `janri_v1_ppo`** | 纯前向 (`0` 搜索) | **`+0.0772 ± 0.0101`** (`AIVAT +0.0777`) | **`+3.48 ± 0.46 pt/game`** (`AIVAT +3.50 ± 0.45`) | **`25.69% / 23.22%`** | 在线 `KL-PPO` 消除离线分布偏移，强化弃和兜牌与南场避四 |
-| **`M2`: `janri_v2_rnad`** | 纯前向 (`Δw = 0`) | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `0..=45` 全动作等变残差头 + 防剧透双头 Critic + `0%` 人类锚点 `R-NaD` |
-| **`M3`: `janri_v2_soup`** | 纯前向 (`Δw = 0`) | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | 尾段 `0.20x` LR + `EMA(0.9999)` 复式验证贪心模型汤降噪 |
-| **`M4`: `janri_v2_soup + Search`** | 按需触发 `48` 世界盲推演 | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | 136 牌守恒后验采样 + All-Last 精确终局顺位算术结算 |
+| **`M2`: `janri_v2_rnad`** | 纯前向 (`Δw = 0`) | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | `0..=45` 全动作等变残差头 + 防剧透双头 Critic + `0%` 人类锚点 `R-NaD` |
+| **`M3`: `janri_v2_soup`** | 纯前向 (`Δw = 0`) | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | 尾段 `0.20x` LR + `EMA(0.9999)` 复式验证贪心模型汤降噪 |
+| **`M4`: `janri_v2_soup + Search`** | 按需触发 `48` 世界盲推演 | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | 136 牌守恒后验采样 + All-Last 精确终局顺位算术结算 |
 
 <details>
 <summary>详细对局战术统计面板：`M1 (janri_v1_ppo)` x1 vs `B0 (janri_v1_offline)` x3 (`Tenhou 00a9`, 25,000 复式牌山簇 / 100,000 半庄)</summary>
@@ -78,8 +78,8 @@
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`B0`: `janri_v1_offline`** | 无 (固定天凤静态策略) | `0.0000` (Anchor) | `2.5000` (Anchor) | `50.00%` | 以天凤重避四策略跨测线性顺位，对攻阈值偏保守 |
 | **`M1`: `janri_v1_ppo`** | 无 (固定天凤静态策略) | **`+0.0411 ± 0.0060`** (`AIVAT +0.0414`) | **`2.4589` (`[2.4529, 2.4649]`)** | **`51.70%`** | 在线 `KL-PPO` 基础牌理、副露速度 (`34.04%`) 与防守质量 (`11.31%` 铳率) 全面提升 |
-| **`M3`: `janri_v2_soup`** | `(-0.5, -0.5, -0.5, +1.5, 3.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `AdaRMSNorm` 释放过度避四约束，精准最大化线性期望顺位 |
-| **`M4`: `janri_v2_soup + Search`** | `(-0.5, -0.5, -0.5, +1.5, 3.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `riichi.dev` 在线排位搜索增强配置（受 `--search-budget-ms` 墙钟上限保护） |
+| **`M3`: `janri_v2_soup`** | `(-0.5, -0.5, -0.5, +1.5, 3.0)` | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | `AdaRMSNorm` 释放过度避四约束，精准最大化线性期望顺位 |
+| **`M4`: `janri_v2_soup + Search`** | `(-0.5, -0.5, -0.5, +1.5, 3.0)` | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | `riichi.dev` 在线排位搜索增强配置（受 `--search-budget-ms` 墙钟上限保护） |
 
 <details>
 <summary>详细对局战术统计面板：`M1 (janri_v1_ppo)` x1 vs `B0 (janri_v1_offline)` x3 (`riichi.dev OpenSkill`, 25,000 复式牌山簇 / 100,000 半庄)</summary>
@@ -136,8 +136,8 @@
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`B0`: `janri_v1_offline`** | 无 (固定天凤静态策略) | `0.0000` (Anchor) | `0.00 ML pt/game` (Anchor) | `25.00% / 5725` | 不理解无和了止、切上满贯及争一马点，存在过早低打点速和倾向 |
 | **`M1`: `janri_v1_ppo`** | 无 (固定天凤静态策略) | **`+0.0668 ± 0.0097`** (`AIVAT +0.0668`) | **`+1.34 ± 0.19 ML pt/game`** | **`25.80% / 5633`** | 在线 `KL-PPO` 大幅压低放铳率 (`13.25% -> 11.68%`) 与四位率 (`23.39%`)，但静态天凤策略仍偏向低打点速攻 |
-| **`M3`: `janri_v2_soup`** | `(+0.5, -0.5, -0.5, +0.5, 2.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | 充分利用 `4番30符` 切上满贯、大牌做牌与南 4 亲家无限连庄冲击头名 |
-| **`M4`: `janri_v2_soup + Search`** | `(+0.5, -0.5, -0.5, +0.5, 2.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | All-Last 同分平分 vs 独享头名 `50 pt` 差值的精确算术博弈 |
+| **`M3`: `janri_v2_soup`** | `(+0.5, -0.5, -0.5, +0.5, 2.0)` | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | 充分利用 `4番30符` 切上满贯、大牌做牌与南 4 亲家无限连庄冲击头名 |
+| **`M4`: `janri_v2_soup + Search`** | `(+0.5, -0.5, -0.5, +0.5, 2.0)` | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | All-Last 同分平分 vs 独享头名 `50 pt` 差值的精确算术博弈 |
 
 <details>
 <summary>详细对局战术统计面板：`M1 (janri_v1_ppo)` x1 vs `B0 (janri_v1_offline)` x3 (`Official M-League`, 25,000 复式牌山簇 / 100,000 半庄)</summary>
@@ -206,9 +206,9 @@ flowchart LR
 
 | 战术画像统计量 | `Tenhou Hanchan (00a9)` | `riichi.dev OpenSkill` | `Official M-League` | 博弈论方向预期与机理验证 |
 | :--- | :---: | :---: | :---: | :--- |
-| **和牌率 (`Agari Rate %`)** | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `M-League` 因抑制低值副露速和、追求门清高打点，和牌率略降而平均打点显著升高 |
-| **放铳率 (`Deal-In Rate %`)** | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `Tenhou` 因 `-3.0` 严苛四位惩罚及击飞出局机制，放铳率在三规则中最低 |
-| **副露率 (`Call / Furo Rate %`)** | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `Tenhou` / `OpenSkill` 副露过庄与控场更积极；`M-League` 更倾向保留门清立直+一发+里宝素点爆发力 |
-| **立直率 (`Riichi Rate %`)** | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `M-League`（`3番30符` 立直即 `4番30符` 切上满贯 `8000` 点！）立直转化率明显高于天凤（`7700` 点非满贯） |
-| **平均和牌打点 (`Mean Hora Score`)** | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | $\text{MeanScore}_{\text{M-League}} > \text{MeanScore}_{\text{OpenSkill}} > \text{MeanScore}_{\text{Tenhou}}$ |
-| **南四领先亲家速攻副露率** | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `Training in progress (v2.0)` | `Tenhou`/`OpenSkill` 启用 `agariyame`（和了即锁定一位结束），领先亲家极高频 `1000` 点断幺/役牌速和；`M-League` 无 `agariyame`，亲家和牌只会连庄继续给对手逆转机会，故低值副露率大幅下降 |
+| **和牌率 (`Agari Rate %`)** | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | `M-League` 因抑制低值副露速和、追求门清高打点，和牌率略降而平均打点显著升高 |
+| **放铳率 (`Deal-In Rate %`)** | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | `Tenhou` 因 `-3.0` 严苛四位惩罚及击飞出局机制，放铳率在三规则中最低 |
+| **副露率 (`Call / Furo Rate %`)** | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | `Tenhou` / `OpenSkill` 副露过庄与控场更积极；`M-League` 更倾向保留门清立直+一发+里宝素点爆发力 |
+| **立直率 (`Riichi Rate %`)** | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | `M-League`（`3番30符` 立直即 `4番30符` 切上满贯 `8000` 点！）立直转化率明显高于天凤（`7700` 点非满贯） |
+| **平均和牌打点 (`Mean Hora Score`)** | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | $\text{MeanScore}_{\text{M-League}} > \text{MeanScore}_{\text{OpenSkill}} > \text{MeanScore}_{\text{Tenhou}}$ |
+| **南四领先亲家速攻副露率** | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | `Tenhou`/`OpenSkill` 启用 `agariyame`（和了即锁定一位结束），领先亲家极高频 `1000` 点断幺/役牌速和；`M-League` 无 `agariyame`，亲家和牌只会连庄继续给对手逆转机会，故低值副露率大幅下降 |

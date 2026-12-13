@@ -4,6 +4,7 @@ description = "Dual-backend (C++20 libtorch BF16/FP32 autograd + zero-dependency
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 links = "janri_torch"
 
 [features]
@@ -13,9 +14,7 @@ libtorch = ["dep:cc"]
 
 [dependencies]
 anyhow.workspace = true
-byteorder.workspace = true
 half.workspace = true
-ndarray.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true

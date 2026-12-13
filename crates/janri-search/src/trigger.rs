@@ -68,11 +68,10 @@ fn observer_rank_and_margins(kyoku: &KyokuState, observer_seat: u8) -> (usize, i
     let mut best_other_score = i32::MIN;
     let mut min_abs_diff = i32::MAX;
 
-    for s in 0..4usize {
+    for (s, &sc) in kyoku.scores.iter().enumerate() {
         if s == obs {
             continue;
         }
-        let sc = kyoku.scores[s];
         let beats_me = sc > my_score || (!split_ties && sc == my_score && s < obs);
         if beats_me {
             rank += 1;

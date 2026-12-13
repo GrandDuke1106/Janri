@@ -1189,7 +1189,7 @@ fn parse_ruleset_mix(
         m_league_prob: 0.0,
         dirichlet_prob: 0.0,
     };
-    for (name, w) in names.into_iter().zip(weights.into_iter()) {
+    for (name, w) in names.into_iter().zip(weights) {
         if w < 0.0 {
             bail!("negative ruleset probability {w} for '{name}'");
         }

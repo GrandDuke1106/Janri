@@ -4,6 +4,7 @@ description = "Rayon in-memory self-play arena, dynamic micro-batch inference qu
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["pure-cpu"]
@@ -23,7 +24,6 @@ rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tungstenite.workspace = true
-url.workspace = true
 janri-core = { version = "1.0.0", path = "../janri-core" }
 janri-nn = { version = "1.0.0", path = "../janri-nn", default-features = false }
 janri-obs = { version = "1.0.0", path = "../janri-obs" }

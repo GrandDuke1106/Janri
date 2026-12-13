@@ -69,13 +69,13 @@ RUSTFLAGS="-C target-cpu=native" \
 ```text
 Janri/
 └── models/
-    ├── janri_v1_offline.safetensors   # [v1.0.0 已发布] v1 离线监督 + MPO 基座模型 (Tenhou 2,1,0,-3)
-    ├── janri_v1_ppo.safetensors       # [v1.0.0 已发布] v1 在线 KL-PPO 强化模型 (当前立即可用)
-    ├── janri_v2_rnad.safetensors      # [v2.0 训练中] v2 多规则 R-NaD 主干单检查点
-    └── janri_v2_soup.safetensors      # [v2.0 旗舰] v2 EMA(0.9999) Greedy Model Soup 旗舰推荐权重
+    ├── janri_v1_offline.safetensors   # [v1 权重 · 已发布] v1 离线监督 + MPO 基座模型 (Tenhou 2,1,0,-3)
+    ├── janri_v1_ppo.safetensors       # [v1 权重 · 已发布] v1 在线 KL-PPO 强化模型 (当前立即可用)
+    ├── janri_v2_rnad.safetensors      # [v2 权重 · 训练中] v2 多规则 R-NaD 主干单检查点
+    └── janri_v2_soup.safetensors      # [v2 权重 · 旗舰] v2 EMA(0.9999) Greedy Model Soup 旗舰推荐权重
 ```
 
-> **版本可用性说明**：当前 `v1.0.0` Release 已提供 **`janri_v1_ppo.safetensors`** 与 **`janri_v1_offline.safetensors`**，在 `janri_v2_soup.safetensors` 随 `v2.0` Release 发布前，所有 `bot`、`riichi-dev` 与 `review` 命令均可直接传入 `--weights models/janri_v1_ppo.safetensors`（或设置环境变量 `JANRI_WEIGHTS=models/janri_v1_ppo.safetensors`）立即运行。
+> **软件版本与模型代际说明**：`janri` 代码与二进制文件采用标准语义化版本号（如 `v1.0.0`，同一二进制同时兼容 `v1` 与 `v2` 权重），模型权重则按架构代际直接称为 **`v1`** 与 **`v2`**。当前已发布 **`v1` 权重**（**`janri_v1_ppo.safetensors`** 与 **`janri_v1_offline.safetensors`**）；在 **`v2` 权重**（`janri_v2_soup.safetensors`）长程训练完成并发布前，所有 `bot`、`riichi-dev` 与 `review` 命令均可直接传入 `--weights models/janri_v1_ppo.safetensors`（或设置环境变量 `JANRI_WEIGHTS=models/janri_v1_ppo.safetensors`）立即运行。
 
 ### 权重文件校验与双头 Critic 自动剥离机制
 在 `Janri v2` 训练阶段，检查点（`25,291,706` 参数）内部同时包含公开特征价值头 $V_{\text{public}}$ 与仅训练期使用的非剧透残差上帝视角价值头 $V_{\text{oracle}}$（`v2.oracle_critic.*`，共 `155,575` 参数）。当导出发布级推理权重（如 `janri_v2_soup.safetensors`，默认无损 `FP32` **`100.5 MB (95.9 MiB)`** / `--save-bf16` **`50.3 MB (47.9 MiB)`**）时，导出器自动物理剥离 `v2.oracle_critic.*` 分支参数（参数量精简 **`0.62%`** 至 **`25,136,131`**）：

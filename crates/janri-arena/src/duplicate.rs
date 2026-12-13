@@ -1380,7 +1380,7 @@ pub(crate) fn play_duplicate_game(
             &rws,
             cfg.anchor_gating,
         );
-        for chunk in outs.chunks_exact(4) {
+        for chunk in outs.as_chunks::<4>().0 {
             let (du, dth) = score_aivat_quad_outputs(chunk, cand_seat);
             cand_aivat_u_corr += du;
             cand_aivat_th_corr += dth;
@@ -1718,7 +1718,7 @@ fn flush_completed_duplicate_tables_aivat(
                 &rws[..len],
                 anchor_gating,
             );
-            for chunk in outs.chunks_exact(4) {
+            for chunk in outs.as_chunks::<4>().0 {
                 let (idx, c_seat) = quad_slots[q_cursor];
                 q_cursor += 1;
                 let (du, dth) = score_aivat_quad_outputs(chunk, c_seat);
@@ -2005,7 +2005,7 @@ pub(crate) fn aggregate_duplicate_outcomes(
     let mut total_cand_accum = SideStatsAccum::default();
     let mut total_anchor_accum = SideStatsAccum::default();
 
-    for cluster in raw_outcomes.chunks_exact(4) {
+    for cluster in raw_outcomes.as_chunks::<4>().0 {
         let mut sum_u = 0.0_f64;
         let mut sum_au = 0.0_f64;
         let mut sum_r = 0.0_f64;

@@ -62,8 +62,8 @@ pub fn can_chi(hand: &HandCounts, chi_action: Action, called_tile: Tile34) -> bo
         return false;
     }
     let forbidden = kuikae_forbidden_mask(MeldKind::Chi, base, called_tile);
-    for t in 0..34usize {
-        let mut rem = hand.counts[t];
+    for (t, &cnt) in hand.counts.iter().enumerate() {
+        let mut rem = cnt;
         if t == p1.index() {
             rem -= 1;
         }

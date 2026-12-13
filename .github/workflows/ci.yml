@@ -20,7 +20,8 @@ jobs:
           components: rustfmt, clippy
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          arguments: check licenses bans sources
+          command: check
+          command-arguments: licenses bans sources
       - name: Check formatting
         run: cargo fmt --all -- --check
 

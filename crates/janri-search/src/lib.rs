@@ -204,8 +204,8 @@ mod tests {
             );
 
             // 3. Exhausted quad (`7z = C` Ankan) must have 0 copies in all hands & active wall
-            for s in 0..4 {
-                assert_eq!(world.sampled_hands[s].counts[Tile34::C.index()], 0);
+            for hand in &world.sampled_hands {
+                assert_eq!(hand.counts[Tile34::C.index()], 0);
             }
 
             // 4. Verify revealed dora indicators and remaining live wall length on `sampled_wall`

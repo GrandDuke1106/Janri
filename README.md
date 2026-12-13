@@ -89,7 +89,7 @@ cargo build --release -p janri-cli --features libtorch
 
 ### 2. 运行标准 `mjai` 对局 Bot (`stdio` / `TCP`)
 
-> **可用权重说明**：`v1.0.0` Release 已提供天凤实测权重 **`models/janri_v1_ppo.safetensors`** 与离线基座 **`models/janri_v1_offline.safetensors`**（`300,000` 场对称复式评测实测 `v1_ppo` 相对 `v1_offline` 天凤七段 `AIVAT +3.50 ± 0.45 pt/半庄`），可在下方命令中直接传入 `--weights models/janri_v1_ppo.safetensors` 运行；多规则全事件流权重 **`janri_v2_soup.safetensors`** 正在长程 `R-NaD` 自博弈训练中，将在 `v2.0` Release 提供。
+> **版本与模型权重说明**：引擎源码与二进制采用三段式语义化版本号（如 `v1.0.0`，同一套二进制同时支持 `v1` 与 `v2` 两代网络结构），而模型权重直接按架构代际命名为 **`v1`** 与 **`v2`**。当前 Releases 已提供 **`v1` 权重**（天凤在线强化权重 **`models/janri_v1_ppo.safetensors`** 与离线基座 **`models/janri_v1_offline.safetensors`**，`300,000` 场对称复式评测实测 `v1_ppo` 相对 `v1_offline` 天凤七段 `AIVAT +3.50 ± 0.45 pt/半庄`），可在下方命令中直接传入 `--weights models/janri_v1_ppo.safetensors` 运行；多规则全事件流 **`v2` 权重**（**`janri_v2_soup.safetensors`**）正在长程 `R-NaD` 自博弈训练中，完成后将作为 `v2` 权重独立发布。
 
 ```bash
 # 默认标准输入输出行流模式（省略 --tcp-listen 即启用 stdio，兼容 mjai 对局调度器）

@@ -898,7 +898,7 @@ fn parse_two_digit_tiles(digits: &str) -> Result<Vec<String>> {
         bail!("expected pairs of tile digits, got '{digits}'");
     }
     let mut out = Vec::with_capacity(digits.len() / 2);
-    for chunk in digits.as_bytes().chunks_exact(2) {
+    for chunk in digits.as_bytes().as_chunks::<2>().0 {
         let s = std::str::from_utf8(chunk)?;
         let code: i64 = s.parse()?;
         out.push(tenhou_json_code_to_mjai(code)?);
@@ -2508,7 +2508,7 @@ pub fn evaluate_game_review(
     for (d_idx, ((cap, pub_obs), mut out)) in captured
         .into_iter()
         .zip(pub_batch.iter())
-        .zip(outputs.into_iter())
+        .zip(outputs)
         .enumerate()
     {
         let ks = &cap.kyoku_snapshot;

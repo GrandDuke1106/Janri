@@ -4,6 +4,7 @@ description = "Janri v1 (jshard GRP, SL, MPO, KL-PPO) and Janri v2 (multi-rulese
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["pure-cpu"]
