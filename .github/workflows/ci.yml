@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-Dwarnings"
+
+jobs:
+  license-and-lint:
+    name: License Audit & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: check licenses bans sources
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  test-core:
+    name: Core Engine, Shanten & Obs Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test full workspace (zero-dependency pure-CPU backend)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+  test-full-stack:
+    name: Full Stack (libtorch CPU) & CLI Smoke Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Download libtorch (CPU)
+        run: |
+          curl -sSL https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-2.5.1%2Bcpu.zip -o libtorch.zip
+          unzip -q libtorch.zip -d $RUNNER_TEMP
+          echo "LIBTORCH=$RUNNER_TEMP/libtorch" >> $GITHUB_ENV
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/libtorch/lib:$LD_LIBRARY_PATH" >> $GITHUB_ENV
+      - name: Clippy & Full Workspace Tests (C++20 libtorch backend)
+        run: |
+          cargo clippy --workspace --all-targets --features libtorch -- -D warnings
+          CUDA_VISIBLE_DEVICES="" cargo test --workspace --features libtorch
+
+  docs:
+    name: Build mdBook Documentation Site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mdBook
+        run: |
+          curl -sSL https://github.com/rust-lang/mdBook/releases/download/v0.4.40/mdbook-v0.4.40-x86_64-unknown-linux-gnu.tar.gz | sudo tar -xz -C /usr/local/bin
+      - name: Build Documentation
+        run: mdbook build docs

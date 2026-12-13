@@ -1,0 +1,3863 @@
+//! True hot-pluggable WebSocket (`ws://` & `wss://`) distributed multi-GPU Worker pool
+//! for online self-play (`train-v2-rnad`, `train-v1-ppo`) and 4-seat symmetric duplicate
+//! evaluation (`eval-duplicate`, `soup`, periodic evaluation, and `R-NaD` Magnet gates).
+//!
+//! Key architectural guarantees:
+//! - **Zero external dependencies beyond workspace crates**: Built directly on `tungstenite`
+//!   (`ws://` + `rustls` `wss://` for `cloudflared tunnel` WAN workers) and `flate2`.
+//! - **2 MiB chunked weight streaming + local disk/RAM cache**: Streams `.safetensors` in `2 MiB`
+//!   binary WebSocket frames (bypassing single-frame proxy limits) and caches immutable league /
+//!   anchor checkpoints by `SHA-256` content hash in `.janri_worker_cache` so each historical
+//!   snapshot is downloaded at most once.
+//! - **Compact lossless `FP32` replay packets (`0` Master GPU forward passes)**: Self-play workers
+//!   transmit `flate2`-compressed action sequences (`~6-8 KB/game`) plus lossless `FP32` learner
+//!   step scalars (`behavior_log_prob`, `v_public_pred`, `v_oracle_pred`, `post_kyoku_table_v_dp`,
+//!   and legal-mask `ref_log_probs`). Master multi-core CPU replays the state machine in milliseconds
+//!   to reconstruct bit-exact [`StepRecord`]s without touching Master GPU inference.
+//! - **Rolling concurrency + `max_lag <= 1` zero tail latency + hot-unplug recovery**: Workers
+//!   maintain a `--num-envs` rolling table pool with asynchronous low-watermark lease prefetching.
+//!   In-flight self-play tables roll seamlessly into `epoch + 1` (`lag <= 1`, invalidated strictly
+//!   at Warmup-Unfreeze and Magnet-Promotion generation boundaries), while disconnected or timed-out
+//!   workers automatically return uncompleted deterministic seeds back to the Coordinator queue.
+
+use crate::batcher::BatchClient;
+use crate::buffer::PlayerEpisode;
+use crate::duplicate::{
+    AIVAT_FLUSH_THRESHOLD_TABLES, ActiveDuplicateTable, DuplicateConfig, DuplicateReport,
+    MAX_CONCURRENT_DUPLICATE_GAMES, PendingDupDecision, SingleDuplicateGameResult,
+    advance_duplicate_table_to_neural, aggregate_duplicate_outcomes, finalize_duplicate_table,
+    forward_dup_chunked, init_duplicate_table, play_duplicate_game, score_aivat_quad_outputs,
+};
+use crate::league::{LeagueSamplingSpec, OpponentLeague};
+use crate::runner::{
+    ActiveSelfPlayTable, CompactLearnerStep, CompactSelfPlayGame, CompletedGameOutcome,
+    MAX_CONCURRENT_SELF_PLAY_TABLES, MAX_FORWARD_SUBBATCH, SelfPlayConfig, SelfPlayStats,
+    advance_table_to_next_neural_decision, aggregate_self_play_outcomes, finalize_table_outcome,
+    forward_engine_chunked, init_self_play_table, init_self_play_table_from_spec,
+    replay_compact_self_play_game, sample_policy_action,
+};
+use anyhow::{Context, Result, bail};
+use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use janri_core::{Action, DecisionPhase, LegalActionMask, NUM_ACTIONS, RankWeights};
+use janri_nn::{
+    InferenceEngine, InferenceGatingConfig, InferenceOutput, JanriWeights, ModelGeneration,
+    SafetensorsDtype,
+};
+use janri_obs::{HandsOnlyOracleObs, OracleHandsView, PublicObs, TABLE_OBS_DIM, encode_table_obs};
+use parking_lot::{Condvar, Mutex, RwLock};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::{Cursor, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use tungstenite::client::IntoClientRequest;
+use tungstenite::handshake::server::{Request as HsRequest, Response as HsResponse};
+use tungstenite::http::{HeaderValue, StatusCode};
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Error as WsError, Message, WebSocket};
+
+pub const DISTRIBUTED_PROTOCOL_VERSION: u32 = 1;
+/// `2 MiB` chunk size per WebSocket binary frame (safely below `cloudflared` / reverse-proxy frame caps).
+pub const WEIGHT_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const WORKER_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+const BIN_TAG_WEIGHT_CHUNK: u8 = 0x01;
+const BIN_TAG_SELF_PLAY_BATCH: u8 = 0x02;
+const BIN_TAG_DUPLICATE_BATCH: u8 = 0x03;
+
+const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+
+// ============================================================================
+// Pure-Rust FIPS 180-4 SHA-256 (zero external crate dependencies)
+// ============================================================================
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    const fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, slot) in w.iter_mut().enumerate().take(16) {
+            let j = i * 4;
+            *slot = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress_block(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().expect("64-byte slice");
+            Self::compress_block(&mut self.state, block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            Self::compress_block(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress_block(&mut self.state, &self.buf);
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{word:08x}");
+        }
+        out
+    }
+}
+
+/// Compute lowercase 64-character `SHA-256` hex digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize_hex()
+}
+
+/// Compute parallel deterministic `SHA-256` content hash of [`JanriWeights`] (across tensor metadata + IEEE-754 bits).
+pub fn hash_janri_weights(weights: &JanriWeights, wire_dtype: SafetensorsDtype) -> String {
+    let per_tensor: Vec<[u8; 32]> = weights
+        .tensors
+        .par_iter()
+        .map(|pt| {
+            let mut h = Sha256::new();
+            h.update(pt.name.as_bytes());
+            for &d in &pt.shape {
+                h.update(&(d as u64).to_le_bytes());
+            }
+            match wire_dtype {
+                SafetensorsDtype::F32 => {
+                    for &v in &pt.data {
+                        h.update(&v.to_le_bytes());
+                    }
+                }
+                SafetensorsDtype::BF16 => {
+                    for &v in &pt.data {
+                        let bits = half::bf16::from_f32(v).to_bits();
+                        h.update(&bits.to_le_bytes());
+                    }
+                }
+            }
+            let hex = h.finalize_hex();
+            let mut raw = [0u8; 32];
+            for i in 0..32 {
+                raw[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+            }
+            raw
+        })
+        .collect();
+
+    let mut root = Sha256::new();
+    root.update(weights.config.generation.as_str().as_bytes());
+    root.update(&[u8::from(weights.config.has_oracle_critic)]);
+    root.update(&[match wire_dtype {
+        SafetensorsDtype::F32 => 32,
+        SafetensorsDtype::BF16 => 16,
+    }]);
+    for digest in &per_tensor {
+        root.update(digest);
+    }
+    root.finalize_hex()
+}
+
+// ============================================================================
+// Wire Protocol Messages (JSON control frames + `flate2` binary payload frames)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ActiveJobSpec {
+    Idle,
+    SelfPlay {
+        job_id: u64,
+        epoch_rev: u64,
+        generation_id: u64,
+        sp_cfg: SelfPlayConfig,
+        learner_key: String,
+        ref_anchor_key: Option<String>,
+        league_spec: Option<LeagueSamplingSpec>,
+    },
+    DuplicateEval {
+        job_id: u64,
+        dup_cfg: DuplicateConfig,
+        challenger_key: String,
+        anchor_key: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum WorkerToCoordMsg {
+    Hello {
+        protocol_version: u32,
+        token: String,
+        worker_name: String,
+        device_info: String,
+        num_envs: usize,
+    },
+    Heartbeat {
+        active_tables: usize,
+        completed_games: u64,
+    },
+    FetchModel {
+        model_key: String,
+    },
+    RequestLease {
+        job_id: u64,
+        max_items: usize,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum CoordToWorkerMsg {
+    Welcome {
+        worker_id: u64,
+        wire_bf16: bool,
+    },
+    Reject {
+        reason: String,
+    },
+    JobUpdate {
+        job: ActiveJobSpec,
+    },
+    ModelNotFound {
+        model_key: String,
+    },
+    LeaseGrantSelfPlay {
+        job_id: u64,
+        epoch_rev: u64,
+        generation_id: u64,
+        lease_id: u64,
+        game_indices: Vec<u32>,
+    },
+    LeaseGrantDuplicate {
+        job_id: u64,
+        lease_id: u64,
+        wall_set_indices: Vec<u32>,
+    },
+}
+
+fn gzip_compress_fast(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 2 + 64), Compression::fast());
+    enc.write_all(raw)?;
+    Ok(enc.finish()?)
+}
+
+fn gzip_decompress(compressed: &[u8]) -> Result<Vec<u8>> {
+    let mut dec = GzDecoder::new(compressed);
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+fn encode_weight_chunk_frame(
+    model_key: &str,
+    cache_on_disk: bool,
+    chunk_idx: u32,
+    total_chunks: u32,
+    total_compressed_len: u64,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    let key_bytes = model_key.as_bytes();
+    let mut buf = Vec::with_capacity(1 + 2 + key_bytes.len() + 1 + 4 + 4 + 8 + payload.len());
+    buf.write_u8(BIN_TAG_WEIGHT_CHUNK)?;
+    buf.write_u16::<LittleEndian>(key_bytes.len() as u16)?;
+    buf.write_all(key_bytes)?;
+    buf.write_u8(u8::from(cache_on_disk))?;
+    buf.write_u32::<LittleEndian>(chunk_idx)?;
+    buf.write_u32::<LittleEndian>(total_chunks)?;
+    buf.write_u64::<LittleEndian>(total_compressed_len)?;
+    buf.write_all(payload)?;
+    Ok(buf)
+}
+
+#[allow(clippy::type_complexity)]
+fn decode_weight_chunk_frame(frame: &[u8]) -> Result<(String, bool, u32, u32, u64, &[u8])> {
+    let mut cur = Cursor::new(frame);
+    let tag = cur.read_u8()?;
+    if tag != BIN_TAG_WEIGHT_CHUNK {
+        bail!("unexpected binary tag {tag:#x} for weight chunk");
+    }
+    let key_len = cur.read_u16::<LittleEndian>()? as usize;
+    let pos = cur.position() as usize;
+    if pos + key_len + 1 + 4 + 4 + 8 > frame.len() {
+        bail!("truncated weight chunk header");
+    }
+    let model_key = std::str::from_utf8(&frame[pos..pos + key_len])
+        .context("invalid UTF-8 model_key in weight chunk")?
+        .to_string();
+    cur.set_position((pos + key_len) as u64);
+    let cache_on_disk = cur.read_u8()? != 0;
+    let chunk_idx = cur.read_u32::<LittleEndian>()?;
+    let total_chunks = cur.read_u32::<LittleEndian>()?;
+    let total_compressed_len = cur.read_u64::<LittleEndian>()?;
+    let data_pos = cur.position() as usize;
+    Ok((
+        model_key,
+        cache_on_disk,
+        chunk_idx,
+        total_chunks,
+        total_compressed_len,
+        &frame[data_pos..],
+    ))
+}
+
+fn encode_self_play_batch_frame(games: &[CompactSelfPlayGame]) -> Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(games.len() * 8192 + 8);
+    raw.write_u32::<LittleEndian>(games.len() as u32)?;
+    for g in games {
+        g.write_binary(&mut raw)?;
+    }
+    let gz = gzip_compress_fast(&raw)?;
+    let mut frame = Vec::with_capacity(1 + gz.len());
+    frame.push(BIN_TAG_SELF_PLAY_BATCH);
+    frame.extend_from_slice(&gz);
+    Ok(frame)
+}
+
+fn decode_self_play_batch_frame(frame: &[u8]) -> Result<Vec<CompactSelfPlayGame>> {
+    if frame.first().copied() != Some(BIN_TAG_SELF_PLAY_BATCH) {
+        bail!("invalid BIN_TAG_SELF_PLAY_BATCH header");
+    }
+    let raw = gzip_decompress(&frame[1..])?;
+    let mut cur = Cursor::new(raw.as_slice());
+    let count = cur.read_u32::<LittleEndian>()? as usize;
+    if count > 65_536 {
+        bail!("self-play batch count {count} exceeds sanity bound");
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(CompactSelfPlayGame::read_binary(&mut cur)?);
+    }
+    Ok(out)
+}
+
+fn encode_duplicate_batch_frame(
+    job_id: u64,
+    lease_id: u64,
+    items: &[(u32, [SingleDuplicateGameResult; 4])],
+) -> Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(items.len() * 2048 + 32);
+    raw.write_u64::<LittleEndian>(job_id)?;
+    raw.write_u64::<LittleEndian>(lease_id)?;
+    raw.write_u32::<LittleEndian>(items.len() as u32)?;
+    for (ws_idx, quad) in items {
+        raw.write_u32::<LittleEndian>(*ws_idx)?;
+        for g in quad {
+            g.write_binary(&mut raw)?;
+        }
+    }
+    let gz = gzip_compress_fast(&raw)?;
+    let mut frame = Vec::with_capacity(1 + gz.len());
+    frame.push(BIN_TAG_DUPLICATE_BATCH);
+    frame.extend_from_slice(&gz);
+    Ok(frame)
+}
+
+#[allow(clippy::type_complexity)]
+fn decode_duplicate_batch_frame(
+    frame: &[u8],
+) -> Result<(u64, u64, Vec<(u32, [SingleDuplicateGameResult; 4])>)> {
+    if frame.first().copied() != Some(BIN_TAG_DUPLICATE_BATCH) {
+        bail!("invalid BIN_TAG_DUPLICATE_BATCH header");
+    }
+    let raw = gzip_decompress(&frame[1..])?;
+    let mut cur = Cursor::new(raw.as_slice());
+    let job_id = cur.read_u64::<LittleEndian>()?;
+    let lease_id = cur.read_u64::<LittleEndian>()?;
+    let count = cur.read_u32::<LittleEndian>()? as usize;
+    if count > 65_536 {
+        bail!("duplicate batch count {count} exceeds sanity bound");
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let ws_idx = cur.read_u32::<LittleEndian>()?;
+        let g0 = SingleDuplicateGameResult::read_binary(&mut cur)?;
+        let g1 = SingleDuplicateGameResult::read_binary(&mut cur)?;
+        let g2 = SingleDuplicateGameResult::read_binary(&mut cur)?;
+        let g3 = SingleDuplicateGameResult::read_binary(&mut cur)?;
+        out.push((ws_idx, [g0, g1, g2, g3]));
+    }
+    Ok((job_id, lease_id, out))
+}
+
+// ============================================================================
+// Coordinator (`--worker-listen <HOST:PORT>`)
+// ============================================================================
+
+/// Configuration for [`WorkerCoordinator`].
+#[derive(Clone, Debug)]
+pub struct WorkerCoordinatorConfig {
+    pub listen_addr: String,
+    pub auth_token: Option<String>,
+    /// Transmit model weights in `BF16` over the wire (`true` for GPU BF16 runs, cutting WAN traffic 2x;
+    /// `false` for lossless `FP32` CPU parity tests).
+    pub wire_bf16: bool,
+    /// Dead-worker watchdog timeout (`45s` default; uncompleted leases are requeued automatically on expiry).
+    pub heartbeat_timeout: Duration,
+    /// Whether the Master process also runs local tables alongside connected Workers (`true` default;
+    /// can be set to `false` in pure-loopback tests to force 100% execution through remote Workers).
+    pub master_participates: bool,
+    /// Allow leasing extra `game_idx >= num_games` headroom so rolling Worker pools never stall at epoch
+    /// boundaries and roll unfinished games (`lag <= 1`) into the next epoch (`true` default).
+    pub allow_rollover_overshoot: bool,
+}
+
+impl Default for WorkerCoordinatorConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: "127.0.0.1:7878".to_string(),
+            auth_token: None,
+            wire_bf16: true,
+            heartbeat_timeout: Duration::from_secs(45),
+            master_participates: true,
+            allow_rollover_overshoot: true,
+        }
+    }
+}
+
+struct LazyModelBlob {
+    weights: JanriWeights,
+    wire_dtype: SafetensorsDtype,
+    cache_on_disk: bool,
+    created_epoch_rev: u64,
+    compressed_gz: OnceLock<Arc<Vec<u8>>>,
+}
+
+impl LazyModelBlob {
+    fn compressed_bytes(&self) -> Result<Arc<Vec<u8>>> {
+        if let Some(existing) = self.compressed_gz.get() {
+            return Ok(Arc::clone(existing));
+        }
+        let st_bytes = self.weights.to_safetensors_bytes(self.wire_dtype, false)?;
+        let gz = Arc::new(gzip_compress_fast(&st_bytes)?);
+        let _ = self.compressed_gz.set(Arc::clone(&gz));
+        Ok(gz)
+    }
+}
+
+#[derive(Clone)]
+struct SelfPlayEpochContext {
+    epoch_rev: u64,
+    generation_id: u64,
+    sp_cfg: SelfPlayConfig,
+    league_spec: Option<LeagueSamplingSpec>,
+}
+
+struct SpLeaseRecord {
+    worker_id: u64,
+    job_id: u64,
+    epoch_rev: u64,
+    remaining_seeds: Vec<u32>,
+}
+
+struct DupLeaseRecord {
+    worker_id: u64,
+    job_id: u64,
+    remaining_wall_sets: Vec<u32>,
+    leased_at: Instant,
+}
+
+struct ConnectedWorkerHandle {
+    worker_id: u64,
+    worker_name: String,
+    num_envs: usize,
+    outbound_tx: Sender<CoordToWorkerMsg>,
+}
+
+struct CoordSharedState {
+    wire_dtype: SafetensorsDtype,
+    active_job: ActiveJobSpec,
+    next_job_id: u64,
+    next_lease_id: u64,
+
+    // Lazy-compressed model registry + immutable league/anchor hash memoization
+    models: HashMap<String, Arc<LazyModelBlob>>,
+    league_hash_memo: HashMap<(String, u64), String>,
+    cached_ptr_hashes: HashMap<usize, String>,
+
+    // Connected workers
+    workers: HashMap<u64, ConnectedWorkerHandle>,
+
+    // Self-play job state & `max_lag <= 1` rollover buffer
+    current_epoch_rev: u64,
+    current_generation_id: u64,
+    sp_target_games: usize,
+    sp_next_game_idx: u32,
+    sp_requeued_seeds: VecDeque<u32>,
+    sp_leases: HashMap<u64, SpLeaseRecord>,
+    sp_contexts: HashMap<u64, Arc<SelfPlayEpochContext>>,
+    sp_inbox: VecDeque<CompactSelfPlayGame>,
+
+    // Duplicate evaluation job state
+    dup_job_id: u64,
+    dup_total_wall_sets: usize,
+    dup_pending_wall_sets: VecDeque<u32>,
+    dup_leases: HashMap<u64, DupLeaseRecord>,
+    dup_completed: Vec<Option<[SingleDuplicateGameResult; 4]>>,
+    dup_completed_count: usize,
+}
+
+impl CoordSharedState {
+    fn new(wire_dtype: SafetensorsDtype) -> Self {
+        Self {
+            wire_dtype,
+            active_job: ActiveJobSpec::Idle,
+            next_job_id: 1,
+            next_lease_id: 1,
+            models: HashMap::new(),
+            league_hash_memo: HashMap::new(),
+            cached_ptr_hashes: HashMap::new(),
+            workers: HashMap::new(),
+            current_epoch_rev: 0,
+            current_generation_id: 0,
+            sp_target_games: 0,
+            sp_next_game_idx: 0,
+            sp_requeued_seeds: VecDeque::new(),
+            sp_leases: HashMap::new(),
+            sp_contexts: HashMap::new(),
+            sp_inbox: VecDeque::new(),
+            dup_job_id: 0,
+            dup_total_wall_sets: 0,
+            dup_pending_wall_sets: VecDeque::new(),
+            dup_leases: HashMap::new(),
+            dup_completed: Vec::new(),
+            dup_completed_count: 0,
+        }
+    }
+
+    fn register_model(
+        &mut self,
+        weights: JanriWeights,
+        cache_on_disk: bool,
+        epoch_rev: u64,
+    ) -> String {
+        let key = hash_janri_weights(&weights, self.wire_dtype);
+        self.models.entry(key.clone()).or_insert_with(|| {
+            Arc::new(LazyModelBlob {
+                weights,
+                wire_dtype: self.wire_dtype,
+                cache_on_disk,
+                created_epoch_rev: epoch_rev,
+                compressed_gz: OnceLock::new(),
+            })
+        });
+        key
+    }
+
+    fn prune_stale_transient_models(&mut self, min_keep_epoch_rev: u64) {
+        self.models
+            .retain(|_, blob| blob.cache_on_disk || blob.created_epoch_rev >= min_keep_epoch_rev);
+    }
+
+    fn broadcast_active_job(&self) {
+        let msg = CoordToWorkerMsg::JobUpdate {
+            job: self.active_job.clone(),
+        };
+        for w in self.workers.values() {
+            let _ = w.outbound_tx.send(msg.clone());
+        }
+    }
+
+    fn total_worker_envs(&self) -> usize {
+        self.workers.values().map(|w| w.num_envs.max(1)).sum()
+    }
+
+    fn claim_sp_seeds_locked(&mut self, max_items: usize, cap_total: u32) -> Vec<u32> {
+        let mut out = Vec::with_capacity(max_items);
+        while out.len() < max_items {
+            if let Some(requeued) = self.sp_requeued_seeds.pop_front() {
+                out.push(requeued);
+            } else if self.sp_next_game_idx < cap_total {
+                out.push(self.sp_next_game_idx);
+                self.sp_next_game_idx += 1;
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    fn claim_dup_wall_sets_locked(&mut self, max_items: usize) -> Vec<u32> {
+        let mut out = Vec::with_capacity(max_items);
+        while out.len() < max_items {
+            let Some(ws) = self.dup_pending_wall_sets.pop_front() else {
+                break;
+            };
+            if (ws as usize) < self.dup_completed.len() && self.dup_completed[ws as usize].is_none()
+            {
+                out.push(ws);
+            }
+        }
+        out
+    }
+
+    fn requeue_worker_leases(&mut self, worker_id: u64) -> (usize, usize) {
+        let mut sp_requeued = 0usize;
+        let cur_rev = self.current_epoch_rev;
+        let cur_job_id = match &self.active_job {
+            ActiveJobSpec::SelfPlay { job_id, .. } => Some(*job_id),
+            _ => None,
+        };
+        let mut dead_sp_leases = Vec::new();
+        for (&lid, rec) in &self.sp_leases {
+            if rec.worker_id == worker_id {
+                dead_sp_leases.push(lid);
+            }
+        }
+        for lid in dead_sp_leases {
+            if let Some(rec) = self.sp_leases.remove(&lid)
+                && Some(rec.job_id) == cur_job_id
+                && rec.epoch_rev == cur_rev
+            {
+                for seed in rec.remaining_seeds.into_iter().rev() {
+                    self.sp_requeued_seeds.push_front(seed);
+                    sp_requeued += 1;
+                }
+            }
+        }
+
+        let mut dup_requeued = 0usize;
+        let active_dup_job = self.dup_job_id;
+        let mut dead_dup_leases = Vec::new();
+        for (&lid, rec) in &self.dup_leases {
+            if rec.worker_id == worker_id {
+                dead_dup_leases.push(lid);
+            }
+        }
+        for lid in dead_dup_leases {
+            if let Some(rec) = self.dup_leases.remove(&lid)
+                && rec.job_id == active_dup_job
+            {
+                for ws in rec.remaining_wall_sets.into_iter().rev() {
+                    if (ws as usize) < self.dup_completed.len()
+                        && self.dup_completed[ws as usize].is_none()
+                    {
+                        self.dup_pending_wall_sets.push_front(ws);
+                        dup_requeued += 1;
+                    }
+                }
+            }
+        }
+        (sp_requeued, dup_requeued)
+    }
+}
+
+/// Persistent WebSocket Coordinator managing hot-pluggable local, LAN, and WAN GPU Workers.
+pub struct WorkerCoordinator {
+    cfg: WorkerCoordinatorConfig,
+    local_addr: SocketAddr,
+    shared: Arc<(Mutex<CoordSharedState>, Condvar)>,
+    connected_count: Arc<AtomicUsize>,
+    shutdown: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl WorkerCoordinator {
+    /// Bind the WebSocket listener on `cfg.listen_addr` (pass `"127.0.0.1:0"` for an OS-assigned ephemeral port).
+    pub fn bind(cfg: WorkerCoordinatorConfig) -> Result<Self> {
+        let listener = TcpListener::bind(&cfg.listen_addr)
+            .with_context(|| format!("failed to bind --worker-listen on {}", cfg.listen_addr))?;
+        let local_addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+
+        let wire_dtype = if cfg.wire_bf16 {
+            SafetensorsDtype::BF16
+        } else {
+            SafetensorsDtype::F32
+        };
+        let shared = Arc::new((
+            Mutex::new(CoordSharedState::new(wire_dtype)),
+            Condvar::new(),
+        ));
+        let connected_count = Arc::new(AtomicUsize::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let accept_shared = Arc::clone(&shared);
+        let accept_cnt = Arc::clone(&connected_count);
+        let accept_shutdown = Arc::clone(&shutdown);
+        let accept_cfg = cfg.clone();
+
+        let accept_thread = thread::Builder::new()
+            .name("janri-coord-accept".to_string())
+            .stack_size(WORKER_THREAD_STACK_BYTES)
+            .spawn(move || {
+                let next_worker_id = AtomicU64::new(1);
+                while !accept_shutdown.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, peer_addr)) => {
+                            let wid = next_worker_id.fetch_add(1, Ordering::Relaxed);
+                            let s_shared = Arc::clone(&accept_shared);
+                            let s_cnt = Arc::clone(&accept_cnt);
+                            let s_stop = Arc::clone(&accept_shutdown);
+                            let s_cfg = accept_cfg.clone();
+                            let _ = thread::Builder::new()
+                                .name(format!("janri-coord-ws-{wid}"))
+                                .stack_size(WORKER_THREAD_STACK_BYTES)
+                                .spawn(move || {
+                                    handle_worker_connection(
+                                        wid, stream, peer_addr, s_cfg, s_shared, s_cnt, s_stop,
+                                    );
+                                });
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                }
+            })
+            .context("failed to spawn janri-coord-accept thread")?;
+
+        eprintln!(
+            "[worker-pool] listening for hot-plug GPU workers on ws://{local_addr} (wire_dtype={:?}, auth={})",
+            wire_dtype,
+            if cfg.auth_token.as_ref().is_some_and(|t| !t.is_empty()) {
+                "token"
+            } else {
+                "open"
+            }
+        );
+
+        Ok(Self {
+            cfg,
+            local_addr,
+            shared,
+            connected_count,
+            shutdown,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    /// Bound local socket address (`127.0.0.1:<PORT>`).
+    #[inline]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Number of currently authenticated & active remote Workers.
+    #[inline]
+    pub fn connected_workers(&self) -> usize {
+        self.connected_count.load(Ordering::Relaxed)
+    }
+
+    /// Snapshot `(worker_id, worker_name, num_envs)` of all currently connected remote Workers.
+    pub fn connected_worker_summaries(&self) -> Vec<(u64, String, usize)> {
+        let st = self.shared.0.lock();
+        let mut list: Vec<(u64, String, usize)> = st
+            .workers
+            .values()
+            .map(|w| (w.worker_id, w.worker_name.clone(), w.num_envs))
+            .collect();
+        list.sort_by_key(|x| x.0);
+        list
+    }
+
+    /// Switch connected Workers into `Idle` mode (e.g. during Coordinator gradient updates if needed).
+    pub fn set_idle(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock();
+        st.active_job = ActiveJobSpec::Idle;
+        st.broadcast_active_job();
+        cvar.notify_all();
+    }
+
+    /// Register an immutable [`InferenceEngine`] (such as a frozen `eval_anchor` or `magnet`) by `Arc` pointer
+    /// so repeated evaluations reuse its memoized content hash without re-exporting from GPU.
+    fn register_engine_memoized(
+        st: &mut CoordSharedState,
+        eng: &Arc<InferenceEngine>,
+        force_refresh: bool,
+        cache_on_disk: bool,
+        epoch_rev: u64,
+    ) -> String {
+        let ptr_key = Arc::as_ptr(eng) as usize;
+        if !force_refresh
+            && let Some(existing) = st.cached_ptr_hashes.get(&ptr_key)
+            && st.models.contains_key(existing)
+        {
+            return existing.clone();
+        }
+        let w = eng.export_weights();
+        let hash = st.register_model(w, cache_on_disk, epoch_rev);
+        st.cached_ptr_hashes.insert(ptr_key, hash.clone());
+        hash
+    }
+
+    /// Invalidate a memoized `Arc<InferenceEngine>` hash after `import_weights` mutates its in-device weights
+    /// (e.g. when `magnet_eng` promotes to a new EMA checkpoint).
+    pub fn invalidate_engine_cache(&self, eng: &Arc<InferenceEngine>) {
+        let ptr_key = Arc::as_ptr(eng) as usize;
+        let (lock, _) = &*self.shared;
+        lock.lock().cached_ptr_hashes.remove(&ptr_key);
+    }
+}
+
+impl Drop for WorkerCoordinator {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.shared.1.notify_all();
+        if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn verify_bearer_or_raw_token(expected: &str, provided: &str) -> bool {
+    let exp = expected.trim();
+    if exp.is_empty() {
+        return true;
+    }
+    let clean = provided
+        .trim()
+        .strip_prefix("Bearer ")
+        .or_else(|| provided.trim().strip_prefix("bearer "))
+        .unwrap_or(provided.trim())
+        .trim();
+    clean == exp
+}
+
+fn handle_worker_connection(
+    worker_id: u64,
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    cfg: WorkerCoordinatorConfig,
+    shared: Arc<(Mutex<CoordSharedState>, Condvar)>,
+    connected_count: Arc<AtomicUsize>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+
+    let mut header_token_ok = cfg.auth_token.as_ref().is_none_or(|t| t.trim().is_empty());
+    let expected_tok = cfg.auth_token.clone().unwrap_or_default();
+
+    let ws_res = tungstenite::accept_hdr(stream, |req: &HsRequest, resp: HsResponse| {
+        if !header_token_ok {
+            for hdr_name in ["Authorization", "X-Janri-Token"] {
+                if let Some(val) = req.headers().get(hdr_name)
+                    && let Ok(s) = val.to_str()
+                    && verify_bearer_or_raw_token(&expected_tok, s)
+                {
+                    header_token_ok = true;
+                }
+            }
+        }
+        Ok(resp)
+    });
+
+    let mut ws = match ws_res {
+        Ok(ws) => ws,
+        Err(_) => return,
+    };
+
+    // Wait for `Hello` frame
+    let hello = match ws.read() {
+        Ok(Message::Text(txt)) => serde_json::from_str::<WorkerToCoordMsg>(txt.as_ref()).ok(),
+        _ => None,
+    };
+    let Some(WorkerToCoordMsg::Hello {
+        protocol_version,
+        token,
+        worker_name,
+        device_info,
+        num_envs,
+    }) = hello
+    else {
+        let _ = ws.close(None);
+        return;
+    };
+
+    if protocol_version != DISTRIBUTED_PROTOCOL_VERSION {
+        let msg = CoordToWorkerMsg::Reject {
+            reason: format!(
+                "protocol version mismatch: worker={protocol_version}, coordinator={DISTRIBUTED_PROTOCOL_VERSION}"
+            ),
+        };
+        if let Ok(j) = serde_json::to_string(&msg) {
+            let _ = ws.send(Message::Text(j.into()));
+        }
+        let _ = ws.close(None);
+        return;
+    }
+
+    if !header_token_ok && !verify_bearer_or_raw_token(&expected_tok, &token) {
+        let msg = CoordToWorkerMsg::Reject {
+            reason: "invalid --worker-token".to_string(),
+        };
+        if let Ok(j) = serde_json::to_string(&msg) {
+            let _ = ws.send(Message::Text(j.into()));
+        }
+        let _ = ws.close(None);
+        return;
+    }
+
+    let welcome = CoordToWorkerMsg::Welcome {
+        worker_id,
+        wire_bf16: cfg.wire_bf16,
+    };
+    if ws
+        .send(Message::Text(
+            serde_json::to_string(&welcome).unwrap().into(),
+        ))
+        .is_err()
+    {
+        return;
+    }
+
+    let _ = ws
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(20)));
+
+    let (outbound_tx, outbound_rx) = unbounded::<CoordToWorkerMsg>();
+    {
+        let (lock, cvar) = &*shared;
+        let mut st = lock.lock();
+        let initial_job = CoordToWorkerMsg::JobUpdate {
+            job: st.active_job.clone(),
+        };
+        let _ = outbound_tx.send(initial_job);
+        st.workers.insert(
+            worker_id,
+            ConnectedWorkerHandle {
+                worker_id,
+                worker_name: worker_name.clone(),
+                num_envs: num_envs.max(1),
+                outbound_tx,
+            },
+        );
+        connected_count.store(st.workers.len(), Ordering::SeqCst);
+        cvar.notify_all();
+    }
+
+    eprintln!(
+        "[worker-pool] + worker #{worker_id} '{}' ({device_info}, num_envs={num_envs}, peer={peer_addr}) joined ({} connected)",
+        worker_name,
+        connected_count.load(Ordering::Relaxed)
+    );
+
+    let mut last_seen = Instant::now();
+    let mut last_ping_sent = Instant::now();
+    let ping_interval =
+        (cfg.heartbeat_timeout / 3).clamp(Duration::from_millis(80), Duration::from_secs(15));
+
+    while !shutdown.load(Ordering::Relaxed) {
+        // 1. Flush any queued outbound control messages (`JobUpdate`, etc.)
+        let mut send_failed = false;
+        while let Ok(out_msg) = outbound_rx.try_recv() {
+            if let Ok(txt) = serde_json::to_string(&out_msg)
+                && ws.send(Message::Text(txt.into())).is_err()
+            {
+                send_failed = true;
+                break;
+            }
+        }
+        if send_failed {
+            break;
+        }
+
+        // 2. Periodic WebSocket Ping keepalive
+        if last_ping_sent.elapsed() >= ping_interval {
+            last_ping_sent = Instant::now();
+            if ws.send(Message::Ping(Vec::new().into())).is_err() {
+                break;
+            }
+        }
+
+        // 3. Dead-worker watchdog
+        if last_seen.elapsed() > cfg.heartbeat_timeout {
+            eprintln!(
+                "[worker-pool] ! worker #{worker_id} ('{worker_name}') heartbeat timed out after {:.1}s",
+                last_seen.elapsed().as_secs_f64()
+            );
+            break;
+        }
+
+        // 4. Non-blocking / 20ms-timeout read from Worker socket
+        match ws.read() {
+            Ok(msg) => {
+                last_seen = Instant::now();
+                match msg {
+                    Message::Text(txt) => {
+                        let Ok(wmsg) = serde_json::from_str::<WorkerToCoordMsg>(txt.as_ref())
+                        else {
+                            continue;
+                        };
+                        if handle_worker_control_msg(
+                            worker_id,
+                            wmsg,
+                            &mut ws,
+                            &shared,
+                            cfg.allow_rollover_overshoot,
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Message::Binary(bin) => {
+                        if handle_worker_binary_frame(worker_id, &bin, &shared).is_err() {
+                            break;
+                        }
+                    }
+                    Message::Ping(payload) => {
+                        if ws.send(Message::Pong(payload)).is_err() {
+                            break;
+                        }
+                    }
+                    Message::Pong(_) => {}
+                    Message::Close(_) => break,
+                    Message::Frame(_) => {}
+                }
+            }
+            Err(WsError::Io(ref io_err))
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+    }
+
+    let _ = ws.close(None);
+    let (sp_req, dup_req, rem_workers) = {
+        let (lock, cvar) = &*shared;
+        let mut st = lock.lock();
+        let _ = st.workers.remove(&worker_id);
+        let rem = st.workers.len();
+        connected_count.store(rem, Ordering::SeqCst);
+        let (sp_r, dup_r) = st.requeue_worker_leases(worker_id);
+        cvar.notify_all();
+        (sp_r, dup_r, rem)
+    };
+    eprintln!(
+        "[worker-pool] - worker #{worker_id} ('{worker_name}') disconnected (requeued {sp_req} self-play + {dup_req} duplicate seed(s); {rem_workers} connected)"
+    );
+}
+
+fn handle_worker_control_msg(
+    worker_id: u64,
+    msg: WorkerToCoordMsg,
+    ws: &mut WebSocket<TcpStream>,
+    shared: &Arc<(Mutex<CoordSharedState>, Condvar)>,
+    allow_rollover_overshoot: bool,
+) -> Result<()> {
+    match msg {
+        WorkerToCoordMsg::Hello { .. } | WorkerToCoordMsg::Heartbeat { .. } => Ok(()),
+        WorkerToCoordMsg::FetchModel { model_key } => {
+            let blob_opt = {
+                let st = shared.0.lock();
+                st.models.get(&model_key).cloned()
+            };
+            let Some(blob) = blob_opt else {
+                let not_found = CoordToWorkerMsg::ModelNotFound { model_key };
+                ws.send(Message::Text(serde_json::to_string(&not_found)?.into()))?;
+                return Ok(());
+            };
+            let gz_bytes = blob.compressed_bytes()?;
+            let total_len = gz_bytes.len() as u64;
+            let total_chunks = gz_bytes.len().div_ceil(WEIGHT_CHUNK_BYTES).max(1) as u32;
+            for chunk_idx in 0..total_chunks {
+                let start = (chunk_idx as usize) * WEIGHT_CHUNK_BYTES;
+                let end = (start + WEIGHT_CHUNK_BYTES).min(gz_bytes.len());
+                let frame = encode_weight_chunk_frame(
+                    &model_key,
+                    blob.cache_on_disk,
+                    chunk_idx,
+                    total_chunks,
+                    total_len,
+                    &gz_bytes[start..end],
+                )?;
+                ws.send(Message::Binary(frame.into()))?;
+            }
+            Ok(())
+        }
+        WorkerToCoordMsg::RequestLease { job_id, max_items } => {
+            let req_n = max_items.clamp(1, 128);
+            let grant_opt = {
+                let mut st = shared.0.lock();
+                match &st.active_job {
+                    ActiveJobSpec::SelfPlay {
+                        job_id: active_jid,
+                        epoch_rev,
+                        generation_id,
+                        ..
+                    } if *active_jid == job_id => {
+                        let ep_rev = *epoch_rev;
+                        let gen_id = *generation_id;
+                        let cap_total = if allow_rollover_overshoot {
+                            (st.sp_target_games + st.total_worker_envs()).min(u32::MAX as usize)
+                                as u32
+                        } else {
+                            st.sp_target_games.min(u32::MAX as usize) as u32
+                        };
+                        let seeds = st.claim_sp_seeds_locked(req_n, cap_total);
+                        let lease_id = if seeds.is_empty() {
+                            0
+                        } else {
+                            let lid = st.next_lease_id;
+                            st.next_lease_id += 1;
+                            st.sp_leases.insert(
+                                lid,
+                                SpLeaseRecord {
+                                    worker_id,
+                                    job_id,
+                                    epoch_rev: ep_rev,
+                                    remaining_seeds: seeds.clone(),
+                                },
+                            );
+                            lid
+                        };
+                        Some(CoordToWorkerMsg::LeaseGrantSelfPlay {
+                            job_id,
+                            epoch_rev: ep_rev,
+                            generation_id: gen_id,
+                            lease_id,
+                            game_indices: seeds,
+                        })
+                    }
+                    ActiveJobSpec::DuplicateEval {
+                        job_id: active_jid, ..
+                    } if *active_jid == job_id => {
+                        let wall_sets = st.claim_dup_wall_sets_locked(req_n);
+                        let lease_id = if wall_sets.is_empty() {
+                            0
+                        } else {
+                            let lid = st.next_lease_id;
+                            st.next_lease_id += 1;
+                            st.dup_leases.insert(
+                                lid,
+                                DupLeaseRecord {
+                                    worker_id,
+                                    job_id,
+                                    remaining_wall_sets: wall_sets.clone(),
+                                    leased_at: Instant::now(),
+                                },
+                            );
+                            lid
+                        };
+                        Some(CoordToWorkerMsg::LeaseGrantDuplicate {
+                            job_id,
+                            lease_id,
+                            wall_set_indices: wall_sets,
+                        })
+                    }
+                    _ => None,
+                }
+            };
+
+            if let Some(grant) = grant_opt {
+                ws.send(Message::Text(serde_json::to_string(&grant)?.into()))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn handle_worker_binary_frame(
+    _worker_id: u64,
+    bin: &[u8],
+    shared: &Arc<(Mutex<CoordSharedState>, Condvar)>,
+) -> Result<()> {
+    let Some(&tag) = bin.first() else {
+        return Ok(());
+    };
+    match tag {
+        BIN_TAG_SELF_PLAY_BATCH => {
+            let games = decode_self_play_batch_frame(bin)?;
+            let (lock, cvar) = &**shared;
+            let mut st = lock.lock();
+            let cur_gen = st.current_generation_id;
+            let cur_rev = st.current_epoch_rev;
+            let mut accepted_any = false;
+            for g in games {
+                if let Some(lease) = st.sp_leases.get_mut(&g.lease_id) {
+                    lease.remaining_seeds.retain(|&s| s != g.game_idx);
+                    if lease.remaining_seeds.is_empty() {
+                        st.sp_leases.remove(&g.lease_id);
+                    }
+                }
+                // Enforce strict `max_lag <= 1` AND generation boundary (`Warmup Unfreeze` / `Magnet Promotion`) validity!
+                if g.generation_id == cur_gen
+                    && g.epoch_rev <= cur_rev
+                    && g.epoch_rev.saturating_add(1) >= cur_rev
+                    && st.sp_contexts.contains_key(&g.epoch_rev)
+                {
+                    st.sp_inbox.push_back(g);
+                    accepted_any = true;
+                }
+            }
+            if accepted_any {
+                cvar.notify_all();
+            }
+            Ok(())
+        }
+        BIN_TAG_DUPLICATE_BATCH => {
+            let (job_id, lease_id, items) = decode_duplicate_batch_frame(bin)?;
+            let (lock, cvar) = &**shared;
+            let mut st = lock.lock();
+            if job_id != st.dup_job_id {
+                return Ok(());
+            }
+            if let Some(lease) = st.dup_leases.get_mut(&lease_id) {
+                for (ws_idx, _) in &items {
+                    lease.remaining_wall_sets.retain(|&w| w != *ws_idx);
+                }
+                if lease.remaining_wall_sets.is_empty() {
+                    st.dup_leases.remove(&lease_id);
+                }
+            }
+            let mut newly_completed = false;
+            for (ws_idx, quad) in items {
+                let idx = ws_idx as usize;
+                if idx < st.dup_completed.len() && st.dup_completed[idx].is_none() {
+                    st.dup_completed[idx] = Some(quad);
+                    st.dup_completed_count += 1;
+                    newly_completed = true;
+                }
+            }
+            if newly_completed {
+                cvar.notify_all();
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+// ============================================================================
+// Coordinator-Backed Distributed Self-Play (`train-v2-rnad` & `train-v1-ppo`)
+// ============================================================================
+
+/// Run `cfg.num_games` self-play games across Master + any connected hot-plug WebSocket Workers,
+/// enforcing `max_lag <= 1` rollover (with automatic invalidation across `generation_id` boundaries
+/// such as Critic Warmup Unfreeze or Magnet Promotion) and updating `league` ratings.
+#[allow(clippy::too_many_arguments)]
+pub fn run_self_play_games_distributed(
+    learner: &BatchClient,
+    ref_anchor: Option<&BatchClient>,
+    mut league: Option<&mut OpponentLeague>,
+    cfg: &SelfPlayConfig,
+    epoch_rev: u64,
+    generation_id: u64,
+    coordinator: Option<&WorkerCoordinator>,
+) -> Result<(Vec<PlayerEpisode>, SelfPlayStats)> {
+    let Some(coord) = coordinator else {
+        return crate::runner::run_self_play_games_updating_league(
+            learner, ref_anchor, league, cfg,
+        );
+    };
+
+    let target_games = cfg.num_games;
+    if target_games == 0 {
+        return Ok((Vec::new(), SelfPlayStats::default()));
+    }
+
+    let learner_eng = learner.engine();
+    let anchor_eng = ref_anchor.map(|c| c.engine());
+
+    // 1. Register models & publish `SelfPlay` job for `epoch_rev`, and drain valid `lag <= 1` rollover games!
+    let mut initial_rollover_packets: Vec<(CompactSelfPlayGame, Arc<SelfPlayEpochContext>)> =
+        Vec::new();
+    let cur_ctx: Arc<SelfPlayEpochContext>;
+    {
+        let (lock, _) = &*coord.shared;
+        let mut st = lock.lock();
+        let job_id = st.next_job_id;
+        st.next_job_id += 1;
+        st.current_epoch_rev = epoch_rev;
+        st.current_generation_id = generation_id;
+        st.sp_target_games = target_games;
+        st.sp_next_game_idx = 0;
+        st.sp_requeued_seeds.clear();
+        st.sp_leases.clear();
+
+        // Prune stale contexts (`lag >= 2` or old `generation_id`) and transient learner blobs
+        let min_valid_rev = epoch_rev.saturating_sub(1);
+        st.sp_contexts
+            .retain(|&rev, ctx| rev >= min_valid_rev && ctx.generation_id == generation_id);
+        st.prune_stale_transient_models(min_valid_rev);
+
+        // Drain up to `target_games` valid `lag <= 1` rollover packets already waiting in `sp_inbox`
+        let mut kept_overflow = VecDeque::new();
+        while let Some(pkt) = st.sp_inbox.pop_front() {
+            if pkt.generation_id == generation_id
+                && pkt.epoch_rev <= epoch_rev
+                && pkt.epoch_rev.saturating_add(1) >= epoch_rev
+                && let Some(ctx) = st.sp_contexts.get(&pkt.epoch_rev).cloned()
+            {
+                if initial_rollover_packets.len() < target_games {
+                    initial_rollover_packets.push((pkt, ctx));
+                } else {
+                    kept_overflow.push_back(pkt);
+                }
+            }
+        }
+        st.sp_inbox = kept_overflow;
+
+        let learner_w = learner_eng.export_weights();
+        let learner_key = st.register_model(learner_w, /*cache_on_disk=*/ false, epoch_rev);
+        let ref_anchor_key = anchor_eng.map(|ae| {
+            WorkerCoordinator::register_engine_memoized(&mut st, ae, false, true, epoch_rev)
+        });
+
+        let league_spec = league.as_deref().and_then(|lg| {
+            if lg.is_empty() {
+                return None;
+            }
+            let probs = lg.sampling_probabilities();
+            let mut entry_models = Vec::with_capacity(lg.len());
+            for (idx, entry) in lg.entries().iter().enumerate() {
+                let memo_key = (entry.id.clone(), entry.snapshot_seq);
+                let hash = if let Some(existing) = st.league_hash_memo.get(&memo_key) {
+                    existing.clone()
+                } else if probs.get(idx).copied().unwrap_or(0.0) > 0.0 {
+                    let w = entry.client.engine().export_weights();
+                    let h = st.register_model(w, /*cache_on_disk=*/ true, epoch_rev);
+                    st.league_hash_memo.insert(memo_key, h.clone());
+                    h
+                } else {
+                    // Inactive cohort snapshot: placeholder key (sampling probability is 0.0!)
+                    format!("inactive_{}_{}", entry.id, entry.snapshot_seq)
+                };
+                entry_models.push((entry.id.clone(), hash));
+            }
+            Some(LeagueSamplingSpec {
+                min_learner_seats: lg.config().min_learner_seats,
+                self_play_seat_prob: lg.config().self_play_seat_prob,
+                entry_models,
+                sampling_probs: probs,
+            })
+        });
+
+        cur_ctx = Arc::new(SelfPlayEpochContext {
+            epoch_rev,
+            generation_id,
+            sp_cfg: *cfg,
+            league_spec: league_spec.clone(),
+        });
+        st.sp_contexts.insert(epoch_rev, Arc::clone(&cur_ctx));
+
+        st.active_job = ActiveJobSpec::SelfPlay {
+            job_id,
+            epoch_rev,
+            generation_id,
+            sp_cfg: *cfg,
+            learner_key,
+            ref_anchor_key,
+            league_spec,
+        };
+        st.broadcast_active_job();
+    }
+
+    // Tagged outcomes: `(CompletedGameOutcome, Option<Arc<SelfPlayEpochContext>>)` where `Some(ctx)` is remote replay.
+    let mut completed_outcomes: Vec<(CompletedGameOutcome, Option<Arc<SelfPlayEpochContext>>)> =
+        Vec::with_capacity(target_games + 16);
+
+    if !initial_rollover_packets.is_empty() {
+        let replayed: Vec<(CompletedGameOutcome, Option<Arc<SelfPlayEpochContext>>)> =
+            initial_rollover_packets
+                .into_par_iter()
+                .filter_map(|(pkt, ctx)| {
+                    replay_compact_self_play_game(&pkt, ctx.league_spec.as_ref(), &ctx.sp_cfg)
+                        .ok()
+                        .map(|out| (out, Some(ctx)))
+                })
+                .collect();
+        completed_outcomes.extend(replayed);
+    }
+
+    // 2. Hybrid Master + Remote Worker rolling vectorized self-play loop
+    let master_participates = coord.cfg.master_participates;
+    let max_local_slots = if !master_participates {
+        0
+    } else if coord.connected_workers() > 0 {
+        target_games.min(256)
+    } else {
+        target_games.min(MAX_CONCURRENT_SELF_PLAY_TABLES)
+    };
+
+    let gating = InferenceGatingConfig::default();
+    let league_ref: Option<&OpponentLeague> = league.as_deref();
+    let num_league_entries = league_ref.map_or(0, |lg| lg.len());
+
+    let mut slots: Vec<Option<ActiveSelfPlayTable>> = (0..max_local_slots).map(|_| None).collect();
+    let mut active_local_count = 0usize;
+    let mut finished_local_tables: Vec<ActiveSelfPlayTable> = Vec::new();
+
+    // Helper closure to drain any newly arrived remote Worker packets and replay them on Rayon CPU
+    let drain_remote_into =
+        |completed: &mut Vec<(CompletedGameOutcome, Option<Arc<SelfPlayEpochContext>>)>| {
+            let mut batch_pkts: Vec<(CompactSelfPlayGame, Arc<SelfPlayEpochContext>)> = Vec::new();
+            {
+                let mut st = coord.shared.0.lock();
+                while completed.len() + batch_pkts.len() < target_games {
+                    let Some(pkt) = st.sp_inbox.pop_front() else {
+                        break;
+                    };
+                    if pkt.generation_id == generation_id
+                        && pkt.epoch_rev <= epoch_rev
+                        && pkt.epoch_rev.saturating_add(1) >= epoch_rev
+                        && let Some(ctx) = st.sp_contexts.get(&pkt.epoch_rev).cloned()
+                    {
+                        batch_pkts.push((pkt, ctx));
+                    }
+                }
+            }
+            if !batch_pkts.is_empty() {
+                let replayed: Vec<(CompletedGameOutcome, Option<Arc<SelfPlayEpochContext>>)> =
+                    batch_pkts
+                        .into_par_iter()
+                        .filter_map(|(pkt, ctx)| {
+                            replay_compact_self_play_game(
+                                &pkt,
+                                ctx.league_spec.as_ref(),
+                                &ctx.sp_cfg,
+                            )
+                            .ok()
+                            .map(|out| (out, Some(ctx)))
+                        })
+                        .collect();
+                completed.extend(replayed);
+            }
+        };
+
+    while completed_outcomes.len() + finished_local_tables.len() < target_games {
+        drain_remote_into(&mut completed_outcomes);
+        if completed_outcomes.len() + finished_local_tables.len() >= target_games {
+            break;
+        }
+
+        // Dynamically replenish empty Master slots while total `(done + active_local) < target_games`
+        if max_local_slots > 0 {
+            let desired_cap = if coord.connected_workers() > 0 {
+                max_local_slots.min(256)
+            } else {
+                max_local_slots
+            };
+            let done_so_far = completed_outcomes.len() + finished_local_tables.len();
+            let can_spawn = target_games
+                .saturating_sub(done_so_far + active_local_count)
+                .min(desired_cap.saturating_sub(active_local_count));
+
+            if can_spawn > 0 {
+                let claimed_seeds = {
+                    let mut st = coord.shared.0.lock();
+                    let cap_total =
+                        (target_games + st.total_worker_envs() + 64).min(u32::MAX as usize) as u32;
+                    st.claim_sp_seeds_locked(can_spawn, cap_total)
+                };
+                if !claimed_seeds.is_empty() {
+                    let mut empty_slot_indices = Vec::with_capacity(claimed_seeds.len());
+                    for (s_idx, s_opt) in slots.iter().enumerate() {
+                        if s_opt.is_none() {
+                            empty_slot_indices.push(s_idx);
+                            if empty_slot_indices.len() == claimed_seeds.len() {
+                                break;
+                            }
+                        }
+                    }
+                    let new_tables: Vec<(usize, ActiveSelfPlayTable)> = empty_slot_indices
+                        .into_par_iter()
+                        .zip(claimed_seeds.into_par_iter())
+                        .map(|(slot_idx, g_idx)| {
+                            (
+                                slot_idx,
+                                init_self_play_table(g_idx as usize, league_ref, cfg),
+                            )
+                        })
+                        .collect();
+                    for (slot_idx, tbl) in new_tables {
+                        slots[slot_idx] = Some(tbl);
+                        active_local_count += 1;
+                    }
+                }
+            }
+        }
+
+        if active_local_count == 0 {
+            // Master is waiting purely on remote Workers (either `master_participates == false` or local quota filled)
+            let (lock, cvar) = &*coord.shared;
+            let mut st = lock.lock();
+            if st.sp_inbox.is_empty() {
+                cvar.wait_for(&mut st, Duration::from_millis(20));
+            }
+            continue;
+        }
+
+        // Advance active local Master tables in parallel
+        let first_pass: Vec<(usize, Option<crate::runner::PendingTableDecision>)> = slots
+            .par_iter_mut()
+            .enumerate()
+            .filter_map(|(slot_idx, slot_opt)| {
+                slot_opt.as_mut().map(|tbl| {
+                    advance_table_to_next_neural_decision(slot_idx, tbl, cfg.collect_oracle_obs)
+                        .map(|dec| (slot_idx, dec))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut pending = Vec::with_capacity(active_local_count);
+        for (slot_idx, dec_opt) in first_pass {
+            if let Some(dec) = dec_opt {
+                pending.push(dec);
+            } else {
+                let done_tbl = slots[slot_idx].take().expect("finished slot occupied");
+                active_local_count -= 1;
+                finished_local_tables.push(done_tbl);
+            }
+        }
+
+        if completed_outcomes.len() + finished_local_tables.len() >= target_games
+            || pending.is_empty()
+        {
+            continue;
+        }
+
+        let p_len = pending.len();
+        let mut resolved: Vec<Option<crate::runner::ResolvedTableDecision>> =
+            (0..p_len).map(|_| None).collect();
+
+        let mut lrn_indices = Vec::with_capacity(p_len);
+        let mut lrn_pubs = Vec::with_capacity(p_len);
+        let mut lrn_oras = cfg.collect_oracle_obs.then(|| Vec::with_capacity(p_len));
+        let mut lrn_masks = Vec::with_capacity(p_len);
+        let mut lrn_rws = Vec::with_capacity(p_len);
+        let mut opp_buckets: Vec<Vec<usize>> = vec![Vec::new(); num_league_entries];
+
+        for (p_idx, req) in pending.iter().enumerate() {
+            if req.is_learner_seat {
+                lrn_indices.push(p_idx);
+                lrn_pubs.push(req.pub_obs.clone());
+                if let Some(ref mut oras_vec) = lrn_oras {
+                    oras_vec.push(
+                        req.ora_obs
+                            .clone()
+                            .expect("learner decision collected ora_obs"),
+                    );
+                }
+                lrn_masks.push(req.legal_mask);
+                lrn_rws.push(req.rank_weights);
+            } else if let Some(e_idx) = req.opp_entry_idx
+                && e_idx < num_league_entries
+            {
+                opp_buckets[e_idx].push(p_idx);
+            } else {
+                opp_buckets.resize(num_league_entries + 1, Vec::new());
+                opp_buckets[num_league_entries].push(p_idx);
+            }
+        }
+
+        if !lrn_indices.is_empty() {
+            let lrn_outs = forward_engine_chunked(
+                learner_eng,
+                &lrn_pubs,
+                lrn_oras.as_deref(),
+                &lrn_masks,
+                &lrn_rws,
+                gating,
+            );
+            if let Some(a_eng) = anchor_eng {
+                let anc_outs =
+                    forward_engine_chunked(a_eng, &lrn_pubs, None, &lrn_masks, &lrn_rws, gating);
+                for ((&p_idx, out), a_out) in lrn_indices.iter().zip(lrn_outs).zip(anc_outs) {
+                    resolved[p_idx] = Some(crate::runner::ResolvedTableDecision {
+                        out,
+                        ref_log_probs: Some(a_out.masked_log_probs),
+                    });
+                }
+            } else {
+                for (&p_idx, out) in lrn_indices.iter().zip(lrn_outs) {
+                    resolved[p_idx] = Some(crate::runner::ResolvedTableDecision {
+                        out,
+                        ref_log_probs: None,
+                    });
+                }
+            }
+        }
+
+        for (b_idx, bucket) in opp_buckets.into_iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let opp_eng = if b_idx < num_league_entries {
+                league_ref
+                    .and_then(|lg| lg.entries().get(b_idx))
+                    .map(|e| e.client.engine())
+                    .unwrap_or(learner_eng)
+            } else {
+                learner_eng
+            };
+            let mut b_pubs = Vec::with_capacity(bucket.len());
+            let mut b_masks = Vec::with_capacity(bucket.len());
+            let mut b_rws = Vec::with_capacity(bucket.len());
+            for &p_idx in &bucket {
+                let req = &pending[p_idx];
+                b_pubs.push(req.pub_obs.clone());
+                b_masks.push(req.legal_mask);
+                b_rws.push(req.rank_weights);
+            }
+            let b_outs = forward_engine_chunked(opp_eng, &b_pubs, None, &b_masks, &b_rws, gating);
+            for (&p_idx, out) in bucket.iter().zip(b_outs) {
+                resolved[p_idx] = Some(crate::runner::ResolvedTableDecision {
+                    out,
+                    ref_log_probs: None,
+                });
+            }
+        }
+
+        let mut by_slot: Vec<
+            Option<(
+                crate::runner::PendingTableDecision,
+                crate::runner::ResolvedTableDecision,
+            )>,
+        > = (0..max_local_slots).map(|_| None).collect();
+        for (req, res_opt) in pending.into_iter().zip(resolved) {
+            let slot = req.table_slot;
+            by_slot[slot] = Some((req, res_opt.expect("every pending decision resolved")));
+        }
+
+        slots
+            .par_iter_mut()
+            .zip(by_slot.into_par_iter())
+            .try_for_each(|(slot_opt, item_opt)| -> Result<()> {
+                let (Some(tbl), Some((req, res))) = (slot_opt.as_mut(), item_opt) else {
+                    return Ok(());
+                };
+                let (action, behavior_log_prob) =
+                    sample_policy_action(&res.out, req.legal_mask, cfg.temperature, &mut tbl.rng);
+                if req.is_learner_seat {
+                    let ref_lp = res.ref_log_probs.unwrap_or(res.out.masked_log_probs);
+                    tbl.seat_steps[req.seat as usize].push(crate::buffer::StepRecord {
+                        game_id: tbl.game_id,
+                        seat: req.seat,
+                        kyoku_seq: req.kyoku_seq,
+                        is_micro_followup: req.is_micro_followup,
+                        is_forced: req.is_forced,
+                        pub_obs: req.pub_obs,
+                        ora_obs: req.ora_obs,
+                        rank_weights: req.rank_weights,
+                        legal_mask: req.legal_mask,
+                        action,
+                        behavior_log_prob,
+                        ref_log_probs: ref_lp,
+                        v_public_pred: res.out.v_dp,
+                        v_oracle_pred: res.out.oracle_v_dp,
+                        kyoku_net_delta: 0.0,
+                        post_kyoku_table_v_dp: None,
+                        terminal_v_dp: [0.0; 4],
+                        terminal_utility: 0.0,
+                    });
+                }
+                if !tbl.game.kyoku.apply_action(req.seat, action) {
+                    bail!(
+                        "Failed to apply legal action {:?} for seat {} in phase {:?}",
+                        action,
+                        req.seat,
+                        tbl.game.kyoku.phase
+                    );
+                }
+                Ok(())
+            })?;
+    }
+
+    // 3. Batch-evaluate `TableValueHead` strictly on Master's locally completed tables (remote Worker packets already include `post_kyoku_table_v_dps`!)
+    if !finished_local_tables.is_empty() {
+        let take_local = target_games
+            .saturating_sub(completed_outcomes.len())
+            .min(finished_local_tables.len());
+        finished_local_tables.truncate(take_local);
+
+        if learner_eng.config().generation == ModelGeneration::V2 {
+            let total_tv_queries: usize = finished_local_tables
+                .iter()
+                .map(|t| t.pending_table_queries.len())
+                .sum();
+            if total_tv_queries > 0 {
+                let mut tv_meta = Vec::with_capacity(total_tv_queries);
+                let mut tv_obs = Vec::with_capacity(total_tv_queries);
+                let mut tv_rws = Vec::with_capacity(total_tv_queries);
+                for (g_idx, tbl) in finished_local_tables.iter().enumerate() {
+                    for q in &tbl.pending_table_queries {
+                        tv_meta.push((g_idx, q.seat as usize, q.step_start, q.step_end));
+                        tv_obs.push(q.table_obs);
+                        tv_rws.push(tbl.rank_weights);
+                    }
+                }
+                let mut tv_outs = Vec::with_capacity(total_tv_queries);
+                let mut start = 0usize;
+                while start < total_tv_queries {
+                    let end = (start + MAX_FORWARD_SUBBATCH).min(total_tv_queries);
+                    let mut part =
+                        learner_eng.forward_table_values(&tv_obs[start..end], &tv_rws[start..end]);
+                    tv_outs.append(&mut part);
+                    start = end;
+                }
+                for ((g_idx, s_idx, step_start, step_end), tv) in tv_meta.into_iter().zip(tv_outs) {
+                    for step in
+                        &mut finished_local_tables[g_idx].seat_steps[s_idx][step_start..step_end]
+                    {
+                        step.post_kyoku_table_v_dp = Some(tv);
+                    }
+                }
+            }
+        }
+
+        let finalized_local: Vec<CompletedGameOutcome> = finished_local_tables
+            .into_par_iter()
+            .map(finalize_table_outcome)
+            .collect::<Result<Vec<_>>>()?;
+        for out in finalized_local {
+            completed_outcomes.push((out, None));
+        }
+    }
+
+    completed_outcomes.truncate(target_games);
+    completed_outcomes.sort_by_key(|(o, _)| o.episodes.first().map_or(u64::MAX, |e| e.game_id));
+
+    // 4. Update `OpponentLeague` Elo & winrates (mapping `lag == 1` remote games by `snapshot_id`)
+    if let Some(lg) = league.as_mut() {
+        for (out, remote_ctx_opt) in &completed_outcomes {
+            if let Some(ctx) = remote_ctx_opt
+                && ctx.epoch_rev != epoch_rev
+            {
+                let mut opp_ids: [Option<&str>; 4] = [None; 4];
+                if let Some(ref spec) = ctx.league_spec {
+                    for (s, opp_slot) in opp_ids.iter_mut().enumerate() {
+                        if !out.is_learner[s]
+                            && let Some(idx) = out.opp_indices[s]
+                            && let Some((id_str, _)) = spec.entry_models.get(idx)
+                        {
+                            *opp_slot = Some(id_str.as_str());
+                        }
+                    }
+                }
+                lg.record_game_outcome_by_ids(&opp_ids, &out.is_learner, out.final_ranks);
+            } else {
+                lg.record_game_outcome(&out.opp_indices, &out.is_learner, out.final_ranks);
+            }
+        }
+    }
+
+    let raw_outcomes: Vec<CompletedGameOutcome> =
+        completed_outcomes.into_iter().map(|(o, _)| o).collect();
+    Ok(aggregate_self_play_outcomes(raw_outcomes))
+}
+
+// ============================================================================
+// Coordinator-Backed Distributed 4-Seat Symmetric Duplicate Evaluation
+// ============================================================================
+
+fn flush_dist_dup_aivat(
+    awaiting: &mut Vec<ActiveDuplicateTable>,
+    base_eng: &InferenceEngine,
+    cand_rw: RankWeights,
+    anchor_gating: InferenceGatingConfig,
+) -> Vec<(usize, SingleDuplicateGameResult)> {
+    if awaiting.is_empty() {
+        return Vec::new();
+    }
+    awaiting.sort_unstable_by_key(|t| t.orig_flat_idx);
+    let total_obs: usize = awaiting.iter().map(|t| t.aivat_obs.len()).sum();
+    if total_obs > 0 {
+        let total_quads = total_obs / 4;
+        let mut quad_slots = Vec::with_capacity(total_quads);
+        let mut flat_obs = Vec::with_capacity(total_obs);
+        for (idx, tbl) in awaiting.iter().enumerate() {
+            let tbl_quads = tbl.aivat_obs.len() / 4;
+            for _ in 0..tbl_quads {
+                quad_slots.push((idx, tbl.cand_seat));
+            }
+            flat_obs.extend_from_slice(&tbl.aivat_obs);
+        }
+        const AIVAT_CHUNK: usize = 512;
+        let empty_masks = [LegalActionMask::EMPTY; AIVAT_CHUNK];
+        let rws = [cand_rw; AIVAT_CHUNK];
+        let mut start = 0usize;
+        let mut q_cursor = 0usize;
+        while start < flat_obs.len() {
+            let end = (start + AIVAT_CHUNK).min(flat_obs.len());
+            let len = end - start;
+            let outs = base_eng.forward_batch(
+                &flat_obs[start..end],
+                None,
+                &empty_masks[..len],
+                &rws[..len],
+                anchor_gating,
+            );
+            for chunk in outs.chunks_exact(4) {
+                let (idx, c_seat) = quad_slots[q_cursor];
+                q_cursor += 1;
+                let (du, dth) = score_aivat_quad_outputs(chunk, c_seat);
+                awaiting[idx].cand_aivat_u_corr += du;
+                awaiting[idx].cand_aivat_th_corr += dth;
+            }
+            start = end;
+        }
+    }
+
+    std::mem::take(awaiting)
+        .into_par_iter()
+        .map(|tbl| {
+            let orig_idx = tbl.orig_flat_idx;
+            (orig_idx, finalize_duplicate_table(tbl))
+        })
+        .collect()
+}
+
+/// Evaluate `candidate` against 3 `baseline` copies across `cfg.num_wall_sets` 4-seat symmetric
+/// duplicate wall sets, dynamically distributing wall-set leases across Master + any connected
+/// hot-pluggable WebSocket Workers with automatic disconnect requeueing and speculative tail backup.
+pub fn evaluate_duplicate_4seat_distributed(
+    candidate: &BatchClient,
+    baseline: &BatchClient,
+    cfg: &DuplicateConfig,
+    coordinator: Option<&WorkerCoordinator>,
+) -> DuplicateReport {
+    let Some(coord) = coordinator else {
+        return crate::duplicate::evaluate_duplicate_4seat(candidate, baseline, cfg);
+    };
+    let n = cfg.num_wall_sets;
+    if n == 0 {
+        return crate::duplicate::evaluate_duplicate_4seat(candidate, baseline, cfg);
+    }
+
+    let cand_eng = candidate.engine();
+    let base_eng = baseline.engine();
+    let same_ptr = Arc::ptr_eq(cand_eng, base_eng);
+
+    // Publish DuplicateEval job to Coordinator
+    let job_id = {
+        let (lock, _) = &*coord.shared;
+        let mut st = lock.lock();
+        let jid = st.next_job_id;
+        st.next_job_id += 1;
+
+        let cur_rev = st.current_epoch_rev;
+        let cand_w = cand_eng.export_weights();
+        let challenger_key = st.register_model(cand_w, /*cache_on_disk=*/ false, cur_rev);
+        let anchor_key = if same_ptr {
+            challenger_key.clone()
+        } else {
+            WorkerCoordinator::register_engine_memoized(&mut st, base_eng, false, true, cur_rev)
+        };
+
+        st.dup_job_id = jid;
+        st.dup_total_wall_sets = n;
+        st.dup_pending_wall_sets = (0..n as u32).collect();
+        st.dup_leases.clear();
+        st.dup_completed = (0..n).map(|_| None).collect();
+        st.dup_completed_count = 0;
+
+        st.active_job = ActiveJobSpec::DuplicateEval {
+            job_id: jid,
+            dup_cfg: *cfg,
+            challenger_key,
+            anchor_key,
+        };
+        st.broadcast_active_job();
+        jid
+    };
+
+    let use_search = cfg
+        .challenger_search
+        .as_ref()
+        .is_some_and(|s| s.sampler.num_worlds > 0);
+    let master_participates = coord.cfg.master_participates;
+
+    if use_search {
+        // Selective posterior search path: claim small batches of wall sets and evaluate via `play_duplicate_game`
+        loop {
+            let (done_cnt, batch_ws) = {
+                let mut st = coord.shared.0.lock();
+                if st.dup_completed_count >= n {
+                    break;
+                }
+                let claim_n = if master_participates {
+                    if st.workers.is_empty() { 16 } else { 4 }
+                } else {
+                    0
+                };
+                let mut claimed = st.claim_dup_wall_sets_locked(claim_n);
+                if claimed.is_empty() && master_participates && st.dup_completed_count < n {
+                    // Speculative straggler backup for in-flight leases older than 5 seconds
+                    for rec in st.dup_leases.values() {
+                        if rec.leased_at.elapsed() >= Duration::from_secs(5) {
+                            for &ws in &rec.remaining_wall_sets {
+                                if st.dup_completed[ws as usize].is_none() && claimed.len() < 4 {
+                                    claimed.push(ws);
+                                }
+                            }
+                        }
+                    }
+                }
+                (st.dup_completed_count, claimed)
+            };
+            if done_cnt >= n {
+                break;
+            }
+            if batch_ws.is_empty() {
+                let (lock, cvar) = &*coord.shared;
+                let mut st = lock.lock();
+                if st.dup_completed_count < n {
+                    cvar.wait_for(&mut st, Duration::from_millis(25));
+                }
+                continue;
+            }
+            let computed: Vec<(u32, [SingleDuplicateGameResult; 4])> = batch_ws
+                .into_par_iter()
+                .map(|ws_idx| {
+                    let wall_seed = cfg
+                        .base_seed
+                        .wrapping_add((ws_idx as u64).wrapping_mul(GOLDEN_GAMMA));
+                    let g0 = play_duplicate_game(wall_seed, 0, candidate, baseline, cfg);
+                    let g1 = play_duplicate_game(wall_seed, 1, candidate, baseline, cfg);
+                    let g2 = play_duplicate_game(wall_seed, 2, candidate, baseline, cfg);
+                    let g3 = play_duplicate_game(wall_seed, 3, candidate, baseline, cfg);
+                    (ws_idx, [g0, g1, g2, g3])
+                })
+                .collect();
+            let mut st = coord.shared.0.lock();
+            if st.dup_job_id == job_id {
+                for (ws_idx, quad) in computed {
+                    let idx = ws_idx as usize;
+                    if idx < st.dup_completed.len() && st.dup_completed[idx].is_none() {
+                        st.dup_completed[idx] = Some(quad);
+                        st.dup_completed_count += 1;
+                    }
+                }
+            }
+        }
+    } else {
+        // Vectorized rolling lockstep path on Master alongside remote Workers
+        let same_engine = same_ptr && !cfg.anchor_zero_cond && cfg.gating == cfg.anchor_gating;
+        let cand_rw = cfg.ruleset.rank_weights;
+        let base_rw = if cfg.anchor_zero_cond {
+            RankWeights::TENHOU
+        } else {
+            cfg.ruleset.rank_weights
+        };
+        let max_slots = if !master_participates {
+            0
+        } else {
+            (4 * n).min(MAX_CONCURRENT_DUPLICATE_GAMES)
+        };
+        let mut slots: Vec<Option<ActiveDuplicateTable>> = (0..max_slots).map(|_| None).collect();
+        let mut active_slots = 0usize;
+        let mut local_flat_queue: VecDeque<usize> = VecDeque::new();
+        let mut local_partial_quads: HashMap<usize, [Option<SingleDuplicateGameResult>; 4]> =
+            HashMap::new();
+        let mut awaiting_aivat: Vec<ActiveDuplicateTable> =
+            Vec::with_capacity(AIVAT_FLUSH_THRESHOLD_TABLES + 32);
+        let mut backup_dispatched: HashSet<u32> = HashSet::new();
+
+        let store_flushed_local = |flushed: Vec<(usize, SingleDuplicateGameResult)>,
+                                   partials: &mut HashMap<
+            usize,
+            [Option<SingleDuplicateGameResult>; 4],
+        >| {
+            if flushed.is_empty() {
+                return;
+            }
+            let mut completed_quads = Vec::new();
+            for (flat_idx, res) in flushed {
+                let set_idx = flat_idx / 4;
+                let seat = flat_idx % 4;
+                let entry = partials
+                    .entry(set_idx)
+                    .or_insert_with(|| [None, None, None, None]);
+                entry[seat] = Some(res);
+                if entry.iter().all(Option::is_some) {
+                    let full = partials.remove(&set_idx).unwrap();
+                    completed_quads.push((
+                        set_idx,
+                        [
+                            full[0].unwrap(),
+                            full[1].unwrap(),
+                            full[2].unwrap(),
+                            full[3].unwrap(),
+                        ],
+                    ));
+                }
+            }
+            if !completed_quads.is_empty() {
+                let mut st = coord.shared.0.lock();
+                if st.dup_job_id == job_id {
+                    for (set_idx, quad) in completed_quads {
+                        if set_idx < st.dup_completed.len() && st.dup_completed[set_idx].is_none() {
+                            st.dup_completed[set_idx] = Some(quad);
+                            st.dup_completed_count += 1;
+                        }
+                    }
+                }
+            }
+        };
+
+        loop {
+            let all_done = {
+                let st = coord.shared.0.lock();
+                st.dup_completed_count >= n
+            };
+            if all_done {
+                break;
+            }
+
+            if max_slots > 0 {
+                let target_active = if coord.connected_workers() > 0 {
+                    max_slots.min(256)
+                } else {
+                    max_slots
+                };
+                if active_slots + local_flat_queue.len() < target_active {
+                    let need_ws = ((target_active - (active_slots + local_flat_queue.len())) / 4)
+                        .clamp(1, 32);
+                    let claimed_ws = {
+                        let mut st = coord.shared.0.lock();
+                        let mut c = st.claim_dup_wall_sets_locked(need_ws);
+                        if c.is_empty()
+                            && active_slots == 0
+                            && local_flat_queue.is_empty()
+                            && awaiting_aivat.is_empty()
+                            && st.dup_completed_count < n
+                        {
+                            // Speculative tail backup if a remote Worker holds straggler wall sets for > 3s
+                            for rec in st.dup_leases.values() {
+                                if rec.leased_at.elapsed() >= Duration::from_secs(3) {
+                                    for &ws in &rec.remaining_wall_sets {
+                                        if st.dup_completed[ws as usize].is_none()
+                                            && !backup_dispatched.contains(&ws)
+                                            && c.len() < 16
+                                        {
+                                            backup_dispatched.insert(ws);
+                                            c.push(ws);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        c
+                    };
+                    for ws in claimed_ws {
+                        let base_flat = (ws as usize) * 4;
+                        for s in 0..4 {
+                            local_flat_queue.push_back(base_flat + s);
+                        }
+                    }
+                }
+
+                if !local_flat_queue.is_empty() && active_slots < max_slots {
+                    let mut to_init = Vec::new();
+                    for (slot_idx, slot_opt) in slots.iter().enumerate() {
+                        if slot_opt.is_none() {
+                            if let Some(flat_idx) = local_flat_queue.pop_front() {
+                                to_init.push((slot_idx, flat_idx));
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let inited: Vec<(usize, ActiveDuplicateTable)> = to_init
+                        .into_par_iter()
+                        .map(|(s_idx, f_idx)| (s_idx, init_duplicate_table(f_idx, cfg)))
+                        .collect();
+                    for (s_idx, tbl) in inited {
+                        slots[s_idx] = Some(tbl);
+                        active_slots += 1;
+                    }
+                }
+            }
+
+            if active_slots == 0 {
+                if !awaiting_aivat.is_empty() {
+                    let flushed = flush_dist_dup_aivat(
+                        &mut awaiting_aivat,
+                        base_eng,
+                        cand_rw,
+                        cfg.anchor_gating,
+                    );
+                    store_flushed_local(flushed, &mut local_partial_quads);
+                    continue;
+                }
+                let (lock, cvar) = &*coord.shared;
+                let mut st = lock.lock();
+                if st.dup_completed_count < n {
+                    cvar.wait_for(&mut st, Duration::from_millis(20));
+                }
+                continue;
+            }
+
+            let first_pass: Vec<(usize, Option<PendingDupDecision>)> = slots
+                .par_iter_mut()
+                .enumerate()
+                .filter_map(|(slot_idx, slot_opt)| {
+                    slot_opt
+                        .as_mut()
+                        .map(|tbl| (slot_idx, advance_duplicate_table_to_neural(slot_idx, tbl)))
+                })
+                .collect();
+
+            let mut pending = Vec::with_capacity(active_slots);
+            for (slot_idx, dec_opt) in first_pass {
+                if let Some(dec) = dec_opt {
+                    pending.push(dec);
+                } else {
+                    let done_tbl = slots[slot_idx].take().expect("finished dup slot occupied");
+                    active_slots -= 1;
+                    awaiting_aivat.push(done_tbl);
+                }
+            }
+
+            if awaiting_aivat.len() >= AIVAT_FLUSH_THRESHOLD_TABLES
+                || (active_slots == 0 && !awaiting_aivat.is_empty())
+            {
+                let flushed =
+                    flush_dist_dup_aivat(&mut awaiting_aivat, base_eng, cand_rw, cfg.anchor_gating);
+                store_flushed_local(flushed, &mut local_partial_quads);
+            }
+
+            if pending.is_empty() {
+                continue;
+            }
+
+            let p_len = pending.len();
+            let mut chosen_by_slot: Vec<Option<(u8, Action)>> = vec![None; max_slots];
+
+            if same_engine {
+                let mut pubs = Vec::with_capacity(p_len);
+                let mut masks = Vec::with_capacity(p_len);
+                for req in &pending {
+                    pubs.push(req.pub_obs.clone());
+                    masks.push(req.legal_mask);
+                }
+                let outs = forward_dup_chunked(cand_eng, &pubs, &masks, cand_rw, cfg.gating);
+                for (req, out) in pending.into_iter().zip(outs) {
+                    chosen_by_slot[req.slot] = Some((req.seat, out.greedy_action(req.legal_mask)));
+                }
+            } else {
+                let mut c_reqs = Vec::with_capacity(p_len / 3 + 4);
+                let mut c_pubs = Vec::with_capacity(p_len / 3 + 4);
+                let mut c_masks = Vec::with_capacity(p_len / 3 + 4);
+
+                let mut b_reqs = Vec::with_capacity(p_len);
+                let mut b_pubs = Vec::with_capacity(p_len);
+                let mut b_masks = Vec::with_capacity(p_len);
+
+                for req in pending {
+                    if req.is_cand {
+                        c_pubs.push(req.pub_obs);
+                        c_masks.push(req.legal_mask);
+                        c_reqs.push((req.slot, req.seat, req.legal_mask));
+                    } else {
+                        b_pubs.push(req.pub_obs);
+                        b_masks.push(req.legal_mask);
+                        b_reqs.push((req.slot, req.seat, req.legal_mask));
+                    }
+                }
+
+                if !c_reqs.is_empty() {
+                    let c_outs =
+                        forward_dup_chunked(cand_eng, &c_pubs, &c_masks, cand_rw, cfg.gating);
+                    for ((slot, seat, mask), out) in c_reqs.into_iter().zip(c_outs) {
+                        chosen_by_slot[slot] = Some((seat, out.greedy_action(mask)));
+                    }
+                }
+                if !b_reqs.is_empty() {
+                    let b_outs = forward_dup_chunked(
+                        base_eng,
+                        &b_pubs,
+                        &b_masks,
+                        base_rw,
+                        cfg.anchor_gating,
+                    );
+                    for ((slot, seat, mask), out) in b_reqs.into_iter().zip(b_outs) {
+                        chosen_by_slot[slot] = Some((seat, out.greedy_action(mask)));
+                    }
+                }
+            }
+
+            slots
+                .par_iter_mut()
+                .zip(chosen_by_slot.into_par_iter())
+                .for_each(|(slot_opt, act_opt)| {
+                    if let (Some(tbl), Some((seat, chosen))) = (slot_opt.as_mut(), act_opt) {
+                        let ok = tbl.game.kyoku.apply_action(seat, chosen);
+                        debug_assert!(ok, "greedy legal action must always succeed");
+                    }
+                });
+        }
+    }
+
+    // Collect `0..n` completed wall-set quads in exact deterministic order
+    let raw_outcomes: Vec<SingleDuplicateGameResult> = {
+        let mut st = coord.shared.0.lock();
+        let mut flat = Vec::with_capacity(4 * n);
+        for ws_idx in 0..n {
+            let quad = st.dup_completed[ws_idx]
+                .take()
+                .unwrap_or_else(|| panic!("duplicate wall_set {ws_idx} missing at finalize"));
+            flat.extend(quad);
+        }
+        st.active_job = ActiveJobSpec::Idle;
+        st.broadcast_active_job();
+        flat
+    };
+
+    aggregate_duplicate_outcomes(n, &raw_outcomes, cfg)
+}
+
+// ============================================================================
+// Distributed Worker Client (`janri worker --connect <ws://...|wss://...>`)
+// ============================================================================
+
+/// Configuration for [`run_worker`] (`janri worker`).
+#[derive(Clone, Debug)]
+pub struct WorkerClientConfig {
+    pub connect_url: String,
+    pub auth_token: Option<String>,
+    pub worker_name: String,
+    pub use_cuda: bool,
+    pub cuda_device: usize,
+    pub use_bf16: bool,
+    /// Rolling concurrent self-play / duplicate tables maintained locally (`256` default).
+    pub num_envs: usize,
+    /// Directory caching immutable league / anchor checkpoints (`SHA-256` keyed).
+    pub cache_dir: PathBuf,
+    /// Optional cap on reconnect sessions (`None` = auto-reconnect indefinitely).
+    pub max_sessions: Option<usize>,
+    /// External cancellation flag (allows clean shutdown or simulated hot-unplug in tests).
+    pub stop_flag: Arc<AtomicBool>,
+}
+
+impl Default for WorkerClientConfig {
+    fn default() -> Self {
+        Self {
+            connect_url: "ws://127.0.0.1:7878".to_string(),
+            auth_token: None,
+            worker_name: "janri-worker".to_string(),
+            use_cuda: false,
+            cuda_device: 0,
+            use_bf16: false,
+            num_envs: 256,
+            cache_dir: PathBuf::from(".janri_worker_cache"),
+            max_sessions: None,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+struct WorkerModelCache {
+    cache_dir: PathBuf,
+    use_cuda: bool,
+    cuda_device: usize,
+    use_bf16: bool,
+    /// In-RAM / in-VRAM loaded engines (`model_key -> (Arc<InferenceEngine>, is_disk_cached)`).
+    engines: HashMap<String, (Arc<InferenceEngine>, bool)>,
+}
+
+impl WorkerModelCache {
+    fn new(cache_dir: PathBuf, use_cuda: bool, cuda_device: usize, use_bf16: bool) -> Self {
+        Self {
+            cache_dir,
+            use_cuda,
+            cuda_device,
+            use_bf16,
+            engines: HashMap::new(),
+        }
+    }
+
+    fn disk_path(&self, model_key: &str) -> PathBuf {
+        let safe: String = model_key
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        self.cache_dir.join(format!("{safe}.safetensors.gz"))
+    }
+
+    fn get_or_try_load_disk(&mut self, model_key: &str) -> Option<Arc<InferenceEngine>> {
+        if let Some((eng, _)) = self.engines.get(model_key) {
+            return Some(Arc::clone(eng));
+        }
+        let path = self.disk_path(model_key);
+        if path.is_file()
+            && let Ok(gz_bytes) = fs::read(&path)
+            && let Ok(st_bytes) = gzip_decompress(&gz_bytes)
+            && let Ok(weights) = JanriWeights::load_safetensors_from_bytes(&st_bytes)
+            && let Ok(eng) = InferenceEngine::from_weights_on_device(
+                weights,
+                self.use_cuda,
+                self.cuda_device,
+                self.use_bf16,
+            )
+        {
+            let arc = Arc::new(eng);
+            self.engines
+                .insert(model_key.to_string(), (Arc::clone(&arc), true));
+            return Some(arc);
+        }
+        None
+    }
+
+    fn insert_downloaded(
+        &mut self,
+        model_key: String,
+        cache_on_disk: bool,
+        gz_bytes: &[u8],
+    ) -> Result<Arc<InferenceEngine>> {
+        let st_bytes = gzip_decompress(gz_bytes)?;
+        let weights = JanriWeights::load_safetensors_from_bytes(&st_bytes)?;
+        if cache_on_disk {
+            let _ = fs::create_dir_all(&self.cache_dir);
+            let dst = self.disk_path(&model_key);
+            let tmp = self.cache_dir.join(format!(
+                ".tmp_{}_{}.gz",
+                std::process::id(),
+                &model_key[..model_key.len().min(16)]
+            ));
+            if fs::write(&tmp, gz_bytes).is_ok() {
+                let _ = fs::rename(&tmp, &dst);
+            }
+            self.cap_disk_cache_files(48);
+        }
+        let eng = Arc::new(InferenceEngine::from_weights_on_device(
+            weights,
+            self.use_cuda,
+            self.cuda_device,
+            self.use_bf16,
+        )?);
+        self.engines
+            .insert(model_key, (Arc::clone(&eng), cache_on_disk));
+        Ok(eng)
+    }
+
+    /// Prune transient (`!cache_on_disk`) models not referenced by `retain_keys`, and cap total in-VRAM
+    /// cached models so Worker VRAM remains strictly bounded (`< 2.5 GiB`) across multi-thousand-epoch runs.
+    fn retain_active_and_cap_ram(&mut self, retain_keys: &HashSet<String>) {
+        self.engines
+            .retain(|k, (_, disk_cached)| *disk_cached || retain_keys.contains(k));
+        while self.engines.len() > 16 {
+            let Some(evict_key) = self
+                .engines
+                .keys()
+                .find(|k| !retain_keys.contains(*k))
+                .cloned()
+            else {
+                break;
+            };
+            self.engines.remove(&evict_key);
+        }
+    }
+
+    fn cap_disk_cache_files(&self, max_files: usize) {
+        let Ok(rd) = fs::read_dir(&self.cache_dir) else {
+            return;
+        };
+        let mut files: Vec<(PathBuf, std::time::SystemTime)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("gz") {
+                    let mtime = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    Some((p, mtime))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if files.len() > max_files {
+            files.sort_by_key(|(_, t)| *t);
+            let remove_n = files.len() - max_files;
+            for (p, _) in files.into_iter().take(remove_n) {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ReadySelfPlaySpec {
+    job_id: u64,
+    epoch_rev: u64,
+    generation_id: u64,
+    sp_cfg: SelfPlayConfig,
+    learner_eng: Arc<InferenceEngine>,
+    ref_anchor_eng: Option<Arc<InferenceEngine>>,
+    league_spec: Option<LeagueSamplingSpec>,
+    opp_engines: Vec<Option<Arc<InferenceEngine>>>,
+}
+
+#[derive(Clone)]
+struct ReadyDuplicateSpec {
+    job_id: u64,
+    dup_cfg: DuplicateConfig,
+    challenger_eng: Arc<InferenceEngine>,
+    anchor_eng: Arc<InferenceEngine>,
+}
+
+enum ComputeJobCmd {
+    Idle,
+    ActivateSelfPlay(ReadySelfPlaySpec),
+    ActivateDuplicate(ReadyDuplicateSpec),
+    GrantSelfPlay {
+        job_id: u64,
+        epoch_rev: u64,
+        generation_id: u64,
+        lease_id: u64,
+        seeds: Vec<u32>,
+    },
+    GrantDuplicate {
+        job_id: u64,
+        lease_id: u64,
+        wall_sets: Vec<u32>,
+    },
+    Shutdown,
+}
+
+enum ComputeResultMsg {
+    NeedMoreLeases {
+        job_id: u64,
+        max_items: usize,
+    },
+    SelfPlayGames(Vec<CompactSelfPlayGame>),
+    DuplicateWallSets {
+        job_id: u64,
+        lease_id: u64,
+        items: Vec<(u32, [SingleDuplicateGameResult; 4])>,
+    },
+    Status {
+        active_tables: usize,
+        completed_games: u64,
+    },
+}
+
+struct PartialWeightDownload {
+    cache_on_disk: bool,
+    total_chunks: u32,
+    received_chunks: u32,
+    chunks: Vec<Option<Vec<u8>>>,
+}
+
+fn set_maybe_tls_read_timeout(
+    ws: &WebSocket<MaybeTlsStream<TcpStream>>,
+    timeout: Option<Duration>,
+) {
+    match ws.get_ref() {
+        MaybeTlsStream::Plain(s) => {
+            let _ = s.set_nodelay(true);
+            let _ = s.set_read_timeout(timeout);
+        }
+        MaybeTlsStream::Rustls(tls) => {
+            let _ = tls.sock.set_nodelay(true);
+            let _ = tls.sock.set_read_timeout(timeout);
+        }
+        _ => {}
+    }
+}
+
+fn required_model_keys_for_job(job: &ActiveJobSpec) -> Vec<String> {
+    let mut keys = Vec::new();
+    match job {
+        ActiveJobSpec::Idle => {}
+        ActiveJobSpec::SelfPlay {
+            learner_key,
+            ref_anchor_key,
+            league_spec,
+            ..
+        } => {
+            keys.push(learner_key.clone());
+            if let Some(rk) = ref_anchor_key
+                && !keys.contains(rk)
+            {
+                keys.push(rk.clone());
+            }
+            if let Some(spec) = league_spec {
+                for ((_, hk), &prob) in spec.entry_models.iter().zip(spec.sampling_probs.iter()) {
+                    if prob > 0.0 && !keys.contains(hk) {
+                        keys.push(hk.clone());
+                    }
+                }
+            }
+        }
+        ActiveJobSpec::DuplicateEval {
+            challenger_key,
+            anchor_key,
+            ..
+        } => {
+            keys.push(challenger_key.clone());
+            if anchor_key != challenger_key {
+                keys.push(anchor_key.clone());
+            }
+        }
+    }
+    keys
+}
+
+/// Connect to a `WorkerCoordinator` over `ws://` or `wss://` (with automatic exponential-backoff
+/// reconnect unless `max_sessions` or `stop_flag` terminates execution) and execute GPU/CPU rollouts.
+pub fn run_worker(cfg: WorkerClientConfig) -> Result<()> {
+    let model_cache = Arc::new(RwLock::new(WorkerModelCache::new(
+        cfg.cache_dir.clone(),
+        cfg.use_cuda,
+        cfg.cuda_device,
+        cfg.use_bf16,
+    )));
+
+    let device_info = if cfg.use_cuda {
+        format!(
+            "CUDA:{} ({})",
+            cfg.cuda_device,
+            if cfg.use_bf16 { "BF16" } else { "FP32" }
+        )
+    } else {
+        "CPU (FP32)".to_string()
+    };
+
+    let mut sessions_run = 0usize;
+    let mut backoff_ms = 250u64;
+
+    while !cfg.stop_flag.load(Ordering::Relaxed) {
+        if let Some(max_s) = cfg.max_sessions
+            && sessions_run >= max_s
+        {
+            break;
+        }
+        sessions_run += 1;
+
+        match run_single_worker_session(&cfg, &device_info, &model_cache) {
+            Ok(()) => {
+                backoff_ms = 250;
+            }
+            Err(err) => {
+                if cfg.stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                if cfg.max_sessions.is_some_and(|m| sessions_run >= m) {
+                    return Err(err);
+                }
+                eprintln!(
+                    "[janri-worker] session disconnected ({err:#}); reconnecting in {backoff_ms}ms..."
+                );
+            }
+        }
+
+        if cfg.stop_flag.load(Ordering::Relaxed)
+            || cfg.max_sessions.is_some_and(|m| sessions_run >= m)
+        {
+            break;
+        }
+        let sleep_until = Instant::now() + Duration::from_millis(backoff_ms);
+        while Instant::now() < sleep_until && !cfg.stop_flag.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(25));
+        }
+        backoff_ms = (backoff_ms * 2).min(10_000);
+    }
+
+    Ok(())
+}
+
+fn run_single_worker_session(
+    cfg: &WorkerClientConfig,
+    device_info: &str,
+    model_cache: &Arc<RwLock<WorkerModelCache>>,
+) -> Result<()> {
+    let mut req = cfg
+        .connect_url
+        .as_str()
+        .into_client_request()
+        .with_context(|| format!("invalid WebSocket URL '{}'", cfg.connect_url))?;
+    if let Some(ref tok) = cfg.auth_token
+        && !tok.trim().is_empty()
+    {
+        let clean = tok
+            .trim()
+            .strip_prefix("Bearer ")
+            .unwrap_or(tok.trim())
+            .trim();
+        if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {clean}")) {
+            req.headers_mut().insert("Authorization", hv);
+        }
+    }
+
+    let (mut ws, _resp) = match tungstenite::connect(req) {
+        Ok(pair) => pair,
+        Err(WsError::Http(resp)) if resp.status() == StatusCode::UNAUTHORIZED => {
+            bail!("authentication rejected (HTTP 401 Unauthorized)");
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("failed connecting to {}", cfg.connect_url));
+        }
+    };
+    set_maybe_tls_read_timeout(&ws, Some(Duration::from_secs(10)));
+
+    let hello = WorkerToCoordMsg::Hello {
+        protocol_version: DISTRIBUTED_PROTOCOL_VERSION,
+        token: cfg.auth_token.clone().unwrap_or_default(),
+        worker_name: cfg.worker_name.clone(),
+        device_info: device_info.to_string(),
+        num_envs: cfg.num_envs.max(1),
+    };
+    ws.send(Message::Text(serde_json::to_string(&hello)?.into()))?;
+
+    let welcome = ws.read().context("failed reading Coordinator Welcome")?;
+    match welcome {
+        Message::Text(txt) => match serde_json::from_str::<CoordToWorkerMsg>(txt.as_ref())? {
+            CoordToWorkerMsg::Welcome {
+                worker_id,
+                wire_bf16,
+            } => {
+                eprintln!(
+                    "[janri-worker] connected to {} as worker #{worker_id} ({device_info}, num_envs={}, wire_bf16={wire_bf16})",
+                    cfg.connect_url,
+                    cfg.num_envs.max(1)
+                );
+            }
+            CoordToWorkerMsg::Reject { reason } => {
+                bail!("coordinator rejected worker: {reason}");
+            }
+            other => bail!("unexpected handshake message from coordinator: {other:?}"),
+        },
+        other => bail!("unexpected non-text handshake frame: {other:?}"),
+    }
+
+    set_maybe_tls_read_timeout(&ws, Some(Duration::from_millis(15)));
+
+    let (cmd_tx, cmd_rx) = unbounded::<ComputeJobCmd>();
+    let (res_tx, res_rx) = unbounded::<ComputeResultMsg>();
+    let compute_stop = Arc::clone(&cfg.stop_flag);
+    let worker_num_envs = cfg.num_envs.max(1);
+
+    let compute_thread = thread::Builder::new()
+        .name("janri-worker-compute".to_string())
+        .stack_size(WORKER_THREAD_STACK_BYTES)
+        .spawn(move || {
+            run_worker_compute_loop(worker_num_envs, cmd_rx, res_tx, compute_stop);
+        })
+        .context("failed to spawn janri-worker-compute thread")?;
+
+    let mut pending_job: Option<ActiveJobSpec> = None;
+    let mut prev_epoch_retain_keys: Vec<String> = Vec::new();
+    let mut active_job_id: u64 = 0;
+    let mut lease_in_flight = false;
+    let mut lease_retry_after: Option<Instant> = None;
+    let mut downloads: HashMap<String, PartialWeightDownload> = HashMap::new();
+    let mut requested_models: HashSet<String> = HashSet::new();
+
+    let mut last_heartbeat = Instant::now();
+    let mut latest_active_tables = 0usize;
+    let mut latest_completed_games = 0u64;
+
+    let try_activate_pending_job = |pending_job: &mut Option<ActiveJobSpec>,
+                                    prev_retain: &mut Vec<String>,
+                                    active_job_id: &mut u64,
+                                    lease_in_flight: &mut bool,
+                                    lease_retry_after: &mut Option<Instant>,
+                                    requested_models: &mut HashSet<String>,
+                                    ws: &mut WebSocket<MaybeTlsStream<TcpStream>>|
+     -> Result<()> {
+        let Some(job) = pending_job.as_ref() else {
+            return Ok(());
+        };
+        let req_keys = required_model_keys_for_job(job);
+        let mut missing = Vec::new();
+        {
+            let mut cache = model_cache.write();
+            for k in &req_keys {
+                if cache.get_or_try_load_disk(k).is_none() {
+                    missing.push(k.clone());
+                }
+            }
+        }
+        if !missing.is_empty() {
+            for k in missing {
+                if requested_models.insert(k.clone()) {
+                    let fetch = WorkerToCoordMsg::FetchModel { model_key: k };
+                    ws.send(Message::Text(serde_json::to_string(&fetch)?.into()))?;
+                }
+            }
+            return Ok(());
+        }
+
+        // All required models for `job` are loaded in RAM/VRAM! Activate immediately on compute thread!
+        let job_owned = pending_job.take().unwrap();
+        let mut keep_set: HashSet<String> = prev_retain.iter().cloned().collect();
+        for k in &req_keys {
+            keep_set.insert(k.clone());
+        }
+        *prev_retain = req_keys;
+
+        match job_owned {
+            ActiveJobSpec::Idle => {
+                *active_job_id = 0;
+                *lease_in_flight = false;
+                *lease_retry_after = Some(Instant::now() + Duration::from_secs(3600));
+                let _ = cmd_tx.send(ComputeJobCmd::Idle);
+            }
+            ActiveJobSpec::SelfPlay {
+                job_id,
+                epoch_rev,
+                generation_id,
+                sp_cfg,
+                learner_key,
+                ref_anchor_key,
+                league_spec,
+            } => {
+                let mut cache = model_cache.write();
+                let learner_eng = cache
+                    .get_or_try_load_disk(&learner_key)
+                    .expect("verified learner_key loaded");
+                let ref_anchor_eng = ref_anchor_key.as_ref().map(|rk| {
+                    cache
+                        .get_or_try_load_disk(rk)
+                        .expect("verified anchor loaded")
+                });
+                let mut opp_engines = Vec::new();
+                if let Some(ref spec) = league_spec {
+                    opp_engines.reserve(spec.entry_models.len());
+                    for ((_, hk), &prob) in spec.entry_models.iter().zip(spec.sampling_probs.iter())
+                    {
+                        if prob > 0.0 {
+                            opp_engines.push(cache.get_or_try_load_disk(hk));
+                        } else {
+                            opp_engines.push(None);
+                        }
+                    }
+                }
+                cache.retain_active_and_cap_ram(&keep_set);
+                drop(cache);
+
+                *active_job_id = job_id;
+                *lease_in_flight = false;
+                *lease_retry_after = None;
+                let _ = cmd_tx.send(ComputeJobCmd::ActivateSelfPlay(ReadySelfPlaySpec {
+                    job_id,
+                    epoch_rev,
+                    generation_id,
+                    sp_cfg,
+                    learner_eng,
+                    ref_anchor_eng,
+                    league_spec,
+                    opp_engines,
+                }));
+            }
+            ActiveJobSpec::DuplicateEval {
+                job_id,
+                dup_cfg,
+                challenger_key,
+                anchor_key,
+            } => {
+                let mut cache = model_cache.write();
+                let challenger_eng = cache
+                    .get_or_try_load_disk(&challenger_key)
+                    .expect("verified challenger_key loaded");
+                let anchor_eng = cache
+                    .get_or_try_load_disk(&anchor_key)
+                    .expect("verified anchor_key loaded");
+                cache.retain_active_and_cap_ram(&keep_set);
+                drop(cache);
+
+                *active_job_id = job_id;
+                *lease_in_flight = false;
+                *lease_retry_after = None;
+                let _ = cmd_tx.send(ComputeJobCmd::ActivateDuplicate(ReadyDuplicateSpec {
+                    job_id,
+                    dup_cfg,
+                    challenger_eng,
+                    anchor_eng,
+                }));
+            }
+        }
+        Ok(())
+    };
+
+    let mut session_err: Option<anyhow::Error> = None;
+
+    while !cfg.stop_flag.load(Ordering::Relaxed) {
+        // 1. Drain completed trajectories / lease prefetch requests from compute thread
+        while let Ok(rmsg) = res_rx.try_recv() {
+            match rmsg {
+                ComputeResultMsg::NeedMoreLeases { job_id, max_items } => {
+                    let retry_ready = lease_retry_after.is_none_or(|t| Instant::now() >= t);
+                    if job_id == active_job_id && !lease_in_flight && retry_ready {
+                        lease_in_flight = true;
+                        let req_msg = WorkerToCoordMsg::RequestLease { job_id, max_items };
+                        if let Err(e) =
+                            ws.send(Message::Text(serde_json::to_string(&req_msg)?.into()))
+                        {
+                            session_err = Some(e.into());
+                            break;
+                        }
+                    }
+                }
+                ComputeResultMsg::SelfPlayGames(games) => {
+                    if !games.is_empty() {
+                        let frame = encode_self_play_batch_frame(&games)?;
+                        if let Err(e) = ws.send(Message::Binary(frame.into())) {
+                            session_err = Some(e.into());
+                            break;
+                        }
+                    }
+                }
+                ComputeResultMsg::DuplicateWallSets {
+                    job_id,
+                    lease_id,
+                    items,
+                } => {
+                    if !items.is_empty() {
+                        let frame = encode_duplicate_batch_frame(job_id, lease_id, &items)?;
+                        if let Err(e) = ws.send(Message::Binary(frame.into())) {
+                            session_err = Some(e.into());
+                            break;
+                        }
+                    }
+                }
+                ComputeResultMsg::Status {
+                    active_tables,
+                    completed_games,
+                } => {
+                    latest_active_tables = active_tables;
+                    latest_completed_games = completed_games;
+                }
+            }
+        }
+        if session_err.is_some() {
+            break;
+        }
+
+        // 2. Periodic heartbeat
+        if last_heartbeat.elapsed() >= Duration::from_secs(8) {
+            last_heartbeat = Instant::now();
+            let hb = WorkerToCoordMsg::Heartbeat {
+                active_tables: latest_active_tables,
+                completed_games: latest_completed_games,
+            };
+            if let Err(e) = ws.send(Message::Text(serde_json::to_string(&hb)?.into())) {
+                session_err = Some(e.into());
+                break;
+            }
+        }
+
+        // 3. Read incoming Coordinator messages / WeightChunk binary frames
+        match ws.read() {
+            Ok(msg) => match msg {
+                Message::Text(txt) => {
+                    let cmsg: CoordToWorkerMsg = serde_json::from_str(txt.as_ref())?;
+                    match cmsg {
+                        CoordToWorkerMsg::JobUpdate { job } => {
+                            requested_models.clear();
+                            pending_job = Some(job);
+                            try_activate_pending_job(
+                                &mut pending_job,
+                                &mut prev_epoch_retain_keys,
+                                &mut active_job_id,
+                                &mut lease_in_flight,
+                                &mut lease_retry_after,
+                                &mut requested_models,
+                                &mut ws,
+                            )?;
+                        }
+                        CoordToWorkerMsg::LeaseGrantSelfPlay {
+                            job_id,
+                            epoch_rev,
+                            generation_id,
+                            lease_id,
+                            game_indices,
+                        } => {
+                            if job_id == active_job_id {
+                                lease_in_flight = false;
+                                if game_indices.is_empty() {
+                                    lease_retry_after =
+                                        Some(Instant::now() + Duration::from_millis(80));
+                                } else {
+                                    lease_retry_after = None;
+                                    let _ = cmd_tx.send(ComputeJobCmd::GrantSelfPlay {
+                                        job_id,
+                                        epoch_rev,
+                                        generation_id,
+                                        lease_id,
+                                        seeds: game_indices,
+                                    });
+                                }
+                            }
+                        }
+                        CoordToWorkerMsg::LeaseGrantDuplicate {
+                            job_id,
+                            lease_id,
+                            wall_set_indices,
+                        } => {
+                            if job_id == active_job_id {
+                                lease_in_flight = false;
+                                if wall_set_indices.is_empty() {
+                                    lease_retry_after =
+                                        Some(Instant::now() + Duration::from_millis(80));
+                                } else {
+                                    lease_retry_after = None;
+                                    let _ = cmd_tx.send(ComputeJobCmd::GrantDuplicate {
+                                        job_id,
+                                        lease_id,
+                                        wall_sets: wall_set_indices,
+                                    });
+                                }
+                            }
+                        }
+                        CoordToWorkerMsg::ModelNotFound { model_key } => {
+                            requested_models.remove(&model_key);
+                        }
+                        CoordToWorkerMsg::Welcome { .. } | CoordToWorkerMsg::Reject { .. } => {}
+                    }
+                }
+                Message::Binary(bin) => {
+                    if bin.first().copied() == Some(BIN_TAG_WEIGHT_CHUNK) {
+                        let (
+                            model_key,
+                            cache_on_disk,
+                            chunk_idx,
+                            total_chunks,
+                            total_compressed_len,
+                            payload,
+                        ) = decode_weight_chunk_frame(&bin)?;
+                        let entry = downloads.entry(model_key.clone()).or_insert_with(|| {
+                            PartialWeightDownload {
+                                cache_on_disk,
+                                total_chunks,
+                                received_chunks: 0,
+                                chunks: vec![None; total_chunks as usize],
+                            }
+                        });
+                        let c_i = chunk_idx as usize;
+                        if c_i < entry.chunks.len() && entry.chunks[c_i].is_none() {
+                            entry.chunks[c_i] = Some(payload.to_vec());
+                            entry.received_chunks += 1;
+                        }
+                        if entry.received_chunks >= entry.total_chunks {
+                            let completed = downloads.remove(&model_key).unwrap();
+                            let mut full_gz = Vec::with_capacity(total_compressed_len as usize);
+                            for part in completed.chunks.into_iter().flatten() {
+                                full_gz.extend_from_slice(&part);
+                            }
+                            model_cache.write().insert_downloaded(
+                                model_key.clone(),
+                                completed.cache_on_disk,
+                                &full_gz,
+                            )?;
+                            requested_models.remove(&model_key);
+                            try_activate_pending_job(
+                                &mut pending_job,
+                                &mut prev_epoch_retain_keys,
+                                &mut active_job_id,
+                                &mut lease_in_flight,
+                                &mut lease_retry_after,
+                                &mut requested_models,
+                                &mut ws,
+                            )?;
+                        }
+                    }
+                }
+                Message::Ping(p) => {
+                    if let Err(e) = ws.send(Message::Pong(p)) {
+                        session_err = Some(e.into());
+                        break;
+                    }
+                }
+                Message::Pong(_) => {}
+                Message::Close(_) => break,
+                Message::Frame(_) => {}
+            },
+            Err(WsError::Io(ref io_err))
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => {
+                session_err = Some(e.into());
+                break;
+            }
+        }
+    }
+
+    let _ = cmd_tx.send(ComputeJobCmd::Shutdown);
+    let _ = ws.close(None);
+    let _ = compute_thread.join();
+
+    if let Some(e) = session_err {
+        return Err(e);
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Worker High-Saturation Rolling GPU/CPU Compute Loop
+// ============================================================================
+
+struct WorkerSpTableSlot {
+    job_id: u64,
+    epoch_rev: u64,
+    generation_id: u64,
+    lease_id: u64,
+    game_idx: u32,
+    temperature: f32,
+    collect_oracle_obs: bool,
+    learner_eng: Arc<InferenceEngine>,
+    ref_anchor_eng: Option<Arc<InferenceEngine>>,
+    opp_engines: [Option<Arc<InferenceEngine>>; 4],
+    tbl: ActiveSelfPlayTable,
+    seat_step_counts: [usize; 4],
+    non_forced_actions: Vec<u8>,
+    compact_learner_steps: Vec<CompactLearnerStep>,
+    post_kyoku_table_obs: Vec<[f32; TABLE_OBS_DIM]>,
+}
+
+struct WorkerPendingSpDecision {
+    slot: usize,
+    seat: u8,
+    legal_mask: LegalActionMask,
+    rank_weights: RankWeights,
+    is_learner_seat: bool,
+    pub_obs: PublicObs,
+    ora_obs: Option<HandsOnlyOracleObs>,
+}
+
+fn advance_worker_sp_slot(
+    slot_idx: usize,
+    s: &mut WorkerSpTableSlot,
+) -> Option<WorkerPendingSpDecision> {
+    loop {
+        while !s.tbl.game.is_game_over && s.tbl.game.kyoku.phase == DecisionPhase::Finished {
+            s.tbl.kyokus_completed += 1;
+            s.tbl.game.advance_after_kyoku();
+            if !s.tbl.game.is_game_over {
+                let nr = s.tbl.game.round_number;
+                let nh = s.tbl.game.honba;
+                let nk = s.tbl.game.kyotaku;
+                let next_sc = s.tbl.game.scores;
+                for seat in 0..4usize {
+                    if !s.tbl.is_learner[seat] {
+                        continue;
+                    }
+                    let start_i = s.tbl.kyoku_step_start_idx[seat];
+                    let end_i = s.seat_step_counts[seat];
+                    if end_i > start_i {
+                        s.post_kyoku_table_obs.push(encode_table_obs(
+                            &s.tbl.game.rules,
+                            nr / 4,
+                            nr % 4,
+                            nh,
+                            nk,
+                            next_sc,
+                            seat as u8,
+                        ));
+                    }
+                    s.tbl.kyoku_step_start_idx[seat] = end_i;
+                }
+                s.tbl.cur_kyoku_seq = s.tbl.cur_kyoku_seq.saturating_add(1);
+                s.tbl.kyoku_start_scores = s.tbl.game.kyoku.scores;
+            }
+        }
+
+        if s.tbl.game.is_game_over {
+            return None;
+        }
+        s.tbl.safety_steps += 1;
+        if s.tbl.safety_steps > 50_000 {
+            return None;
+        }
+
+        let mut next_seat_mask: Option<(u8, LegalActionMask)> = None;
+        for seat in 0..4u8 {
+            let mask = s.tbl.game.kyoku.legal_actions(seat);
+            if !mask.is_empty() {
+                next_seat_mask = Some((seat, mask));
+                break;
+            }
+        }
+        let (seat, legal_mask) = next_seat_mask?;
+        if legal_mask.is_forced() {
+            let forced_act = legal_mask.first_action().unwrap();
+            let _ = s.tbl.game.kyoku.apply_action(seat, forced_act);
+            continue;
+        }
+
+        let s_idx = seat as usize;
+        let is_learner_seat = s.tbl.is_learner[s_idx];
+        let pub_obs = PublicObs::encode(&s.tbl.game.kyoku, seat);
+        let ora_obs = if is_learner_seat && s.collect_oracle_obs {
+            Some(HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(
+                &s.tbl.game.kyoku,
+                seat,
+            )))
+        } else {
+            None
+        };
+
+        return Some(WorkerPendingSpDecision {
+            slot: slot_idx,
+            seat,
+            legal_mask,
+            rank_weights: s.tbl.seat_cond_weights[s_idx],
+            is_learner_seat,
+            pub_obs,
+            ora_obs,
+        });
+    }
+}
+
+fn finalize_worker_sp_slot(s: WorkerSpTableSlot) -> CompactSelfPlayGame {
+    let post_kyoku_table_v_dps = if s.learner_eng.config().generation == ModelGeneration::V2
+        && !s.post_kyoku_table_obs.is_empty()
+    {
+        let rws = vec![s.tbl.rank_weights; s.post_kyoku_table_obs.len()];
+        s.learner_eng
+            .forward_table_values(&s.post_kyoku_table_obs, &rws)
+    } else {
+        Vec::new()
+    };
+
+    CompactSelfPlayGame {
+        job_id: s.job_id,
+        epoch_rev: s.epoch_rev,
+        generation_id: s.generation_id,
+        lease_id: s.lease_id,
+        game_idx: s.game_idx,
+        non_forced_actions: s.non_forced_actions,
+        learner_steps: s.compact_learner_steps,
+        post_kyoku_table_v_dps,
+    }
+}
+
+struct WorkerDupSlotMeta {
+    lease_id: u64,
+    wall_set_idx: u32,
+    tbl: ActiveDuplicateTable,
+}
+
+fn run_worker_compute_loop(
+    num_envs: usize,
+    cmd_rx: Receiver<ComputeJobCmd>,
+    res_tx: Sender<ComputeResultMsg>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let max_slots = num_envs.clamp(1, 1024);
+    let mut cur_sp_spec: Option<ReadySelfPlaySpec> = None;
+    let mut cur_dup_spec: Option<ReadyDuplicateSpec> = None;
+
+    let mut sp_seed_queue: VecDeque<(u64 /*lease_id*/, u32 /*game_idx*/)> = VecDeque::new();
+    let mut sp_slots: Vec<Option<WorkerSpTableSlot>> = (0..max_slots).map(|_| None).collect();
+    let mut active_sp_count = 0usize;
+    let mut out_sp_buffer: Vec<CompactSelfPlayGame> = Vec::with_capacity(16);
+
+    let mut dup_ws_queue: VecDeque<(u64 /*lease_id*/, u32 /*ws_idx*/)> = VecDeque::new();
+    let mut dup_flat_queue: VecDeque<(
+        u64, /*lease_id*/
+        u32, /*ws_idx*/
+        u8,  /*cand_seat*/
+    )> = VecDeque::new();
+    let mut dup_slots: Vec<Option<WorkerDupSlotMeta>> = (0..max_slots).map(|_| None).collect();
+    let mut active_dup_count = 0usize;
+    let mut dup_partials: HashMap<(u64, u32), [Option<SingleDuplicateGameResult>; 4]> =
+        HashMap::new();
+
+    let mut completed_games_total = 0u64;
+    let mut last_flush = Instant::now();
+    let mut last_status = Instant::now();
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        // 1. Process all pending job activations & lease grants
+        let mut shutdown = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                ComputeJobCmd::Shutdown => {
+                    shutdown = true;
+                    break;
+                }
+                ComputeJobCmd::Idle => {
+                    cur_sp_spec = None;
+                    cur_dup_spec = None;
+                    sp_seed_queue.clear();
+                    dup_ws_queue.clear();
+                    dup_flat_queue.clear();
+                    dup_partials.clear();
+                    for s in &mut dup_slots {
+                        *s = None;
+                    }
+                    active_dup_count = 0;
+                }
+                ComputeJobCmd::ActivateSelfPlay(new_spec) => {
+                    // Flush any buffered completed self-play games before switching epoch
+                    if !out_sp_buffer.is_empty() {
+                        let _ = res_tx.send(ComputeResultMsg::SelfPlayGames(std::mem::take(
+                            &mut out_sp_buffer,
+                        )));
+                    }
+                    cur_dup_spec = None;
+                    dup_ws_queue.clear();
+                    dup_flat_queue.clear();
+                    dup_partials.clear();
+                    for s in &mut dup_slots {
+                        *s = None;
+                    }
+                    active_dup_count = 0;
+
+                    sp_seed_queue.clear();
+                    // Enforce `max_lag <= 1` AND generation boundary (`Warmup Unfreeze` / `Magnet Promotion`)!
+                    for slot_opt in &mut sp_slots {
+                        let keep = slot_opt.as_ref().is_some_and(|sl| {
+                            sl.generation_id == new_spec.generation_id
+                                && sl.epoch_rev <= new_spec.epoch_rev
+                                && sl.epoch_rev.saturating_add(1) >= new_spec.epoch_rev
+                        });
+                        if !keep && slot_opt.take().is_some() {
+                            active_sp_count -= 1;
+                        }
+                    }
+                    cur_sp_spec = Some(new_spec);
+                }
+                ComputeJobCmd::ActivateDuplicate(new_dup) => {
+                    if !out_sp_buffer.is_empty() {
+                        let _ = res_tx.send(ComputeResultMsg::SelfPlayGames(std::mem::take(
+                            &mut out_sp_buffer,
+                        )));
+                    }
+                    cur_sp_spec = None;
+                    sp_seed_queue.clear();
+                    for s in &mut sp_slots {
+                        *s = None;
+                    }
+                    active_sp_count = 0;
+
+                    dup_ws_queue.clear();
+                    dup_flat_queue.clear();
+                    dup_partials.clear();
+                    for s in &mut dup_slots {
+                        *s = None;
+                    }
+                    active_dup_count = 0;
+                    cur_dup_spec = Some(new_dup);
+                }
+                ComputeJobCmd::GrantSelfPlay {
+                    job_id,
+                    epoch_rev,
+                    generation_id,
+                    lease_id,
+                    seeds,
+                } => {
+                    if cur_sp_spec.as_ref().is_some_and(|sp| {
+                        sp.job_id == job_id
+                            && sp.epoch_rev == epoch_rev
+                            && sp.generation_id == generation_id
+                    }) {
+                        for g_idx in seeds {
+                            sp_seed_queue.push_back((lease_id, g_idx));
+                        }
+                    }
+                }
+                ComputeJobCmd::GrantDuplicate {
+                    job_id,
+                    lease_id,
+                    wall_sets,
+                } => {
+                    if cur_dup_spec.as_ref().is_some_and(|dp| dp.job_id == job_id) {
+                        for ws_idx in wall_sets {
+                            dup_ws_queue.push_back((lease_id, ws_idx));
+                            for seat in 0..4u8 {
+                                dup_flat_queue.push_back((lease_id, ws_idx, seat));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if shutdown {
+            break;
+        }
+
+        // 2. Drive Self-Play mode if active
+        if let Some(ref spec) = cur_sp_spec {
+            // Asynchronous low-watermark prefetch (`32` deterministic `game_idx` leases per request on full pools)
+            let batch_req = max_slots.clamp(1, 32);
+            let low_watermark = (max_slots / 2).clamp(1, 32);
+            if sp_seed_queue.len() < low_watermark {
+                let _ = res_tx.send(ComputeResultMsg::NeedMoreLeases {
+                    job_id: spec.job_id,
+                    max_items: batch_req,
+                });
+            }
+
+            if !sp_seed_queue.is_empty() && active_sp_count < max_slots {
+                let mut to_spawn = Vec::new();
+                for (slot_idx, slot_opt) in sp_slots.iter().enumerate() {
+                    if slot_opt.is_none() {
+                        if let Some((lid, g_idx)) = sp_seed_queue.pop_front() {
+                            to_spawn.push((slot_idx, lid, g_idx));
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let spawned: Vec<(usize, WorkerSpTableSlot)> = to_spawn
+                    .into_par_iter()
+                    .map(|(slot_idx, lid, g_idx)| {
+                        let tbl = init_self_play_table_from_spec(
+                            g_idx as usize,
+                            spec.league_spec.as_ref(),
+                            &spec.sp_cfg,
+                        );
+                        let opp_engines: [Option<Arc<InferenceEngine>>; 4] =
+                            std::array::from_fn(|s| {
+                                tbl.opp_indices[s].and_then(|e_idx| {
+                                    spec.opp_engines.get(e_idx).and_then(|o| o.clone())
+                                })
+                            });
+                        (
+                            slot_idx,
+                            WorkerSpTableSlot {
+                                job_id: spec.job_id,
+                                epoch_rev: spec.epoch_rev,
+                                generation_id: spec.generation_id,
+                                lease_id: lid,
+                                game_idx: g_idx,
+                                temperature: spec.sp_cfg.temperature,
+                                collect_oracle_obs: spec.sp_cfg.collect_oracle_obs,
+                                learner_eng: Arc::clone(&spec.learner_eng),
+                                ref_anchor_eng: spec.ref_anchor_eng.clone(),
+                                opp_engines,
+                                tbl,
+                                seat_step_counts: [0; 4],
+                                non_forced_actions: Vec::with_capacity(280),
+                                compact_learner_steps: Vec::with_capacity(180),
+                                post_kyoku_table_obs: Vec::with_capacity(24),
+                            },
+                        )
+                    })
+                    .collect();
+                for (slot_idx, sl) in spawned {
+                    sp_slots[slot_idx] = Some(sl);
+                    active_sp_count += 1;
+                }
+            }
+
+            if active_sp_count > 0 {
+                let step_decs: Vec<(usize, Option<WorkerPendingSpDecision>)> = sp_slots
+                    .par_iter_mut()
+                    .enumerate()
+                    .filter_map(|(s_idx, s_opt)| {
+                        s_opt
+                            .as_mut()
+                            .map(|sl| (s_idx, advance_worker_sp_slot(s_idx, sl)))
+                    })
+                    .collect();
+
+                let mut pending = Vec::with_capacity(active_sp_count);
+                let mut finished_slots = Vec::new();
+                for (s_idx, dec_opt) in step_decs {
+                    if let Some(dec) = dec_opt {
+                        pending.push(dec);
+                    } else {
+                        let done = sp_slots[s_idx].take().unwrap();
+                        active_sp_count -= 1;
+                        finished_slots.push(done);
+                    }
+                }
+
+                if !finished_slots.is_empty() {
+                    completed_games_total += finished_slots.len() as u64;
+                    let pkts: Vec<CompactSelfPlayGame> = finished_slots
+                        .into_par_iter()
+                        .map(finalize_worker_sp_slot)
+                        .collect();
+                    out_sp_buffer.extend(pkts);
+                }
+
+                if !out_sp_buffer.is_empty()
+                    && (out_sp_buffer.len() >= 8
+                        || active_sp_count == 0
+                        || last_flush.elapsed() >= Duration::from_millis(120))
+                {
+                    last_flush = Instant::now();
+                    let _ = res_tx.send(ComputeResultMsg::SelfPlayGames(std::mem::take(
+                        &mut out_sp_buffer,
+                    )));
+                }
+
+                if !pending.is_empty() {
+                    let gating = InferenceGatingConfig::default();
+                    let p_len = pending.len();
+                    let mut resolved_out: Vec<
+                        Option<(InferenceOutput, Option<[f32; NUM_ACTIONS]>)>,
+                    > = (0..p_len).map(|_| None).collect();
+
+                    // Group pending decisions by `(Arc::as_ptr(model_eng), has_ora, Option<Arc::as_ptr(ref_eng)>)`
+                    // so draining `lag=1` tables and current-epoch tables each coalesce into single large GPU batches!
+                    #[allow(clippy::type_complexity)]
+                    let mut groups: HashMap<
+                        (usize, bool, usize),
+                        (
+                            Arc<InferenceEngine>,
+                            Option<Arc<InferenceEngine>>,
+                            Vec<usize>,
+                        ),
+                    > = HashMap::new();
+
+                    for (p_idx, req) in pending.iter().enumerate() {
+                        let sl = sp_slots[req.slot].as_ref().unwrap();
+                        let (eng, ref_eng) = if req.is_learner_seat {
+                            (Arc::clone(&sl.learner_eng), sl.ref_anchor_eng.clone())
+                        } else {
+                            let oe = sl.opp_engines[req.seat as usize]
+                                .clone()
+                                .unwrap_or_else(|| Arc::clone(&sl.learner_eng));
+                            (oe, None)
+                        };
+                        let key = (
+                            Arc::as_ptr(&eng) as usize,
+                            req.ora_obs.is_some(),
+                            ref_eng.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize),
+                        );
+                        groups
+                            .entry(key)
+                            .or_insert_with(|| (eng, ref_eng, Vec::new()))
+                            .2
+                            .push(p_idx);
+                    }
+
+                    for ((_, has_ora, _), (eng, ref_eng, idxs)) in groups {
+                        let mut pubs = Vec::with_capacity(idxs.len());
+                        let mut oras = has_ora.then(|| Vec::with_capacity(idxs.len()));
+                        let mut masks = Vec::with_capacity(idxs.len());
+                        let mut rws = Vec::with_capacity(idxs.len());
+                        for &i in &idxs {
+                            let r = &pending[i];
+                            pubs.push(r.pub_obs.clone());
+                            if let Some(ref mut ov) = oras {
+                                ov.push(r.ora_obs.clone().unwrap());
+                            }
+                            masks.push(r.legal_mask);
+                            rws.push(r.rank_weights);
+                        }
+                        let outs = forward_engine_chunked(
+                            &eng,
+                            &pubs,
+                            oras.as_deref(),
+                            &masks,
+                            &rws,
+                            gating,
+                        );
+                        if let Some(re) = ref_eng {
+                            let ref_outs =
+                                forward_engine_chunked(&re, &pubs, None, &masks, &rws, gating);
+                            for ((&i, out), ro) in idxs.iter().zip(outs).zip(ref_outs) {
+                                resolved_out[i] = Some((out, Some(ro.masked_log_probs)));
+                            }
+                        } else {
+                            for (&i, out) in idxs.iter().zip(outs) {
+                                resolved_out[i] = Some((out, None));
+                            }
+                        }
+                    }
+
+                    type ResolvedWorkerSpSlot = (
+                        WorkerPendingSpDecision,
+                        InferenceOutput,
+                        Option<[f32; NUM_ACTIONS]>,
+                    );
+                    let mut by_slot: Vec<Option<ResolvedWorkerSpSlot>> =
+                        (0..max_slots).map(|_| None).collect();
+                    for (req, res_opt) in pending.into_iter().zip(resolved_out) {
+                        let slot = req.slot;
+                        let (out, ref_lp) = res_opt.unwrap();
+                        by_slot[slot] = Some((req, out, ref_lp));
+                    }
+
+                    sp_slots
+                        .par_iter_mut()
+                        .zip(by_slot.into_par_iter())
+                        .for_each(|(slot_opt, item_opt)| {
+                            let (Some(sl), Some((req, out, ref_lp_opt))) =
+                                (slot_opt.as_mut(), item_opt)
+                            else {
+                                return;
+                            };
+                            let (action, behavior_log_prob) = sample_policy_action(
+                                &out,
+                                req.legal_mask,
+                                sl.temperature,
+                                &mut sl.tbl.rng,
+                            );
+                            sl.non_forced_actions.push(action.0);
+                            if req.is_learner_seat {
+                                let full_ref = ref_lp_opt.unwrap_or(out.masked_log_probs);
+                                let legal_ref_log_probs: Vec<f32> =
+                                    req.legal_mask.iter().map(|a| full_ref[a.index()]).collect();
+                                sl.compact_learner_steps.push(CompactLearnerStep {
+                                    action_u8: action.0,
+                                    legal_mask_u64: req.legal_mask.0,
+                                    behavior_log_prob,
+                                    v_public_pred: out.v_dp,
+                                    v_oracle_pred: out.oracle_v_dp,
+                                    legal_ref_log_probs,
+                                });
+                                sl.seat_step_counts[req.seat as usize] += 1;
+                            }
+                            let _ = sl.tbl.game.kyoku.apply_action(req.seat, action);
+                        });
+                }
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // 3. Drive Duplicate Evaluation mode if active
+        else if let Some(ref dspec) = cur_dup_spec {
+            let use_search = dspec
+                .dup_cfg
+                .challenger_search
+                .as_ref()
+                .is_some_and(|s| s.sampler.num_worlds > 0);
+            if use_search {
+                if dup_ws_queue.len() < 4 {
+                    let _ = res_tx.send(ComputeResultMsg::NeedMoreLeases {
+                        job_id: dspec.job_id,
+                        max_items: 4,
+                    });
+                }
+                if let Some((lid, ws_idx)) = dup_ws_queue.pop_front() {
+                    let cand_cli = BatchClient::direct(Arc::clone(&dspec.challenger_eng));
+                    let base_cli = BatchClient::direct(Arc::clone(&dspec.anchor_eng));
+                    let wall_seed = dspec
+                        .dup_cfg
+                        .base_seed
+                        .wrapping_add((ws_idx as u64).wrapping_mul(GOLDEN_GAMMA));
+                    let quad_vec: Vec<SingleDuplicateGameResult> = (0..4u8)
+                        .into_par_iter()
+                        .map(|seat| {
+                            play_duplicate_game(
+                                wall_seed,
+                                seat,
+                                &cand_cli,
+                                &base_cli,
+                                &dspec.dup_cfg,
+                            )
+                        })
+                        .collect();
+                    completed_games_total += 4;
+                    let _ = res_tx.send(ComputeResultMsg::DuplicateWallSets {
+                        job_id: dspec.job_id,
+                        lease_id: lid,
+                        items: vec![(ws_idx, [quad_vec[0], quad_vec[1], quad_vec[2], quad_vec[3]])],
+                    });
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            } else {
+                let low_flat = (max_slots / 2).max(32);
+                if dup_flat_queue.len() < low_flat {
+                    let _ = res_tx.send(ComputeResultMsg::NeedMoreLeases {
+                        job_id: dspec.job_id,
+                        max_items: 8, // 8 wall sets = 32 games per async lease renewal
+                    });
+                }
+                if !dup_flat_queue.is_empty() && active_dup_count < max_slots {
+                    let mut to_init = Vec::new();
+                    for (slot_idx, slot_opt) in dup_slots.iter().enumerate() {
+                        if slot_opt.is_none() {
+                            if let Some((lid, ws_idx, seat)) = dup_flat_queue.pop_front() {
+                                to_init.push((slot_idx, lid, ws_idx, seat));
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let inited: Vec<(usize, WorkerDupSlotMeta)> = to_init
+                        .into_par_iter()
+                        .map(|(s_idx, lid, ws_idx, seat)| {
+                            let flat_idx = (ws_idx as usize) * 4 + (seat as usize);
+                            (
+                                s_idx,
+                                WorkerDupSlotMeta {
+                                    lease_id: lid,
+                                    wall_set_idx: ws_idx,
+                                    tbl: init_duplicate_table(flat_idx, &dspec.dup_cfg),
+                                },
+                            )
+                        })
+                        .collect();
+                    for (s_idx, meta) in inited {
+                        dup_slots[s_idx] = Some(meta);
+                        active_dup_count += 1;
+                    }
+                }
+
+                if active_dup_count > 0 {
+                    let first_pass: Vec<(usize, Option<PendingDupDecision>)> = dup_slots
+                        .par_iter_mut()
+                        .enumerate()
+                        .filter_map(|(s_idx, s_opt)| {
+                            s_opt.as_mut().map(|m| {
+                                (s_idx, advance_duplicate_table_to_neural(s_idx, &mut m.tbl))
+                            })
+                        })
+                        .collect();
+
+                    let mut pending = Vec::with_capacity(active_dup_count);
+                    let mut done_metas = Vec::new();
+                    for (s_idx, dec_opt) in first_pass {
+                        if let Some(dec) = dec_opt {
+                            pending.push(dec);
+                        } else {
+                            let done_m = dup_slots[s_idx].take().unwrap();
+                            active_dup_count -= 1;
+                            done_metas.push(done_m);
+                        }
+                    }
+
+                    if !done_metas.is_empty() {
+                        completed_games_total += done_metas.len() as u64;
+                        let cand_rw = dspec.dup_cfg.ruleset.rank_weights;
+                        let mut tables_only: Vec<ActiveDuplicateTable> =
+                            Vec::with_capacity(done_metas.len());
+                        let mut meta_tags: Vec<(u64, u32, u8)> =
+                            Vec::with_capacity(done_metas.len());
+                        for mut dm in done_metas {
+                            let seat = dm.tbl.cand_seat;
+                            // Encode `(lease_id, wall_set_idx)` index via temporary `orig_flat_idx`
+                            dm.tbl.orig_flat_idx = meta_tags.len();
+                            meta_tags.push((dm.lease_id, dm.wall_set_idx, seat));
+                            tables_only.push(dm.tbl);
+                        }
+                        let flushed = flush_dist_dup_aivat(
+                            &mut tables_only,
+                            &dspec.anchor_eng,
+                            cand_rw,
+                            dspec.dup_cfg.anchor_gating,
+                        );
+                        let mut by_lease: HashMap<u64, Vec<(u32, [SingleDuplicateGameResult; 4])>> =
+                            HashMap::new();
+                        for (tag_idx, res) in flushed {
+                            let (lid, ws_idx, seat) = meta_tags[tag_idx];
+                            let entry = dup_partials
+                                .entry((lid, ws_idx))
+                                .or_insert_with(|| [None, None, None, None]);
+                            entry[seat as usize] = Some(res);
+                            if entry.iter().all(Option::is_some) {
+                                let full = dup_partials.remove(&(lid, ws_idx)).unwrap();
+                                by_lease.entry(lid).or_default().push((
+                                    ws_idx,
+                                    [
+                                        full[0].unwrap(),
+                                        full[1].unwrap(),
+                                        full[2].unwrap(),
+                                        full[3].unwrap(),
+                                    ],
+                                ));
+                            }
+                        }
+                        for (lid, items) in by_lease {
+                            let _ = res_tx.send(ComputeResultMsg::DuplicateWallSets {
+                                job_id: dspec.job_id,
+                                lease_id: lid,
+                                items,
+                            });
+                        }
+                    }
+
+                    if !pending.is_empty() {
+                        let cand_rw = dspec.dup_cfg.ruleset.rank_weights;
+                        let base_rw = if dspec.dup_cfg.anchor_zero_cond {
+                            RankWeights::TENHOU
+                        } else {
+                            dspec.dup_cfg.ruleset.rank_weights
+                        };
+                        let same_eng = Arc::ptr_eq(&dspec.challenger_eng, &dspec.anchor_eng)
+                            && !dspec.dup_cfg.anchor_zero_cond
+                            && dspec.dup_cfg.gating == dspec.dup_cfg.anchor_gating;
+                        let p_len = pending.len();
+                        let mut chosen_by_slot: Vec<Option<(u8, Action)>> = vec![None; max_slots];
+
+                        if same_eng {
+                            let mut pubs = Vec::with_capacity(p_len);
+                            let mut masks = Vec::with_capacity(p_len);
+                            for req in &pending {
+                                pubs.push(req.pub_obs.clone());
+                                masks.push(req.legal_mask);
+                            }
+                            let outs = forward_dup_chunked(
+                                &dspec.challenger_eng,
+                                &pubs,
+                                &masks,
+                                cand_rw,
+                                dspec.dup_cfg.gating,
+                            );
+                            for (req, out) in pending.into_iter().zip(outs) {
+                                chosen_by_slot[req.slot] =
+                                    Some((req.seat, out.greedy_action(req.legal_mask)));
+                            }
+                        } else {
+                            let mut c_reqs = Vec::with_capacity(p_len / 3 + 4);
+                            let mut c_pubs = Vec::with_capacity(p_len / 3 + 4);
+                            let mut c_masks = Vec::with_capacity(p_len / 3 + 4);
+                            let mut b_reqs = Vec::with_capacity(p_len);
+                            let mut b_pubs = Vec::with_capacity(p_len);
+                            let mut b_masks = Vec::with_capacity(p_len);
+                            for req in pending {
+                                if req.is_cand {
+                                    c_pubs.push(req.pub_obs);
+                                    c_masks.push(req.legal_mask);
+                                    c_reqs.push((req.slot, req.seat, req.legal_mask));
+                                } else {
+                                    b_pubs.push(req.pub_obs);
+                                    b_masks.push(req.legal_mask);
+                                    b_reqs.push((req.slot, req.seat, req.legal_mask));
+                                }
+                            }
+                            if !c_reqs.is_empty() {
+                                let c_outs = forward_dup_chunked(
+                                    &dspec.challenger_eng,
+                                    &c_pubs,
+                                    &c_masks,
+                                    cand_rw,
+                                    dspec.dup_cfg.gating,
+                                );
+                                for ((slot, seat, mask), out) in c_reqs.into_iter().zip(c_outs) {
+                                    chosen_by_slot[slot] = Some((seat, out.greedy_action(mask)));
+                                }
+                            }
+                            if !b_reqs.is_empty() {
+                                let b_outs = forward_dup_chunked(
+                                    &dspec.anchor_eng,
+                                    &b_pubs,
+                                    &b_masks,
+                                    base_rw,
+                                    dspec.dup_cfg.anchor_gating,
+                                );
+                                for ((slot, seat, mask), out) in b_reqs.into_iter().zip(b_outs) {
+                                    chosen_by_slot[slot] = Some((seat, out.greedy_action(mask)));
+                                }
+                            }
+                        }
+
+                        dup_slots
+                            .par_iter_mut()
+                            .zip(chosen_by_slot.into_par_iter())
+                            .for_each(|(slot_opt, act_opt)| {
+                                if let (Some(m), Some((seat, chosen))) =
+                                    (slot_opt.as_mut(), act_opt)
+                                {
+                                    let _ = m.tbl.game.kyoku.apply_action(seat, chosen);
+                                }
+                            });
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        } else {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        if last_status.elapsed() >= Duration::from_secs(2) {
+            last_status = Instant::now();
+            let _ = res_tx.send(ComputeResultMsg::Status {
+                active_tables: active_sp_count + active_dup_count,
+                completed_games: completed_games_total,
+            });
+        }
+    }
+}

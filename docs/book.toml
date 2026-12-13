@@ -1,0 +1,24 @@
+[book]
+title = "Janri 技术白皮书与开发者手册"
+authors = ["GrandDuke1106"]
+description = "Pure-Rust & C++20 LibTorch Japanese Riichi Mahjong AI (Janri v1 / v2) Technical Documentation"
+language = "zh-CN"
+multilingual = false
+src = "src"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+mathjax-support = false
+default-theme = "light"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/GrandDuke1106/Janri"
+site-url = "/"
+additional-js = ["theme/math-mermaid.js"]
+no-section-label = false
+
+[output.html.fold]
+enable = true
+level = 1

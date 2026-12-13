@@ -1,0 +1,674 @@
+//! Strictly blind `PublicObs`-only 1~2 turn posterior rollout search engine
+//! (`SearchConfig`, `CandidateEval`, `SearchResult`, `PosteriorSearchEngine`).
+//!
+//! Eliminates imperfect-information strategy fusion: every player at every rollout decision acts strictly
+//! on its own `PublicObs::encode(&sim, seat)` (`ora_obs = None`), never observing any opponent's
+//! sampled hand or future wall tiles.
+
+use crate::sampler::{BeliefSamplerConfig, SampledWorld, sample_consistent_worlds};
+use crate::trigger::{SearchTriggerConfig, TriggerReason, should_trigger_search};
+use janri_core::{
+    Action, DecisionPhase, FuritenState, GameState, KyokuState, LegalActionMask, PlayerState,
+    RankWeights, RulesetConfig,
+};
+use janri_nn::{InferenceEngine, InferenceGatingConfig, InferenceOutput, ModelGeneration};
+use janri_obs::{PublicObs, TABLE_OBS_DIM, encode_table_obs};
+use janri_shanten::{HandCounts, Tile34};
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+use serde::{Deserialize, Serialize};
+
+/// Full configuration for inference-time posterior belief sampling and blind rollout search.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SearchConfig {
+    /// Adaptive trigger heuristics.
+    pub trigger: SearchTriggerConfig,
+    /// `AuxHiddenHead`-guided 136-tile posterior sampler parameters.
+    pub sampler: BeliefSamplerConfig,
+    /// When `true`, runs posterior search unconditionally whenever `legal_mask.count() >= 2`.
+    pub force_trigger: bool,
+    /// Maximum number of non-terminal rollout decisions per trajectory (`8` ≈ 1.5–2 table turns).
+    pub horizon_decisions: usize,
+    /// Number of top policy-prior actions evaluated at the root (`HORA` and `PASS` are always included if legal).
+    pub top_k_candidates: usize,
+    /// Weight blending root `AdvHead` (`base_out.advantages[a]`) into mean rollout utility for tie-breaking.
+    pub prior_utility_blend: f32,
+    /// Optional wall-clock latency budget in milliseconds (`0` = unlimited).
+    pub budget_ms: u64,
+    /// Base deterministic 64-bit PRNG seed mixed with public table state.
+    pub seed: u64,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            trigger: SearchTriggerConfig::default(),
+            sampler: BeliefSamplerConfig::default(),
+            force_trigger: false,
+            horizon_decisions: 8,
+            top_k_candidates: 4,
+            prior_utility_blend: 0.15,
+            budget_ms: 0,
+            seed: 0x5EED_2026_1211_CAFE,
+        }
+    }
+}
+
+/// Posterior rollout evaluation summary for a single root candidate action.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CandidateEval {
+    /// Root candidate action (`0..=45`).
+    pub action: Action,
+    /// Base `PublicObs` policy prior probability `π(a | PublicObs)`.
+    pub prior_prob: f32,
+    /// Mean leaf expected rank utility across all evaluated `SampledWorld`s.
+    pub mean_rollout_utility: f32,
+    /// Combined decision score `mean_rollout_utility + prior_utility_blend * base_out.advantages[a]`.
+    pub score: f32,
+}
+
+/// Complete output of [`PosteriorSearchEngine::search_or_greedy`].
+#[derive(Clone, Debug)]
+pub struct SearchResult {
+    /// Selected legal action (`candidates[0].action` when search ran, else `base_output.greedy_action`).
+    pub chosen_action: Action,
+    /// Heuristic reason that triggered search (`None` if skipped or triggered solely by `force_trigger`).
+    pub trigger_reason: Option<TriggerReason>,
+    /// Number of consistent posterior worlds evaluated (`0` when greedy fast-path was taken).
+    pub num_worlds_evaluated: usize,
+    /// Root `PublicObs` neural network forward output.
+    pub base_output: InferenceOutput,
+    /// Evaluated root candidate actions sorted by `score` descending (empty if search did not run).
+    pub candidates: Vec<CandidateEval>,
+}
+
+/// Stateless inference-time posterior rollout search engine.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PosteriorSearchEngine;
+
+/// Derive a 64-bit PRNG seed strictly from `base_seed` and public table scalars (zero hidden state!).
+#[inline]
+fn derive_public_rng_seed(base_seed: u64, kyoku: &KyokuState, observer_seat: u8) -> u64 {
+    let mut h = base_seed ^ 0x9E37_79B9_7F4A_7C15;
+    let public_words: [u64; 6] = [
+        observer_seat as u64,
+        ((kyoku.round_wind as u64) << 8) | (kyoku.kyoku_idx as u64),
+        ((kyoku.honba as u64) << 8) | (kyoku.kyotaku as u64),
+        ((kyoku.global_turn_counter as u64) << 8) | (kyoku.live_remaining as u64),
+        (kyoku.total_kans as u64) ^ ((kyoku.dora_indicators.len() as u64) << 4),
+        (kyoku.scores[0] as i64 as u64)
+            .wrapping_mul(31)
+            .wrapping_add(kyoku.scores[1] as i64 as u64)
+            .wrapping_mul(31)
+            .wrapping_add(kyoku.scores[2] as i64 as u64)
+            .wrapping_mul(31)
+            .wrapping_add(kyoku.scores[3] as i64 as u64),
+    ];
+    for w in public_words {
+        h ^= w.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = h.rotate_left(27).wrapping_mul(0x94D0_49BB_1331_11EB);
+    }
+    h ^ (h >> 31)
+}
+
+/// Reconstruct an opponent's [`FuritenState`] strictly from public discard rivers and their sampled closed hand.
+///
+/// Never reads `kyoku.players[opp].furiten.{temp_furiten, riichi_furiten}`, preventing any subtle
+/// omniscient state leakage while enforcing exact furiten rules in the simulated world.
+fn recompute_sampled_opponent_furiten(sim: &KyokuState, opp: u8) -> FuritenState {
+    let opp_idx = opp as usize;
+    let pl = &sim.players[opp_idx];
+
+    let mut discarded_mask = 0u64;
+    for d in &pl.discards {
+        discarded_mask |= 1u64 << d.tile.0;
+    }
+
+    let waits = pl.current_waits_mask();
+    if waits == 0 {
+        return FuritenState {
+            discarded_mask,
+            temp_furiten: false,
+            riichi_furiten: false,
+        };
+    }
+
+    let pending_claim = match sim.phase {
+        DecisionPhase::Claim {
+            discarder,
+            is_kakan: false,
+            is_ankan: false,
+            ..
+        } => sim.players[discarder as usize]
+            .discards
+            .last()
+            .map(|d| (discarder as usize, d.turn_idx)),
+        _ => None,
+    };
+
+    let mut riichi_furiten = false;
+    if pl.is_riichi
+        && let Some(riichi_d) = pl.discards.iter().find(|d| d.is_riichi_declare)
+    {
+        let r_turn = riichi_d.turn_idx;
+        'riichi_scan: for (s, other) in sim.players.iter().enumerate() {
+            for d in &other.discards {
+                if d.turn_idx > r_turn
+                    && Some((s, d.turn_idx)) != pending_claim
+                    && (waits & (1u64 << d.tile.0)) != 0
+                {
+                    riichi_furiten = true;
+                    break 'riichi_scan;
+                }
+            }
+        }
+    }
+
+    let mut temp_furiten = false;
+    let last_own_turn = pl.discards.last().map(|d| d.turn_idx);
+    'temp_scan: for (s, other) in sim.players.iter().enumerate() {
+        if s == opp_idx {
+            continue;
+        }
+        for d in &other.discards {
+            let after_own = last_own_turn.is_none_or(|lt| d.turn_idx > lt);
+            if after_own
+                && !d.was_called
+                && Some((s, d.turn_idx)) != pending_claim
+                && (waits & (1u64 << d.tile.0)) != 0
+            {
+                temp_furiten = true;
+                break 'temp_scan;
+            }
+        }
+    }
+
+    FuritenState {
+        discarded_mask,
+        temp_furiten,
+        riichi_furiten,
+    }
+}
+
+/// Clone `kyoku` and install `world`, sanitizing all opponent hidden-dependent fields (`hand`, `wall`,
+/// `furiten`, `last_drawn`, and `claim_responses`) so the simulation depends 100% strictly on
+/// public state + `observer_seat`'s hand + `world`.
+fn build_sanitized_world_sim(
+    kyoku: &KyokuState,
+    observer_seat: u8,
+    world: &SampledWorld,
+) -> KyokuState {
+    let mut sim = kyoku.clone();
+    sim.install_sampled_wall_for_search(
+        observer_seat,
+        world.sampled_hands,
+        world.sampled_wall.clone(),
+    );
+
+    for s in 0..4u8 {
+        if s != observer_seat {
+            sim.players[s as usize].furiten = recompute_sampled_opponent_furiten(&sim, s);
+        }
+    }
+
+    // Defensive safeguard if search were ever invoked on a non-observer `SelfTurn`: ensure `last_drawn` is populated.
+    if let DecisionPhase::SelfTurn { actor } = sim.phase
+        && actor != observer_seat
+        && sim.players[actor as usize].last_drawn.is_none()
+    {
+        let hand = &sim.players[actor as usize].hand;
+        for t in 0..34u8 {
+            if hand.counts[t as usize] > 0 {
+                let tile = Tile34(t);
+                let is_aka = tile.aka_slot().is_some_and(|slot| hand.aka[slot]);
+                sim.players[actor as usize].last_drawn = Some((tile, is_aka));
+                break;
+            }
+        }
+    }
+
+    // Re-initialize simultaneous claim responses strictly from the sampled hands in `world`.
+    if let DecisionPhase::Claim {
+        discarder,
+        tile,
+        is_ankan,
+        ..
+    } = sim.phase
+    {
+        sim.claim_responses = [None; 4];
+        sim.claim_responses[discarder as usize] = Some(Action::PASS);
+        for s in 0..4u8 {
+            if s == discarder || s == observer_seat {
+                continue;
+            }
+            if sim.legal_actions(s).is_empty() {
+                if !is_ankan {
+                    let waits = sim.players[s as usize].current_waits_mask();
+                    let in_r = sim.players[s as usize].is_riichi;
+                    sim.players[s as usize]
+                        .furiten
+                        .record_passed_tile(tile, waits, in_r);
+                }
+                sim.claim_responses[s as usize] = Some(Action::PASS);
+            }
+        }
+    }
+
+    sim
+}
+
+/// Construct a deterministic, neutral start-of-next-kyoku [`PublicObs`] for inter-kyoku leaf value estimation
+/// when a kyoku terminates mid-game (`compute_next_kyoku_params` returns `Some(...)`).
+fn build_next_kyoku_public_obs(
+    rules: &RulesetConfig,
+    next_round: u8,
+    next_honba: u8,
+    next_kyotaku: u8,
+    next_scores: [i32; 4],
+    observer_seat: u8,
+) -> PublicObs {
+    const NEUTRAL_HAIPAI_13: [u8; 13] = [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 28, 29, 31];
+    let next_oya = next_round % 4;
+
+    let mut players: [PlayerState; 4] = Default::default();
+    for (s, pl) in players.iter_mut().enumerate() {
+        if s == observer_seat as usize {
+            let mut hc = HandCounts::new();
+            for &t in &NEUTRAL_HAIPAI_13 {
+                hc.add(Tile34(t), false);
+            }
+            if s as u8 == next_oya {
+                hc.add(Tile34::F, false);
+                pl.last_drawn = Some((Tile34::F, false));
+            }
+            pl.hand = hc;
+            pl.unknown_tiles = 0;
+        } else {
+            pl.unknown_tiles = if s as u8 == next_oya { 14 } else { 13 };
+        }
+    }
+
+    let mut next_ks = KyokuState::new_from_stream(
+        *rules,
+        next_round / 4,
+        next_round % 4,
+        next_honba,
+        next_kyotaku,
+        next_oya,
+        next_scores,
+        Tile34::P,
+        players,
+    );
+    next_ks.live_remaining = 69;
+    PublicObs::encode(&next_ks, observer_seat)
+}
+
+/// Select top-K root legal actions ordered by policy log-probability, always including `HORA` and `PASS` if legal.
+fn select_root_candidates(
+    legal_mask: LegalActionMask,
+    base_out: &InferenceOutput,
+    top_k: usize,
+) -> Vec<Action> {
+    let mut ordered: Vec<Action> = legal_mask.iter().collect();
+    ordered.sort_by(|&a, &b| {
+        base_out.masked_log_probs[b.index()]
+            .total_cmp(&base_out.masked_log_probs[a.index()])
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let keep = top_k.max(2).min(ordered.len());
+    let mut cands: Vec<Action> = ordered[..keep].to_vec();
+
+    for special in [Action::HORA, Action::PASS, Action::REACH] {
+        if legal_mask.contains(special) && !cands.contains(&special) {
+            cands.push(special);
+        }
+    }
+    cands
+}
+
+impl PosteriorSearchEngine {
+    /// Run selective `AuxHiddenHead` posterior belief sampling and strictly blind `PublicObs`-only
+    /// 1~2 turn rollout search for `observer_seat`, falling back to fast single-pass greedy inference
+    /// when search is not triggered.
+    pub fn search_or_greedy(
+        engine: &InferenceEngine,
+        kyoku: &KyokuState,
+        observer_seat: u8,
+        rank_weights: RankWeights,
+        gating: InferenceGatingConfig,
+        cfg: &SearchConfig,
+    ) -> SearchResult {
+        let legal_mask = kyoku.legal_actions(observer_seat);
+        let root_pub_obs = PublicObs::encode(kyoku, observer_seat);
+        let base_out = engine.forward_single(&root_pub_obs, None, legal_mask, rank_weights, gating);
+        Self::search_with_base_output(
+            engine,
+            base_out,
+            kyoku,
+            observer_seat,
+            rank_weights,
+            gating,
+            cfg,
+        )
+    }
+
+    /// Same as [`Self::search_or_greedy`], reusing a pre-computed root [`InferenceOutput`] (e.g. from
+    /// a coalesced [`BatchInferenceQueue`] pass during parallel duplicate evaluation).
+    pub fn search_with_base_output(
+        engine: &InferenceEngine,
+        base_out: InferenceOutput,
+        kyoku: &KyokuState,
+        observer_seat: u8,
+        rank_weights: RankWeights,
+        gating: InferenceGatingConfig,
+        cfg: &SearchConfig,
+    ) -> SearchResult {
+        let legal_mask = kyoku.legal_actions(observer_seat);
+        let greedy_fallback = base_out.greedy_action(legal_mask);
+
+        if kyoku.phase == DecisionPhase::Finished || legal_mask.count() < 2 || observer_seat >= 4 {
+            return SearchResult {
+                chosen_action: greedy_fallback,
+                trigger_reason: None,
+                num_worlds_evaluated: 0,
+                base_output: base_out,
+                candidates: Vec::new(),
+            };
+        }
+
+        let trigger_reason =
+            should_trigger_search(kyoku, observer_seat, legal_mask, &base_out, &cfg.trigger);
+        if trigger_reason.is_none() && !cfg.force_trigger {
+            return SearchResult {
+                chosen_action: greedy_fallback,
+                trigger_reason: None,
+                num_worlds_evaluated: 0,
+                base_output: base_out,
+                candidates: Vec::new(),
+            };
+        }
+
+        if cfg.sampler.num_worlds == 0 || cfg.top_k_candidates == 0 {
+            return SearchResult {
+                chosen_action: greedy_fallback,
+                trigger_reason,
+                num_worlds_evaluated: 0,
+                base_output: base_out,
+                candidates: Vec::new(),
+            };
+        }
+
+        let deadline = (cfg.budget_ms > 0)
+            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(cfg.budget_ms));
+
+        let rng_seed = derive_public_rng_seed(cfg.seed, kyoku, observer_seat);
+        let mut rng = ChaCha8Rng::seed_from_u64(rng_seed);
+        let worlds =
+            sample_consistent_worlds(kyoku, observer_seat, &base_out, &cfg.sampler, &mut rng);
+        let num_worlds = worlds.len();
+        if num_worlds == 0 {
+            return SearchResult {
+                chosen_action: greedy_fallback,
+                trigger_reason,
+                num_worlds_evaluated: 0,
+                base_output: base_out,
+                candidates: Vec::new(),
+            };
+        }
+
+        let root_actions = select_root_candidates(legal_mask, &base_out, cfg.top_k_candidates);
+        let num_cands = root_actions.len();
+        let total_trajs = num_cands * num_worlds;
+
+        // 1. Initialize all `(a_root, world)` trajectories, resolving intra-turn root micro-steps
+        //    (`Reach -> ReachDiscard`, multi-kan `Kan -> KanSelect`) once on public state so two-step
+        //    root actions receive the full `horizon_decisions` opponent-response depth!
+        let mut sims: Vec<KyokuState> = Vec::with_capacity(total_trajs);
+        for &a_root in &root_actions {
+            let mut micro_followup_act: Option<Action> = None;
+            {
+                let mut proto = build_sanitized_world_sim(kyoku, observer_seat, &worlds[0]);
+                let ok = proto.apply_action(observer_seat, a_root);
+                debug_assert!(ok, "root candidate action must be legal");
+                if matches!(
+                    proto.phase,
+                    DecisionPhase::ReachDiscard { actor } | DecisionPhase::KanSelect { actor }
+                    if actor == observer_seat
+                ) {
+                    let m_mask = proto.legal_actions(observer_seat);
+                    if !m_mask.is_empty() {
+                        micro_followup_act = Some(if m_mask.is_forced() {
+                            m_mask.first_action().expect("forced micro mask has 1 bit")
+                        } else {
+                            let m_obs = PublicObs::encode(&proto, observer_seat);
+                            engine
+                                .forward_single(&m_obs, None, m_mask, rank_weights, gating)
+                                .greedy_action(m_mask)
+                        });
+                    }
+                }
+            }
+            for world in &worlds {
+                let mut sim = build_sanitized_world_sim(kyoku, observer_seat, world);
+                let applied = sim.apply_action(observer_seat, a_root);
+                debug_assert!(applied, "root candidate action must be legal");
+                if let Some(m_act) = micro_followup_act {
+                    sim.apply_action(observer_seat, m_act);
+                }
+                sims.push(sim);
+            }
+        }
+
+        // 2. Lockstep batched blind `PublicObs` rollout up to `cfg.horizon_decisions` non-terminal steps.
+        //    CRITICAL ANTI-FUSION INVARIANT: `ora_obs` is ALWAYS `None`; every acting seat `s` only
+        //    ever sees its own `PublicObs::encode(&sim, s)`.
+        let mut step_pending: Vec<(usize, u8, LegalActionMask)> = Vec::with_capacity(total_trajs);
+        let mut step_obs: Vec<PublicObs> = Vec::with_capacity(total_trajs);
+        let mut step_masks: Vec<LegalActionMask> = Vec::with_capacity(total_trajs);
+        let mut step_rws: Vec<RankWeights> = Vec::with_capacity(total_trajs);
+
+        for _step in 0..cfg.horizon_decisions {
+            if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+                break;
+            }
+            step_pending.clear();
+            step_obs.clear();
+            step_masks.clear();
+            step_rws.clear();
+            let mut any_progressed = false;
+
+            for (idx, sim) in sims.iter_mut().enumerate() {
+                if sim.phase == DecisionPhase::Finished {
+                    continue;
+                }
+                let mut active_seat_mask: Option<(u8, LegalActionMask)> = None;
+                for s in 0..4u8 {
+                    let m = sim.legal_actions(s);
+                    if !m.is_empty() {
+                        active_seat_mask = Some((s, m));
+                        break;
+                    }
+                }
+                let Some((s, m)) = active_seat_mask else {
+                    continue;
+                };
+                any_progressed = true;
+
+                if m.is_forced() {
+                    let forced_act = m.first_action().expect("forced mask has 1 bit");
+                    sim.apply_action(s, forced_act);
+                } else {
+                    let pub_s = PublicObs::encode(sim, s);
+                    step_pending.push((idx, s, m));
+                    step_obs.push(pub_s);
+                    step_masks.push(m);
+                    step_rws.push(rank_weights);
+                }
+            }
+
+            if !step_obs.is_empty() {
+                let outs = engine.forward_batch(&step_obs, None, &step_masks, &step_rws, gating);
+                for (&(idx, s, m), out) in step_pending.iter().zip(outs.iter()) {
+                    let act = out.greedy_action(m);
+                    sims[idx].apply_action(s, act);
+                }
+            }
+
+            if !any_progressed {
+                break;
+            }
+        }
+
+        // 3. Leaf Utility Evaluation for `observer_seat`:
+        //    - Terminal Game Over (`compute_next_kyoku_params == None`): exact `settle_final_game` utility!
+        //    - Terminal Kyoku continuing to next hand (`Some((nr, nh, nk, next_scores))`):
+        //      on `Janri v2`, directly evaluates hand-free `TableValueHead` (`V_table(s_{table, j+1}, Δw)`);
+        //      on `Janri v1`, falls back to `ValueHead` on neutral next-kyoku `PublicObs`.
+        //    - Mid-kyoku horizon cutoff: `ValueHead` on `PublicObs::encode(&sim, observer_seat)`.
+        let is_v2_engine = engine.config().generation == ModelGeneration::V2;
+        let mut traj_utilities = vec![0.0f32; total_trajs];
+        let mut leaf_indices: Vec<usize> = Vec::with_capacity(total_trajs);
+        let mut leaf_obs: Vec<PublicObs> = Vec::with_capacity(total_trajs);
+        let mut table_leaf_indices: Vec<usize> = Vec::new();
+        let mut table_leaf_obs: Vec<[f32; TABLE_OBS_DIM]> = Vec::new();
+
+        for (idx, sim) in sims.iter().enumerate() {
+            if sim.phase == DecisionPhase::Finished
+                && let Some(ref outcome) = sim.outcome
+            {
+                let round_num = sim.round_wind * 4 + sim.kyoku_idx;
+                match GameState::compute_next_kyoku_params(
+                    &sim.rules,
+                    round_num,
+                    sim.honba,
+                    sim.kyotaku,
+                    sim.scores,
+                    outcome,
+                ) {
+                    None => {
+                        let mut r_cfg = sim.rules;
+                        r_cfg.rank_weights = rank_weights;
+                        let (_, final_utils) = r_cfg.settle_final_game(sim.scores, sim.kyotaku);
+                        traj_utilities[idx] = final_utils[observer_seat as usize];
+                    }
+                    Some((nr, nh, nk, next_scores)) => {
+                        if is_v2_engine {
+                            table_leaf_indices.push(idx);
+                            table_leaf_obs.push(encode_table_obs(
+                                &sim.rules,
+                                nr / 4,
+                                nr % 4,
+                                nh,
+                                nk,
+                                next_scores,
+                                observer_seat,
+                            ));
+                        } else {
+                            let next_pub = build_next_kyoku_public_obs(
+                                &sim.rules,
+                                nr,
+                                nh,
+                                nk,
+                                next_scores,
+                                observer_seat,
+                            );
+                            leaf_indices.push(idx);
+                            leaf_obs.push(next_pub);
+                        }
+                    }
+                }
+            } else {
+                leaf_indices.push(idx);
+                leaf_obs.push(PublicObs::encode(sim, observer_seat));
+            }
+        }
+
+        if !table_leaf_obs.is_empty() {
+            let tbl_rws = vec![rank_weights; table_leaf_obs.len()];
+            let tbl_vs = engine.forward_table_values(&table_leaf_obs, &tbl_rws);
+            let w = rank_weights.0;
+            for (&idx, tv) in table_leaf_indices.iter().zip(tbl_vs.iter()) {
+                traj_utilities[idx] = w[0] * tv[0] + w[1] * tv[1] + w[2] * tv[2] + w[3] * tv[3];
+            }
+        }
+
+        if !leaf_obs.is_empty() {
+            let empty_masks = vec![LegalActionMask::EMPTY; leaf_obs.len()];
+            let leaf_rws = vec![rank_weights; leaf_obs.len()];
+            let leaf_outs = engine.forward_batch(&leaf_obs, None, &empty_masks, &leaf_rws, gating);
+            for (&idx, out) in leaf_indices.iter().zip(leaf_outs.iter()) {
+                traj_utilities[idx] = out.expected_utility;
+            }
+        }
+
+        // 4. Aggregate candidate utilities across worlds and rank by blended score.
+        //    When `AdvHead` outputs are all ~0 (e.g. uncalibrated or zero-init head), gracefully
+        //    fall back to a weak centered `masked_log_probs` prior for stable tie-breaking.
+        let mut max_abs_adv = 0.0f32;
+        let mut sum_legal_lp = 0.0f32;
+        let mut cnt_legal_lp = 0usize;
+        for act in legal_mask.iter() {
+            let a_i = act.index();
+            max_abs_adv = max_abs_adv.max(base_out.advantages[a_i].abs());
+            let lp = base_out.masked_log_probs[a_i];
+            if lp.is_finite() {
+                sum_legal_lp += lp;
+                cnt_legal_lp += 1;
+            }
+        }
+        let use_lp_fallback = max_abs_adv < 1e-6;
+        let mean_legal_lp = if cnt_legal_lp > 0 {
+            sum_legal_lp / (cnt_legal_lp as f32)
+        } else {
+            0.0
+        };
+
+        let inv_worlds = 1.0f32 / (num_worlds as f32);
+        let mut candidates: Vec<CandidateEval> = Vec::with_capacity(num_cands);
+
+        for (c_idx, &act) in root_actions.iter().enumerate() {
+            let slice = &traj_utilities[c_idx * num_worlds..(c_idx + 1) * num_worlds];
+            let mut sum_u = 0.0f32;
+            for &u in slice {
+                sum_u += u;
+            }
+            let mean_u = sum_u * inv_worlds;
+            let a_i = act.index();
+            let prior_prob = base_out.probs[a_i];
+            let prior_adv = if use_lp_fallback {
+                0.05 * (base_out.masked_log_probs[a_i] - mean_legal_lp).clamp(-2.0, 2.0)
+            } else {
+                base_out.advantages[a_i]
+            };
+            let score = mean_u + cfg.prior_utility_blend * prior_adv;
+
+            candidates.push(CandidateEval {
+                action: act,
+                prior_prob,
+                mean_rollout_utility: mean_u,
+                score,
+            });
+        }
+
+        candidates.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| {
+                    base_out.masked_log_probs[b.action.index()]
+                        .total_cmp(&base_out.masked_log_probs[a.action.index()])
+                })
+                .then_with(|| a.action.0.cmp(&b.action.0))
+        });
+
+        let chosen_action = candidates[0].action;
+
+        SearchResult {
+            chosen_action,
+            trigger_reason,
+            num_worlds_evaluated: num_worlds,
+            base_output: base_out,
+            candidates,
+        }
+    }
+}

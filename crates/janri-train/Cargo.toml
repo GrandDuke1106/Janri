@@ -1,0 +1,30 @@
+[package]
+name = "janri-train"
+description = "Janri v1 (jshard GRP, SL, MPO, KL-PPO) and Janri v2 (multi-ruleset R-NaD, Dual-Head Critic, EMA Greedy Model Soup) training pipelines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["pure-cpu"]
+pure-cpu = ["janri-nn/pure-cpu", "janri-arena/pure-cpu"]
+libtorch = ["janri-nn/libtorch", "janri-arena/libtorch"]
+
+[dependencies]
+anyhow.workspace = true
+byteorder.workspace = true
+crossbeam-channel.workspace = true
+flate2.workspace = true
+half.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rayon.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+janri-arena = { version = "1.0.0", path = "../janri-arena", default-features = false }
+janri-core = { version = "1.0.0", path = "../janri-core" }
+janri-nn = { version = "1.0.0", path = "../janri-nn", default-features = false }
+janri-obs = { version = "1.0.0", path = "../janri-obs" }
+janri-shanten = { version = "1.0.0", path = "../janri-shanten" }

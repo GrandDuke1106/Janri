@@ -1,0 +1,1075 @@
+//! `janri-arena`: Pure-Rust parallel Rayon self-play arena, dynamic micro-batch
+//! inference queue, trajectory ring buffer, PFSP historical opponent league, and
+//! 4-seat symmetric duplicate wall evaluator.
+
+pub mod batcher;
+pub mod buffer;
+pub mod distributed;
+pub mod duplicate;
+pub mod league;
+pub mod runner;
+
+pub use batcher::{
+    BatchClient, BatchInferenceQueue, DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_WAIT_MICROS,
+    MultiModelBatchQueue,
+};
+pub use buffer::{PlayerEpisode, StepRecord, TrajectoryRingBuffer, compute_terminal_v_dp};
+pub use distributed::{
+    ActiveJobSpec, DISTRIBUTED_PROTOCOL_VERSION, WEIGHT_CHUNK_BYTES, WorkerClientConfig,
+    WorkerCoordinator, WorkerCoordinatorConfig, evaluate_duplicate_4seat_distributed,
+    hash_janri_weights, run_self_play_games_distributed, run_worker, sha256_hex,
+};
+pub use duplicate::{DuplicateConfig, DuplicateReport, TacticalStats, evaluate_duplicate_4seat};
+pub use league::{LeagueEntry, LeagueSamplingSpec, OpponentLeague, SeatAssignmentConfig};
+pub use runner::{
+    CompactLearnerStep, CompactSelfPlayGame, RulesetMixConfig, SelfPlayConfig, SelfPlayStats,
+    replay_compact_self_play_episodes, run_self_play_games, run_self_play_games_updating_league,
+    sample_policy_action,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use janri_core::{GameState, NUM_ACTIONS, RulesetConfig};
+    use janri_nn::{
+        InferenceEngine, InferenceGatingConfig, JanriWeights, ModelConfig, ModelGeneration,
+    };
+    use janri_obs::{HandsOnlyOracleObs, OracleHandsView, PublicObs};
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    fn make_tiny_v2_engine(seed: u64) -> Arc<InferenceEngine> {
+        let mut weights = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), seed);
+        // Activate V2 conditioning & equivariant action heads with deterministic non-zero weights
+        // so rank-weight conditioning and action logits vary meaningfully across rulesets & seeds.
+        for name in [
+            "v2.cond.blocks.0.gamma_beta.weight",
+            "v2.cond.blocks.1.gamma_beta.weight",
+            "v2.cond.final_and_pool.weight",
+            "v2.cond.value_residual.weight",
+            "v2.act_eq.chi_fc2.weight",
+            "v2.act_eq.other_fc2.weight",
+        ] {
+            if let Some(pt) = weights.get_mut(name) {
+                for (k, v) in pt.data.iter_mut().enumerate() {
+                    *v = (((k as f32) + (seed as f32)) * 0.071).sin() * 0.2;
+                }
+            }
+        }
+        // Give test policies realistic Mahjong priors (`Reach`, `Hora`, moderate `Pass`) so
+        // self-play naturally exercises closed Riichi (`ReachDiscard` + forced tsumogiri),
+        // open melds (`MeldDiscard`), and `Hora` settlements in every game.
+        if let Some(sp_bias) = weights.get_mut("policy.special_fc2.bias") {
+            sp_bias.data[0] = 4.0; // 37: Reach
+            sp_bias.data[6] = 6.0; // 43: Hora
+            sp_bias.data[8] = 1.5; // 45: Pass
+        }
+        Arc::new(InferenceEngine::new_pure_cpu(weights))
+    }
+
+    #[test]
+    fn test_batch_inference_queue_coalescing_and_direct_parity() {
+        let engine = make_tiny_v2_engine(101);
+        // Generous 15ms micro-batch window so barrier-synchronized threads reliably coalesce.
+        let queue = BatchInferenceQueue::new(Arc::clone(&engine), 16, 15_000);
+        let direct = BatchClient::direct(Arc::clone(&engine));
+
+        let num_threads = 6usize;
+        let barrier = Arc::new(Barrier::new(num_threads));
+        let mut handles = Vec::with_capacity(num_threads);
+
+        for t_idx in 0..num_threads {
+            let q_client = queue.client();
+            let d_client = direct.clone();
+            let bar = Arc::clone(&barrier);
+
+            handles.push(thread::spawn(move || {
+                let rules = if t_idx % 2 == 0 {
+                    RulesetConfig::tenhou_hanchan()
+                } else {
+                    RulesetConfig::m_league()
+                };
+                let gs = GameState::new(rules, 5000 + (t_idx as u64));
+                let pub_obs = PublicObs::encode(&gs.kyoku, 0);
+                let ora_obs = if t_idx % 3 != 0 {
+                    Some(HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(
+                        &gs.kyoku, 0,
+                    )))
+                } else {
+                    None
+                };
+                let mask = gs.kyoku.legal_actions(0);
+                let rw = rules.rank_weights;
+                let gating = InferenceGatingConfig::default();
+
+                bar.wait();
+                let q_out = q_client.infer(&pub_obs, ora_obs.as_ref(), mask, rw, gating);
+                let d_out = d_client.infer(&pub_obs, ora_obs.as_ref(), mask, rw, gating);
+
+                for a in 0..NUM_ACTIONS {
+                    let diff = (q_out.policy_logits[a] - d_out.policy_logits[a]).abs();
+                    assert!(
+                        diff < 1e-6,
+                        "thread {t_idx} logit mismatch at action {a}: {diff}"
+                    );
+                    if mask.contains(janri_core::Action(a as u8)) {
+                        assert!(
+                            (q_out.masked_log_probs[a] - d_out.masked_log_probs[a]).abs() < 1e-6
+                        );
+                    }
+                }
+                for r in 0..4 {
+                    assert!((q_out.v_dp[r] - d_out.v_dp[r]).abs() < 1e-6);
+                }
+                assert_eq!(q_out.oracle_v_dp.is_some(), d_out.oracle_v_dp.is_some());
+                if let (Some(qo), Some(do_)) = (q_out.oracle_v_dp, d_out.oracle_v_dp) {
+                    for r in 0..4 {
+                        assert!((qo[r] - do_[r]).abs() < 1e-6);
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        assert_eq!(queue.items_processed(), num_threads as u64);
+        assert!(
+            queue.batches_executed() < (num_threads as u64),
+            "expected micro-batch coalescing (< {num_threads} batches), got {}",
+            queue.batches_executed()
+        );
+    }
+
+    #[test]
+    fn test_terminal_v_dp_zero_sum_and_split_tie_rules() {
+        // 1. Tenhou InitialSeatOrder: tied scores broken strictly by initial seat 0 > 1 > 2 > 3
+        let tenhou = RulesetConfig::tenhou_hanchan();
+        let v_ten = compute_terminal_v_dp(&tenhou, [25_000, 25_000, 25_000, 25_000], 0);
+        assert_eq!(v_ten[0], [0.75, -0.25, -0.25, -0.25]);
+        assert_eq!(v_ten[1], [-0.25, 0.75, -0.25, -0.25]);
+        assert_eq!(v_ten[2], [-0.25, -0.25, 0.75, -0.25]);
+        assert_eq!(v_ten[3], [-0.25, -0.25, -0.25, 0.75]);
+
+        // 2. M-League SplitRankWeights: 3-way tie for 2nd..4th (`k = 3`, ranks `1..4`)
+        let mut ml_no_pt = RulesetConfig::m_league();
+        ml_no_pt.point_bonus_per_10k = 0.0;
+        let scores_3tie = [40_000, 20_000, 20_000, 20_000];
+        let v_ml = compute_terminal_v_dp(&ml_no_pt, scores_3tie, 0);
+        let (_, utils) = ml_no_pt.settle_final_game(scores_3tie, 0);
+
+        for seat in 0..4 {
+            let sum: f32 = v_ml[seat].iter().sum();
+            assert!(
+                sum.abs() < 1e-6,
+                "terminal_v_dp for seat {seat} must be zero-sum, got {sum}"
+            );
+            let dot_w: f32 = v_ml[seat]
+                .iter()
+                .zip(ml_no_pt.rank_weights.0.iter())
+                .map(|(&v, &w)| v * w)
+                .sum();
+            assert!(
+                (dot_w - utils[seat]).abs() < 1e-5,
+                "dot(w, terminal_v_dp) mismatch for seat {seat}: {dot_w} vs {}",
+                utils[seat]
+            );
+        }
+
+        // 3. 4-way exact tie under SplitRankWeights -> `[0.0; 4]`
+        let v_4tie = compute_terminal_v_dp(&ml_no_pt, [25_000; 4], 0);
+        for row in &v_4tie {
+            for &val in row {
+                assert!(val.abs() < 1e-7);
+            }
+        }
+    }
+
+    #[test]
+    fn test_self_play_table_coherence_flags_anchor_and_ring_buffer() {
+        let mut rng = ChaCha8Rng::seed_from_u64(2026);
+        for _ in 0..500 {
+            let rw = RulesetMixConfig::sample_dirichlet_rank_weights(&mut rng);
+            assert!(rw.0[0] >= rw.0[1] && rw.0[1] >= rw.0[2] && rw.0[2] >= rw.0[3]);
+            let sum: f32 = rw.0.iter().sum();
+            assert!(
+                sum.abs() < 1e-5,
+                "Dirichlet RankWeights not zero-sum: {sum}"
+            );
+            let spread = rw.0[0] - rw.0[3];
+            assert!(
+                (2.5..=6.0).contains(&spread),
+                "Dirichlet spread out of [2.5, 6.0]: {spread}"
+            );
+        }
+
+        let learner_eng = make_tiny_v2_engine(303);
+        let anchor_eng = make_tiny_v2_engine(404);
+        let learner_queue = BatchInferenceQueue::new(learner_eng, 32, 250);
+        let learner_client = learner_queue.client();
+        let anchor_client = BatchClient::direct(anchor_eng);
+
+        let sp_cfg = SelfPlayConfig {
+            num_games: 6,
+            temperature: 1.0,
+            collect_oracle_obs: true,
+            ruleset_mix: RulesetMixConfig::v2_multi_ruleset(),
+            exploiter_cond_prob: 0.0,
+            base_seed: 9000,
+        };
+
+        let (episodes, stats) =
+            run_self_play_games(&learner_client, Some(&anchor_client), None, &sp_cfg)
+                .expect("self-play execution failed");
+
+        assert_eq!(stats.games_completed, 6);
+        assert_eq!(episodes.len(), 24); // 4 learner seats x 6 games when league is None
+        assert!(stats.kyokus_completed >= 6);
+        assert!(
+            stats.micro_followup_steps > 0,
+            "expected intra-turn micro-followup steps (MeldDiscard/ReachDiscard/KanSelect) across 6 Hanchans"
+        );
+        assert!(
+            stats.forced_steps > 0,
+            "expected forced single-action steps across 6 Hanchans"
+        );
+        assert_eq!(stats.total_steps, stats.active_steps + stats.forced_steps);
+        assert_eq!(stats.learner_rank_counts.iter().sum::<usize>(), 24);
+
+        // Group episodes by `game_id` and assert table-coherent `RankWeights` across all 4 seats.
+        let mut by_game: HashMap<u64, Vec<&PlayerEpisode>> = HashMap::new();
+        let mut saw_anchor_divergence = false;
+        let mut anchor_spot_checks = 0usize;
+
+        for ep in &episodes {
+            by_game.entry(ep.game_id).or_default().push(ep);
+            assert!(!ep.steps.is_empty());
+
+            for step in &ep.steps {
+                assert_eq!(step.game_id, ep.game_id);
+                assert_eq!(step.seat, ep.seat);
+                assert_eq!(step.rank_weights, ep.rank_weights);
+                assert!(step.legal_mask.contains(step.action));
+                assert_eq!(step.is_forced, step.legal_mask.is_forced());
+                assert!(step.ora_obs.is_some());
+                assert!(step.v_oracle_pred.is_some());
+
+                let v_pub_sum: f32 = step.v_public_pred.iter().sum();
+                let v_ora_sum: f32 = step.v_oracle_pred.unwrap().iter().sum();
+                let v_term_sum: f32 = step.terminal_v_dp.iter().sum();
+                assert!(v_pub_sum.abs() < 1e-5);
+                assert!(v_ora_sum.abs() < 1e-5);
+                assert!(v_term_sum.abs() < 1e-5);
+                assert!((step.terminal_utility - ep.final_utility).abs() < 1e-6);
+
+                if step.is_forced {
+                    assert_eq!(step.behavior_log_prob, 0.0);
+                    assert_eq!(step.ref_log_probs[step.action.index()], 0.0);
+                } else {
+                    assert!(step.behavior_log_prob <= 1e-5 && step.behavior_log_prob.is_finite());
+                    if anchor_spot_checks < 32 {
+                        anchor_spot_checks += 1;
+                        // Verify `ref_log_probs` matches `anchor_client` rather than `learner_client`!
+                        let anchor_out = anchor_client.infer(
+                            &step.pub_obs,
+                            None,
+                            step.legal_mask,
+                            step.rank_weights,
+                            InferenceGatingConfig::default(),
+                        );
+                        for act in step.legal_mask.iter() {
+                            let i = act.index();
+                            assert!(
+                                (step.ref_log_probs[i] - anchor_out.masked_log_probs[i]).abs()
+                                    < 1e-6
+                            );
+                        }
+                    }
+                    if !saw_anchor_divergence
+                        && (step.ref_log_probs[step.action.index()] - step.behavior_log_prob).abs()
+                            > 1e-3
+                    {
+                        saw_anchor_divergence = true;
+                    }
+                }
+            }
+        }
+
+        assert!(
+            saw_anchor_divergence,
+            "ref_log_probs from distinct anchor engine must differ from learner behavior_log_prob"
+        );
+        assert_eq!(by_game.len(), 6);
+        for game_eps in by_game.values() {
+            assert_eq!(game_eps.len(), 4);
+            let table_rw = game_eps[0].rank_weights;
+            let mut util_sum = 0.0_f32;
+            for ep in game_eps {
+                assert_eq!(
+                    ep.rank_weights, table_rw,
+                    "all 4 seats at the same table MUST share identical RankWeights!"
+                );
+                util_sum += ep.final_utility;
+            }
+            assert!(
+                util_sum.abs() < 1e-4,
+                "4-player table utilities must be zero-sum, got {util_sum}"
+            );
+        }
+
+        // Exercise `TrajectoryRingBuffer` FIFO eviction and exact O(1) step accounting.
+        let ring = TrajectoryRingBuffer::with_capacity(10);
+        ring.push_episodes(episodes.clone());
+        assert_eq!(ring.len_episodes(), 10);
+        let expected_kept = &episodes[14..24];
+        let expected_total: usize = expected_kept.iter().map(|e| e.steps.len()).sum();
+        let expected_active: usize = expected_kept.iter().map(|e| e.active_steps()).sum();
+        assert_eq!(ring.total_steps(), expected_total);
+        assert_eq!(ring.active_steps(), expected_active);
+
+        let drained = ring.drain_all();
+        assert_eq!(drained.len(), 10);
+        assert_eq!(drained[0].game_id, expected_kept[0].game_id);
+        assert_eq!(drained[0].seat, expected_kept[0].seat);
+        assert_eq!(ring.len_episodes(), 0);
+        assert_eq!(ring.total_steps(), 0);
+        assert_eq!(ring.active_steps(), 0);
+    }
+
+    #[test]
+    fn test_opponent_league_pfsp_eviction_and_elo_updates() {
+        let e0 = make_tiny_v2_engine(10);
+        let e1 = make_tiny_v2_engine(20);
+        let e2 = make_tiny_v2_engine(30);
+        let e3 = make_tiny_v2_engine(40);
+
+        let mut league = OpponentLeague::new(
+            2,
+            SeatAssignmentConfig {
+                self_play_seat_prob: 0.25,
+                pfsp_power: 2.0,
+                min_learner_seats: 1,
+                examiner_floor_prob: 0.0,
+                active_cohort_size: 0,
+            },
+        );
+
+        // Empty league -> all 4 seats MUST be learner.
+        let mut rng = ChaCha8Rng::seed_from_u64(123);
+        let (empty_opps, empty_lrn) = league.sample_table_opponents(&mut rng);
+        assert_eq!(empty_opps, [None; 4]);
+        assert_eq!(empty_lrn, [true; 4]);
+
+        // Pin `snap_0`, add `snap_1`, then `snap_2` -> `snap_1` evicted while pinned `snap_0` survives!
+        league.add_pinned_snapshot("snap_0", Arc::clone(&e0));
+        league.add_snapshot("snap_1", Arc::clone(&e1));
+        league.add_snapshot("snap_2", Arc::clone(&e2));
+        assert_eq!(league.len(), 2);
+        assert_eq!(league.entries()[0].id, "snap_0");
+        assert_eq!(league.entries()[1].id, "snap_2");
+
+        // Record outcomes where `snap_0` beats learner (tough opponent) and learner beats `snap_2` (easy opponent).
+        // Seat 0 = Learner, Seat 1 = snap_0 (idx 0), Seat 2 = snap_2 (idx 1), Seat 3 = Learner
+        let opps = [None, Some(0), Some(1), None];
+        let is_lrn = [true, false, false, true];
+        for _ in 0..8 {
+            // snap_0 finishes 1st (rank 0), Learners finish 2nd & 3rd (ranks 1, 2), snap_2 finishes 4th (rank 3)
+            league.record_game_outcome(&opps, &is_lrn, [1, 0, 3, 2]);
+        }
+
+        let tough = &league.entries()[0];
+        let easy = &league.entries()[1];
+        assert_eq!(tough.games_played, 8);
+        assert_eq!(easy.games_played, 8);
+        assert!(
+            tough.win_score_ema < 0.5 && easy.win_score_ema > 0.5,
+            "tough win_score_ema={} should be < 0.5 < easy win_score_ema={}",
+            tough.win_score_ema,
+            easy.win_score_ema
+        );
+        assert!(
+            tough.elo > 1500.0 && easy.elo < 1500.0,
+            "tough elo={} should exceed 1500 > easy elo={}",
+            tough.elo,
+            easy.elo
+        );
+        // Zero-sum Elo conservation across all participants (`learner_elo + tough_elo + easy_elo == 4500.0`).
+        let total_elo = league.learner_elo() + tough.elo + easy.elo;
+        assert!(
+            (total_elo - 4500.0).abs() < 1e-9,
+            "4-player pairwise Elo must conserve total rating: {total_elo}"
+        );
+
+        // Verify PFSP samples `tough` (`idx 0`) strictly more often than `easy` (`idx 1`).
+        let mut counts = [0usize; 2];
+        for _ in 0..400 {
+            let (sampled_opps, sampled_lrn) = league.sample_table_opponents(&mut rng);
+            let lrn_cnt = sampled_lrn.iter().filter(|&&b| b).count();
+            assert!(lrn_cnt >= 1, "min_learner_seats=1 violated");
+            for s in 0..4 {
+                if !sampled_lrn[s] {
+                    counts[sampled_opps[s].unwrap()] += 1;
+                }
+            }
+        }
+        assert!(
+            counts[0] > counts[1] * 2,
+            "PFSP must prioritize tougher snapshot: tough={} vs easy={}",
+            counts[0],
+            counts[1]
+        );
+
+        // Run end-to-end self-play against the league updating Elo & games_played.
+        let learner_client = BatchClient::direct(e3);
+        let sp_cfg = SelfPlayConfig {
+            num_games: 4,
+            temperature: 1.0,
+            collect_oracle_obs: false,
+            ruleset_mix: RulesetMixConfig::v1_tenhou_only(),
+            exploiter_cond_prob: 0.25,
+            base_seed: 4242,
+        };
+        let (eps, stats) =
+            run_self_play_games_updating_league(&learner_client, None, Some(&mut league), &sp_cfg)
+                .unwrap();
+        assert_eq!(stats.games_completed, 4);
+        assert!(eps.len() >= 4 && eps.len() <= 16);
+        assert!(
+            league.entries()[0].games_played + league.entries()[1].games_played > 16,
+            "league snapshots should record additional games played"
+        );
+    }
+
+    #[test]
+    fn test_duplicate_4seat_exact_zero_bias_self_symmetry() {
+        let engine = make_tiny_v2_engine(777);
+        let cand_queue = BatchInferenceQueue::new(Arc::clone(&engine), 32, 250);
+        let candidate = cand_queue.client();
+        let baseline = BatchClient::direct(Arc::clone(&engine));
+
+        for ruleset in [RulesetConfig::tenhou_hanchan(), RulesetConfig::m_league()] {
+            let cfg = DuplicateConfig {
+                num_wall_sets: 2, // 8 full Hanchan games per ruleset
+                ruleset,
+                base_seed: 123_456,
+                gating: InferenceGatingConfig::default(),
+                ..DuplicateConfig::default()
+            };
+            let report = evaluate_duplicate_4seat(&candidate, &baseline, &cfg);
+
+            assert_eq!(report.num_wall_sets, 2);
+            assert_eq!(report.total_games, 8);
+            assert!(
+                report.mean_utility.abs() < 1e-6,
+                "self-play duplicate mean_utility must be 0.0, got {}",
+                report.mean_utility
+            );
+            assert!(
+                (report.mean_rank - 2.5).abs() < 1e-6,
+                "self-play duplicate mean_rank must be 2.50, got {}",
+                report.mean_rank
+            );
+            assert!(
+                report.paired_se_utility < 1e-6,
+                "self-play duplicate paired_se_utility must be 0.0, got {}",
+                report.paired_se_utility
+            );
+            assert!(
+                report.paired_se_rank < 1e-6,
+                "self-play duplicate paired_se_rank must be 0.0, got {}",
+                report.paired_se_rank
+            );
+            for &rate in &report.rank_rates {
+                assert!((rate - 0.25).abs() < 1e-9);
+            }
+            assert!(report.tenhou_7dan_pt_ev.abs() < 1e-9);
+            assert!(report.aivat_utility.is_finite());
+            assert!(report.aivat_tenhou_7dan_pt_ev.is_finite());
+            assert!(report.majsoul_pt_ev.abs() < 1e-9);
+            assert!(report.paired_se_majsoul_pt < 1e-9);
+            assert!(report.m_league_pt_ev.abs() < 1e-9);
+            let ms_sum: f32 = janri_core::RankWeights::MAHJONG_SOUL.0.iter().sum();
+            assert!(ms_sum.abs() < 1e-6, "MAHJONG_SOUL weights must be zero-sum");
+
+            // In exact 4-seat self-symmetry (`candidate == baseline`), Anchor (`x3` seats = 24 seat-games)
+            // sees every single seat trajectory identically 3 times as Challenger (`x1` seat = 8 seat-games),
+            // so all tactical rates and averages MUST match to floating-point precision!
+            let cs = &report.challenger_stats;
+            let as_ = &report.anchor_stats;
+            assert_eq!(cs.games, 8);
+            assert_eq!(as_.games, 24);
+            assert_eq!(cs.rounds * 3, as_.rounds);
+            assert_eq!(cs.dealer_rounds * 3, as_.dealer_rounds);
+            assert!((cs.win_rate - as_.win_rate).abs() < 1e-12);
+            assert!((cs.deal_in_rate - as_.deal_in_rate).abs() < 1e-12);
+            assert!((cs.call_rate - as_.call_rate).abs() < 1e-12);
+            assert!((cs.riichi_rate - as_.riichi_rate).abs() < 1e-12);
+            assert!((cs.ryukyoku_rate - as_.ryukyoku_rate).abs() < 1e-12);
+            assert!((cs.avg_win_score - as_.avg_win_score).abs() < 1e-9);
+            assert!((cs.avg_deal_in_score - as_.avg_deal_in_score).abs() < 1e-9);
+            assert!((cs.avg_game_delta_score).abs() < 1e-9);
+            assert!((as_.avg_game_delta_score).abs() < 1e-9);
+
+            let md = report.render_markdown_details("challenger", "anchor", "test-ruleset");
+            assert!(md.contains("<details>") && md.contains("</details>"));
+            assert!(md.contains("Win rate") && md.contains("South-4 1st dealer call"));
+        }
+
+        // Distinct candidate vs baseline must be 100% deterministic across repeated evaluations.
+        let other_client = BatchClient::direct(make_tiny_v2_engine(888));
+        let diff_cfg = DuplicateConfig {
+            num_wall_sets: 2,
+            ruleset: RulesetConfig::tenhou_hanchan(),
+            base_seed: 999,
+            gating: InferenceGatingConfig::default(),
+            ..DuplicateConfig::default()
+        };
+        let rep1 = evaluate_duplicate_4seat(&candidate, &other_client, &diff_cfg);
+        let rep2 = evaluate_duplicate_4seat(&candidate, &other_client, &diff_cfg);
+        assert_eq!(rep1, rep2);
+        assert!(
+            rep1.ci95_utility.0 <= rep1.mean_utility && rep1.mean_utility <= rep1.ci95_utility.1
+        );
+        assert!((rep1.rank_rates.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+
+        // Verify `challenger_search` (`search_trigger_rate > 0`) and `anchor_zero_cond = true` modes!
+        let search_cfg = janri_search::SearchConfig {
+            sampler: janri_search::BeliefSamplerConfig {
+                num_worlds: 4,
+                gibbs_sweeps: 1,
+                ..janri_search::BeliefSamplerConfig::default()
+            },
+            horizon_decisions: 4,
+            top_k_candidates: 2,
+            ..janri_search::SearchConfig::default()
+        };
+        let search_dup_cfg = DuplicateConfig {
+            num_wall_sets: 1,
+            ruleset: RulesetConfig::m_league(),
+            base_seed: 2026_1212,
+            gating: InferenceGatingConfig::default(),
+            challenger_search: Some(search_cfg),
+            anchor_zero_cond: true,
+            ..DuplicateConfig::default()
+        };
+        let rep_search = evaluate_duplicate_4seat(&candidate, &baseline, &search_dup_cfg);
+        assert!(rep_search.anchor_zero_cond);
+        assert!(rep_search.challenger_non_forced_decisions > 0);
+        assert!(
+            rep_search.challenger_search_triggered_decisions > 0
+                && rep_search.search_trigger_rate > 0.0
+                && rep_search.search_trigger_rate <= 1.0,
+            "selective search must record empirical trigger rate in (0, 1], got {}",
+            rep_search.search_trigger_rate
+        );
+        let md_search =
+            rep_search.render_markdown_details("v2_soup+search", "v2_soup(Δw=0)", "m-league");
+        assert!(md_search.contains("Search Trigger Rate"));
+        assert!(md_search.contains("anchor_zero_cond = true"));
+    }
+
+    #[test]
+    fn test_multi_model_batch_queue_and_dynamic_examiner_floor() {
+        let e_exam = make_tiny_v2_engine(101);
+        let e_init = make_tiny_v2_engine(202);
+        let mut league = OpponentLeague::new(
+            12,
+            SeatAssignmentConfig {
+                self_play_seat_prob: 0.50,
+                pfsp_power: 2.0,
+                min_learner_seats: 1,
+                examiner_floor_prob: 0.40,
+                active_cohort_size: 3,
+            },
+        );
+        league.enable_batch_queue(32, 3_000);
+        league.add_examiner_snapshot("offline_examiner", Arc::clone(&e_exam));
+        league.add_pinned_snapshot("rnad_init_0", Arc::clone(&e_init));
+        for k in 0..8 {
+            league.add_snapshot(format!("snap_{k}"), make_tiny_v2_engine(300 + k as u64));
+        }
+        assert!(league.entries().iter().all(|e| e.client.is_queued()));
+
+        // Push learner's win rate against `offline_examiner` to 0.98 (natural PFSP weight = 0.0025!).
+        league.restore_entry_stats("offline_examiner", 500, 0.98, 1380.0);
+
+        let mut rng = ChaCha8Rng::seed_from_u64(999);
+        league.refresh_epoch_cohort(&mut rng);
+        let probs = league.sampling_probabilities();
+        assert!((probs.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+        // Examiner (`idx 0`) MUST receive >= 0.40 floor despite `win_score_ema = 0.98`!
+        assert!(
+            probs[0] >= 0.40 - 1e-9,
+            "examiner_floor_prob=0.40 violated: got {}",
+            probs[0]
+        );
+        // Pinned `rnad_init_0` (`idx 1`) + exactly `active_cohort_size = 3` non-pinned snapshots must be active!
+        let active_non_pinned = probs[2..].iter().filter(|&&p| p > 0.0).count();
+        assert_eq!(active_non_pinned, 3);
+
+        // Dynamically adjust `examiner_floor_prob` to `0.15` -> floor updates immediately!
+        league.set_examiner_floor_prob(0.15);
+        let probs_15 = league.sampling_probabilities();
+        assert!((probs_15[0] - 0.15).abs() < 1e-9);
+
+        // Concurrent requests across multiple models on the single `MultiModelBatchQueue` coalesce!
+        let c0 = league.entries()[0].client.clone();
+        let c1 = league.entries()[1].client.clone();
+        let game = GameState::new(RulesetConfig::tenhou_hanchan(), 555);
+        let obs = PublicObs::encode(&game.kyoku, game.kyoku.oya);
+        let mask = game.kyoku.legal_actions(game.kyoku.oya);
+        let rw = game.rules.rank_weights;
+        let gating = InferenceGatingConfig::default();
+
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for tid in 0..8 {
+            let cli = if tid % 2 == 0 { c0.clone() } else { c1.clone() };
+            let b = Arc::clone(&barrier);
+            let o = obs.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                cli.infer(&o, None, mask, rw, gating)
+            }));
+        }
+        for h in handles {
+            let out = h.join().unwrap();
+            assert!((out.v_dp.iter().sum::<f32>()).abs() < 1e-5);
+        }
+        let mq = league.batch_queue().unwrap();
+        assert_eq!(mq.items_processed(), 8);
+        assert!(
+            mq.batches_executed() < 8,
+            "MultiModelBatchQueue should coalesce concurrent multi-model calls, got {} batches for 8 items",
+            mq.batches_executed()
+        );
+    }
+
+    fn unique_arena_test_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "janri_arena_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_sha256_nist_vectors_and_compact_self_play_worker_bit_parity() {
+        // 1. Verify pure-Rust FIPS 180-4 SHA-256 against official NIST test vectors.
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        let cache_dir = unique_arena_test_dir("worker_parity_cache");
+
+        // 2. Bind pure-Worker Coordinator (`master_participates: false`, lossless `FP32` wire dtype)
+        //    so 100% of games execute on the remote WebSocket Worker and reconstruct via `CompactSelfPlayGame`!
+        let coord = WorkerCoordinator::bind(WorkerCoordinatorConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            auth_token: Some("parity_secret_token".to_string()),
+            wire_bf16: false,
+            master_participates: false,
+            allow_rollover_overshoot: false,
+            ..WorkerCoordinatorConfig::default()
+        })
+        .expect("failed to bind loopback WorkerCoordinator");
+        let ws_url = format!("ws://{}", coord.local_addr());
+
+        // Verify unauthorized Worker token is rejected immediately.
+        let bad_res = run_worker(WorkerClientConfig {
+            connect_url: ws_url.clone(),
+            auth_token: Some("wrong_token".to_string()),
+            worker_name: "bad-worker".to_string(),
+            num_envs: 2,
+            cache_dir: cache_dir.join("bad"),
+            max_sessions: Some(1),
+            ..WorkerClientConfig::default()
+        });
+        assert!(
+            bad_res.is_err(),
+            "expected wrong worker token to be rejected"
+        );
+
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop_flag);
+        let worker_cache = cache_dir.join("good");
+        let worker_url = ws_url.clone();
+        let worker_handle = thread::spawn(move || {
+            let _ = run_worker(WorkerClientConfig {
+                connect_url: worker_url,
+                auth_token: Some("parity_secret_token".to_string()),
+                worker_name: "loopback-cpu-worker".to_string(),
+                use_cuda: false,
+                cuda_device: 0,
+                use_bf16: false,
+                num_envs: 4,
+                cache_dir: worker_cache,
+                max_sessions: Some(1),
+                stop_flag: worker_stop,
+            });
+        });
+
+        let learner_eng = make_tiny_v2_engine(8101);
+        let magnet_eng = make_tiny_v2_engine(8102);
+        let snap_a = make_tiny_v2_engine(8103);
+        let snap_b = make_tiny_v2_engine(8104);
+
+        let seat_cfg = SeatAssignmentConfig {
+            self_play_seat_prob: 0.50,
+            pfsp_power: 2.0,
+            min_learner_seats: 1,
+            examiner_floor_prob: 0.25,
+            active_cohort_size: 2,
+        };
+
+        let mut dist_league = OpponentLeague::new(8, seat_cfg);
+        dist_league.add_examiner_snapshot("init_exam", Arc::clone(&snap_a));
+        dist_league.add_snapshot("hist_1", Arc::clone(&snap_b));
+
+        let mut local_league = OpponentLeague::new(8, seat_cfg);
+        local_league.add_examiner_snapshot("init_exam", Arc::clone(&snap_a));
+        local_league.add_snapshot("hist_1", Arc::clone(&snap_b));
+
+        let learner_cli = BatchClient::direct(Arc::clone(&learner_eng));
+        let magnet_cli = BatchClient::direct(Arc::clone(&magnet_eng));
+
+        let sp_cfg = SelfPlayConfig {
+            num_games: 4,
+            temperature: 1.0,
+            collect_oracle_obs: true,
+            ruleset_mix: RulesetMixConfig::v2_multi_ruleset(),
+            exploiter_cond_prob: 0.25,
+            base_seed: 77_000,
+        };
+
+        let (mut dist_eps, dist_stats) = run_self_play_games_distributed(
+            &learner_cli,
+            Some(&magnet_cli),
+            Some(&mut dist_league),
+            &sp_cfg,
+            1,
+            1,
+            Some(&coord),
+        )
+        .expect("distributed self-play failed");
+
+        let (mut local_eps, local_stats) = run_self_play_games_updating_league(
+            &learner_cli,
+            Some(&magnet_cli),
+            Some(&mut local_league),
+            &sp_cfg,
+        )
+        .expect("local self-play failed");
+
+        stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(coord);
+        let _ = worker_handle.join();
+
+        // Verify disk cache populated immutable snapshots (`magnet`, `init_exam`, `hist_1` = 3 files)
+        // and did NOT persist transient `learner` weights to disk!
+        let cached_files: Vec<_> = std::fs::read_dir(cache_dir.join("good"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("gz"))
+            .collect();
+        assert_eq!(
+            cached_files.len(),
+            3,
+            "expected exactly 3 immutable models cached on Worker disk (magnet + 2 league snapshots)"
+        );
+
+        assert_eq!(dist_stats.games_completed, local_stats.games_completed);
+        assert_eq!(dist_stats.kyokus_completed, local_stats.kyokus_completed);
+        assert_eq!(dist_stats.total_steps, local_stats.total_steps);
+        assert_eq!(dist_stats.active_steps, local_stats.active_steps);
+        assert_eq!(dist_stats.forced_steps, local_stats.forced_steps);
+        assert_eq!(
+            dist_stats.micro_followup_steps,
+            local_stats.micro_followup_steps
+        );
+        assert_eq!(
+            dist_stats.learner_rank_counts,
+            local_stats.learner_rank_counts
+        );
+        assert!((dist_league.learner_elo() - local_league.learner_elo()).abs() < 1e-9);
+
+        dist_eps.sort_by_key(|e| (e.game_id, e.seat));
+        local_eps.sort_by_key(|e| (e.game_id, e.seat));
+        assert_eq!(dist_eps.len(), local_eps.len());
+
+        for (de, le) in dist_eps.iter().zip(local_eps.iter()) {
+            assert_eq!(de.game_id, le.game_id);
+            assert_eq!(de.seat, le.seat);
+            assert_eq!(de.rank_weights, le.rank_weights);
+            assert_eq!(de.final_rank, le.final_rank);
+            assert_eq!(de.final_utility.to_bits(), le.final_utility.to_bits());
+            assert_eq!(de.steps.len(), le.steps.len());
+
+            for (ds, ls) in de.steps.iter().zip(le.steps.iter()) {
+                assert_eq!(ds.kyoku_seq, ls.kyoku_seq);
+                assert_eq!(ds.is_micro_followup, ls.is_micro_followup);
+                assert_eq!(ds.is_forced, ls.is_forced);
+                assert_eq!(ds.legal_mask, ls.legal_mask);
+                assert_eq!(ds.action, ls.action);
+                assert_eq!(ds.pub_obs.event_len, ls.pub_obs.event_len);
+                assert_eq!(ds.pub_obs.events, ls.pub_obs.events);
+                for (&x, &y) in ds.pub_obs.spatial.iter().zip(ls.pub_obs.spatial.iter()) {
+                    assert_eq!(x.to_bits(), y.to_bits());
+                }
+                for (&x, &y) in ds.pub_obs.global.iter().zip(ls.pub_obs.global.iter()) {
+                    assert_eq!(x.to_bits(), y.to_bits());
+                }
+                for (&x, &y) in ds
+                    .pub_obs
+                    .v2_spatial
+                    .iter()
+                    .zip(ls.pub_obs.v2_spatial.iter())
+                {
+                    assert_eq!(x.to_bits(), y.to_bits());
+                }
+                for (&x, &y) in ds.pub_obs.v2_global.iter().zip(ls.pub_obs.v2_global.iter()) {
+                    assert_eq!(x.to_bits(), y.to_bits());
+                }
+                for (&x, &y) in ds.pub_obs.table_obs.iter().zip(ls.pub_obs.table_obs.iter()) {
+                    assert_eq!(x.to_bits(), y.to_bits());
+                }
+                assert_eq!(ds.ora_obs.is_some(), ls.ora_obs.is_some());
+                if let (Some(do_obs), Some(lo_obs)) = (&ds.ora_obs, &ls.ora_obs) {
+                    for (&x, &y) in do_obs.spatial.iter().zip(lo_obs.spatial.iter()) {
+                        assert_eq!(x.to_bits(), y.to_bits());
+                    }
+                    for (&x, &y) in do_obs.global.iter().zip(lo_obs.global.iter()) {
+                        assert_eq!(x.to_bits(), y.to_bits());
+                    }
+                }
+                assert_eq!(
+                    ds.behavior_log_prob.to_bits(),
+                    ls.behavior_log_prob.to_bits()
+                );
+                for a in 0..NUM_ACTIONS {
+                    assert_eq!(
+                        ds.ref_log_probs[a].to_bits(),
+                        ls.ref_log_probs[a].to_bits(),
+                        "ref_log_probs[{a}] bit mismatch"
+                    );
+                }
+                for r in 0..4 {
+                    assert_eq!(ds.v_public_pred[r].to_bits(), ls.v_public_pred[r].to_bits());
+                    assert_eq!(ds.terminal_v_dp[r].to_bits(), ls.terminal_v_dp[r].to_bits());
+                }
+                assert_eq!(
+                    ds.v_oracle_pred.map(|v| v.map(f32::to_bits)),
+                    ls.v_oracle_pred.map(|v| v.map(f32::to_bits))
+                );
+                assert_eq!(
+                    ds.post_kyoku_table_v_dp.map(|v| v.map(f32::to_bits)),
+                    ls.post_kyoku_table_v_dp.map(|v| v.map(f32::to_bits))
+                );
+                assert_eq!(ds.kyoku_net_delta.to_bits(), ls.kyoku_net_delta.to_bits());
+                assert_eq!(ds.terminal_utility.to_bits(), ls.terminal_utility.to_bits());
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_distributed_hot_plug_mid_run_unplug_and_duplicate_parity() {
+        let cache_dir = unique_arena_test_dir("hotplug_unplug");
+        let coord = Arc::new(
+            WorkerCoordinator::bind(WorkerCoordinatorConfig {
+                listen_addr: "127.0.0.1:0".to_string(),
+                auth_token: None,
+                wire_bf16: false,
+                master_participates: false,
+                ..WorkerCoordinatorConfig::default()
+            })
+            .expect("failed to bind coordinator"),
+        );
+        let ws_url = format!("ws://{}", coord.local_addr());
+
+        let cand_eng = make_tiny_v2_engine(9101);
+        let base_eng = make_tiny_v2_engine(9102);
+        let cand_cli = BatchClient::direct(Arc::clone(&cand_eng));
+        let base_cli = BatchClient::direct(Arc::clone(&base_eng));
+
+        let dup_cfg = DuplicateConfig {
+            num_wall_sets: 6,
+            ruleset: RulesetConfig::mahjong_soul_hanchan(),
+            base_seed: 2026_9999,
+            gating: InferenceGatingConfig::default(),
+            ..DuplicateConfig::default()
+        };
+
+        // Spawn a background orchestrator that hot-plugs Worker A mid-run, abruptly unplugs Worker A
+        // mid-flight so its active leases must be requeued, and hot-plugs Worker B to finish all 6 wall sets!
+        let coord_for_orch = Arc::clone(&coord);
+        let url_a = ws_url.clone();
+        let url_b = ws_url.clone();
+        let cache_a = cache_dir.join("worker_a");
+        let cache_b = cache_dir.join("worker_b");
+
+        let orch = thread::spawn(move || {
+            // Delay 35ms so `evaluate_duplicate_4seat_distributed` starts with 0 connected Workers (hot-plug!)
+            thread::sleep(std::time::Duration::from_millis(35));
+            let stop_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_a_cl = Arc::clone(&stop_a);
+            let h_a = thread::spawn(move || {
+                let _ = run_worker(WorkerClientConfig {
+                    connect_url: url_a,
+                    worker_name: "worker-A-transient".to_string(),
+                    num_envs: 2,
+                    cache_dir: cache_a,
+                    max_sessions: Some(1),
+                    stop_flag: stop_a_cl,
+                    ..WorkerClientConfig::default()
+                });
+            });
+
+            // Wait until Worker A connects, then abruptly hot-unplug it mid-job!
+            let t0 = std::time::Instant::now();
+            while coord_for_orch.connected_workers() == 0
+                && t0.elapsed() < std::time::Duration::from_secs(5)
+            {
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            thread::sleep(std::time::Duration::from_millis(45));
+            stop_a.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = h_a.join();
+
+            // Hot-plug Worker B to pick up all remaining & requeued wall-set leases!
+            let stop_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_b_cl = Arc::clone(&stop_b);
+            let h_b = thread::spawn(move || {
+                let _ = run_worker(WorkerClientConfig {
+                    connect_url: url_b,
+                    worker_name: "worker-B-survivor".to_string(),
+                    num_envs: 8,
+                    cache_dir: cache_b,
+                    max_sessions: Some(1),
+                    stop_flag: stop_b_cl,
+                    ..WorkerClientConfig::default()
+                });
+            });
+            (stop_b, h_b)
+        });
+
+        let dist_rep =
+            evaluate_duplicate_4seat_distributed(&cand_cli, &base_cli, &dup_cfg, Some(&coord));
+        let (stop_b, h_b) = orch.join().unwrap();
+
+        // Also test multi-epoch self-play across a generation bump (`generation_id = 1 -> 2`) on live Worker B!
+        let sp_cfg = SelfPlayConfig {
+            num_games: 3,
+            temperature: 1.0,
+            collect_oracle_obs: true,
+            ruleset_mix: RulesetMixConfig::v1_tenhou_only(),
+            exploiter_cond_prob: 0.0,
+            base_seed: 88_100,
+        };
+        let (_, sp_ep1) = run_self_play_games_distributed(
+            &cand_cli,
+            Some(&base_cli),
+            None,
+            &sp_cfg,
+            1,
+            1,
+            Some(&coord),
+        )
+        .unwrap();
+        assert_eq!(sp_ep1.games_completed, 3);
+
+        let sp_cfg2 = SelfPlayConfig {
+            base_seed: 88_200,
+            ..sp_cfg
+        };
+        // Normal `lag <= 1` epoch advance (`epoch_rev = 2, generation_id = 1`)
+        let (_, sp_ep2) = run_self_play_games_distributed(
+            &cand_cli,
+            Some(&base_cli),
+            None,
+            &sp_cfg2,
+            2,
+            1,
+            Some(&coord),
+        )
+        .unwrap();
+        assert_eq!(sp_ep2.games_completed, 3);
+
+        let sp_cfg3 = SelfPlayConfig {
+            base_seed: 88_300,
+            ..sp_cfg
+        };
+        // Magnet / Warmup generation boundary bump (`epoch_rev = 3, generation_id = 2`)
+        let (eps3, sp_ep3) = run_self_play_games_distributed(
+            &cand_cli,
+            Some(&base_cli),
+            None,
+            &sp_cfg3,
+            3,
+            2,
+            Some(&coord),
+        )
+        .unwrap();
+        assert_eq!(sp_ep3.games_completed, 3);
+        // Every episode returned after `generation_id = 2` bump MUST originate strictly from `epoch_rev == 3` (`88_300..88_400`, zero `88_1xx` or `88_2xx` leaks)!
+        for ep in &eps3 {
+            assert!(
+                (88_300..88_400).contains(&ep.game_id),
+                "stale generation rollover game_id={} leaked across generation_id bump!",
+                ep.game_id
+            );
+        }
+
+        stop_b.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(coord);
+        let _ = h_b.join();
+
+        // Compare `dist_rep` against single-node `evaluate_duplicate_4seat` -> MUST be 100% identical!
+        let local_rep = evaluate_duplicate_4seat(&cand_cli, &base_cli, &dup_cfg);
+        assert_eq!(dist_rep.total_games, 24);
+        assert_eq!(
+            dist_rep.challenger_stats.rank_counts,
+            local_rep.challenger_stats.rank_counts
+        );
+        assert!((dist_rep.mean_utility - local_rep.mean_utility).abs() < 1e-12);
+        assert!((dist_rep.aivat_utility - local_rep.aivat_utility).abs() < 1e-12);
+        assert!(
+            (dist_rep.paired_se_aivat_utility - local_rep.paired_se_aivat_utility).abs() < 1e-12
+        );
+        assert_eq!(
+            dist_rep.challenger_stats.rounds,
+            local_rep.challenger_stats.rounds
+        );
+        assert!(
+            (dist_rep.challenger_stats.win_rate - local_rep.challenger_stats.win_rate).abs()
+                < 1e-12
+        );
+        assert!(
+            (dist_rep.challenger_stats.deal_in_rate - local_rep.challenger_stats.deal_in_rate)
+                .abs()
+                < 1e-12
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+}

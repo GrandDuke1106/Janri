@@ -1,0 +1,10 @@
+/target/
+/docs/book/
+/checkpoints/
+/models/
+/.janri_state/
+/.janri_worker_cache*/
+*.safetensors
+*.jshard
+*.profraw
+.DS_Store

@@ -1,0 +1,17 @@
+[package]
+name = "janri-core"
+description = "High-speed multi-ruleset Riichi Mahjong state machine and 100,000-game mjai zero-error replay verifier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+flate2.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+janri-shanten = { version = "1.0.0", path = "../janri-shanten" }

@@ -1,0 +1,22 @@
+[package]
+name = "janri-search"
+description = "Inference-time tile-conserved AuxHiddenHead belief sampler and strictly blind PublicObs rollout search plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["pure-cpu"]
+pure-cpu = ["janri-nn/pure-cpu"]
+libtorch = ["janri-nn/libtorch"]
+
+[dependencies]
+anyhow.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+janri-core = { version = "1.0.0", path = "../janri-core" }
+janri-nn = { version = "1.0.0", path = "../janri-nn", default-features = false }
+janri-obs = { version = "1.0.0", path = "../janri-obs" }
+janri-shanten = { version = "1.0.0", path = "../janri-shanten" }

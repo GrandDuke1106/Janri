@@ -1,0 +1,838 @@
+//! `Janri v1` Stage 5 Online KL-Anchored PFSP PPO (`v1_ppo`) on pure Tenhou Phoenix Hanchan rules.
+
+use crate::checkpoint::{
+    fallback_t0_weights_from_checkpoint, prune_premature_tail_checkpoints,
+    restore_league_from_checkpoint_on_device, save_rl_checkpoint, try_load_rl_checkpoint,
+};
+use crate::optim::RlCooldownSchedule;
+use crate::shard::save_safetensors_atomic;
+use crate::telemetry::{
+    TelemetryLogger, TelemetryRecord, estimate_tenhou_phoenix_stable_dan, resolve_telemetry_dir,
+};
+use crate::v2_rnad::{
+    PreparedRlSample, cap_saved_tail_checkpoints, check_magnet_non_regression_on_ruleset,
+    compute_rnad_gae_episode, normalize_active_advantages,
+};
+use anyhow::{Result, bail};
+use janri_arena::{
+    BatchClient, BatchInferenceQueue, DuplicateConfig, OpponentLeague, RulesetMixConfig,
+    SeatAssignmentConfig, SelfPlayConfig, TrajectoryRingBuffer, WorkerCoordinator,
+    WorkerCoordinatorConfig, evaluate_duplicate_4seat_distributed, run_self_play_games_distributed,
+};
+use janri_core::RulesetConfig;
+use janri_nn::{
+    InferenceEngine, InferenceGatingConfig, JanriWeights, ModelConfig, OptimGroupConfig, RlBatch,
+    RlStepMetrics, SafetensorsDtype, TrainEngine,
+};
+use rand::prelude::*;
+use rand_chacha::ChaCha8Rng;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+const fn default_f32_dtype() -> SafetensorsDtype {
+    SafetensorsDtype::F32
+}
+
+const fn default_eval_wall_sets() -> usize {
+    64
+}
+
+const fn default_v1_magnet_update_interval() -> usize {
+    50
+}
+
+const fn default_v1_magnet_eval_wall_sets() -> usize {
+    128
+}
+
+const fn default_checkpoint_interval() -> usize {
+    10
+}
+
+const fn default_tail_save_interval() -> usize {
+    25
+}
+
+const fn default_max_tail_checkpoints() -> usize {
+    24
+}
+
+/// Configuration for `Janri v1` Online KL-Anchored PFSP PPO (`run_v1_ppo`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct V1PpoConfig {
+    pub init_weights_path: Option<PathBuf>,
+    pub model_config: ModelConfig,
+    pub epochs: usize,
+    pub games_per_epoch: usize,
+    pub batch_size: usize,
+    pub ppo_epochs_per_rollout: usize,
+    pub lr_top_backbone: f32,
+    pub lr_policy: f32,
+    pub lr_critic: f32,
+    pub llrd_decay: f64,
+    pub wd_backbone: f64,
+    pub wd_critic: f64,
+    pub gamma: f32,
+    pub gae_lambda: f32,
+    pub clip_eps: f32,
+    pub beta_kl: f32,
+    pub ema_decay: f32,
+    pub tail_fraction: f32,
+    pub tail_lr_scale: f32,
+    pub tail_ema_decay: f32,
+    /// Save `tail_epoch_XXXX.safetensors` every N epochs inside the tail cooldown phase (plus first & final tail epoch; default `25`, `0` = disabled).
+    #[serde(default = "default_tail_save_interval")]
+    pub tail_save_interval: usize,
+    /// Maximum number of `tail_epoch_XXXX.safetensors` files retained on disk (`24` default; `0` = unlimited).
+    #[serde(default = "default_max_tail_checkpoints")]
+    pub max_tail_checkpoints: usize,
+    pub temperature: f32,
+    pub max_grad_norm: f32,
+    pub seat_assignment: SeatAssignmentConfig,
+    /// Optional separate baseline examiner `.safetensors` (defaults to the `t=0` offline anchor).
+    #[serde(default)]
+    pub examiner_weights_path: Option<PathBuf>,
+    /// Optional final-epoch examiner floor probability (`0.0..=1.0`) for linear annealing across epochs.
+    #[serde(default)]
+    pub examiner_floor_end_prob: Option<f64>,
+    pub ruleset_mix: RulesetMixConfig,
+    /// Rolling KL anchor promotion interval in epochs (`50` default prevents static-KL ceiling; `0` locks static `t=0` anchor).
+    #[serde(default = "default_v1_magnet_update_interval")]
+    pub magnet_update_interval: usize,
+    /// Number of 4-seat duplicate wall sets (`4 * N` games) gating rolling KL anchor promotion (`0` disables gate).
+    #[serde(default = "default_v1_magnet_eval_wall_sets")]
+    pub magnet_eval_wall_sets: usize,
+    pub league_snapshot_interval: usize,
+    pub max_league_snapshots: usize,
+    pub use_cuda: bool,
+    #[serde(default)]
+    pub cuda_device: usize,
+    pub use_bf16: bool,
+    pub allow_pure_cpu_smoke: bool,
+    #[serde(default)]
+    pub worker_listen: Option<String>,
+    #[serde(default)]
+    pub worker_token: Option<String>,
+    pub seed: u64,
+    #[serde(default = "default_f32_dtype")]
+    pub save_dtype: SafetensorsDtype,
+    /// Optional fixed `.safetensors` anchor for periodic 4-seat duplicate evaluation (defaults to `t=0` initial weights).
+    #[serde(default)]
+    pub eval_anchor_path: Option<PathBuf>,
+    /// Run periodic 4-seat duplicate evaluation every `eval_interval` epochs (`0` = disabled).
+    #[serde(default)]
+    pub eval_interval: usize,
+    /// Number of 4-seat duplicate wall sets (`4 * N` games) per periodic evaluation.
+    #[serde(default = "default_eval_wall_sets")]
+    pub eval_wall_sets: usize,
+    /// Save full resume bundle (`master + ema + magnet + AdamW moments + league`) every N epochs when `save_dir` is set (`0` = disabled).
+    #[serde(default = "default_checkpoint_interval")]
+    pub checkpoint_interval: usize,
+    /// Automatically resume from `<resume_dir_or_save_dir>/resume/resume_state.json` if present.
+    #[serde(default)]
+    pub resume: bool,
+    /// Optional explicit resume directory (defaults to `save_dir` when `resume == true`).
+    #[serde(default)]
+    pub resume_dir: Option<PathBuf>,
+    pub save_dir: Option<PathBuf>,
+    pub output_path: PathBuf,
+}
+
+impl Default for V1PpoConfig {
+    fn default() -> Self {
+        Self {
+            init_weights_path: None,
+            model_config: ModelConfig::v1_default(),
+            epochs: 100,
+            games_per_epoch: 64,
+            batch_size: 1024,
+            ppo_epochs_per_rollout: 2,
+            lr_top_backbone: 1.5e-5,
+            lr_policy: 1.5e-5,
+            lr_critic: 1.2e-4,
+            llrd_decay: 0.88,
+            wd_backbone: 0.0,
+            wd_critic: 1e-4,
+            gamma: 1.0,
+            gae_lambda: 0.95,
+            clip_eps: 0.18,
+            beta_kl: 0.015,
+            ema_decay: 0.999,
+            tail_fraction: 0.15,
+            tail_lr_scale: 0.20,
+            tail_ema_decay: 0.9999,
+            tail_save_interval: 25,
+            max_tail_checkpoints: 24,
+            temperature: 1.0,
+            max_grad_norm: 1.0,
+            seat_assignment: SeatAssignmentConfig::v1_ppo(),
+            examiner_weights_path: None,
+            examiner_floor_end_prob: None,
+            ruleset_mix: RulesetMixConfig::v1_tenhou_only(),
+            magnet_update_interval: 50,
+            magnet_eval_wall_sets: 128,
+            league_snapshot_interval: 10,
+            max_league_snapshots: 24,
+            use_cuda: false,
+            cuda_device: 0,
+            use_bf16: false,
+            allow_pure_cpu_smoke: false,
+            worker_listen: None,
+            worker_token: None,
+            seed: 2026,
+            save_dtype: SafetensorsDtype::F32,
+            eval_anchor_path: None,
+            eval_interval: 0,
+            eval_wall_sets: 64,
+            checkpoint_interval: 10,
+            resume: false,
+            resume_dir: None,
+            save_dir: None,
+            output_path: PathBuf::from("janri_v1_ppo.safetensors"),
+        }
+    }
+}
+
+/// Summary report emitted by [`run_v1_ppo`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct V1PpoReport {
+    pub epochs_completed: usize,
+    pub total_games: usize,
+    pub total_rl_steps: usize,
+    #[serde(default)]
+    pub magnet_updates: usize,
+    #[serde(default)]
+    pub magnet_updates_rejected: usize,
+    pub final_learner_elo: f64,
+    pub initial_metrics: RlStepMetrics,
+    pub final_metrics: RlStepMetrics,
+    pub tail_checkpoints_saved: Vec<PathBuf>,
+    pub output_path: PathBuf,
+}
+
+/// Run `Janri v1` Online KL-Anchored PFSP PPO against fixed offline anchor `ref_anchor` + `OpponentLeague`,
+/// computing micro-step-aware GAE (`γ=1, λ=1` across `is_micro_followup`), normalizing active-step advantages,
+/// annealing the final 15% tail (`EMA 0.9999`, `0.20x` LR), and saving EMA `.safetensors`.
+pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
+    if cfg.epochs == 0 || cfg.games_per_epoch == 0 {
+        bail!("V1PpoConfig::epochs and games_per_epoch must be >= 1");
+    }
+
+    let loaded_resume = if let Some(explicit_dir) = &cfg.resume_dir {
+        let Some(ckpt) = try_load_rl_checkpoint(explicit_dir)? else {
+            bail!(
+                "explicit --resume-dir {} does not contain resume/resume_state.json",
+                explicit_dir.display()
+            );
+        };
+        Some(ckpt)
+    } else if cfg.resume {
+        let Some(dir) = &cfg.save_dir else {
+            bail!("--resume requires --save-dir (or --resume-dir) to locate resume checkpoints");
+        };
+        try_load_rl_checkpoint(dir)?
+    } else {
+        None
+    };
+
+    let (init_w, frozen_t0_w) = if let Some(ckpt) = &loaded_resume {
+        let t0_w = if let Some(ref ew) = ckpt.eval_anchor_weights {
+            ew.clone()
+        } else if let Some(ref path) = cfg.init_weights_path {
+            JanriWeights::load_safetensors(path)?
+        } else {
+            fallback_t0_weights_from_checkpoint(ckpt)
+        };
+        (ckpt.master_weights.clone(), t0_w)
+    } else {
+        let w = match &cfg.init_weights_path {
+            Some(path) => JanriWeights::load_safetensors(path)?,
+            None => JanriWeights::init(cfg.model_config.clone(), cfg.seed),
+        };
+        let t0 = w.clone();
+        (w, t0)
+    };
+
+    let base_lr = cfg.lr_top_backbone.max(1e-12);
+    let optim_cfg = OptimGroupConfig {
+        llrd_decay: cfg.llrd_decay,
+        policy_lr_mult: (cfg.lr_policy as f64) / (base_lr as f64),
+        critic_lr_mult: (cfg.lr_critic as f64) / (base_lr as f64),
+        v2_side_lr_mult: 1.0,
+        backbone_policy_wd_2d: cfg.wd_backbone,
+        critic_wd_2d: cfg.wd_critic,
+    };
+
+    let coordinator = match &cfg.worker_listen {
+        Some(addr) => Some(WorkerCoordinator::bind(WorkerCoordinatorConfig {
+            listen_addr: addr.clone(),
+            auth_token: cfg.worker_token.clone(),
+            wire_bf16: cfg.use_bf16,
+            ..WorkerCoordinatorConfig::default()
+        })?),
+        None => None,
+    };
+
+    let trainer = TrainEngine::new_on_device(
+        &init_w,
+        optim_cfg,
+        cfg.use_cuda,
+        cfg.cuda_device,
+        cfg.use_bf16,
+        cfg.allow_pure_cpu_smoke,
+    )?;
+
+    let use_queues = cfg.use_cuda || cfg.games_per_epoch > 4;
+    let queue_max_b = if cfg.use_cuda { 256 } else { 128 };
+
+    // Rolling or fixed offline checkpoint KL anchor `ref_anchor` (micro-batched across 32 Rayon threads!)
+    let ref_anchor_init = loaded_resume
+        .as_ref()
+        .map(|c| c.magnet_weights.clone())
+        .unwrap_or_else(|| frozen_t0_w.clone());
+    let ref_anchor_eng = Arc::new(InferenceEngine::from_weights_on_device(
+        ref_anchor_init,
+        cfg.use_cuda,
+        cfg.cuda_device,
+        cfg.use_bf16,
+    )?);
+    let _ref_queue_guard =
+        use_queues.then(|| BatchInferenceQueue::new(Arc::clone(&ref_anchor_eng), queue_max_b, 250));
+    let ref_anchor_client = match &_ref_queue_guard {
+        Some(q) => q.client(),
+        None => BatchClient::direct(Arc::clone(&ref_anchor_eng)),
+    };
+
+    // Live learner rollout engine & micro-batch client
+    let learner_eng = Arc::new(InferenceEngine::from_weights_on_device(
+        init_w,
+        cfg.use_cuda,
+        cfg.cuda_device,
+        cfg.use_bf16,
+    )?);
+    let _learner_queue_guard =
+        use_queues.then(|| BatchInferenceQueue::new(Arc::clone(&learner_eng), queue_max_b, 250));
+    let learner_client = match &_learner_queue_guard {
+        Some(q) => q.client(),
+        None => BatchClient::direct(Arc::clone(&learner_eng)),
+    };
+
+    // Frozen `t=0` baseline engine for periodic duplicate evaluation (unaffected by rolling `ref_anchor_eng` updates!)
+    let fixed_eval_anchor_eng = if cfg.eval_interval > 0 && cfg.eval_wall_sets > 0 {
+        match &cfg.eval_anchor_path {
+            Some(p) => Some(Arc::new(InferenceEngine::load_safetensors_on_device(
+                p,
+                cfg.use_cuda,
+                cfg.cuda_device,
+                cfg.use_bf16,
+            )?)),
+            None => Some(Arc::new(InferenceEngine::from_weights_on_device(
+                frozen_t0_w.clone(),
+                cfg.use_cuda,
+                cfg.cuda_device,
+                cfg.use_bf16,
+            )?)),
+        }
+    } else {
+        None
+    };
+    let fixed_eval_queue = fixed_eval_anchor_eng.as_ref().and_then(|e| {
+        use_queues.then(|| BatchInferenceQueue::new(Arc::clone(e), queue_max_b, 150))
+    });
+
+    // PFSP OpponentLeague with shared multi-model GPU micro-batching & configurable examiner floor
+    let mut league = OpponentLeague::new(cfg.max_league_snapshots, cfg.seat_assignment);
+    if use_queues {
+        league.enable_batch_queue(queue_max_b, 250);
+    }
+
+    let ring = TrajectoryRingBuffer::with_capacity(cfg.games_per_epoch * 4);
+    let cooldown = RlCooldownSchedule {
+        tail_fraction: cfg.tail_fraction,
+        tail_lr_scale: cfg.tail_lr_scale,
+        ema_decay: cfg.ema_decay,
+        tail_ema_decay: cfg.tail_ema_decay,
+        oracle_alpha_start: 0.0,
+        oracle_alpha_end: 0.0,
+    };
+
+    let mut start_epoch = 0usize;
+    let mut total_games = 0usize;
+    let mut total_rl_steps = 0usize;
+    let mut magnet_updates = 0usize;
+    let mut magnet_updates_rejected = 0usize;
+    let mut initial_metrics = RlStepMetrics::default();
+    let mut final_metrics = RlStepMetrics::default();
+    let mut tail_checkpoints_saved = Vec::new();
+    let mut entered_tail_logged = false;
+    let mut elapsed_sec_offset = 0.0_f64;
+
+    if let Some(ckpt) = &loaded_resume {
+        trainer.import_weights(&ckpt.master_weights)?;
+        trainer.import_ema_weights(&ckpt.ema_weights)?;
+        trainer.import_optimizer_state(&ckpt.optim_state)?;
+        learner_eng.import_weights(&ckpt.master_weights)?;
+        ref_anchor_eng.import_weights(&ckpt.magnet_weights)?;
+        restore_league_from_checkpoint_on_device(
+            &mut league,
+            ckpt,
+            cfg.use_cuda,
+            cfg.cuda_device,
+            cfg.use_bf16,
+        )?;
+
+        start_epoch = ckpt.meta.completed_epochs;
+        total_games = ckpt.meta.total_games;
+        total_rl_steps = ckpt.meta.total_rl_steps;
+        magnet_updates = ckpt.meta.magnet_updates;
+        magnet_updates_rejected = ckpt.meta.magnet_updates_rejected;
+        entered_tail_logged = ckpt.meta.entered_tail_logged;
+        elapsed_sec_offset = ckpt.meta.elapsed_sec_offset;
+        tail_checkpoints_saved = ckpt.meta.tail_checkpoints_saved.clone();
+        initial_metrics = ckpt.meta.initial_metrics;
+        final_metrics = ckpt.meta.final_metrics;
+        eprintln!(
+            "[train-v1-ppo] resumed from epoch {}/{} ({} games, {} steps, learner Elo {:.1})",
+            start_epoch, cfg.epochs, total_games, total_rl_steps, ckpt.meta.learner_elo
+        );
+        if start_epoch < cfg.epochs
+            && !cooldown.is_in_tail(RlCooldownSchedule::progress_of(start_epoch, cfg.epochs))
+        {
+            entered_tail_logged = false;
+            if !tail_checkpoints_saved.is_empty() {
+                let removed = prune_premature_tail_checkpoints(
+                    cfg.save_dir.as_deref(),
+                    &mut tail_checkpoints_saved,
+                );
+                if removed > 0 {
+                    eprintln!(
+                        "[train-v1-ppo] --epochs extended out of tail cooldown; cleared {removed} premature tail_epoch_*.safetensors snapshot(s)"
+                    );
+                }
+            }
+        }
+    } else {
+        let init_anchor_snap = Arc::new(InferenceEngine::from_weights_on_device(
+            frozen_t0_w,
+            cfg.use_cuda,
+            cfg.cuda_device,
+            cfg.use_bf16,
+        )?);
+        if let Some(exam_path) = &cfg.examiner_weights_path {
+            let exam_eng = Arc::new(InferenceEngine::load_safetensors_on_device(
+                exam_path,
+                cfg.use_cuda,
+                cfg.cuda_device,
+                cfg.use_bf16,
+            )?);
+            league.add_examiner_snapshot("offline_examiner", exam_eng);
+            league.add_pinned_snapshot("offline_anchor", init_anchor_snap);
+        } else {
+            league.add_examiner_snapshot("offline_anchor", init_anchor_snap);
+        }
+    }
+
+    let run_name = cfg
+        .output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("v1_ppo");
+    let mut telemetry = TelemetryLogger::open_or_resume(
+        resolve_telemetry_dir(cfg.save_dir.as_deref(), &cfg.output_path),
+        run_name,
+        "train-v1-ppo",
+        cfg.epochs,
+        loaded_resume.as_ref().map(|c| c.meta.completed_epochs),
+    )?;
+
+    let t_start = Instant::now();
+    let base_examiner_floor = cfg.seat_assignment.examiner_floor_prob;
+    let gate_ruleset = cfg.ruleset_mix.primary_ruleset();
+
+    for epoch_idx in start_epoch..cfg.epochs {
+        let ep_t0 = Instant::now();
+        let mut rng = ChaCha8Rng::seed_from_u64(
+            cfg.seed ^ 0x5050_4F31 ^ (epoch_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        );
+        let progress = RlCooldownSchedule::progress_of(epoch_idx, cfg.epochs);
+        let cur_examiner_floor = match cfg.examiner_floor_end_prob {
+            Some(end_p) => {
+                base_examiner_floor
+                    + (progress as f64) * (end_p.clamp(0.0, 1.0) - base_examiner_floor)
+            }
+            None => base_examiner_floor,
+        };
+        league.set_examiner_floor_prob(cur_examiner_floor);
+        league.refresh_epoch_cohort(&mut rng);
+        let cur_lr = cooldown.lr_at(base_lr, progress);
+        let cur_ema_decay = cooldown.ema_decay_at(progress);
+
+        let sp_cfg = SelfPlayConfig {
+            num_games: cfg.games_per_epoch,
+            temperature: cfg.temperature,
+            collect_oracle_obs: true,
+            ruleset_mix: cfg.ruleset_mix,
+            exploiter_cond_prob: 0.0,
+            base_seed: cfg
+                .seed
+                .wrapping_add((epoch_idx as u64).wrapping_mul(100_003)),
+        };
+
+        let generation_id = 1u64 + (magnet_updates as u64);
+        let (episodes, stats) = run_self_play_games_distributed(
+            &learner_client,
+            Some(&ref_anchor_client),
+            Some(&mut league),
+            &sp_cfg,
+            (epoch_idx + 1) as u64,
+            generation_id,
+            coordinator.as_ref(),
+        )?;
+        total_games += stats.games_completed;
+
+        ring.push_episodes(episodes);
+        let drained = ring.drain_all();
+
+        let mut samples = Vec::with_capacity(stats.total_steps.max(64));
+        for ep in drained {
+            let (advs, target_v_dps) =
+                compute_rnad_gae_episode(&ep, cfg.gamma, cfg.gae_lambda, 0.0);
+            for ((step, adv), tv) in ep.steps.into_iter().zip(advs).zip(target_v_dps) {
+                samples.push(PreparedRlSample {
+                    step,
+                    advantage: adv,
+                    raw_advantage: adv,
+                    target_v_dp: tv,
+                });
+            }
+        }
+        normalize_active_advantages(&mut samples);
+
+        if !samples.is_empty() {
+            let eff_batch = cfg.batch_size.max(1).min(samples.len());
+            let min_chunk = if samples.len() >= eff_batch {
+                (eff_batch / 4).max(2)
+            } else {
+                1
+            };
+            let include_ora = samples.iter().all(|s| s.step.ora_obs.is_some());
+            let mut rl_batch = RlBatch::with_capacity(eff_batch, include_ora);
+            let mut indices: Vec<usize> = (0..samples.len()).collect();
+
+            for _ in 0..cfg.ppo_epochs_per_rollout.max(1) {
+                indices.shuffle(&mut rng);
+                for chunk in indices.chunks(eff_batch) {
+                    if chunk.len() < min_chunk
+                        || chunk.iter().all(|&idx| samples[idx].step.is_forced)
+                    {
+                        continue;
+                    }
+                    rl_batch.clear();
+                    for &idx in chunk {
+                        let s = &samples[idx];
+                        let is_actor_active = !s.step.is_forced;
+                        let is_kl_active = !s.step.is_forced;
+                        rl_batch.push(
+                            &s.step.pub_obs,
+                            s.step.ora_obs.as_ref(),
+                            s.step.rank_weights,
+                            s.step.legal_mask,
+                            s.step.action.index(),
+                            s.step.behavior_log_prob,
+                            &s.step.ref_log_probs,
+                            s.advantage,
+                            s.raw_advantage,
+                            &s.target_v_dp,
+                            is_actor_active,
+                            is_kl_active,
+                        );
+                    }
+                    let m = trainer.train_rl_step(
+                        &rl_batch,
+                        cfg.clip_eps,
+                        cfg.beta_kl,
+                        0.0,
+                        cur_lr,
+                        cfg.max_grad_norm,
+                        cur_ema_decay,
+                    );
+                    if total_rl_steps == 0 {
+                        initial_metrics = m;
+                    }
+                    final_metrics = m;
+                    total_rl_steps += 1;
+                }
+            }
+
+            let updated_live = trainer.export_weights();
+            learner_eng.import_weights(&updated_live)?;
+        }
+
+        let need_magnet =
+            cfg.magnet_update_interval > 0 && (epoch_idx + 1) % cfg.magnet_update_interval == 0;
+        let need_snap =
+            cfg.league_snapshot_interval > 0 && (epoch_idx + 1) % cfg.league_snapshot_interval == 0;
+        let in_tail = cooldown.is_in_tail(progress);
+        let is_first_tail_epoch = in_tail && !entered_tail_logged;
+        let need_tail = cfg.save_dir.is_some()
+            && in_tail
+            && cfg.tail_save_interval > 0
+            && (is_first_tail_epoch
+                || epoch_idx + 1 == cfg.epochs
+                || (epoch_idx + 1) % cfg.tail_save_interval == 0);
+        let need_latest = cfg.save_dir.is_some();
+        let need_eval = cfg.eval_interval > 0
+            && cfg.eval_wall_sets > 0
+            && ((epoch_idx + 1) % cfg.eval_interval == 0 || epoch_idx + 1 == cfg.epochs);
+        let epoch_ema = (need_magnet || need_snap || need_tail || need_latest || need_eval)
+            .then(|| trainer.export_ema_weights());
+
+        if in_tail && !entered_tail_logged {
+            entered_tail_logged = true;
+            telemetry.log(
+                TelemetryRecord::Event {
+                    step: total_rl_steps,
+                    epoch: Some(epoch_idx + 1),
+                    elapsed_sec: elapsed_sec_offset + t_start.elapsed().as_secs_f64(),
+                    event_type: "tail_cooldown_start".to_string(),
+                    label: "Tail Cooldown (0.20x LR, EMA 0.9999)".to_string(),
+                    value: None,
+                },
+                1,
+            )?;
+        }
+
+        let mut magnet_status = String::new();
+        if need_magnet {
+            let ema_w = epoch_ema.as_ref().expect("epoch_ema exported");
+            let gate_seed = cfg
+                .seed
+                .wrapping_add(0x4D41_4731)
+                .wrapping_add((epoch_idx as u64).wrapping_mul(7_919));
+            let (passed, gate_u) = check_magnet_non_regression_on_ruleset(
+                ema_w,
+                &ref_anchor_client,
+                gate_ruleset,
+                cfg.magnet_eval_wall_sets,
+                gate_seed,
+                cfg.use_cuda,
+                cfg.cuda_device,
+                cfg.use_bf16,
+                coordinator.as_ref(),
+            )?;
+            if passed {
+                ref_anchor_eng.import_weights(ema_w)?;
+                if let Some(ref coord) = coordinator {
+                    coord.invalidate_engine_cache(&ref_anchor_eng);
+                }
+                magnet_updates += 1;
+                magnet_status = format!(" | magnet ACCEPT({gate_u:+.4})");
+                telemetry.log(
+                    TelemetryRecord::Event {
+                        step: total_rl_steps,
+                        epoch: Some(epoch_idx + 1),
+                        elapsed_sec: elapsed_sec_offset + t_start.elapsed().as_secs_f64(),
+                        event_type: "magnet_accept".to_string(),
+                        label: format!("Anchor Promoted #{magnet_updates} ({gate_u:+.4})"),
+                        value: Some(gate_u),
+                    },
+                    1,
+                )?;
+            } else {
+                magnet_updates_rejected += 1;
+                magnet_status = format!(" | magnet REJECT({gate_u:+.4})");
+                telemetry.log(
+                    TelemetryRecord::Event {
+                        step: total_rl_steps,
+                        epoch: Some(epoch_idx + 1),
+                        elapsed_sec: elapsed_sec_offset + t_start.elapsed().as_secs_f64(),
+                        event_type: "magnet_reject".to_string(),
+                        label: format!("Anchor Rejected ({gate_u:+.4})"),
+                        value: Some(gate_u),
+                    },
+                    1,
+                )?;
+            }
+        }
+
+        if need_snap {
+            let ema_w = epoch_ema.as_ref().expect("epoch_ema exported");
+            let snap_eng = Arc::new(InferenceEngine::from_weights_on_device(
+                ema_w.clone(),
+                cfg.use_cuda,
+                cfg.cuda_device,
+                cfg.use_bf16,
+            )?);
+            league.add_snapshot(format!("ema_ep_{}", epoch_idx + 1), snap_eng);
+        }
+
+        let ep_secs = ep_t0.elapsed().as_secs_f64().max(1e-6);
+        let session_secs = t_start.elapsed().as_secs_f64().max(1e-6);
+        let tot_secs = elapsed_sec_offset + session_secs;
+        let session_done = (epoch_idx + 1 - start_epoch).max(1) as f64;
+        let eta_sec = session_secs * ((cfg.epochs - (epoch_idx + 1)) as f64) / session_done;
+
+        if let Some(dir) = &cfg.save_dir {
+            let ema_w = epoch_ema.as_ref().expect("epoch_ema exported");
+            std::fs::create_dir_all(dir)?;
+            let latest_path = dir.join("latest_ema.safetensors");
+            save_safetensors_atomic(ema_w, &latest_path, cfg.save_dtype, false)?;
+            if need_tail {
+                let tail_path = dir.join(format!("tail_epoch_{:04}.safetensors", epoch_idx + 1));
+                save_safetensors_atomic(ema_w, &tail_path, cfg.save_dtype, false)?;
+                if !tail_checkpoints_saved.contains(&tail_path) {
+                    tail_checkpoints_saved.push(tail_path);
+                }
+                cap_saved_tail_checkpoints(&mut tail_checkpoints_saved, cfg.max_tail_checkpoints);
+            }
+            let need_ckpt = cfg.checkpoint_interval > 0
+                && ((epoch_idx + 1) % cfg.checkpoint_interval == 0
+                    || need_magnet
+                    || epoch_idx + 1 == cfg.epochs);
+            if need_ckpt {
+                save_rl_checkpoint(
+                    dir,
+                    "train-v1-ppo",
+                    &trainer,
+                    Some(ema_w),
+                    &ref_anchor_eng,
+                    fixed_eval_anchor_eng.as_deref(),
+                    &league,
+                    epoch_idx + 1,
+                    total_games,
+                    total_rl_steps,
+                    magnet_updates,
+                    magnet_updates_rejected,
+                    false,
+                    entered_tail_logged,
+                    tot_secs,
+                    &tail_checkpoints_saved,
+                    initial_metrics,
+                    final_metrics,
+                )?;
+            }
+        }
+
+        let gps = (stats.games_completed as f64) / ep_secs;
+        eprintln!(
+            "[train-v1-ppo] ep {}/{} | {:.1} games/s | lr {:.2e} | pol {:.4} | val {:.4} | kl {:.4} | ent {:.3} | clip {:.1}% | elo {:.1}{} | {:.1}s (ETA {:.0}s)",
+            epoch_idx + 1,
+            cfg.epochs,
+            gps,
+            cur_lr,
+            final_metrics.policy_loss,
+            final_metrics.value_loss,
+            final_metrics.kl_div,
+            final_metrics.policy_entropy,
+            final_metrics.clip_fraction * 100.0,
+            league.learner_elo(),
+            magnet_status,
+            ep_secs,
+            eta_sec
+        );
+        telemetry.log(
+            TelemetryRecord::Train {
+                step: total_rl_steps,
+                epoch: Some(epoch_idx + 1),
+                total_target: Some(cfg.epochs),
+                elapsed_sec: tot_secs,
+                eta_sec: Some(eta_sec),
+                lr: cur_lr,
+                throughput: gps,
+                total_games: Some(total_games),
+                policy_loss: final_metrics.policy_loss,
+                value_loss: final_metrics.value_loss,
+                oracle_value_loss: None,
+                table_value_loss: None,
+                hl_gauss_loss: None,
+                aux_or_adv_loss: None,
+                kl_div: Some(final_metrics.kl_div),
+                policy_entropy: Some(final_metrics.policy_entropy),
+                clip_fraction: Some(final_metrics.clip_fraction),
+                grad_norm: final_metrics.grad_norm,
+                top1_acc: None,
+                val_policy_loss: None,
+                learner_elo: Some(league.learner_elo()),
+                in_warmup: false,
+            },
+            1,
+        )?;
+
+        if need_eval && let Some(ref anchor_eng) = fixed_eval_anchor_eng {
+            let ema_w = epoch_ema.as_ref().expect("epoch_ema exported");
+            let cand_eng = Arc::new(InferenceEngine::from_weights_on_device(
+                ema_w.clone(),
+                cfg.use_cuda,
+                cfg.cuda_device,
+                cfg.use_bf16,
+            )?);
+            let cand_q = use_queues
+                .then(|| BatchInferenceQueue::new(Arc::clone(&cand_eng), queue_max_b, 150));
+            let cand_cli = match &cand_q {
+                Some(q) => q.client(),
+                None => BatchClient::direct(Arc::clone(&cand_eng)),
+            };
+            let base_cli = match &fixed_eval_queue {
+                Some(q) => q.client(),
+                None => BatchClient::direct(Arc::clone(anchor_eng)),
+            };
+            let dup_cfg = DuplicateConfig {
+                num_wall_sets: cfg.eval_wall_sets,
+                ruleset: RulesetConfig::tenhou_hanchan(),
+                base_seed: cfg.seed ^ 0xE7A1_2026_5EED,
+                gating: InferenceGatingConfig::default(),
+                ..DuplicateConfig::default()
+            };
+            let rep = evaluate_duplicate_4seat_distributed(
+                &cand_cli,
+                &base_cli,
+                &dup_cfg,
+                coordinator.as_ref(),
+            );
+            let dan = estimate_tenhou_phoenix_stable_dan(rep.rank_rates);
+            eprintln!(
+                "[train-v1-ppo-eval] ep {}/{} | Tenhou 7d = {:+.2} ± {:.2} pt ({:.2} dan) | rank {:.4} | win/deal/call/riichi = {:.1}%/{:.1}%/{:.1}%/{:.1}%",
+                epoch_idx + 1,
+                cfg.epochs,
+                rep.tenhou_7dan_pt_ev,
+                1.96 * rep.paired_se_tenhou_7dan_pt,
+                dan,
+                rep.mean_rank,
+                rep.challenger_stats.win_rate * 100.0,
+                rep.challenger_stats.deal_in_rate * 100.0,
+                rep.challenger_stats.call_rate * 100.0,
+                rep.challenger_stats.riichi_rate * 100.0,
+            );
+            telemetry.log(
+                TelemetryRecord::from_duplicate_report(
+                    total_rl_steps,
+                    epoch_idx + 1,
+                    elapsed_sec_offset + t_start.elapsed().as_secs_f64(),
+                    "tenhou-hanchan",
+                    &rep,
+                ),
+                1,
+            )?;
+        }
+    }
+
+    telemetry.flush_html()?;
+
+    let final_ema = trainer.export_ema_weights();
+    save_safetensors_atomic(&final_ema, &cfg.output_path, cfg.save_dtype, false)?;
+
+    Ok(V1PpoReport {
+        epochs_completed: start_epoch.max(cfg.epochs),
+        total_games,
+        total_rl_steps,
+        magnet_updates,
+        magnet_updates_rejected,
+        final_learner_elo: league.learner_elo(),
+        initial_metrics,
+        final_metrics,
+        tail_checkpoints_saved,
+        output_path: cfg.output_path.clone(),
+    })
+}

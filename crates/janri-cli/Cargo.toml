@@ -1,0 +1,48 @@
+[package]
+name = "janri-cli"
+description = "Single-binary Janri CLI: mjai stdio/TCP Bot, native riichi.dev 24/7 WebSocket ranked daemon, Tenhou/Majsoul/mjai game Reviewer, and training/evaluation runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "janri"
+path = "src/main.rs"
+
+[features]
+default = ["pure-cpu"]
+pure-cpu = [
+    "janri-nn/pure-cpu",
+    "janri-arena/pure-cpu",
+    "janri-search/pure-cpu",
+    "janri-train/pure-cpu",
+]
+libtorch = [
+    "janri-nn/libtorch",
+    "janri-arena/libtorch",
+    "janri-search/libtorch",
+    "janri-train/libtorch",
+]
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+flate2.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+janri-arena = { version = "1.0.0", path = "../janri-arena", default-features = false }
+janri-core = { version = "1.0.0", path = "../janri-core" }
+janri-nn = { version = "1.0.0", path = "../janri-nn", default-features = false }
+janri-obs = { version = "1.0.0", path = "../janri-obs" }
+janri-search = { version = "1.0.0", path = "../janri-search", default-features = false }
+janri-shanten = { version = "1.0.0", path = "../janri-shanten" }
+janri-train = { version = "1.0.0", path = "../janri-train", default-features = false }
+tungstenite.workspace = true
+url.workspace = true

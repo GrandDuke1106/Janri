@@ -1,0 +1,1010 @@
+//! Shared training minibatch containers, optimizer LLRD/weight-decay schedules,
+//! step metrics, and pure-Rust CPU head-calibration smoke trainer.
+
+use crate::config::{InferenceGatingConfig, LN_WAIT_POS_WEIGHT, ModelConfig};
+use crate::params::{JanriWeights, ParamGroupKind};
+use crate::pure_cpu::PureCpuEngine;
+use anyhow::{Result, bail};
+use janri_core::{LegalActionMask, MAX_PUBLIC_EVENTS, NUM_ACTIONS, RankWeights};
+use janri_obs::{
+    HandsOnlyOracleObs, NUM_TILE_TOKENS, ORACLE_GLOBAL_DIM, ORACLE_SPATIAL_FLOATS,
+    PUBLIC_GLOBAL_DIM, PUBLIC_SPATIAL_FLOATS, PublicObs, TABLE_OBS_DIM, V2_EXTRA_GLOBAL_DIM,
+    V2_EXTRA_SPATIAL_FLOATS,
+};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+
+const fn default_v2_side_lr_mult() -> f64 {
+    3.5
+}
+
+/// Optimizer group hyperparameters for LLRD (`0.88^d`), `v2` side-branch wakeup, and decoupled 2D AdamW weight decay.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OptimGroupConfig {
+    /// Per-layer learning rate decay `0.88^depth` from top of backbone (`1.0` disables LLRD).
+    pub llrd_decay: f64,
+    /// Multiplier `lr_policy / base_lr` for `PolicyHead`.
+    pub policy_lr_mult: f64,
+    /// Multiplier `lr_v2_side / base_lr` for newly initialized `v2.*` side-branches (`3.5x` by default in online RL).
+    #[serde(default = "default_v2_side_lr_mult")]
+    pub v2_side_lr_mult: f64,
+    /// Multiplier `lr_critic / base_lr` for `ValueHead`, `AdvHead`, `AuxHiddenHead`, `v2.table_value`, `v2.hl_gauss`, `v2.oracle_critic`.
+    pub critic_lr_mult: f64,
+    /// Decoupled AdamW weight decay on 2D matrices in Stem/Backbone/Pool/PolicyHead/V2SideBranch.
+    pub backbone_policy_wd_2d: f64,
+    /// Decoupled AdamW weight decay on 2D matrices in Critic/Aux heads.
+    pub critic_wd_2d: f64,
+}
+
+impl OptimGroupConfig {
+    /// Foundation SL schedule (`peak_lr = 6e-4 -> 6e-5`, uniform LR, `weight_decay = 0.05` on 2D matrices).
+    pub const fn foundation_sl() -> Self {
+        Self {
+            llrd_decay: 1.0,
+            policy_lr_mult: 1.0,
+            v2_side_lr_mult: 1.0,
+            critic_lr_mult: 1.0,
+            backbone_policy_wd_2d: 0.05,
+            critic_wd_2d: 0.05,
+        }
+    }
+
+    /// Stage 4 Offline MPO & Empirical-Bayes `AdvHead` calibration schedule.
+    pub const fn offline_mpo() -> Self {
+        Self {
+            llrd_decay: 0.88,
+            policy_lr_mult: 1.0,
+            v2_side_lr_mult: 1.0,
+            critic_lr_mult: 4.0,
+            backbone_policy_wd_2d: 0.0,
+            critic_wd_2d: 1e-4,
+        }
+    }
+
+    /// Online RL (`v1` KL-PPO and `v2` Multi-Ruleset `R-NaD`) schedule:
+    /// `base_lr = lr_top_backbone = 1.5e-5`, `lr_policy = 1.5e-5` (`1.0x`), `lr_v2_side = 5.25e-5` (`3.5x`),
+    /// `lr_critic = 1.2e-4` (`8.0x`), `llrd_decay = 0.88`, `wd = 0.0` on backbone/policy, `wd = 1e-4` on 2D critic/aux matrices.
+    pub const fn online_rl() -> Self {
+        Self {
+            llrd_decay: 0.88,
+            policy_lr_mult: 1.0,
+            v2_side_lr_mult: 3.5,
+            critic_lr_mult: 8.0,
+            backbone_policy_wd_2d: 0.0,
+            critic_wd_2d: 1e-4,
+        }
+    }
+
+    /// Compute `(param_lr_mults, param_wds)` aligned 1:1 with `weights.tensors`.
+    pub fn build_param_schedules(&self, weights: &JanriWeights) -> (Vec<f64>, Vec<f64>) {
+        self.build_param_schedules_for_phase(weights, false)
+    }
+
+    /// Compute `(param_lr_mults, param_wds)` with optional Actor (`Stem/Backbone/Pool/PolicyHead`) freezing
+    /// during `warmup_critic_epochs` (`freeze_actor == true` updates only `CriticOrAuxHead`).
+    pub fn build_param_schedules_for_phase(
+        &self,
+        weights: &JanriWeights,
+        freeze_actor: bool,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let nl = weights.config.num_layers;
+        let mut lr_mults = Vec::with_capacity(weights.tensors.len());
+        let mut wds = Vec::with_capacity(weights.tensors.len());
+
+        for pt in &weights.tensors {
+            let (kind, is_2d) = JanriWeights::classify_param(&pt.name, &pt.shape);
+            let lr_m = if freeze_actor && !matches!(kind, ParamGroupKind::CriticOrAuxHead) {
+                0.0
+            } else {
+                match kind {
+                    ParamGroupKind::Pool => 1.0,
+                    ParamGroupKind::BackboneBlock { layer_idx } => {
+                        let depth = nl.saturating_sub(layer_idx) as i32;
+                        self.llrd_decay.powi(depth)
+                    }
+                    ParamGroupKind::Stem => self.llrd_decay.powi((nl + 1) as i32),
+                    ParamGroupKind::PolicyHead => self.policy_lr_mult,
+                    ParamGroupKind::V2SideBranch => self.v2_side_lr_mult,
+                    ParamGroupKind::CriticOrAuxHead => self.critic_lr_mult,
+                }
+            };
+            let wd = if !is_2d {
+                0.0
+            } else if matches!(kind, ParamGroupKind::CriticOrAuxHead) {
+                self.critic_wd_2d
+            } else {
+                self.backbone_policy_wd_2d
+            };
+            lr_mults.push(lr_m);
+            wds.push(wd);
+        }
+
+        (lr_mults, wds)
+    }
+}
+
+/// Contiguous Structure-of-Arrays minibatch for Foundation SL.
+#[derive(Clone, Debug)]
+pub struct SlBatch {
+    pub batch_size: usize,
+    pub pub_sp: Vec<f32>,
+    pub pub_gl: Vec<f32>,
+    pub delta_w: Vec<f32>,
+    pub legal_masks: Vec<u64>,
+    /// Target action probability vector (`1-hot` or label-smoothed over legal actions).
+    pub target_policy: Vec<f32>,
+    /// Zero-sum 4-rank offset `target_v_dp[4]`.
+    pub target_v_dp: Vec<f32>,
+    /// `[3, 34]` flattened (`102` floats) binary `0/1` opponent tenpai wait labels.
+    pub target_wait: Vec<f32>,
+    /// Optional `[3, 34]` flattened (`102` floats) binary opponent hand ownership labels for Foundation SL.
+    pub target_owns: Option<Vec<f32>>,
+}
+
+impl SlBatch {
+    pub fn with_capacity(cap: usize, include_owns: bool) -> Self {
+        Self {
+            batch_size: 0,
+            pub_sp: Vec::with_capacity(cap * PUBLIC_SPATIAL_FLOATS),
+            pub_gl: Vec::with_capacity(cap * PUBLIC_GLOBAL_DIM),
+            delta_w: Vec::with_capacity(cap * 4),
+            legal_masks: Vec::with_capacity(cap),
+            target_policy: Vec::with_capacity(cap * NUM_ACTIONS),
+            target_v_dp: Vec::with_capacity(cap * 4),
+            target_wait: Vec::with_capacity(cap * 3 * NUM_TILE_TOKENS),
+            target_owns: include_owns.then(|| Vec::with_capacity(cap * 3 * NUM_TILE_TOKENS)),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.batch_size = 0;
+        self.pub_sp.clear();
+        self.pub_gl.clear();
+        self.delta_w.clear();
+        self.legal_masks.clear();
+        self.target_policy.clear();
+        self.target_v_dp.clear();
+        self.target_wait.clear();
+        if let Some(owns) = &mut self.target_owns {
+            owns.clear();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push(
+        &mut self,
+        obs: &PublicObs,
+        rank_weights: RankWeights,
+        legal_mask: LegalActionMask,
+        target_policy: &[f32; NUM_ACTIONS],
+        target_v_dp: &[f32; 4],
+        target_wait: &[[f32; NUM_TILE_TOKENS]; 3],
+        target_owns: Option<&[[f32; NUM_TILE_TOKENS]; 3]>,
+    ) {
+        self.batch_size += 1;
+        self.pub_sp.extend_from_slice(&obs.spatial);
+        self.pub_gl.extend_from_slice(&obs.global);
+        self.delta_w
+            .extend_from_slice(&rank_weights.delta_from_tenhou());
+        self.legal_masks.push(legal_mask.0);
+        self.target_policy.extend_from_slice(target_policy);
+        self.target_v_dp.extend_from_slice(target_v_dp);
+        for row in target_wait {
+            self.target_wait.extend_from_slice(row);
+        }
+        if let (Some(dst), Some(src)) = (&mut self.target_owns, target_owns) {
+            for row in src {
+                dst.extend_from_slice(row);
+            }
+        }
+    }
+}
+
+/// Metrics returned by a Foundation SL step.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct SlStepMetrics {
+    pub policy_loss: f32,
+    pub value_loss: f32,
+    pub wait_loss: f32,
+    pub grad_norm: f32,
+    #[serde(default)]
+    pub top1_acc: f32,
+}
+
+/// Contiguous Structure-of-Arrays minibatch for Stage 4 Offline MPO & `AdvHead` calibration.
+#[derive(Clone, Debug)]
+pub struct MpoBatch {
+    pub batch_size: usize,
+    pub pub_sp: Vec<f32>,
+    pub pub_gl: Vec<f32>,
+    pub delta_w: Vec<f32>,
+    pub legal_masks: Vec<u64>,
+    pub actions: Vec<i64>,
+    pub target_adv: Vec<f32>,
+    pub target_v_dp: Vec<f32>,
+    pub prior_log_probs: Vec<f32>,
+}
+
+impl MpoBatch {
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            batch_size: 0,
+            pub_sp: Vec::with_capacity(cap * PUBLIC_SPATIAL_FLOATS),
+            pub_gl: Vec::with_capacity(cap * PUBLIC_GLOBAL_DIM),
+            delta_w: Vec::with_capacity(cap * 4),
+            legal_masks: Vec::with_capacity(cap),
+            actions: Vec::with_capacity(cap),
+            target_adv: Vec::with_capacity(cap),
+            target_v_dp: Vec::with_capacity(cap * 4),
+            prior_log_probs: Vec::with_capacity(cap * NUM_ACTIONS),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.batch_size = 0;
+        self.pub_sp.clear();
+        self.pub_gl.clear();
+        self.delta_w.clear();
+        self.legal_masks.clear();
+        self.actions.clear();
+        self.target_adv.clear();
+        self.target_v_dp.clear();
+        self.prior_log_probs.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push(
+        &mut self,
+        obs: &PublicObs,
+        rank_weights: RankWeights,
+        legal_mask: LegalActionMask,
+        action: usize,
+        target_adv: f32,
+        target_v_dp: &[f32; 4],
+        prior_log_probs: &[f32; NUM_ACTIONS],
+    ) {
+        self.batch_size += 1;
+        self.pub_sp.extend_from_slice(&obs.spatial);
+        self.pub_gl.extend_from_slice(&obs.global);
+        self.delta_w
+            .extend_from_slice(&rank_weights.delta_from_tenhou());
+        self.legal_masks.push(legal_mask.0);
+        self.actions.push(action as i64);
+        self.target_adv.push(target_adv);
+        self.target_v_dp.extend_from_slice(target_v_dp);
+        self.prior_log_probs.extend_from_slice(prior_log_probs);
+    }
+}
+
+/// Metrics returned by an Offline MPO & `AdvHead` calibration step.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct MpoStepMetrics {
+    pub mpo_policy_loss: f32,
+    pub adv_loss: f32,
+    pub value_loss: f32,
+    pub grad_norm: f32,
+    #[serde(default)]
+    pub top1_acc: f32,
+}
+
+/// Contiguous Structure-of-Arrays minibatch for Online RL (`v1` KL-PPO & `v2` Multi-Ruleset `R-NaD`).
+#[derive(Clone, Debug)]
+pub struct RlBatch {
+    pub batch_size: usize,
+    pub pub_sp: Vec<f32>,
+    pub pub_gl: Vec<f32>,
+    pub v2_sp: Vec<f32>,
+    pub v2_gl: Vec<f32>,
+    pub events_u32: Vec<u32>,
+    pub event_lens: Vec<u8>,
+    pub table_obs: Vec<f32>,
+    pub delta_w: Vec<f32>,
+    pub rank_w: Vec<f32>,
+    pub legal_masks: Vec<u64>,
+    pub actions: Vec<i64>,
+    pub old_log_probs: Vec<f32>,
+    pub ref_log_probs: Vec<f32>,
+    pub advantages: Vec<f32>,
+    pub raw_advantages: Vec<f32>,
+    pub target_v_dp: Vec<f32>,
+    pub terminal_v_dp: Vec<f32>,
+    pub kyoku_net_delta: Vec<f32>,
+    pub actor_active_mask: Vec<f32>,
+    pub kl_active_mask: Vec<f32>,
+    pub ora_sp: Option<Vec<f32>>,
+    pub ora_gl: Option<Vec<f32>>,
+    /// Direct active-state Shannon entropy bonus coefficient (`>= 0.0`, activated by `Entropy Guard` when entropy drops below floor).
+    pub entropy_bonus_coef: f32,
+}
+
+impl RlBatch {
+    pub fn with_capacity(cap: usize, include_oracle: bool) -> Self {
+        Self {
+            batch_size: 0,
+            pub_sp: Vec::with_capacity(cap * PUBLIC_SPATIAL_FLOATS),
+            pub_gl: Vec::with_capacity(cap * PUBLIC_GLOBAL_DIM),
+            v2_sp: Vec::with_capacity(cap * V2_EXTRA_SPATIAL_FLOATS),
+            v2_gl: Vec::with_capacity(cap * V2_EXTRA_GLOBAL_DIM),
+            events_u32: Vec::with_capacity(cap * MAX_PUBLIC_EVENTS),
+            event_lens: Vec::with_capacity(cap),
+            table_obs: Vec::with_capacity(cap * TABLE_OBS_DIM),
+            delta_w: Vec::with_capacity(cap * 4),
+            rank_w: Vec::with_capacity(cap * 4),
+            legal_masks: Vec::with_capacity(cap),
+            actions: Vec::with_capacity(cap),
+            old_log_probs: Vec::with_capacity(cap),
+            ref_log_probs: Vec::with_capacity(cap * NUM_ACTIONS),
+            advantages: Vec::with_capacity(cap),
+            raw_advantages: Vec::with_capacity(cap),
+            target_v_dp: Vec::with_capacity(cap * 4),
+            terminal_v_dp: Vec::with_capacity(cap * 4),
+            kyoku_net_delta: Vec::with_capacity(cap),
+            actor_active_mask: Vec::with_capacity(cap),
+            kl_active_mask: Vec::with_capacity(cap),
+            ora_sp: include_oracle.then(|| Vec::with_capacity(cap * ORACLE_SPATIAL_FLOATS)),
+            ora_gl: include_oracle.then(|| Vec::with_capacity(cap * ORACLE_GLOBAL_DIM)),
+            entropy_bonus_coef: 0.0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.batch_size = 0;
+        self.pub_sp.clear();
+        self.pub_gl.clear();
+        self.v2_sp.clear();
+        self.v2_gl.clear();
+        self.events_u32.clear();
+        self.event_lens.clear();
+        self.table_obs.clear();
+        self.delta_w.clear();
+        self.rank_w.clear();
+        self.legal_masks.clear();
+        self.actions.clear();
+        self.old_log_probs.clear();
+        self.ref_log_probs.clear();
+        self.advantages.clear();
+        self.raw_advantages.clear();
+        self.target_v_dp.clear();
+        self.terminal_v_dp.clear();
+        self.kyoku_net_delta.clear();
+        self.actor_active_mask.clear();
+        self.kl_active_mask.clear();
+        if let Some(sp) = &mut self.ora_sp {
+            sp.clear();
+        }
+        if let Some(gl) = &mut self.ora_gl {
+            gl.clear();
+        }
+        self.entropy_bonus_coef = 0.0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push(
+        &mut self,
+        pub_obs: &PublicObs,
+        ora_obs: Option<&HandsOnlyOracleObs>,
+        rank_weights: RankWeights,
+        legal_mask: LegalActionMask,
+        action: usize,
+        old_log_prob: f32,
+        ref_log_probs: &[f32; NUM_ACTIONS],
+        advantage: f32,
+        raw_advantage: f32,
+        target_v_dp: &[f32; 4],
+        is_actor_active: bool,
+        is_kl_active: bool,
+    ) {
+        self.push_v2(
+            pub_obs,
+            ora_obs,
+            rank_weights,
+            legal_mask,
+            action,
+            old_log_prob,
+            ref_log_probs,
+            advantage,
+            raw_advantage,
+            target_v_dp,
+            target_v_dp,
+            0.0,
+            is_actor_active,
+            is_kl_active,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_v2(
+        &mut self,
+        pub_obs: &PublicObs,
+        ora_obs: Option<&HandsOnlyOracleObs>,
+        rank_weights: RankWeights,
+        legal_mask: LegalActionMask,
+        action: usize,
+        old_log_prob: f32,
+        ref_log_probs: &[f32; NUM_ACTIONS],
+        advantage: f32,
+        raw_advantage: f32,
+        target_v_dp: &[f32; 4],
+        terminal_v_dp: &[f32; 4],
+        kyoku_net_delta: f32,
+        is_actor_active: bool,
+        is_kl_active: bool,
+    ) {
+        self.batch_size += 1;
+        self.pub_sp.extend_from_slice(&pub_obs.spatial);
+        self.pub_gl.extend_from_slice(&pub_obs.global);
+        self.v2_sp.extend_from_slice(&pub_obs.v2_spatial);
+        self.v2_gl.extend_from_slice(&pub_obs.v2_global);
+        self.events_u32.extend_from_slice(&pub_obs.events);
+        self.event_lens.push(pub_obs.event_len);
+        self.table_obs.extend_from_slice(&pub_obs.table_obs);
+        self.delta_w
+            .extend_from_slice(&rank_weights.delta_from_tenhou());
+        self.rank_w.extend_from_slice(&rank_weights.0);
+        self.legal_masks.push(legal_mask.0);
+        self.actions.push(action as i64);
+        self.old_log_probs.push(old_log_prob);
+        self.ref_log_probs.extend_from_slice(ref_log_probs);
+        self.advantages.push(advantage);
+        self.raw_advantages.push(raw_advantage);
+        self.target_v_dp.extend_from_slice(target_v_dp);
+        self.terminal_v_dp.extend_from_slice(terminal_v_dp);
+        self.kyoku_net_delta.push(kyoku_net_delta);
+        self.actor_active_mask
+            .push(if is_actor_active { 1.0 } else { 0.0 });
+        self.kl_active_mask
+            .push(if is_kl_active { 1.0 } else { 0.0 });
+        if let (Some(osp), Some(ogl), Some(ora)) = (&mut self.ora_sp, &mut self.ora_gl, ora_obs) {
+            osp.extend_from_slice(&ora.spatial);
+            ogl.extend_from_slice(&ora.global);
+        }
+    }
+}
+
+/// Metrics returned by an Online RL (`v1` KL-PPO or `v2` `R-NaD`) step.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct RlStepMetrics {
+    pub policy_loss: f32,
+    pub value_loss: f32,
+    pub kl_div: f32,
+    pub oracle_value_loss: f32,
+    pub grad_norm: f32,
+    #[serde(default)]
+    pub policy_entropy: f32,
+    #[serde(default)]
+    pub clip_fraction: f32,
+    #[serde(default)]
+    pub table_value_loss: f32,
+    #[serde(default)]
+    pub hl_gauss_loss: f32,
+}
+
+/// Serializable AdamW first/second moments (`exp_avg`, `exp_avg_sq`) and per-parameter step counters
+/// (`param_steps`) stored losslessly in native `.safetensors` + `.json` for `--resume` checkpoints.
+#[derive(Clone, Debug)]
+pub struct OptimizerState {
+    pub exp_avg: JanriWeights,
+    pub exp_avg_sq: JanriWeights,
+    pub param_steps: Vec<i64>,
+}
+
+/// Pure-Rust CPU analytical output-bias / output-head trainer used ONLY for zero-`libtorch.so`
+/// unit & CI smoke tests when compiled without `--features libtorch`.
+/// Production training always runs through `TorchEngine` (`--features libtorch`).
+pub struct PureCpuSmokeTrainer {
+    inner: Mutex<PureCpuSmokeState>,
+    config: ModelConfig,
+}
+
+struct PureCpuSmokeState {
+    engine: PureCpuEngine,
+    ema_weights: JanriWeights,
+    step: u64,
+}
+
+impl PureCpuSmokeTrainer {
+    pub fn new(weights: JanriWeights) -> Self {
+        let config = weights.config.clone();
+        let ema_weights = weights.clone();
+        Self {
+            inner: Mutex::new(PureCpuSmokeState {
+                engine: PureCpuEngine::new(weights),
+                ema_weights,
+                step: 0,
+            }),
+            config,
+        }
+    }
+
+    pub fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    pub fn export_weights(&self) -> JanriWeights {
+        self.inner.lock().engine.weights.clone()
+    }
+
+    pub fn import_weights(&self, weights: &JanriWeights) -> Result<()> {
+        let mut guard = self.inner.lock();
+        if guard.engine.weights.tensors.len() != weights.tensors.len() {
+            bail!("PureCpuSmokeTrainer weight tensor count mismatch");
+        }
+        guard.engine = PureCpuEngine::new(weights.clone());
+        Ok(())
+    }
+
+    pub fn export_ema_weights(&self) -> JanriWeights {
+        self.inner.lock().ema_weights.clone()
+    }
+
+    pub fn import_ema_weights(&self, weights: &JanriWeights) -> Result<()> {
+        let mut guard = self.inner.lock();
+        if guard.ema_weights.tensors.len() != weights.tensors.len() {
+            bail!("PureCpuSmokeTrainer EMA weight tensor count mismatch");
+        }
+        guard.ema_weights = weights.clone();
+        Ok(())
+    }
+
+    pub fn export_optimizer_state(&self) -> OptimizerState {
+        let guard = self.inner.lock();
+        let mut exp_avg = guard.engine.weights.clone();
+        for pt in &mut exp_avg.tensors {
+            pt.data.fill(0.0);
+        }
+        let exp_avg_sq = exp_avg.clone();
+        let param_steps = vec![guard.step as i64; exp_avg.tensors.len()];
+        OptimizerState {
+            exp_avg,
+            exp_avg_sq,
+            param_steps,
+        }
+    }
+
+    pub fn import_optimizer_state(&self, state: &OptimizerState) -> Result<()> {
+        let mut guard = self.inner.lock();
+        let n = guard.engine.weights.tensors.len();
+        if state.exp_avg.tensors.len() != n
+            || state.exp_avg_sq.tensors.len() != n
+            || state.param_steps.len() != n
+        {
+            bail!("PureCpuSmokeTrainer optimizer state tensor count mismatch");
+        }
+        guard.step = state.param_steps.iter().copied().max().unwrap_or(0).max(0) as u64;
+        Ok(())
+    }
+
+    fn update_smoke_ema(state: &mut PureCpuSmokeState, ema_decay: f32) {
+        if ema_decay > 0.0 && ema_decay < 1.0 {
+            let _ = state
+                .ema_weights
+                .update_ema_from(&state.engine.weights, ema_decay);
+        } else if ema_decay <= 0.0 {
+            state.ema_weights = state.engine.weights.clone();
+        }
+    }
+
+    fn unpack_item_obs(
+        pub_sp: &[f32],
+        pub_gl: &[f32],
+        delta_w: &[f32],
+        idx: usize,
+    ) -> (PublicObs, RankWeights) {
+        let mut spatial = [0.0f32; PUBLIC_SPATIAL_FLOATS];
+        let mut global = [0.0f32; PUBLIC_GLOBAL_DIM];
+        spatial.copy_from_slice(
+            &pub_sp[idx * PUBLIC_SPATIAL_FLOATS..(idx + 1) * PUBLIC_SPATIAL_FLOATS],
+        );
+        global.copy_from_slice(&pub_gl[idx * PUBLIC_GLOBAL_DIM..(idx + 1) * PUBLIC_GLOBAL_DIM]);
+        let dw = &delta_w[idx * 4..(idx + 1) * 4];
+        let ten = RankWeights::TENHOU.0;
+        let rw = RankWeights([
+            ten[0] + dw[0],
+            ten[1] + dw[1],
+            ten[2] + dw[2],
+            ten[3] + dw[3],
+        ]);
+        (PublicObs::from_v1_tensors(spatial, global), rw)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_sl_step(
+        &self,
+        batch: &SlBatch,
+        _value_loss_coef: f32,
+        _wait_loss_coef: f32,
+        base_lr: f32,
+        _max_grad_norm: f32,
+        ema_decay: f32,
+    ) -> SlStepMetrics {
+        let mut guard = self.inner.lock();
+        guard.step += 1;
+        let b = batch.batch_size.max(1);
+        let inv_b = 1.0 / (b as f32);
+
+        let mut pol_loss = 0.0f32;
+        let mut val_loss = 0.0f32;
+        let mut wait_loss = 0.0f32;
+        let mut top1_matches = 0.0f32;
+        let mut g_pol = [0.0f32; NUM_ACTIONS];
+        let mut g_val = [0.0f32; 4];
+        let mut g_aux = [0.0f32; 6];
+
+        for i in 0..batch.batch_size {
+            let (obs, rw) = Self::unpack_item_obs(&batch.pub_sp, &batch.pub_gl, &batch.delta_w, i);
+            let mask = LegalActionMask(batch.legal_masks[i]);
+            let out =
+                guard
+                    .engine
+                    .forward_single(&obs, None, mask, rw, InferenceGatingConfig::default());
+
+            let tp_slice = &batch.target_policy[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS];
+            let mut t_prob = [0.0f32; NUM_ACTIONS];
+            for act in mask.iter() {
+                let a = act.index();
+                t_prob[a] = tp_slice[a];
+                pol_loss -= t_prob[a] * out.masked_log_probs[a] * inv_b;
+                g_pol[a] += (out.probs[a] - t_prob[a]) * inv_b;
+            }
+
+            let mut best_t_act = 0usize;
+            let mut best_t_val = f32::NEG_INFINITY;
+            for act in mask.iter() {
+                let a = act.index();
+                if t_prob[a] > best_t_val {
+                    best_t_val = t_prob[a];
+                    best_t_act = a;
+                }
+            }
+            if out.greedy_action(mask).index() == best_t_act {
+                top1_matches += inv_b;
+            }
+
+            let tv = &batch.target_v_dp[i * 4..(i + 1) * 4];
+            for r in 0..4 {
+                let diff = out.v_dp[r] - tv[r];
+                val_loss += 0.25 * diff * diff * inv_b;
+                g_val[r] += 0.5 * diff * inv_b;
+            }
+
+            let tw = &batch.target_wait[i * 102..(i + 1) * 102];
+            for opp in 0..3 {
+                for t in 0..NUM_TILE_TOKENS {
+                    let p = out.opp_wait_probs[opp][t].clamp(1e-6, 1.0 - 1e-6);
+                    let y = tw[opp * 34 + t].clamp(0.0, 1.0);
+                    let _ = LN_WAIT_POS_WEIGHT;
+                    wait_loss += -(y * p.ln() + (1.0 - y) * (1.0 - p).ln()) * inv_b / 102.0;
+                    g_aux[opp] += (p - y) * inv_b / 102.0;
+                }
+            }
+            if let Some(owns) = &batch.target_owns {
+                let to = &owns[i * 102..(i + 1) * 102];
+                for opp in 0..3 {
+                    for t in 0..NUM_TILE_TOKENS {
+                        let p = out.opp_owns_probs[opp][t].clamp(1e-6, 1.0 - 1e-6);
+                        let y = to[opp * 34 + t].clamp(0.0, 1.0);
+                        wait_loss +=
+                            0.5 * (-(y * p.ln() + (1.0 - y) * (1.0 - p).ln())) * inv_b / 102.0;
+                        g_aux[3 + opp] += 0.5 * (p - y) * inv_b / 102.0;
+                    }
+                }
+            }
+        }
+
+        let gnorm = apply_smoke_bias_step(
+            &mut guard.engine,
+            base_lr,
+            &g_pol,
+            &g_val,
+            None,
+            Some(&g_aux),
+        );
+        Self::update_smoke_ema(&mut guard, ema_decay);
+        SlStepMetrics {
+            policy_loss: pol_loss,
+            value_loss: val_loss,
+            wait_loss,
+            grad_norm: gnorm,
+            top1_acc: top1_matches,
+        }
+    }
+
+    pub fn train_mpo_step(
+        &self,
+        batch: &MpoBatch,
+        beta_mpo: f32,
+        base_lr: f32,
+        _max_grad_norm: f32,
+        ema_decay: f32,
+    ) -> MpoStepMetrics {
+        let mut guard = self.inner.lock();
+        guard.step += 1;
+        let b = batch.batch_size.max(1);
+        let inv_b = 1.0 / (b as f32);
+
+        let mut mpo_pol_loss = 0.0f32;
+        let mut adv_loss = 0.0f32;
+        let mut val_loss = 0.0f32;
+        let mut top1_matches = 0.0f32;
+        let mut g_pol = [0.0f32; NUM_ACTIONS];
+        let mut g_val = [0.0f32; 4];
+        let mut g_adv = [0.0f32; NUM_ACTIONS];
+
+        for i in 0..batch.batch_size {
+            let (obs, rw) = Self::unpack_item_obs(&batch.pub_sp, &batch.pub_gl, &batch.delta_w, i);
+            let mask = LegalActionMask(batch.legal_masks[i]);
+            let out =
+                guard
+                    .engine
+                    .forward_single(&obs, None, mask, rw, InferenceGatingConfig::default());
+
+            let act = batch.actions[i] as usize;
+            let diff_a = out.advantages[act] - batch.target_adv[i];
+            adv_loss += diff_a * diff_a * inv_b;
+            g_adv[act] += 2.0 * diff_a * inv_b;
+
+            let tv = &batch.target_v_dp[i * 4..(i + 1) * 4];
+            for r in 0..4 {
+                let diff = out.v_dp[r] - tv[r];
+                val_loss += 0.25 * diff * diff * inv_b;
+                g_val[r] += 0.5 * diff * inv_b;
+            }
+
+            let prior = &batch.prior_log_probs[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS];
+            let mut q_logits = [f32::NEG_INFINITY; NUM_ACTIONS];
+            let mut max_q = f32::NEG_INFINITY;
+            for a_obj in mask.iter() {
+                let a = a_obj.index();
+                let ql = prior[a] + beta_mpo * out.advantages[a];
+                q_logits[a] = ql;
+                if ql > max_q {
+                    max_q = ql;
+                }
+            }
+            let mut sum_q = 0.0f32;
+            let mut q_probs = [0.0f32; NUM_ACTIONS];
+            for a_obj in mask.iter() {
+                let a = a_obj.index();
+                let e = (q_logits[a] - max_q).exp();
+                q_probs[a] = e;
+                sum_q += e;
+            }
+            let mut best_q_act = 0usize;
+            let mut best_q_val = f32::NEG_INFINITY;
+            for a_obj in mask.iter() {
+                let a = a_obj.index();
+                q_probs[a] /= sum_q.max(1e-12);
+                if q_probs[a] > best_q_val {
+                    best_q_val = q_probs[a];
+                    best_q_act = a;
+                }
+                mpo_pol_loss -= q_probs[a] * out.masked_log_probs[a] * inv_b;
+                g_pol[a] += (out.probs[a] - q_probs[a]) * inv_b;
+            }
+            if out.greedy_action(mask).index() == best_q_act {
+                top1_matches += inv_b;
+            }
+        }
+
+        let gnorm = apply_smoke_bias_step(
+            &mut guard.engine,
+            base_lr,
+            &g_pol,
+            &g_val,
+            Some(&g_adv),
+            None,
+        );
+        Self::update_smoke_ema(&mut guard, ema_decay);
+        MpoStepMetrics {
+            mpo_policy_loss: mpo_pol_loss,
+            adv_loss,
+            value_loss: val_loss,
+            grad_norm: gnorm,
+            top1_acc: top1_matches,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_rl_step(
+        &self,
+        batch: &RlBatch,
+        clip_eps: f32,
+        beta_kl: f32,
+        _oracle_critic_weight: f32,
+        base_lr: f32,
+        _max_grad_norm: f32,
+        ema_decay: f32,
+    ) -> RlStepMetrics {
+        let mut guard = self.inner.lock();
+        guard.step += 1;
+        let b = batch.batch_size.max(1);
+        let inv_b = 1.0 / (b as f32);
+        let active_sum: f32 = batch
+            .actor_active_mask
+            .iter()
+            .copied()
+            .sum::<f32>()
+            .max(1.0);
+        let kl_active_sum: f32 = batch.kl_active_mask.iter().copied().sum::<f32>().max(1.0);
+
+        let mut pol_loss = 0.0f32;
+        let mut val_loss = 0.0f32;
+        let mut kl_loss = 0.0f32;
+        let mut ora_val_loss = 0.0f32;
+        let mut pol_entropy = 0.0f32;
+        let mut clip_frac = 0.0f32;
+        let mut tbl_val_loss = 0.0f32;
+        let mut g_pol = [0.0f32; NUM_ACTIONS];
+        let mut g_val = [0.0f32; 4];
+
+        for i in 0..batch.batch_size {
+            let (mut obs, rw) =
+                Self::unpack_item_obs(&batch.pub_sp, &batch.pub_gl, &batch.delta_w, i);
+            if batch.v2_sp.len() >= (i + 1) * V2_EXTRA_SPATIAL_FLOATS {
+                obs.v2_spatial.copy_from_slice(
+                    &batch.v2_sp[i * V2_EXTRA_SPATIAL_FLOATS..(i + 1) * V2_EXTRA_SPATIAL_FLOATS],
+                );
+            }
+            if batch.v2_gl.len() >= (i + 1) * V2_EXTRA_GLOBAL_DIM {
+                obs.v2_global.copy_from_slice(
+                    &batch.v2_gl[i * V2_EXTRA_GLOBAL_DIM..(i + 1) * V2_EXTRA_GLOBAL_DIM],
+                );
+            }
+            if batch.events_u32.len() >= (i + 1) * MAX_PUBLIC_EVENTS && i < batch.event_lens.len() {
+                obs.events.copy_from_slice(
+                    &batch.events_u32[i * MAX_PUBLIC_EVENTS..(i + 1) * MAX_PUBLIC_EVENTS],
+                );
+                obs.event_len = batch.event_lens[i];
+            }
+            if batch.table_obs.len() >= (i + 1) * TABLE_OBS_DIM {
+                obs.table_obs
+                    .copy_from_slice(&batch.table_obs[i * TABLE_OBS_DIM..(i + 1) * TABLE_OBS_DIM]);
+            }
+            let ora = match (&batch.ora_sp, &batch.ora_gl) {
+                (Some(osp), Some(ogl)) => {
+                    let mut spatial = [0.0f32; ORACLE_SPATIAL_FLOATS];
+                    let mut global = [0.0f32; ORACLE_GLOBAL_DIM];
+                    spatial.copy_from_slice(
+                        &osp[i * ORACLE_SPATIAL_FLOATS..(i + 1) * ORACLE_SPATIAL_FLOATS],
+                    );
+                    global
+                        .copy_from_slice(&ogl[i * ORACLE_GLOBAL_DIM..(i + 1) * ORACLE_GLOBAL_DIM]);
+                    Some(HandsOnlyOracleObs { spatial, global })
+                }
+                _ => None,
+            };
+            let mask = LegalActionMask(batch.legal_masks[i]);
+            let out = guard.engine.forward_single(
+                &obs,
+                ora.as_ref(),
+                mask,
+                rw,
+                InferenceGatingConfig::default(),
+            );
+
+            let act = batch.actions[i] as usize;
+            let active = batch.actor_active_mask[i];
+            if active > 0.5 {
+                let ratio = (out.masked_log_probs[act] - batch.old_log_probs[i])
+                    .clamp(-10.0, 10.0)
+                    .exp();
+                if (ratio - 1.0).abs() > clip_eps {
+                    clip_frac += 1.0 / active_sum;
+                }
+                for a_obj in mask.iter() {
+                    let a = a_obj.index();
+                    let p = out.probs[a];
+                    if p > 1e-12 {
+                        pol_entropy -= p * out.masked_log_probs[a] / active_sum;
+                    }
+                }
+                let adv = batch.advantages[i];
+                let s1 = ratio * adv;
+                let s2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv;
+                pol_loss -= s1.min(s2) / active_sum;
+
+                if s1 <= s2 {
+                    for a_obj in mask.iter() {
+                        let a = a_obj.index();
+                        let ind = if a == act { 1.0 } else { 0.0 };
+                        g_pol[a] -= (ratio * adv * (ind - out.probs[a])) / active_sum;
+                    }
+                }
+
+                if batch.kl_active_mask[i] > 0.5 {
+                    let ref_lp = &batch.ref_log_probs[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS];
+                    for a_obj in mask.iter() {
+                        let a = a_obj.index();
+                        let p = out.probs[a];
+                        if p > 1e-12 {
+                            let diff_lp = out.masked_log_probs[a] - ref_lp[a];
+                            kl_loss += p * diff_lp / kl_active_sum;
+                            g_pol[a] += beta_kl * p * diff_lp / kl_active_sum;
+                        }
+                    }
+                }
+            }
+
+            let tv = &batch.target_v_dp[i * 4..(i + 1) * 4];
+            let vw = if active > 0.5 { 1.0 } else { 0.25 };
+            for r in 0..4 {
+                let diff = out.v_dp[r] - tv[r];
+                val_loss += 0.25 * vw * diff * diff * inv_b;
+                g_val[r] += 0.5 * vw * diff * inv_b;
+            }
+            if let Some(ov) = out.oracle_v_dp {
+                for r in 0..4 {
+                    let diff = ov[r] - tv[r];
+                    ora_val_loss += 0.25 * vw * diff * diff * inv_b;
+                }
+            }
+            if batch.terminal_v_dp.len() >= (i + 1) * 4 {
+                let term_v = &batch.terminal_v_dp[i * 4..(i + 1) * 4];
+                for (&pred, &target) in out.table_v_dp.iter().zip(term_v.iter()) {
+                    let diff = pred - target;
+                    tbl_val_loss += 0.25 * vw * diff * diff * inv_b;
+                }
+            }
+        }
+
+        let gnorm = apply_smoke_bias_step(&mut guard.engine, base_lr, &g_pol, &g_val, None, None);
+        Self::update_smoke_ema(&mut guard, ema_decay);
+        RlStepMetrics {
+            policy_loss: pol_loss,
+            value_loss: val_loss,
+            kl_div: kl_loss,
+            oracle_value_loss: ora_val_loss,
+            grad_norm: gnorm,
+            policy_entropy: pol_entropy,
+            clip_fraction: clip_frac,
+            table_value_loss: tbl_val_loss,
+            hl_gauss_loss: 0.0,
+        }
+    }
+}
+
+fn apply_smoke_bias_step(
+    engine: &mut PureCpuEngine,
+    lr: f32,
+    g_pol: &[f32; NUM_ACTIONS],
+    g_val: &[f32; 4],
+    g_adv: Option<&[f32; NUM_ACTIONS]>,
+    g_aux: Option<&[f32; 6]>,
+) -> f32 {
+    let mut sq_norm = 0.0f32;
+    for &g in g_pol {
+        sq_norm += g * g;
+    }
+    for &g in g_val {
+        sq_norm += g * g;
+    }
+
+    let step_scale = lr.max(1e-4) * 10.0;
+    if let Some(sb) = engine.weights.get_mut("policy.special_fc2.bias") {
+        for k in 0..9 {
+            sb.data[k] -= step_scale * g_pol[37 + k];
+        }
+    }
+    if let Some(db) = engine.weights.get_mut("policy.discard_fc2.bias") {
+        let g_disc: f32 = g_pol[0..34].iter().sum();
+        db.data[0] -= step_scale * g_disc * 0.1;
+    }
+    if let Some(vb) = engine.weights.get_mut("value.fc2.bias") {
+        for (dst, &gv) in vb.data.iter_mut().zip(g_val.iter()) {
+            *dst -= step_scale * gv;
+        }
+    }
+    if let (Some(ga), Some(ab)) = (g_adv, engine.weights.get_mut("adv.special_fc2.bias")) {
+        for k in 0..9 {
+            sq_norm += ga[37 + k] * ga[37 + k];
+            ab.data[k] -= step_scale * ga[37 + k];
+        }
+    }
+    if let (Some(gw), Some(auxb)) = (g_aux, engine.weights.get_mut("aux.fc2.bias")) {
+        for (dst, &g) in auxb.data.iter_mut().zip(gw.iter()) {
+            sq_norm += g * g;
+            *dst -= step_scale * g;
+        }
+    }
+    sq_norm.sqrt().max(1e-6)
+}

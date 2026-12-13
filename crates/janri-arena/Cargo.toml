@@ -1,0 +1,31 @@
+[package]
+name = "janri-arena"
+description = "Rayon in-memory self-play arena, dynamic micro-batch inference queue, trajectory ring buffer, PFSP league, and 4-seat symmetric duplicate wall evaluator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["pure-cpu"]
+pure-cpu = ["janri-nn/pure-cpu", "janri-search/pure-cpu"]
+libtorch = ["janri-nn/libtorch", "janri-search/libtorch"]
+
+[dependencies]
+anyhow.workspace = true
+byteorder.workspace = true
+crossbeam-channel.workspace = true
+flate2.workspace = true
+half.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tungstenite.workspace = true
+url.workspace = true
+janri-core = { version = "1.0.0", path = "../janri-core" }
+janri-nn = { version = "1.0.0", path = "../janri-nn", default-features = false }
+janri-obs = { version = "1.0.0", path = "../janri-obs" }
+janri-search = { version = "1.0.0", path = "../janri-search", default-features = false }
+janri-shanten = { version = "1.0.0", path = "../janri-shanten" }

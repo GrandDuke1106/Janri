@@ -1,0 +1,1110 @@
+//! Safe `Send + Sync` Rust FFI wrapper over `csrc/libtorch_bridge.cpp` (`--features libtorch`).
+//!
+//! Executes matmuls/convs in `BF16` on CUDA (or `FP32` on CPU) while strictly maintaining `FP32`
+//! precision for all RMSNorms, QK-RMSNorms, Softmax/LogSoftmax, zero-sum `ValueHead` centering,
+//! autograd master parameters, and LLRD (`0.88^d`) decoupled AdamW state.
+
+use crate::config::{InferenceGatingConfig, InferenceOutput, ModelConfig, ModelGeneration};
+use crate::params::JanriWeights;
+use crate::pure_cpu::{
+    apply_deal_in_risk_gating, apply_minogashi_gate, compute_masked_log_softmax,
+};
+use crate::train_types::{
+    MpoBatch, MpoStepMetrics, OptimGroupConfig, OptimizerState, RlBatch, RlStepMetrics, SlBatch,
+    SlStepMetrics,
+};
+use anyhow::{Result, bail};
+use janri_core::{LegalActionMask, MAX_PUBLIC_EVENTS, NUM_ACTIONS, RankWeights};
+use janri_obs::{
+    HandsOnlyOracleObs, NUM_TILE_TOKENS, ORACLE_GLOBAL_DIM, ORACLE_SPATIAL_FLOATS,
+    PUBLIC_GLOBAL_DIM, PUBLIC_SPATIAL_FLOATS, PublicObs, TABLE_OBS_DIM, V2_EXTRA_GLOBAL_DIM,
+    V2_EXTRA_SPATIAL_FLOATS,
+};
+use parking_lot::Mutex;
+use std::ffi::{CString, c_char, c_void};
+
+unsafe extern "C" {
+    fn janri_torch_cuda_is_available() -> i32;
+    fn janri_torch_cuda_device_count() -> i32;
+
+    fn janri_torch_create(
+        d_model: i32,
+        num_layers: i32,
+        num_heads: i32,
+        ffn_dim: i32,
+        num_pool_queries: i32,
+        pool_value_dim: i32,
+        pool_dim: i32,
+        cond_dim: i32,
+        oracle_dim: i32,
+        event_dim: i32,
+        num_event_layers: i32,
+        num_event_heads: i32,
+        event_ffn_dim: i32,
+        rms_eps: f32,
+        eb_lambda_shrink: f32,
+        wait_pos_weight: f32,
+        is_v2: i32,
+        has_oracle_critic: i32,
+        use_cuda: i32,
+        cuda_devices: *const i32,
+        num_cuda_devices: i32,
+        use_bf16: i32,
+        is_train: i32,
+        num_params: i32,
+        param_names: *const *const c_char,
+        param_data: *const *const f32,
+        param_numels: *const i64,
+        param_shapes: *const *const i64,
+        param_ndims: *const i32,
+        param_lr_mults: *const f64,
+        param_wds: *const f64,
+    ) -> *mut c_void;
+
+    fn janri_torch_destroy(handle: *mut c_void);
+
+    fn janri_torch_set_lr_mults(handle: *mut c_void, param_lr_mults: *const f64, num_params: i32);
+
+    fn janri_torch_export_params(
+        handle: *mut c_void,
+        out_ptrs: *const *mut f32,
+        numels: *const i64,
+    );
+
+    fn janri_torch_import_params(
+        handle: *mut c_void,
+        in_ptrs: *const *const f32,
+        numels: *const i64,
+    );
+
+    fn janri_torch_export_ema_params(
+        handle: *mut c_void,
+        out_ptrs: *const *mut f32,
+        numels: *const i64,
+    );
+
+    fn janri_torch_import_ema_params(
+        handle: *mut c_void,
+        in_ptrs: *const *const f32,
+        numels: *const i64,
+    );
+
+    fn janri_torch_export_optim_state(
+        handle: *mut c_void,
+        out_exp_avg: *const *mut f32,
+        out_exp_avg_sq: *const *mut f32,
+        out_param_steps: *mut i64,
+        numels: *const i64,
+    );
+
+    fn janri_torch_import_optim_state(
+        handle: *mut c_void,
+        in_exp_avg: *const *const f32,
+        in_exp_avg_sq: *const *const f32,
+        in_param_steps: *const i64,
+        numels: *const i64,
+    );
+
+    fn janri_torch_forward_table_values(
+        handle: *mut c_void,
+        b: i64,
+        table_obs: *const f32,
+        delta_w: *const f32,
+        out_table_v_dp: *mut f32,
+    );
+
+    fn janri_torch_forward_infer(
+        handle: *mut c_void,
+        b: i64,
+        pub_sp: *const f32,
+        pub_gl: *const f32,
+        v2_sp_nullable: *const f32,
+        v2_gl_nullable: *const f32,
+        events_u32_nullable: *const u32,
+        event_lens_nullable: *const u8,
+        table_obs_nullable: *const f32,
+        delta_w: *const f32,
+        legal_masks: *const u64,
+        ora_sp_nullable: *const f32,
+        ora_gl_nullable: *const f32,
+        out_logits: *mut f32,
+        out_log_probs: *mut f32,
+        out_probs: *mut f32,
+        out_v_dp: *mut f32,
+        out_adv: *mut f32,
+        out_wait_probs: *mut f32,
+        out_own_probs: *mut f32,
+        out_table_v_dp: *mut f32,
+        out_kyoku_delta_ev: *mut f32,
+        out_ora_v_dp_nullable: *mut f32,
+    );
+
+    fn janri_torch_train_sl_step(
+        handle: *mut c_void,
+        b: i64,
+        pub_sp: *const f32,
+        pub_gl: *const f32,
+        delta_w: *const f32,
+        legal_masks: *const u64,
+        target_policy: *const f32,
+        target_v_dp: *const f32,
+        target_wait: *const f32,
+        target_owns_nullable: *const f32,
+        value_loss_coef: f32,
+        wait_loss_coef: f32,
+        base_lr: f32,
+        max_grad_norm: f32,
+        ema_decay: f32,
+        out_metrics5: *mut f32,
+    );
+
+    fn janri_torch_train_mpo_step(
+        handle: *mut c_void,
+        b: i64,
+        pub_sp: *const f32,
+        pub_gl: *const f32,
+        delta_w: *const f32,
+        legal_masks: *const u64,
+        actions: *const i64,
+        target_adv: *const f32,
+        target_v_dp: *const f32,
+        prior_log_probs: *const f32,
+        beta_mpo: f32,
+        base_lr: f32,
+        max_grad_norm: f32,
+        ema_decay: f32,
+        out_metrics5: *mut f32,
+    );
+
+    fn janri_torch_train_rl_step(
+        handle: *mut c_void,
+        b: i64,
+        pub_sp: *const f32,
+        pub_gl: *const f32,
+        v2_sp_nullable: *const f32,
+        v2_gl_nullable: *const f32,
+        events_u32_nullable: *const u32,
+        event_lens_nullable: *const u8,
+        table_obs_nullable: *const f32,
+        delta_w: *const f32,
+        rank_w: *const f32,
+        legal_masks: *const u64,
+        actions: *const i64,
+        old_log_probs: *const f32,
+        ref_log_probs: *const f32,
+        advantages: *const f32,
+        raw_advantages: *const f32,
+        target_v_dp: *const f32,
+        terminal_v_dp_nullable: *const f32,
+        kyoku_net_delta_nullable: *const f32,
+        actor_active_mask: *const f32,
+        kl_active_mask: *const f32,
+        ora_sp_nullable: *const f32,
+        ora_gl_nullable: *const f32,
+        clip_eps: f32,
+        beta_kl: f32,
+        entropy_bonus_coef: f32,
+        oracle_critic_weight: f32,
+        base_lr: f32,
+        max_grad_norm: f32,
+        ema_decay: f32,
+        out_metrics9: *mut f32,
+    );
+}
+
+struct RawTorchHandle(*mut c_void);
+
+// SAFETY: All calls on `RawTorchHandle` are serialized behind `parking_lot::Mutex<RawTorchHandle>`.
+unsafe impl Send for RawTorchHandle {}
+
+impl Drop for RawTorchHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                janri_torch_destroy(self.0);
+            }
+        }
+    }
+}
+
+/// Thread-safe C++20 `libtorch` inference, autograd, and LLRD AdamW engine.
+pub struct TorchEngine {
+    handle: Mutex<RawTorchHandle>,
+    skeleton: JanriWeights,
+    using_cuda: bool,
+}
+
+impl TorchEngine {
+    /// Query whether `libtorch` sees an available CUDA GPU (returns `false` when `CUDA_VISIBLE_DEVICES=""`).
+    pub fn cuda_is_available() -> bool {
+        // Respect explicit empty `CUDA_VISIBLE_DEVICES=""` lockout without even probing CUDA runtime if disabled
+        if let Ok(val) = std::env::var("CUDA_VISIBLE_DEVICES")
+            && (val.trim().is_empty() || val.trim() == "-1")
+        {
+            return false;
+        }
+        unsafe { janri_torch_cuda_is_available() != 0 }
+    }
+
+    /// Query how many CUDA GPUs `libtorch` sees (`0` when `CUDA_VISIBLE_DEVICES=""` or CUDA is unavailable).
+    pub fn cuda_device_count() -> usize {
+        if let Ok(val) = std::env::var("CUDA_VISIBLE_DEVICES")
+            && (val.trim().is_empty() || val.trim() == "-1")
+        {
+            return 0;
+        }
+        let n = unsafe { janri_torch_cuda_device_count() };
+        n.max(0) as usize
+    }
+
+    /// Construct a trainable `TorchEngine` on default CUDA device `0` (or CPU) from canonical `JanriWeights`.
+    pub fn new(
+        weights: &JanriWeights,
+        optim_cfg: OptimGroupConfig,
+        use_cuda: bool,
+        use_bf16: bool,
+    ) -> Result<Self> {
+        Self::new_with_mode(weights, Some(optim_cfg), use_cuda, &[0], use_bf16)
+    }
+
+    /// Construct a trainable `TorchEngine` on one or more CUDA devices (`cuda_devices[0]` is primary,
+    /// `cuda_devices[1..]` are data-parallel sub-batch replicas for SL/MPO).
+    pub fn new_on_devices(
+        weights: &JanriWeights,
+        optim_cfg: OptimGroupConfig,
+        use_cuda: bool,
+        cuda_devices: &[usize],
+        use_bf16: bool,
+    ) -> Result<Self> {
+        let devs = if cuda_devices.is_empty() {
+            &[0][..]
+        } else {
+            cuda_devices
+        };
+        Self::new_with_mode(weights, Some(optim_cfg), use_cuda, devs, use_bf16)
+    }
+
+    /// Construct a lightweight read-only inference `TorchEngine` (`requires_grad=false`, zero AdamW/EMA VRAM buffers).
+    pub fn new_infer(weights: &JanriWeights, use_cuda: bool, use_bf16: bool) -> Result<Self> {
+        Self::new_with_mode(weights, None, use_cuda, &[0], use_bf16)
+    }
+
+    /// Construct a lightweight read-only inference `TorchEngine` pinned to `cuda_device`.
+    pub fn new_infer_on_device(
+        weights: &JanriWeights,
+        use_cuda: bool,
+        cuda_device: usize,
+        use_bf16: bool,
+    ) -> Result<Self> {
+        Self::new_with_mode(
+            weights,
+            None,
+            use_cuda,
+            std::slice::from_ref(&cuda_device),
+            use_bf16,
+        )
+    }
+
+    /// Construct a sharded multi-device read-only inference `TorchEngine` across `cuda_devices`.
+    pub fn new_infer_on_devices(
+        weights: &JanriWeights,
+        use_cuda: bool,
+        cuda_devices: &[usize],
+        use_bf16: bool,
+    ) -> Result<Self> {
+        let devs = if cuda_devices.is_empty() {
+            &[0][..]
+        } else {
+            cuda_devices
+        };
+        Self::new_with_mode(weights, None, use_cuda, devs, use_bf16)
+    }
+
+    fn new_with_mode(
+        weights: &JanriWeights,
+        optim_cfg: Option<OptimGroupConfig>,
+        use_cuda: bool,
+        cuda_devices: &[usize],
+        use_bf16: bool,
+    ) -> Result<Self> {
+        let cfg = &weights.config;
+        let cuda_env_locked = matches!(
+            std::env::var("CUDA_VISIBLE_DEVICES"),
+            Ok(v) if v.trim().is_empty() || v.trim() == "-1"
+        );
+        let cuda_avail = !cuda_env_locked && Self::cuda_is_available();
+        if use_cuda && !cuda_env_locked && !cuda_avail {
+            bail!(
+                "CUDA execution was explicitly requested (`--cuda`), but `libtorch` reports `torch::cuda::is_available() == false` (verify NVIDIA driver and `libtorch_cuda.so` installation)"
+            );
+        }
+        let allow_cuda = use_cuda && cuda_avail;
+        let mut dev_ids_i32: Vec<i32> = if cuda_devices.is_empty() {
+            vec![0]
+        } else {
+            cuda_devices.iter().map(|&d| d as i32).collect()
+        };
+        if allow_cuda {
+            let avail_cnt = Self::cuda_device_count();
+            for &d in &dev_ids_i32 {
+                if d < 0 || (d as usize) >= avail_cnt {
+                    bail!(
+                        "Requested CUDA device index {d} is out of range (visible CUDA devices: {avail_cnt}; valid indices: 0..{avail_cnt})"
+                    );
+                }
+            }
+        } else if dev_ids_i32.is_empty() {
+            dev_ids_i32.push(0);
+        }
+
+        let is_train = optim_cfg.is_some();
+        let (lr_mults, wds) = match optim_cfg {
+            Some(oc) => oc.build_param_schedules(weights),
+            None => (Vec::new(), Vec::new()),
+        };
+
+        let n = weights.tensors.len();
+        let mut c_names = Vec::with_capacity(n);
+        let mut name_ptrs = Vec::with_capacity(n);
+        let mut data_ptrs = Vec::with_capacity(n);
+        let mut numels = Vec::with_capacity(n);
+        let mut shapes_i64: Vec<Vec<i64>> = Vec::with_capacity(n);
+        let mut shape_ptrs = Vec::with_capacity(n);
+        let mut ndims = Vec::with_capacity(n);
+
+        for pt in &weights.tensors {
+            let cs = CString::new(pt.name.as_str())?;
+            c_names.push(cs);
+            data_ptrs.push(pt.data.as_ptr());
+            numels.push(pt.data.len() as i64);
+            let s64: Vec<i64> = pt.shape.iter().map(|&d| d as i64).collect();
+            ndims.push(s64.len() as i32);
+            shapes_i64.push(s64);
+        }
+        for cs in &c_names {
+            name_ptrs.push(cs.as_ptr());
+        }
+        for s in &shapes_i64 {
+            shape_ptrs.push(s.as_ptr());
+        }
+
+        let ptr = unsafe {
+            janri_torch_create(
+                cfg.d_model as i32,
+                cfg.num_layers as i32,
+                cfg.num_heads as i32,
+                cfg.ffn_dim as i32,
+                cfg.num_pool_queries as i32,
+                cfg.pool_value_dim as i32,
+                cfg.pool_dim as i32,
+                cfg.cond_dim as i32,
+                cfg.oracle_dim as i32,
+                cfg.event_dim as i32,
+                cfg.num_event_layers as i32,
+                cfg.num_event_heads as i32,
+                cfg.event_ffn_dim as i32,
+                cfg.rms_eps,
+                cfg.eb_lambda_shrink,
+                cfg.wait_pos_weight,
+                i32::from(cfg.generation == ModelGeneration::V2),
+                i32::from(cfg.has_oracle_critic),
+                i32::from(allow_cuda),
+                dev_ids_i32.as_ptr(),
+                dev_ids_i32.len() as i32,
+                i32::from(use_bf16),
+                i32::from(is_train),
+                n as i32,
+                name_ptrs.as_ptr(),
+                data_ptrs.as_ptr(),
+                numels.as_ptr(),
+                shape_ptrs.as_ptr(),
+                ndims.as_ptr(),
+                if is_train {
+                    lr_mults.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                if is_train {
+                    wds.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+            )
+        };
+
+        if ptr.is_null() {
+            bail!("janri_torch_create returned null pointer");
+        }
+
+        Ok(Self {
+            handle: Mutex::new(RawTorchHandle(ptr)),
+            skeleton: weights.clone(),
+            using_cuda: allow_cuda,
+        })
+    }
+
+    /// Dynamically update per-parameter learning-rate multipliers (e.g. freezing Actor during `warmup_critic_epochs`).
+    pub fn set_param_lr_mults(&self, lr_mults: &[f64]) -> Result<()> {
+        if lr_mults.len() != self.skeleton.tensors.len() {
+            bail!(
+                "lr_mults length mismatch: got {}, expected {}",
+                lr_mults.len(),
+                self.skeleton.tensors.len()
+            );
+        }
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_set_lr_mults(guard.0, lr_mults.as_ptr(), lr_mults.len() as i32);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub const fn config(&self) -> &ModelConfig {
+        &self.skeleton.config
+    }
+
+    #[inline]
+    pub const fn is_using_cuda(&self) -> bool {
+        self.using_cuda
+    }
+
+    /// Snapshot live `FP32` master parameters from C++ `libtorch` back into `JanriWeights`.
+    pub fn export_weights(&self) -> JanriWeights {
+        let mut out = self.skeleton.clone();
+        let mut ptrs = Vec::with_capacity(out.tensors.len());
+        let mut numels = Vec::with_capacity(out.tensors.len());
+        for pt in &mut out.tensors {
+            ptrs.push(pt.data.as_mut_ptr());
+            numels.push(pt.data.len() as i64);
+        }
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_export_params(guard.0, ptrs.as_ptr(), numels.as_ptr());
+        }
+        out
+    }
+
+    /// Hot-reload weights into C++ `libtorch` master parameters without reallocating buffers.
+    pub fn import_weights(&self, weights: &JanriWeights) -> Result<()> {
+        if weights.tensors.len() != self.skeleton.tensors.len() {
+            bail!(
+                "parameter count mismatch on import: got {}, expected {}",
+                weights.tensors.len(),
+                self.skeleton.tensors.len()
+            );
+        }
+        let mut ptrs = Vec::with_capacity(weights.tensors.len());
+        let mut numels = Vec::with_capacity(weights.tensors.len());
+        for (src, dst) in weights.tensors.iter().zip(self.skeleton.tensors.iter()) {
+            if src.data.len() != dst.data.len() {
+                bail!("shape mismatch on parameter '{}'", dst.name);
+            }
+            ptrs.push(src.data.as_ptr());
+            numels.push(src.data.len() as i64);
+        }
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_import_params(guard.0, ptrs.as_ptr(), numels.as_ptr());
+        }
+        Ok(())
+    }
+
+    /// Snapshot in-device `FP32` EMA shadow parameters back into `JanriWeights` (called only at
+    /// epoch/checkpoint boundaries, avoiding per-minibatch PCIe `cudaMemcpyDtoH` stalls).
+    pub fn export_ema_weights(&self) -> JanriWeights {
+        let mut out = self.skeleton.clone();
+        let mut ptrs = Vec::with_capacity(out.tensors.len());
+        let mut numels = Vec::with_capacity(out.tensors.len());
+        for pt in &mut out.tensors {
+            ptrs.push(pt.data.as_mut_ptr());
+            numels.push(pt.data.len() as i64);
+        }
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_export_ema_params(guard.0, ptrs.as_ptr(), numels.as_ptr());
+        }
+        out
+    }
+
+    /// Hot-reload in-device `FP32` EMA shadow parameters without reallocating buffers.
+    pub fn import_ema_weights(&self, weights: &JanriWeights) -> Result<()> {
+        if weights.tensors.len() != self.skeleton.tensors.len() {
+            bail!(
+                "EMA parameter count mismatch on import: got {}, expected {}",
+                weights.tensors.len(),
+                self.skeleton.tensors.len()
+            );
+        }
+        let mut ptrs = Vec::with_capacity(weights.tensors.len());
+        let mut numels = Vec::with_capacity(weights.tensors.len());
+        for (src, dst) in weights.tensors.iter().zip(self.skeleton.tensors.iter()) {
+            if src.data.len() != dst.data.len() {
+                bail!("shape mismatch on EMA parameter '{}'", dst.name);
+            }
+            ptrs.push(src.data.as_ptr());
+            numels.push(src.data.len() as i64);
+        }
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_import_ema_params(guard.0, ptrs.as_ptr(), numels.as_ptr());
+        }
+        Ok(())
+    }
+
+    /// Export full `FP32` AdamW first/second moments (`exp_avg`, `exp_avg_sq`) and per-parameter `param_steps`.
+    pub fn export_optimizer_state(&self) -> OptimizerState {
+        let mut exp_avg = self.skeleton.clone();
+        let mut exp_avg_sq = self.skeleton.clone();
+        let n = self.skeleton.tensors.len();
+        let mut m1_ptrs = Vec::with_capacity(n);
+        let mut m2_ptrs = Vec::with_capacity(n);
+        let mut numels = Vec::with_capacity(n);
+        let mut param_steps = vec![0_i64; n];
+        for (t1, t2) in exp_avg
+            .tensors
+            .iter_mut()
+            .zip(exp_avg_sq.tensors.iter_mut())
+        {
+            m1_ptrs.push(t1.data.as_mut_ptr());
+            m2_ptrs.push(t2.data.as_mut_ptr());
+            numels.push(t1.data.len() as i64);
+        }
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_export_optim_state(
+                guard.0,
+                m1_ptrs.as_ptr(),
+                m2_ptrs.as_ptr(),
+                param_steps.as_mut_ptr(),
+                numels.as_ptr(),
+            );
+        }
+        OptimizerState {
+            exp_avg,
+            exp_avg_sq,
+            param_steps,
+        }
+    }
+
+    /// Hot-reload full `FP32` AdamW first/second moments (`exp_avg`, `exp_avg_sq`) and per-parameter `param_steps`.
+    pub fn import_optimizer_state(&self, state: &OptimizerState) -> Result<()> {
+        let n = self.skeleton.tensors.len();
+        if state.exp_avg.tensors.len() != n
+            || state.exp_avg_sq.tensors.len() != n
+            || state.param_steps.len() != n
+        {
+            bail!(
+                "optimizer state parameter count mismatch: expected {n}, got ({}, {}, {})",
+                state.exp_avg.tensors.len(),
+                state.exp_avg_sq.tensors.len(),
+                state.param_steps.len()
+            );
+        }
+        let mut m1_ptrs = Vec::with_capacity(n);
+        let mut m2_ptrs = Vec::with_capacity(n);
+        let mut numels = Vec::with_capacity(n);
+        for ((t1, t2), dst) in state
+            .exp_avg
+            .tensors
+            .iter()
+            .zip(state.exp_avg_sq.tensors.iter())
+            .zip(self.skeleton.tensors.iter())
+        {
+            if t1.data.len() != dst.data.len() || t2.data.len() != dst.data.len() {
+                bail!("optimizer state shape mismatch on parameter '{}'", dst.name);
+            }
+            m1_ptrs.push(t1.data.as_ptr());
+            m2_ptrs.push(t2.data.as_ptr());
+            numels.push(dst.data.len() as i64);
+        }
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_import_optim_state(
+                guard.0,
+                m1_ptrs.as_ptr(),
+                m2_ptrs.as_ptr(),
+                state.param_steps.as_ptr(),
+                numels.as_ptr(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Fast scoreboard-only batch evaluation of `TableValueHead` (`V_table(table_obs, Δw)` -> `table_v_dp[4]`),
+    /// avoiding any 12-layer backbone pass at kyoku boundaries (`[0.0; 4]` on `v1`).
+    pub fn forward_table_values(
+        &self,
+        table_obs_batch: &[[f32; TABLE_OBS_DIM]],
+        rank_weights: &[RankWeights],
+    ) -> Vec<[f32; 4]> {
+        let b = table_obs_batch.len();
+        if b == 0 {
+            return Vec::new();
+        }
+        assert_eq!(b, rank_weights.len());
+        if self.skeleton.config.generation != ModelGeneration::V2 {
+            return vec![[0.0f32; 4]; b];
+        }
+
+        let mut flat_tbl = Vec::with_capacity(b * TABLE_OBS_DIM);
+        let mut flat_dw = Vec::with_capacity(b * 4);
+        for (tbl, rw) in table_obs_batch.iter().zip(rank_weights.iter()) {
+            flat_tbl.extend_from_slice(tbl);
+            flat_dw.extend_from_slice(&rw.delta_from_tenhou());
+        }
+        let mut out_flat = vec![0.0f32; b * 4];
+        {
+            let guard = self.handle.lock();
+            unsafe {
+                janri_torch_forward_table_values(
+                    guard.0,
+                    b as i64,
+                    flat_tbl.as_ptr(),
+                    flat_dw.as_ptr(),
+                    out_flat.as_mut_ptr(),
+                );
+            }
+        }
+        let mut out = Vec::with_capacity(b);
+        for i in 0..b {
+            let mut tv = [0.0f32; 4];
+            tv.copy_from_slice(&out_flat[i * 4..(i + 1) * 4]);
+            out.push(tv);
+        }
+        out
+    }
+
+    /// Batched forward inference via C++20 `libtorch`.
+    pub fn forward_batch(
+        &self,
+        pub_obs: &[PublicObs],
+        ora_obs: Option<&[HandsOnlyOracleObs]>,
+        legal_masks: &[LegalActionMask],
+        rank_weights: &[RankWeights],
+        gating: InferenceGatingConfig,
+    ) -> Vec<InferenceOutput> {
+        let b = pub_obs.len();
+        if b == 0 {
+            return Vec::new();
+        }
+        assert_eq!(b, legal_masks.len());
+        assert_eq!(b, rank_weights.len());
+
+        let is_v2 = self.skeleton.config.generation == ModelGeneration::V2;
+        let mut pub_sp = Vec::with_capacity(b * PUBLIC_SPATIAL_FLOATS);
+        let mut pub_gl = Vec::with_capacity(b * PUBLIC_GLOBAL_DIM);
+        let mut v2_sp = if is_v2 {
+            Vec::with_capacity(b * V2_EXTRA_SPATIAL_FLOATS)
+        } else {
+            Vec::new()
+        };
+        let mut v2_gl = if is_v2 {
+            Vec::with_capacity(b * V2_EXTRA_GLOBAL_DIM)
+        } else {
+            Vec::new()
+        };
+        let mut events_u32 = if is_v2 {
+            Vec::with_capacity(b * MAX_PUBLIC_EVENTS)
+        } else {
+            Vec::new()
+        };
+        let mut event_lens = if is_v2 {
+            Vec::with_capacity(b)
+        } else {
+            Vec::new()
+        };
+        let mut table_obs = if is_v2 {
+            Vec::with_capacity(b * TABLE_OBS_DIM)
+        } else {
+            Vec::new()
+        };
+        let mut delta_w = Vec::with_capacity(b * 4);
+        let mut masks_u64 = Vec::with_capacity(b);
+
+        for i in 0..b {
+            pub_sp.extend_from_slice(&pub_obs[i].spatial);
+            pub_gl.extend_from_slice(&pub_obs[i].global);
+            if is_v2 {
+                v2_sp.extend_from_slice(&pub_obs[i].v2_spatial);
+                v2_gl.extend_from_slice(&pub_obs[i].v2_global);
+                events_u32.extend_from_slice(&pub_obs[i].events);
+                event_lens.push(pub_obs[i].event_len);
+                table_obs.extend_from_slice(&pub_obs[i].table_obs);
+            }
+            delta_w.extend_from_slice(&rank_weights[i].delta_from_tenhou());
+            masks_u64.push(legal_masks[i].0);
+        }
+
+        let eval_ora = is_v2 && self.skeleton.config.has_oracle_critic && ora_obs.is_some();
+
+        let (mut ora_sp, mut ora_gl) = (Vec::new(), Vec::new());
+        if let (true, Some(oras)) = (eval_ora, ora_obs) {
+            assert_eq!(b, oras.len());
+            ora_sp.reserve(b * ORACLE_SPATIAL_FLOATS);
+            ora_gl.reserve(b * ORACLE_GLOBAL_DIM);
+            for o in oras {
+                ora_sp.extend_from_slice(&o.spatial);
+                ora_gl.extend_from_slice(&o.global);
+            }
+        }
+
+        let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
+        let mut out_lp = vec![0.0f32; b * NUM_ACTIONS];
+        let mut out_probs = vec![0.0f32; b * NUM_ACTIONS];
+        let mut out_v_dp = vec![0.0f32; b * 4];
+        let mut out_adv = vec![0.0f32; b * NUM_ACTIONS];
+        let mut out_wait = vec![0.0f32; b * 3 * NUM_TILE_TOKENS];
+        let mut out_own = vec![0.0f32; b * 3 * NUM_TILE_TOKENS];
+        let mut out_tbl_v = vec![0.0f32; b * 4];
+        let mut out_k_ev = vec![0.0f32; b];
+        let mut out_ora_v = if eval_ora {
+            vec![0.0f32; b * 4]
+        } else {
+            Vec::new()
+        };
+
+        {
+            let guard = self.handle.lock();
+            unsafe {
+                janri_torch_forward_infer(
+                    guard.0,
+                    b as i64,
+                    pub_sp.as_ptr(),
+                    pub_gl.as_ptr(),
+                    if is_v2 {
+                        v2_sp.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if is_v2 {
+                        v2_gl.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if is_v2 {
+                        events_u32.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if is_v2 {
+                        event_lens.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if is_v2 {
+                        table_obs.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    delta_w.as_ptr(),
+                    masks_u64.as_ptr(),
+                    if eval_ora {
+                        ora_sp.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if eval_ora {
+                        ora_gl.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    out_logits.as_mut_ptr(),
+                    out_lp.as_mut_ptr(),
+                    out_probs.as_mut_ptr(),
+                    out_v_dp.as_mut_ptr(),
+                    out_adv.as_mut_ptr(),
+                    out_wait.as_mut_ptr(),
+                    out_own.as_mut_ptr(),
+                    out_tbl_v.as_mut_ptr(),
+                    out_k_ev.as_mut_ptr(),
+                    if eval_ora {
+                        out_ora_v.as_mut_ptr()
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                );
+            }
+        }
+
+        let mut results = Vec::with_capacity(b);
+        for i in 0..b {
+            let mut policy_logits = [0.0f32; NUM_ACTIONS];
+            let mut masked_log_probs = [f32::NEG_INFINITY; NUM_ACTIONS];
+            let mut probs = [0.0f32; NUM_ACTIONS];
+            let mut v_dp = [0.0f32; 4];
+            let mut table_v_dp = [0.0f32; 4];
+            let mut advantages = [0.0f32; NUM_ACTIONS];
+            let mut opp_wait_probs = [[0.0f32; NUM_TILE_TOKENS]; 3];
+            let mut opp_owns_probs = [[0.0f32; NUM_TILE_TOKENS]; 3];
+
+            policy_logits.copy_from_slice(&out_logits[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS]);
+            v_dp.copy_from_slice(&out_v_dp[i * 4..(i + 1) * 4]);
+            table_v_dp.copy_from_slice(&out_tbl_v[i * 4..(i + 1) * 4]);
+            advantages.copy_from_slice(&out_adv[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS]);
+
+            for opp in 0..3 {
+                let base = (i * 3 + opp) * NUM_TILE_TOKENS;
+                opp_wait_probs[opp].copy_from_slice(&out_wait[base..base + NUM_TILE_TOKENS]);
+                opp_owns_probs[opp].copy_from_slice(&out_own[base..base + NUM_TILE_TOKENS]);
+            }
+
+            let mask = legal_masks[i];
+            let at_kan_select = pub_obs[i].global[62] > 0.5;
+            let risk_gated = gating.deal_in_risk_penalty > 0.0 && !at_kan_select;
+            if risk_gated {
+                apply_deal_in_risk_gating(
+                    &pub_obs[i],
+                    mask,
+                    at_kan_select,
+                    gating.deal_in_risk_penalty,
+                    &opp_wait_probs,
+                    &mut policy_logits,
+                );
+            }
+            let mino_gated =
+                apply_minogashi_gate(&pub_obs[i], mask, gating, &advantages, &mut policy_logits);
+            if risk_gated || mino_gated {
+                let (mlp, pr) = compute_masked_log_softmax(&policy_logits, mask);
+                masked_log_probs = mlp;
+                probs = pr;
+            } else {
+                for act in mask.iter() {
+                    let a = act.index();
+                    masked_log_probs[a] = out_lp[i * NUM_ACTIONS + a];
+                    probs[a] = out_probs[i * NUM_ACTIONS + a];
+                }
+            }
+
+            let rw = rank_weights[i].0;
+            let expected_utility =
+                rw[0] * v_dp[0] + rw[1] * v_dp[1] + rw[2] * v_dp[2] + rw[3] * v_dp[3];
+            let table_expected_utility = rw[0] * table_v_dp[0]
+                + rw[1] * table_v_dp[1]
+                + rw[2] * table_v_dp[2]
+                + rw[3] * table_v_dp[3];
+            let oracle_v_dp = eval_ora.then(|| {
+                let mut ov = [0.0f32; 4];
+                ov.copy_from_slice(&out_ora_v[i * 4..(i + 1) * 4]);
+                ov
+            });
+
+            results.push(InferenceOutput {
+                policy_logits,
+                masked_log_probs,
+                probs,
+                v_dp,
+                expected_utility,
+                advantages,
+                opp_wait_probs,
+                opp_owns_probs,
+                table_v_dp,
+                table_expected_utility,
+                kyoku_delta_ev: out_k_ev[i],
+                oracle_v_dp,
+            });
+        }
+
+        results
+    }
+
+    /// Execute one Foundation SL autograd + AdamW step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_sl_step(
+        &self,
+        batch: &SlBatch,
+        value_loss_coef: f32,
+        wait_loss_coef: f32,
+        base_lr: f32,
+        max_grad_norm: f32,
+        ema_decay: f32,
+    ) -> SlStepMetrics {
+        assert!(batch.batch_size > 0, "empty SlBatch");
+        let mut metrics = [0.0f32; 5];
+        let owns_ptr = batch
+            .target_owns
+            .as_ref()
+            .map_or(std::ptr::null(), |v| v.as_ptr());
+
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_train_sl_step(
+                guard.0,
+                batch.batch_size as i64,
+                batch.pub_sp.as_ptr(),
+                batch.pub_gl.as_ptr(),
+                batch.delta_w.as_ptr(),
+                batch.legal_masks.as_ptr(),
+                batch.target_policy.as_ptr(),
+                batch.target_v_dp.as_ptr(),
+                batch.target_wait.as_ptr(),
+                owns_ptr,
+                value_loss_coef,
+                wait_loss_coef,
+                base_lr,
+                max_grad_norm,
+                ema_decay,
+                metrics.as_mut_ptr(),
+            );
+        }
+        SlStepMetrics {
+            policy_loss: metrics[0],
+            value_loss: metrics[1],
+            wait_loss: metrics[2],
+            grad_norm: metrics[3],
+            top1_acc: metrics[4],
+        }
+    }
+
+    /// Execute one Stage 4 Offline MPO & Empirical-Bayes `AdvHead` calibration autograd + AdamW step.
+    pub fn train_mpo_step(
+        &self,
+        batch: &MpoBatch,
+        beta_mpo: f32,
+        base_lr: f32,
+        max_grad_norm: f32,
+        ema_decay: f32,
+    ) -> MpoStepMetrics {
+        assert!(batch.batch_size > 0, "empty MpoBatch");
+        let mut metrics = [0.0f32; 5];
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_train_mpo_step(
+                guard.0,
+                batch.batch_size as i64,
+                batch.pub_sp.as_ptr(),
+                batch.pub_gl.as_ptr(),
+                batch.delta_w.as_ptr(),
+                batch.legal_masks.as_ptr(),
+                batch.actions.as_ptr(),
+                batch.target_adv.as_ptr(),
+                batch.target_v_dp.as_ptr(),
+                batch.prior_log_probs.as_ptr(),
+                beta_mpo,
+                base_lr,
+                max_grad_norm,
+                ema_decay,
+                metrics.as_mut_ptr(),
+            );
+        }
+        MpoStepMetrics {
+            mpo_policy_loss: metrics[0],
+            adv_loss: metrics[1],
+            value_loss: metrics[2],
+            grad_norm: metrics[3],
+            top1_acc: metrics[4],
+        }
+    }
+
+    /// Execute one Online RL (`v1` KL-PPO or `v2` Multi-Ruleset `R-NaD` + Dual-Head Critic) autograd + LLRD AdamW step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_rl_step(
+        &self,
+        batch: &RlBatch,
+        clip_eps: f32,
+        beta_kl: f32,
+        oracle_critic_weight: f32,
+        base_lr: f32,
+        max_grad_norm: f32,
+        ema_decay: f32,
+    ) -> RlStepMetrics {
+        let b = batch.batch_size;
+        assert!(b > 0, "empty RlBatch");
+        assert_eq!(batch.kl_active_mask.len(), b);
+        assert_eq!(batch.raw_advantages.len(), b);
+        let mut metrics = [0.0f32; 9];
+        let is_v2 = self.skeleton.config.generation == ModelGeneration::V2;
+        let osp_ptr = batch
+            .ora_sp
+            .as_ref()
+            .map_or(std::ptr::null(), |v| v.as_ptr());
+        let ogl_ptr = batch
+            .ora_gl
+            .as_ref()
+            .map_or(std::ptr::null(), |v| v.as_ptr());
+        let v2_sp_ptr = if is_v2 && batch.v2_sp.len() == b * V2_EXTRA_SPATIAL_FLOATS {
+            batch.v2_sp.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let v2_gl_ptr = if is_v2 && batch.v2_gl.len() == b * V2_EXTRA_GLOBAL_DIM {
+            batch.v2_gl.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let ev_u32_ptr = if is_v2 && batch.events_u32.len() == b * MAX_PUBLIC_EVENTS {
+            batch.events_u32.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let ev_len_ptr = if is_v2 && batch.event_lens.len() == b {
+            batch.event_lens.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let tbl_ptr = if is_v2 && batch.table_obs.len() == b * TABLE_OBS_DIM {
+            batch.table_obs.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let term_vdp_ptr = if is_v2 && batch.terminal_v_dp.len() == b * 4 {
+            batch.terminal_v_dp.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let kdelta_ptr = if is_v2 && batch.kyoku_net_delta.len() == b {
+            batch.kyoku_net_delta.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_train_rl_step(
+                guard.0,
+                b as i64,
+                batch.pub_sp.as_ptr(),
+                batch.pub_gl.as_ptr(),
+                v2_sp_ptr,
+                v2_gl_ptr,
+                ev_u32_ptr,
+                ev_len_ptr,
+                tbl_ptr,
+                batch.delta_w.as_ptr(),
+                batch.rank_w.as_ptr(),
+                batch.legal_masks.as_ptr(),
+                batch.actions.as_ptr(),
+                batch.old_log_probs.as_ptr(),
+                batch.ref_log_probs.as_ptr(),
+                batch.advantages.as_ptr(),
+                batch.raw_advantages.as_ptr(),
+                batch.target_v_dp.as_ptr(),
+                term_vdp_ptr,
+                kdelta_ptr,
+                batch.actor_active_mask.as_ptr(),
+                batch.kl_active_mask.as_ptr(),
+                osp_ptr,
+                ogl_ptr,
+                clip_eps,
+                beta_kl,
+                batch.entropy_bonus_coef,
+                oracle_critic_weight,
+                base_lr,
+                max_grad_norm,
+                ema_decay,
+                metrics.as_mut_ptr(),
+            );
+        }
+        RlStepMetrics {
+            policy_loss: metrics[0],
+            value_loss: metrics[1],
+            kl_div: metrics[2],
+            oracle_value_loss: metrics[3],
+            grad_norm: metrics[4],
+            policy_entropy: metrics[5],
+            clip_fraction: metrics[6],
+            table_value_loss: metrics[7],
+            hl_gauss_loss: metrics[8],
+        }
+    }
+}

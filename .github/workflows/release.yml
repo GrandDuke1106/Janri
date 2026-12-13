@@ -1,0 +1,26 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-pure-cpu-binary:
+    name: Build Standalone Pure-CPU Binary (Linux x86_64)
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build zero-libtorch single binary
+        run: |
+          cargo build --release -p janri-cli --no-default-features --features pure-cpu
+          tar -czf janri-linux-x86_64.tar.gz -C target/release janri
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: janri-linux-x86_64.tar.gz

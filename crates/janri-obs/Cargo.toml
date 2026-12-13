@@ -1,0 +1,10 @@
+[package]
+name = "janri-obs"
+description = "High-speed PublicObs (96x34 + 64D) and compile-time non-spoiler HandsOnlyOracleObs (24x34 + 24D) feature encoders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+janri-core = { version = "1.0.0", path = "../janri-core" }
+janri-shanten = { version = "1.0.0", path = "../janri-shanten" }
