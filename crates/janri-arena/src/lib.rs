@@ -861,29 +861,44 @@ mod tests {
                         assert_eq!(x.to_bits(), y.to_bits());
                     }
                 }
-                assert_eq!(
-                    ds.behavior_log_prob.to_bits(),
-                    ls.behavior_log_prob.to_bits()
-                );
-                for a in 0..NUM_ACTIONS {
-                    assert_eq!(
-                        ds.ref_log_probs[a].to_bits(),
-                        ls.ref_log_probs[a].to_bits(),
-                        "ref_log_probs[{a}] bit mismatch"
+                #[inline]
+                fn assert_nn_f32_parity(a: f32, b: f32, label: &str) {
+                    #[cfg(not(feature = "libtorch"))]
+                    assert_eq!(a.to_bits(), b.to_bits(), "{label} bit mismatch");
+                    #[cfg(feature = "libtorch")]
+                    assert!(
+                        a.to_bits() == b.to_bits() || (a - b).abs() < 1e-4,
+                        "{label} MKL batch-tile tolerance exceeded: left={a}, right={b}"
                     );
                 }
+
+                assert_nn_f32_parity(
+                    ds.behavior_log_prob,
+                    ls.behavior_log_prob,
+                    "behavior_log_prob",
+                );
+                for a in 0..NUM_ACTIONS {
+                    assert_nn_f32_parity(ds.ref_log_probs[a], ls.ref_log_probs[a], "ref_log_probs");
+                }
                 for r in 0..4 {
-                    assert_eq!(ds.v_public_pred[r].to_bits(), ls.v_public_pred[r].to_bits());
+                    assert_nn_f32_parity(ds.v_public_pred[r], ls.v_public_pred[r], "v_public_pred");
                     assert_eq!(ds.terminal_v_dp[r].to_bits(), ls.terminal_v_dp[r].to_bits());
                 }
+                assert_eq!(ds.v_oracle_pred.is_some(), ls.v_oracle_pred.is_some());
+                if let (Some(dv), Some(lv)) = (ds.v_oracle_pred, ls.v_oracle_pred) {
+                    for r in 0..4 {
+                        assert_nn_f32_parity(dv[r], lv[r], "v_oracle_pred");
+                    }
+                }
                 assert_eq!(
-                    ds.v_oracle_pred.map(|v| v.map(f32::to_bits)),
-                    ls.v_oracle_pred.map(|v| v.map(f32::to_bits))
+                    ds.post_kyoku_table_v_dp.is_some(),
+                    ls.post_kyoku_table_v_dp.is_some()
                 );
-                assert_eq!(
-                    ds.post_kyoku_table_v_dp.map(|v| v.map(f32::to_bits)),
-                    ls.post_kyoku_table_v_dp.map(|v| v.map(f32::to_bits))
-                );
+                if let (Some(dt), Some(lt)) = (ds.post_kyoku_table_v_dp, ls.post_kyoku_table_v_dp) {
+                    for r in 0..4 {
+                        assert_nn_f32_parity(dt[r], lt[r], "post_kyoku_table_v_dp");
+                    }
+                }
                 assert_eq!(ds.kyoku_net_delta.to_bits(), ls.kyoku_net_delta.to_bits());
                 assert_eq!(ds.terminal_utility.to_bits(), ls.terminal_utility.to_bits());
             }
@@ -1051,10 +1066,16 @@ mod tests {
             dist_rep.challenger_stats.rank_counts,
             local_rep.challenger_stats.rank_counts
         );
+        let aivat_tol = if cfg!(feature = "libtorch") {
+            1e-5
+        } else {
+            1e-12
+        };
         assert!((dist_rep.mean_utility - local_rep.mean_utility).abs() < 1e-12);
-        assert!((dist_rep.aivat_utility - local_rep.aivat_utility).abs() < 1e-12);
+        assert!((dist_rep.aivat_utility - local_rep.aivat_utility).abs() < aivat_tol);
         assert!(
-            (dist_rep.paired_se_aivat_utility - local_rep.paired_se_aivat_utility).abs() < 1e-12
+            (dist_rep.paired_se_aivat_utility - local_rep.paired_se_aivat_utility).abs()
+                < aivat_tol
         );
         assert_eq!(
             dist_rep.challenger_stats.rounds,
