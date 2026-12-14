@@ -106,7 +106,7 @@ fn compile_libtorch_bridge() {
 
     let cuda_inc = cuda_inc_candidates
         .into_iter()
-        .find(|p| p.join("cuda_runtime_api.h").exists());
+        .find(|p| p.join("cuda_runtime_api.h").exists() && p.join("crt/host_config.h").exists());
 
     let mut cudart_lib_candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(cuda_home) = std::env::var("CUDA_HOME").or_else(|_| std::env::var("CUDA_PATH")) {

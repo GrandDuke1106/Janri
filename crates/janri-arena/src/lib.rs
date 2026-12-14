@@ -1170,6 +1170,11 @@ mod tests {
 
         // Missing base key MUST return a clean error rather than corrupt bytes.
         assert!(decode_safetensors_xor_delta_gz(&delta_gz, |_| None).is_err());
+
+        // Verify `rustls 0.23` (`ring` CryptoProvider) builds outbound `wss://` TLS ClientConfig out of the box!
+        let _tls_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
     }
 
     #[test]
