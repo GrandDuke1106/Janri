@@ -562,6 +562,16 @@ impl OpponentLeague {
         }
         let seq = self.next_snapshot_seq;
         self.next_snapshot_seq += 1;
+        let active_non_pinned = self
+            .entries
+            .iter()
+            .zip(self.active_mask.iter())
+            .filter(|(e, act)| !e.pinned && !e.is_examiner && **act)
+            .count();
+        let initial_active = pinned
+            || is_examiner
+            || self.cfg.active_cohort_size == 0
+            || active_non_pinned < self.cfg.active_cohort_size;
         self.entries.push(LeagueEntry {
             id: id.into(),
             client,
@@ -572,7 +582,7 @@ impl OpponentLeague {
             is_examiner,
             snapshot_seq: seq,
         });
-        self.active_mask.push(true);
+        self.active_mask.push(initial_active);
         while self.entries.len() > self.max_snapshots {
             let evict_idx = self.select_eviction_index();
             self.entries.remove(evict_idx);

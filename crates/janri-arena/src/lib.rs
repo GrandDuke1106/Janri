@@ -16,8 +16,9 @@ pub use batcher::{
 pub use buffer::{PlayerEpisode, StepRecord, TrajectoryRingBuffer, compute_terminal_v_dp};
 pub use distributed::{
     ActiveJobSpec, DISTRIBUTED_PROTOCOL_VERSION, WEIGHT_CHUNK_BYTES, WorkerClientConfig,
-    WorkerCoordinator, WorkerCoordinatorConfig, evaluate_duplicate_4seat_distributed,
-    hash_janri_weights, run_self_play_games_distributed, run_worker, sha256_hex,
+    WorkerCoordinator, WorkerCoordinatorConfig, decode_safetensors_xor_delta_gz,
+    encode_safetensors_xor_delta_gz, evaluate_duplicate_4seat_distributed, hash_janri_weights,
+    run_self_play_games_distributed, run_worker, sha256_hex, split_safetensors_header_and_data,
 };
 pub use duplicate::{DuplicateConfig, DuplicateReport, TacticalStats, evaluate_duplicate_4seat};
 pub use league::{LeagueEntry, LeagueSamplingSpec, OpponentLeague, SeatAssignmentConfig};
@@ -1091,6 +1092,298 @@ mod tests {
                 < 1e-12
         );
 
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_bf16_xor_byte_plane_delta_lossless_with_shuffled_header_and_compression() {
+        use janri_nn::SafetensorsDtype;
+
+        let base_w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 4242);
+        let mut next_w = base_w.clone();
+        // Apply realistic small RL parameter updates (~5e-4) so BF16 exponents mostly match.
+        for (t_idx, pt) in next_w.tensors.iter_mut().enumerate() {
+            for (i, val) in pt.data.iter_mut().enumerate() {
+                let delta = (((t_idx * 31 + i) as f32) * 0.137).sin() * 5e-4;
+                *val += delta;
+            }
+        }
+
+        let base_bytes = base_w
+            .to_safetensors_bytes(SafetensorsDtype::BF16, false)
+            .expect("serialize base BF16");
+        let next_bytes = next_w
+            .to_safetensors_bytes(SafetensorsDtype::BF16, false)
+            .expect("serialize next BF16");
+
+        // Construct a synthetic `.safetensors` buffer for `base_w` with a deliberately altered
+        // JSON header length and reordered metadata keys (simulating arbitrary `HashMap` key order)
+        // while keeping the exact same 16-bit tensor data section.
+        let (orig_base_hdr, base_data) =
+            split_safetensors_header_and_data(&base_bytes).expect("split base");
+        let (next_hdr, next_data) =
+            split_safetensors_header_and_data(&next_bytes).expect("split next");
+        assert_eq!(base_data.len(), next_data.len());
+
+        let orig_json = std::str::from_utf8(&orig_base_hdr[8..]).unwrap();
+        // Pad valid JSON header with extra trailing spaces (changing header byte length & bytes!)
+        let padded_json = format!("{orig_json}        ");
+        let mut shuffled_hdr_base_bytes =
+            Vec::with_capacity(8 + padded_json.len() + base_data.len());
+        shuffled_hdr_base_bytes.extend_from_slice(&(padded_json.len() as u64).to_le_bytes());
+        shuffled_hdr_base_bytes.extend_from_slice(padded_json.as_bytes());
+        shuffled_hdr_base_bytes.extend_from_slice(base_data);
+        assert_ne!(
+            shuffled_hdr_base_bytes.len(),
+            next_bytes.len(),
+            "header lengths must differ to verify header-order independence"
+        );
+        assert_ne!(&shuffled_hdr_base_bytes[..8], &next_hdr[..8]);
+
+        let delta_gz =
+            encode_safetensors_xor_delta_gz("base_v2_ep261", &shuffled_hdr_base_bytes, &next_bytes)
+                .expect("encode XOR delta failed");
+
+        // Compare compressed XOR byte-plane delta size against full compressed `.safetensors`
+        let full_gz = {
+            use flate2::Compression;
+            use flate2::write::GzEncoder;
+            use std::io::Write;
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&next_bytes).unwrap();
+            enc.finish().unwrap()
+        };
+        assert!(
+            delta_gz.len() * 2 < full_gz.len(),
+            "expected BF16 High/Low Byte-Plane XOR delta ({} B) to be < 50% of full gzip ({} B)",
+            delta_gz.len(),
+            full_gz.len()
+        );
+
+        let reconstructed = decode_safetensors_xor_delta_gz(&delta_gz, |bk| {
+            (bk == "base_v2_ep261").then_some(shuffled_hdr_base_bytes.as_slice())
+        })
+        .expect("decode XOR delta failed");
+
+        assert_eq!(reconstructed, next_bytes);
+        assert_eq!(sha256_hex(&reconstructed), sha256_hex(&next_bytes));
+
+        // Missing base key MUST return a clean error rather than corrupt bytes.
+        assert!(decode_safetensors_xor_delta_gz(&delta_gz, |_| None).is_err());
+    }
+
+    #[test]
+    fn test_distributed_worker_sync_every_3_xor_delta_and_generation_force_sync() {
+        use janri_nn::SafetensorsDtype;
+
+        let cache_dir = unique_arena_test_dir("sync_every_3_xor");
+        let coord = WorkerCoordinator::bind(WorkerCoordinatorConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            auth_token: Some("xor_sync_token".to_string()),
+            wire_bf16: true,
+            worker_sync_every: 3,
+            master_participates: false,
+            allow_rollover_overshoot: true,
+            ..WorkerCoordinatorConfig::default()
+        })
+        .expect("bind coordinator");
+        let ws_url = format!("ws://{}", coord.local_addr());
+
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_cl = Arc::clone(&stop_flag);
+        let worker_cache = cache_dir.join("w0");
+        let worker_handle = thread::spawn(move || {
+            let _ = run_worker(WorkerClientConfig {
+                connect_url: ws_url,
+                auth_token: Some("xor_sync_token".to_string()),
+                worker_name: "xor-delta-worker".to_string(),
+                use_cuda: false,
+                cuda_device: 0,
+                use_bf16: false,
+                num_envs: 4,
+                cache_dir: worker_cache,
+                max_sessions: Some(1),
+                stop_flag: stop_cl,
+            });
+        });
+
+        let perturb_engine = |eng: &Arc<InferenceEngine>, step_tag: f32| {
+            let mut w = eng.export_weights();
+            for pt in &mut w.tensors {
+                for (i, v) in pt.data.iter_mut().enumerate() {
+                    if i % 7 == 0 {
+                        *v += 0.002 * step_tag;
+                    }
+                }
+            }
+            eng.import_weights(&w).expect("import perturbed weights");
+        };
+
+        let learner_eng = make_tiny_v2_engine(5101);
+        let magnet_stripped = make_tiny_v2_engine(5102).export_weights().strip_oracle_critic();
+        let magnet_eng = Arc::new(InferenceEngine::new_pure_cpu(magnet_stripped));
+        let snap1 = Arc::new(InferenceEngine::new_pure_cpu(
+            make_tiny_v2_engine(5103)
+                .export_weights()
+                .strip_oracle_critic(),
+        ));
+        let snap2 = Arc::new(InferenceEngine::new_pure_cpu(
+            make_tiny_v2_engine(5104)
+                .export_weights()
+                .strip_oracle_critic(),
+        ));
+
+        let mut league = OpponentLeague::new(
+            8,
+            SeatAssignmentConfig {
+                self_play_seat_prob: 0.50,
+                pfsp_power: 2.0,
+                min_learner_seats: 1,
+                examiner_floor_prob: 0.25,
+                active_cohort_size: 2,
+            },
+        );
+        league.add_examiner_snapshot("exam_0", snap1);
+        league.add_snapshot("hist_1", snap2);
+
+        let learner_cli = BatchClient::direct(Arc::clone(&learner_eng));
+        let magnet_cli = BatchClient::direct(Arc::clone(&magnet_eng));
+        let mut rng = ChaCha8Rng::seed_from_u64(2026);
+
+        let base_sp_cfg = SelfPlayConfig {
+            num_games: 3,
+            temperature: 1.0,
+            collect_oracle_obs: true,
+            ruleset_mix: RulesetMixConfig::v1_tenhou_only(),
+            exploiter_cond_prob: 0.0,
+            base_seed: 91_000,
+        };
+
+        // Epoch 1 (`gen = 1`): initial cold connect -> `will_sync_on_epoch(1, 1) == true`.
+        // Sequential model fetch streams 1 full `has_oracle=true` learner + 1 full `has_oracle=false`
+        // magnet, and ALREADY uses XOR-delta for the remaining 2 `has_oracle=false` league models!
+        assert!(coord.will_sync_on_epoch(1, 1));
+        league.refresh_epoch_cohort(&mut rng);
+        let (_, st1) = run_self_play_games_distributed(
+            &learner_cli,
+            Some(&magnet_cli),
+            Some(&mut league),
+            &base_sp_cfg,
+            1,
+            1,
+            Some(&coord),
+        )
+        .unwrap();
+        assert_eq!(st1.games_completed, 3);
+        let (delta_after_ep1, full_after_ep1, _, _) = coord.transfer_stats();
+        assert_eq!(
+            full_after_ep1, 2,
+            "cold start should need only 2 full downloads (1 oracle + 1 stripped), got {full_after_ep1}"
+        );
+        assert_eq!(
+            delta_after_ep1, 2,
+            "remaining 2 stripped league models on cold start should already hit XOR delta, got {delta_after_ep1}"
+        );
+
+        // Epochs 2 & 3 (`gen = 1`): learner mutates on Master, but `worker_sync_every = 3`
+        // skips publishing to remote Workers -> 0 full and 0 delta transfers!
+        for ep_rev in [2u64, 3u64] {
+            perturb_engine(&learner_eng, ep_rev as f32);
+            assert!(
+                !coord.will_sync_on_epoch(ep_rev, 1),
+                "epoch {ep_rev} must skip remote sync under worker_sync_every=3"
+            );
+            let sp_cfg = SelfPlayConfig {
+                base_seed: 91_000 + ep_rev * 1_000,
+                ..base_sp_cfg
+            };
+            let (_, st_mid) = run_self_play_games_distributed(
+                &learner_cli,
+                Some(&magnet_cli),
+                Some(&mut league),
+                &sp_cfg,
+                ep_rev,
+                1,
+                Some(&coord),
+            )
+            .unwrap();
+            assert_eq!(st_mid.games_completed, 3);
+        }
+        let (delta_after_ep3, full_after_ep3, _, _) = coord.transfer_stats();
+        assert_eq!(full_after_ep3, full_after_ep1);
+        assert_eq!(
+            delta_after_ep3, delta_after_ep1,
+            "intermediate epochs 2 & 3 must incur 0 model transfers"
+        );
+
+        // Epoch 4 (`gen = 1`, `1 + 3 == 4`): scheduled sync epoch!
+        // Coordinator MUST still retain Epoch 1's transient learner baseline (`prune_stale_transient_models`
+        // exemption) and serve Epoch 4's learner via 100% BF16 XOR delta (`0` new full transfers)!
+        perturb_engine(&learner_eng, 4.0);
+        assert!(coord.will_sync_on_epoch(4, 1));
+        league.refresh_epoch_cohort(&mut rng);
+        let (_, st4) = run_self_play_games_distributed(
+            &learner_cli,
+            Some(&magnet_cli),
+            Some(&mut league),
+            &SelfPlayConfig {
+                base_seed: 94_000,
+                ..base_sp_cfg
+            },
+            4,
+            1,
+            Some(&coord),
+        )
+        .unwrap();
+        assert_eq!(st4.games_completed, 3);
+        let (delta_after_ep4, full_after_ep4, _, _) = coord.transfer_stats();
+        assert_eq!(
+            full_after_ep4, full_after_ep3,
+            "epoch 4 scheduled sync must NOT fall back to full transfer"
+        );
+        assert_eq!(
+            delta_after_ep4,
+            delta_after_ep3 + 1,
+            "epoch 4 learner sync must hit BF16 XOR delta against retained epoch 1 baseline"
+        );
+
+        // Epoch 5 (`gen = 2`, Magnet Promotion / Warmup Unfreeze 1 epoch after sync):
+        // `generation_id` bump MUST immediately force sync via XOR delta AND drop stale gen=1 rollovers!
+        perturb_engine(&learner_eng, 5.0);
+        let new_learner_key = hash_janri_weights(&learner_eng.export_weights(), SafetensorsDtype::BF16);
+        assert!(!new_learner_key.is_empty());
+        assert!(
+            coord.will_sync_on_epoch(5, 2),
+            "generation_id bump must force immediate sync even mid-cycle"
+        );
+        let (eps5, st5) = run_self_play_games_distributed(
+            &learner_cli,
+            Some(&magnet_cli),
+            Some(&mut league),
+            &SelfPlayConfig {
+                base_seed: 95_000,
+                ..base_sp_cfg
+            },
+            5,
+            2,
+            Some(&coord),
+        )
+        .unwrap();
+        assert_eq!(st5.games_completed, 3);
+        for ep in &eps5 {
+            assert!(
+                (95_000..95_100).contains(&ep.game_id),
+                "stale generation rollover game_id={} leaked across generation_id=2 bump!",
+                ep.game_id
+            );
+        }
+        let (delta_after_ep5, full_after_ep5, _, _) = coord.transfer_stats();
+        assert_eq!(full_after_ep5, full_after_ep4);
+        assert_eq!(delta_after_ep5, delta_after_ep4 + 1);
+
+        stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(coord);
+        let _ = worker_handle.join();
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

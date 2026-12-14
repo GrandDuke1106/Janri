@@ -86,6 +86,10 @@ const fn default_examiner_retire_epochs() -> Option<usize> {
     Some(120)
 }
 
+const fn default_worker_sync_every() -> usize {
+    1
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -557,6 +561,10 @@ pub struct V2RnadConfig {
     pub worker_listen: Option<String>,
     #[serde(default)]
     pub worker_token: Option<String>,
+    /// Period (in self-play epochs) between publishing refreshed learner weights & league cohorts
+    /// to remote Workers (`1` default; `> 1` skips intermediate uploads while immediately syncing on `generation_id` changes).
+    #[serde(default = "default_worker_sync_every")]
+    pub worker_sync_every: usize,
     pub seed: u64,
     #[serde(default = "default_f32_dtype")]
     pub save_dtype: SafetensorsDtype,
@@ -641,6 +649,7 @@ impl Default for V2RnadConfig {
             allow_pure_cpu_smoke: false,
             worker_listen: None,
             worker_token: None,
+            worker_sync_every: 1,
             seed: 2027,
             save_dtype: SafetensorsDtype::F32,
             strip_oracle_on_output: true,
@@ -821,6 +830,7 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
             listen_addr: addr.clone(),
             auth_token: cfg.worker_token.clone(),
             wire_bf16: cfg.use_bf16,
+            worker_sync_every: cfg.worker_sync_every.max(1),
             ..WorkerCoordinatorConfig::default()
         })?),
         None => None,
@@ -1095,6 +1105,7 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
             .active_league_cohort
             .max(1)
             .min(league.max_snapshots().max(1));
+        let mut retired_examiner_this_epoch = false;
         if let Some(retire_ep) = cfg.examiner_retire_epochs
             && epoch_idx >= retire_ep
             && league.has_retirable_examiner()
@@ -1102,6 +1113,7 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
         {
             let retired_cnt = league.retire_examiners();
             if retired_cnt > 0 {
+                retired_examiner_this_epoch = true;
                 eprintln!(
                     "[train-v2-rnad] ep {}/{}: retired {retired_cnt} initial v1 examiner/seed entry from OpponentLeague ({} pure v2 snapshots active)",
                     epoch_idx + 1,
@@ -1141,8 +1153,16 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
                 None => cfg.examiner_floor_prob,
             }
         };
+        let epoch_rev = (epoch_idx + 1) as u64;
+        let generation_id = 1u64 + (magnet_updates as u64) + u64::from(!in_critic_warmup);
         league.set_examiner_floor_prob(cur_examiner_floor);
-        league.refresh_epoch_cohort(&mut rng);
+        let should_refresh_cohort = retired_examiner_this_epoch
+            || coordinator
+                .as_ref()
+                .is_none_or(|c| c.will_sync_on_epoch(epoch_rev, generation_id));
+        if should_refresh_cohort {
+            league.refresh_epoch_cohort(&mut rng);
+        }
         let cur_lr = cooldown.lr_at(base_lr, progress);
         let cur_ema_decay = cooldown.ema_decay_at(progress);
         let cur_oracle_alpha = if has_oracle {
@@ -1162,13 +1182,12 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
                 .wrapping_add((epoch_idx as u64).wrapping_mul(1_000_003)),
         };
 
-        let generation_id = 1u64 + (magnet_updates as u64) + u64::from(!in_critic_warmup);
         let (episodes, stats) = run_self_play_games_distributed(
             &learner_client,
             Some(&magnet_client),
             Some(&mut league),
             &sp_cfg,
-            (epoch_idx + 1) as u64,
+            epoch_rev,
             generation_id,
             coordinator.as_ref(),
         )?;

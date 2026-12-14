@@ -8,7 +8,7 @@
 > - **路线 C（零人类数据纯自博弈：Tabula Rasa 从随机初始化直训 `Janri v2`）**：完全不依赖任何人类牌谱或 `v1` 权重，省略 `--warm-start` 直接在 `25.29M` 完整 `Janri v2` 架构上从零启动纯自博弈（详见 **`Step 2 (2.2)`** 专属超参数与算力说明）。
 >
 > **前置准备、精度契约与可选多卡加速**：
-> - 训练与大规模 GPU 复式评测需以 `--features libtorch` 编译 `janri-cli`（详见 **[从源码编译：pure-cpu 与 libtorch 双后端](../getting-started/build-from-source.md)**）。以下全部命令默认面向**单张支持 `BF16` 的 24GB GPU**（如 RTX 3090 Ti / RTX 4090）与 16~32 线程 CPU；若拥有多张本地 GPU 或外部云 GPU / Colab 节点，可随时结合 **[多显卡加速与跨网热插拔集群（可选）](./distributed-multi-gpu.md)** 线性扩展采样与评测吞吐。
+> - 训练与大规模 GPU 复式评测需以 `--features libtorch` 编译 `janri-cli`（详见 **[从源码编译：pure-cpu 与 libtorch 双后端](../getting-started/build-from-source.md)**）。以下全部命令默认面向**单张支持 `BF16` 的 24GB GPU**（如 RTX 3090 Ti / RTX 4090）与 16~32 线程 CPU；若拥有多张本地 GPU 或远端 GPU 计算节点，可随时结合 **[多显卡加速与跨网热插拔集群（可选）](./distributed-multi-gpu.md)** 线性扩展采样与评测吞吐。
 > - **计算精度 vs 存储精度（Lossless `FP32` Default Storage）**：所有 GPU 训练与融合命令通过 `--cuda --bf16` 开启 GPU `BF16` 混合精度 TensorCore 运算（搭配 `FP32` 主权重与归约），而导出的 `.safetensors` 检查点**默认以无损 `FP32` 精度落盘**——完整保留尾段 `EMA(0.9999)` 约 `~1e-4` 量级的精细权重更新，确保后续 `Greedy Model Soup` 参数空间算术平均不因 `BF16` 尾数截断损失融合增益；若在最终部署时需要半体积权重文件，可显式追加可选的 `--save-bf16` 标志。
 > - **注意显式传入生产级 `--max-steps` 与 `--epochs`**：CLI 子命令的内置缺省步数/轮数（如 `--max-steps 20000`、`--epochs 100`）仅用于单机快速功能冒烟验证；**正式完整复现请务必显式传入下方命令中的生产级步数与轮数**。
 

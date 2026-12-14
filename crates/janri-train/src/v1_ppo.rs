@@ -59,6 +59,10 @@ const fn default_max_tail_checkpoints() -> usize {
     24
 }
 
+const fn default_worker_sync_every() -> usize {
+    1
+}
+
 /// Configuration for `Janri v1` Online KL-Anchored PFSP PPO (`run_v1_ppo`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct V1PpoConfig {
@@ -115,6 +119,10 @@ pub struct V1PpoConfig {
     pub worker_listen: Option<String>,
     #[serde(default)]
     pub worker_token: Option<String>,
+    /// Period (in self-play epochs) between publishing refreshed learner weights & league cohorts
+    /// to remote Workers (`1` default; `> 1` skips intermediate uploads while immediately syncing on `generation_id` changes).
+    #[serde(default = "default_worker_sync_every")]
+    pub worker_sync_every: usize,
     pub seed: u64,
     #[serde(default = "default_f32_dtype")]
     pub save_dtype: SafetensorsDtype,
@@ -181,6 +189,7 @@ impl Default for V1PpoConfig {
             allow_pure_cpu_smoke: false,
             worker_listen: None,
             worker_token: None,
+            worker_sync_every: 1,
             seed: 2026,
             save_dtype: SafetensorsDtype::F32,
             eval_anchor_path: None,
@@ -270,6 +279,7 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
             listen_addr: addr.clone(),
             auth_token: cfg.worker_token.clone(),
             wire_bf16: cfg.use_bf16,
+            worker_sync_every: cfg.worker_sync_every.max(1),
             ..WorkerCoordinatorConfig::default()
         })?),
         None => None,
@@ -464,8 +474,15 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
             }
             None => base_examiner_floor,
         };
+        let epoch_rev = (epoch_idx + 1) as u64;
+        let generation_id = 1u64 + (magnet_updates as u64);
         league.set_examiner_floor_prob(cur_examiner_floor);
-        league.refresh_epoch_cohort(&mut rng);
+        let should_refresh_cohort = coordinator
+            .as_ref()
+            .is_none_or(|c| c.will_sync_on_epoch(epoch_rev, generation_id));
+        if should_refresh_cohort {
+            league.refresh_epoch_cohort(&mut rng);
+        }
         let cur_lr = cooldown.lr_at(base_lr, progress);
         let cur_ema_decay = cooldown.ema_decay_at(progress);
 
@@ -480,13 +497,12 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
                 .wrapping_add((epoch_idx as u64).wrapping_mul(100_003)),
         };
 
-        let generation_id = 1u64 + (magnet_updates as u64);
         let (episodes, stats) = run_self_play_games_distributed(
             &learner_client,
             Some(&ref_anchor_client),
             Some(&mut league),
             &sp_cfg,
-            (epoch_idx + 1) as u64,
+            epoch_rev,
             generation_id,
             coordinator.as_ref(),
         )?;

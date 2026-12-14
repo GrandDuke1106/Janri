@@ -321,7 +321,7 @@ pub struct EvalDuplicateArgs {
     /// Baseline anchor `.safetensors` checkpoint path.
     #[arg(long, visible_alias = "baseline")]
     pub anchor: PathBuf,
-    /// Evaluation ruleset (`tenhou-hanchan`, `tenhou-tonpu`, `mahjong-soul`, `riichi-dev-openskill`, `m-league`).
+    /// Evaluation ruleset (`tenhou-hanchan`, `mahjong-soul`, `riichi-dev-openskill`, `m-league`).
     #[arg(long, default_value = "tenhou-hanchan")]
     pub ruleset: String,
     /// Number of 4-seat symmetric duplicate wall seeds (`total_games = 4 * duplicate_seeds`).
@@ -690,6 +690,9 @@ pub struct TrainV1PpoArgs {
     /// Optional shared authentication token required from connecting `janri worker` nodes (`JANRI_WORKER_TOKEN`).
     #[arg(long, env = "JANRI_WORKER_TOKEN")]
     pub worker_token: Option<String>,
+    /// Refresh the transient learner model & league cohort published to remote Workers every N epochs (`1` default).
+    #[arg(long, default_value_t = 1)]
+    pub worker_sync_every: usize,
     #[arg(long)]
     pub tiny_smoke: bool,
     #[arg(long)]
@@ -725,10 +728,10 @@ pub struct TrainV2RnadArgs {
     /// `Janri v1` (or `v2`) `.safetensors` checkpoint for Zero-Loss Warm-Start.
     #[arg(long)]
     pub warm_start: Option<PathBuf>,
-    /// Comma-separated curriculum rulesets (e.g. `tenhou-hanchan,tenhou-tonpu,riichi-dev-openskill,mahjong-soul,m-league`).
+    /// Comma-separated curriculum rulesets (e.g. `tenhou-hanchan,riichi-dev-openskill,mahjong-soul,m-league,dirichlet`).
     #[arg(long)]
     pub rulesets: Option<String>,
-    /// Comma-separated sampling probabilities matching `--rulesets` (e.g. `0.30,0.10,0.25,0.10,0.25`).
+    /// Comma-separated sampling probabilities matching `--rulesets` (e.g. `0.30,0.25,0.15,0.20,0.10`).
     #[arg(long)]
     pub ruleset_probs: Option<String>,
     /// Strictly `0.0` by default (zero human cross-entropy anchor during `Janri v2` `R-NaD`).
@@ -860,6 +863,9 @@ pub struct TrainV2RnadArgs {
     /// Optional shared authentication token required from connecting `janri worker` nodes (`JANRI_WORKER_TOKEN`).
     #[arg(long, env = "JANRI_WORKER_TOKEN")]
     pub worker_token: Option<String>,
+    /// Refresh the transient learner model & league cohort published to remote Workers every N epochs (`1` default).
+    #[arg(long, default_value_t = 1)]
+    pub worker_sync_every: usize,
     #[arg(long)]
     pub tiny_smoke: bool,
     #[arg(long)]
@@ -1036,7 +1042,7 @@ pub struct BoardArgs {
 
 #[derive(Clone, Debug, Args)]
 pub struct WorkerArgs {
-    /// Coordinator WebSocket URL (`ws://<HOST:PORT>` or `wss://<DOMAIN>`, e.g. `wss://*.trycloudflare.com`).
+    /// Coordinator WebSocket URL (`ws://<HOST:PORT>` or `wss://<DOMAIN>/ws`).
     #[arg(long, visible_alias = "url")]
     pub connect: String,
     /// Optional authentication token matching `--worker-token` on the Coordinator (`JANRI_WORKER_TOKEN`).
@@ -1799,6 +1805,7 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 allow_pure_cpu_smoke: args.allow_pure_cpu_smoke || args.tiny_smoke,
                 worker_listen: args.worker_listen,
                 worker_token: args.worker_token,
+                worker_sync_every: args.worker_sync_every.max(1),
                 seed: args.seed,
                 save_dtype: if args.save_bf16 {
                     SafetensorsDtype::BF16
@@ -1906,6 +1913,7 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 allow_pure_cpu_smoke: args.allow_pure_cpu_smoke || args.tiny_smoke,
                 worker_listen: args.worker_listen,
                 worker_token: args.worker_token,
+                worker_sync_every: args.worker_sync_every.max(1),
                 seed: args.seed,
                 save_dtype: if args.save_bf16 {
                     SafetensorsDtype::BF16
@@ -2881,6 +2889,10 @@ mod tests {
                 "0.20",
                 "--tail-ema-decay",
                 "0.9999",
+                "--worker-listen",
+                "127.0.0.1:7878",
+                "--worker-sync-every",
+                "3",
                 "--bf16",
                 "--save-dir",
                 "checkpoints/v2_rnad",
@@ -2920,7 +2932,7 @@ mod tests {
                 "janri",
                 "worker",
                 "--connect",
-                "wss://example-janri.trycloudflare.com",
+                "wss://worker-coord.example.com/ws",
                 "--worker-token",
                 "tok_123",
                 "--cuda",

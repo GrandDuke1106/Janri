@@ -4,21 +4,23 @@
 //!
 //! Key architectural guarantees:
 //! - **Zero external dependencies beyond workspace crates**: Built directly on `tungstenite`
-//!   (`ws://` + `rustls` `wss://` for `cloudflared tunnel` WAN workers) and `flate2`.
-//! - **2 MiB chunked weight streaming + local disk/RAM cache**: Streams `.safetensors` in `2 MiB`
-//!   binary WebSocket frames (bypassing single-frame proxy limits) and caches immutable league /
-//!   anchor checkpoints by `SHA-256` content hash in `.janri_worker_cache` so each historical
-//!   snapshot is downloaded at most once.
+//!   (`ws://` + `rustls` `wss://` for TLS reverse-proxy WAN workers) and `flate2`.
+//! - **2 MiB chunked weight streaming + 16-bit byte-plane `XOR` delta + local disk/RAM cache**:
+//!   Streams `.safetensors` in `2 MiB` binary WebSocket frames (bypassing single-frame proxy limits),
+//!   encodes transient updates as lossless `BF16` High/Low Byte-Plane `XOR` deltas, and caches
+//!   immutable league / anchor checkpoints by `SHA-256` content hash in `.janri_worker_cache` so each
+//!   historical snapshot is downloaded at most once.
 //! - **Compact lossless `FP32` replay packets (`0` Master GPU forward passes)**: Self-play workers
 //!   transmit `flate2`-compressed action sequences (`~6-8 KB/game`) plus lossless `FP32` learner
 //!   step scalars (`behavior_log_prob`, `v_public_pred`, `v_oracle_pred`, `post_kyoku_table_v_dp`,
 //!   and legal-mask `ref_log_probs`). Master multi-core CPU replays the state machine in milliseconds
 //!   to reconstruct bit-exact [`StepRecord`]s without touching Master GPU inference.
-//! - **Rolling concurrency + `max_lag <= 1` zero tail latency + hot-unplug recovery**: Workers
-//!   maintain a `--num-envs` rolling table pool with asynchronous low-watermark lease prefetching.
-//!   In-flight self-play tables roll seamlessly into `epoch + 1` (`lag <= 1`, invalidated strictly
-//!   at Warmup-Unfreeze and Magnet-Promotion generation boundaries), while disconnected or timed-out
-//!   workers automatically return uncompleted deterministic seeds back to the Coordinator queue.
+//! - **Rolling concurrency + `max_lag <= worker_sync_every` zero tail latency + hot-unplug recovery**:
+//!   Workers maintain a `--num-envs` rolling table pool with asynchronous low-watermark lease
+//!   prefetching. In-flight self-play tables roll seamlessly across up to `worker_sync_every` epochs
+//!   (invalidated strictly at Warmup-Unfreeze and Magnet-Promotion generation boundaries), while
+//!   disconnected or timed-out workers automatically return uncompleted deterministic seeds back to
+//!   the Coordinator queue.
 
 use crate::batcher::BatchClient;
 use crate::buffer::PlayerEpisode;
@@ -68,13 +70,17 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Error as WsError, Message, WebSocket};
 
 pub const DISTRIBUTED_PROTOCOL_VERSION: u32 = 1;
-/// `2 MiB` chunk size per WebSocket binary frame (safely below `cloudflared` / reverse-proxy frame caps).
+/// `2 MiB` chunk size per WebSocket binary frame (safely below WebSocket reverse-proxy frame caps).
 pub const WEIGHT_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 const WORKER_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 const BIN_TAG_WEIGHT_CHUNK: u8 = 0x01;
 const BIN_TAG_SELF_PLAY_BATCH: u8 = 0x02;
 const BIN_TAG_DUPLICATE_BATCH: u8 = 0x03;
+
+const WEIGHT_FLAG_CACHE_ON_DISK: u8 = 0x01;
+const WEIGHT_FLAG_XOR_DELTA: u8 = 0x02;
+const XOR_DELTA_MAGIC: [u8; 8] = *b"JRXD\x01\x00\x00\x00";
 
 const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -263,6 +269,10 @@ pub fn hash_janri_weights(weights: &JanriWeights, wire_dtype: SafetensorsDtype) 
 // Wire Protocol Messages (JSON control frames + `flate2` binary payload frames)
 // ============================================================================
 
+const fn default_one_u64() -> u64 {
+    1
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ActiveJobSpec {
     Idle,
@@ -270,6 +280,8 @@ pub enum ActiveJobSpec {
         job_id: u64,
         epoch_rev: u64,
         generation_id: u64,
+        #[serde(default = "default_one_u64")]
+        max_epoch_lag: u64,
         sp_cfg: SelfPlayConfig,
         learner_key: String,
         ref_anchor_key: Option<String>,
@@ -298,6 +310,10 @@ enum WorkerToCoordMsg {
     },
     FetchModel {
         model_key: String,
+        #[serde(default)]
+        base_model_key: Option<String>,
+        #[serde(default)]
+        base_model_keys: Vec<String>,
     },
     RequestLease {
         job_id: u64,
@@ -340,6 +356,15 @@ fn gzip_compress_fast(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(enc.finish()?)
 }
 
+fn gzip_compress_default(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = GzEncoder::new(
+        Vec::with_capacity(raw.len() / 4 + 64),
+        Compression::default(),
+    );
+    enc.write_all(raw)?;
+    Ok(enc.finish()?)
+}
+
 fn gzip_decompress(compressed: &[u8]) -> Result<Vec<u8>> {
     let mut dec = GzDecoder::new(compressed);
     let mut out = Vec::new();
@@ -347,20 +372,190 @@ fn gzip_decompress(compressed: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Split a serialized `.safetensors` byte buffer into `(header_with_8b_len_prefix, tensor_data_section)`.
+pub fn split_safetensors_header_and_data(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
+    if bytes.len() < 8 {
+        bail!(
+            "safetensors buffer too short ({} bytes < 8-byte header length)",
+            bytes.len()
+        );
+    }
+    let header_len_u64 = u64::from_le_bytes(bytes[..8].try_into().expect("8-byte slice"));
+    let header_len = usize::try_from(header_len_u64).context("safetensors header_len overflow")?;
+    let header_end = 8usize
+        .checked_add(header_len)
+        .context("safetensors header_end overflow")?;
+    if header_end > bytes.len() {
+        bail!(
+            "safetensors header_end ({header_end}) exceeds buffer len ({})",
+            bytes.len()
+        );
+    }
+    Ok((&bytes[..header_end], &bytes[header_end..]))
+}
+
+/// Encode a lossless 16-bit High/Low Byte-Plane `XOR` delta from `base_bytes` to `new_bytes`
+/// (tolerating arbitrary `HashMap` JSON metadata key reordering in the `.safetensors` header)
+/// and compress it with `flate2::Compression::default()` (Level 6).
+pub fn encode_safetensors_xor_delta_gz(
+    base_key: &str,
+    base_bytes: &[u8],
+    new_bytes: &[u8],
+) -> Result<Vec<u8>> {
+    let (_base_hdr, base_data) = split_safetensors_header_and_data(base_bytes)?;
+    let (new_hdr, new_data) = split_safetensors_header_and_data(new_bytes)?;
+    if base_data.len() != new_data.len() {
+        bail!(
+            "safetensors tensor data section length mismatch: base={} vs new={}",
+            base_data.len(),
+            new_data.len()
+        );
+    }
+    if !new_data.len().is_multiple_of(2) {
+        bail!(
+            "safetensors tensor data length ({}) is not 16-bit aligned",
+            new_data.len()
+        );
+    }
+
+    let target_sha256 = sha256_hex(new_bytes);
+    let base_key_bytes = base_key.as_bytes();
+    let half_n = new_data.len() / 2;
+
+    let mut raw =
+        Vec::with_capacity(8 + 2 + base_key_bytes.len() + 64 + 8 + new_hdr.len() + 8 + new_data.len());
+    raw.extend_from_slice(&XOR_DELTA_MAGIC);
+    raw.write_u16::<LittleEndian>(base_key_bytes.len() as u16)?;
+    raw.extend_from_slice(base_key_bytes);
+    raw.extend_from_slice(target_sha256.as_bytes());
+    raw.write_u64::<LittleEndian>(new_hdr.len() as u64)?;
+    raw.extend_from_slice(new_hdr);
+    raw.write_u64::<LittleEndian>(new_data.len() as u64)?;
+
+    // Plane 1: High bytes (`sign + 7-bit exponent` MSB for BF16 — >95% zero runs across RL updates!)
+    for (nb, bb) in new_data.as_chunks::<2>().0.iter().zip(base_data.as_chunks::<2>().0.iter()) {
+        raw.push(nb[1] ^ bb[1]);
+    }
+    debug_assert_eq!(
+        raw.len(),
+        8 + 2 + base_key_bytes.len() + 64 + 8 + new_hdr.len() + 8 + half_n
+    );
+    // Plane 2: Low bytes (`exponent LSB + 7-bit mantissa` for BF16)
+    for (nb, bb) in new_data.as_chunks::<2>().0.iter().zip(base_data.as_chunks::<2>().0.iter()) {
+        raw.push(nb[0] ^ bb[0]);
+    }
+
+    gzip_compress_default(&raw)
+}
+
+/// Reconstruct bit-exact `.safetensors` bytes from a `flate2`-compressed High/Low Byte-Plane `XOR`
+/// delta stream, verifying full-file `SHA-256` integrity before returning.
+pub fn decode_safetensors_xor_delta_gz<'a, F>(
+    compressed_gz: &[u8],
+    lookup_base: F,
+) -> Result<Vec<u8>>
+where
+    F: FnOnce(&str) -> Option<&'a [u8]>,
+{
+    let raw = gzip_decompress(compressed_gz)?;
+    if raw.len() < 8 || raw[..8] != XOR_DELTA_MAGIC {
+        bail!("invalid XOR delta magic header");
+    }
+    let mut cur = Cursor::new(raw.as_slice());
+    cur.set_position(8);
+
+    let base_key_len = cur.read_u16::<LittleEndian>()? as usize;
+    let pos = cur.position() as usize;
+    if pos + base_key_len + 64 + 8 > raw.len() {
+        bail!("truncated XOR delta metadata header");
+    }
+    let base_key = std::str::from_utf8(&raw[pos..pos + base_key_len])
+        .context("invalid UTF-8 base_key in XOR delta")?;
+    let sha_start = pos + base_key_len;
+    let expected_sha256 = std::str::from_utf8(&raw[sha_start..sha_start + 64])
+        .context("invalid UTF-8 target_sha256 in XOR delta")?;
+    cur.set_position((sha_start + 64) as u64);
+
+    let new_hdr_len = cur.read_u64::<LittleEndian>()? as usize;
+    let hdr_pos = cur.position() as usize;
+    if hdr_pos + new_hdr_len + 8 > raw.len() {
+        bail!("truncated new safetensors header in XOR delta");
+    }
+    let new_hdr = &raw[hdr_pos..hdr_pos + new_hdr_len];
+    cur.set_position((hdr_pos + new_hdr_len) as u64);
+
+    let data_len = cur.read_u64::<LittleEndian>()? as usize;
+    if !data_len.is_multiple_of(2) {
+        bail!("XOR delta data_len ({data_len}) is not 16-bit aligned");
+    }
+    let planes_pos = cur.position() as usize;
+    if planes_pos + data_len != raw.len() {
+        bail!(
+            "XOR delta payload size mismatch: expected {} bytes of planes, got {}",
+            data_len,
+            raw.len().saturating_sub(planes_pos)
+        );
+    }
+
+    let base_bytes = lookup_base(base_key).with_context(|| {
+        format!("missing local base safetensors '{base_key}' required to reconstruct XOR delta")
+    })?;
+    let (_base_hdr, base_data) = split_safetensors_header_and_data(base_bytes)?;
+    if base_data.len() != data_len {
+        bail!(
+            "base safetensors data length ({}) != delta data_len ({data_len})",
+            base_data.len()
+        );
+    }
+
+    let half_n = data_len / 2;
+    let hi_plane = &raw[planes_pos..planes_pos + half_n];
+    let lo_plane = &raw[planes_pos + half_n..planes_pos + data_len];
+
+    let mut out = Vec::with_capacity(new_hdr_len + data_len);
+    out.extend_from_slice(new_hdr);
+    for ((bb, &hi_xor), &lo_xor) in base_data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(hi_plane.iter())
+        .zip(lo_plane.iter())
+    {
+        out.push(bb[0] ^ lo_xor);
+        out.push(bb[1] ^ hi_xor);
+    }
+
+    let actual_sha256 = sha256_hex(&out);
+    if actual_sha256 != expected_sha256 {
+        bail!(
+            "XOR delta reconstructed SHA-256 mismatch: got {actual_sha256}, expected {expected_sha256}"
+        );
+    }
+    Ok(out)
+}
+
 fn encode_weight_chunk_frame(
     model_key: &str,
     cache_on_disk: bool,
+    is_xor_delta: bool,
     chunk_idx: u32,
     total_chunks: u32,
     total_compressed_len: u64,
     payload: &[u8],
 ) -> Result<Vec<u8>> {
     let key_bytes = model_key.as_bytes();
+    let mut flags = 0u8;
+    if cache_on_disk {
+        flags |= WEIGHT_FLAG_CACHE_ON_DISK;
+    }
+    if is_xor_delta {
+        flags |= WEIGHT_FLAG_XOR_DELTA;
+    }
     let mut buf = Vec::with_capacity(1 + 2 + key_bytes.len() + 1 + 4 + 4 + 8 + payload.len());
     buf.write_u8(BIN_TAG_WEIGHT_CHUNK)?;
     buf.write_u16::<LittleEndian>(key_bytes.len() as u16)?;
     buf.write_all(key_bytes)?;
-    buf.write_u8(u8::from(cache_on_disk))?;
+    buf.write_u8(flags)?;
     buf.write_u32::<LittleEndian>(chunk_idx)?;
     buf.write_u32::<LittleEndian>(total_chunks)?;
     buf.write_u64::<LittleEndian>(total_compressed_len)?;
@@ -369,7 +564,7 @@ fn encode_weight_chunk_frame(
 }
 
 #[allow(clippy::type_complexity)]
-fn decode_weight_chunk_frame(frame: &[u8]) -> Result<(String, bool, u32, u32, u64, &[u8])> {
+fn decode_weight_chunk_frame(frame: &[u8]) -> Result<(String, bool, bool, u32, u32, u64, &[u8])> {
     let mut cur = Cursor::new(frame);
     let tag = cur.read_u8()?;
     if tag != BIN_TAG_WEIGHT_CHUNK {
@@ -384,7 +579,9 @@ fn decode_weight_chunk_frame(frame: &[u8]) -> Result<(String, bool, u32, u32, u6
         .context("invalid UTF-8 model_key in weight chunk")?
         .to_string();
     cur.set_position((pos + key_len) as u64);
-    let cache_on_disk = cur.read_u8()? != 0;
+    let flags = cur.read_u8()?;
+    let cache_on_disk = (flags & WEIGHT_FLAG_CACHE_ON_DISK) != 0;
+    let is_xor_delta = (flags & WEIGHT_FLAG_XOR_DELTA) != 0;
     let chunk_idx = cur.read_u32::<LittleEndian>()?;
     let total_chunks = cur.read_u32::<LittleEndian>()?;
     let total_compressed_len = cur.read_u64::<LittleEndian>()?;
@@ -392,6 +589,7 @@ fn decode_weight_chunk_frame(frame: &[u8]) -> Result<(String, bool, u32, u32, u6
     Ok((
         model_key,
         cache_on_disk,
+        is_xor_delta,
         chunk_idx,
         total_chunks,
         total_compressed_len,
@@ -490,13 +688,17 @@ pub struct WorkerCoordinatorConfig {
     /// Transmit model weights in `BF16` over the wire (`true` for GPU BF16 runs, cutting WAN traffic 2x;
     /// `false` for lossless `FP32` CPU parity tests).
     pub wire_bf16: bool,
+    /// Period (in self-play epochs) between publishing refreshed transient learner weights to remote
+    /// Workers (`1` default = every epoch; `> 1` reuses the published learner for `N - 1` intermediate
+    /// epochs with `0 MB` traffic while immediately forcing sync on `generation_id` changes).
+    pub worker_sync_every: usize,
     /// Dead-worker watchdog timeout (`45s` default; uncompleted leases are requeued automatically on expiry).
     pub heartbeat_timeout: Duration,
     /// Whether the Master process also runs local tables alongside connected Workers (`true` default;
     /// can be set to `false` in pure-loopback tests to force 100% execution through remote Workers).
     pub master_participates: bool,
     /// Allow leasing extra `game_idx >= num_games` headroom so rolling Worker pools never stall at epoch
-    /// boundaries and roll unfinished games (`lag <= 1`) into the next epoch (`true` default).
+    /// boundaries and roll unfinished games (`lag <= worker_sync_every`) into subsequent epochs (`true` default).
     pub allow_rollover_overshoot: bool,
 }
 
@@ -506,6 +708,7 @@ impl Default for WorkerCoordinatorConfig {
             listen_addr: "127.0.0.1:7878".to_string(),
             auth_token: None,
             wire_bf16: true,
+            worker_sync_every: 1,
             heartbeat_timeout: Duration::from_secs(45),
             master_participates: true,
             allow_rollover_overshoot: true,
@@ -518,18 +721,69 @@ struct LazyModelBlob {
     wire_dtype: SafetensorsDtype,
     cache_on_disk: bool,
     created_epoch_rev: u64,
+    last_used_epoch_rev: AtomicU64,
+    raw_st: OnceLock<Arc<Vec<u8>>>,
     compressed_gz: OnceLock<Arc<Vec<u8>>>,
+    delta_gz_by_base: Mutex<HashMap<String, Arc<Vec<u8>>>>,
 }
 
 impl LazyModelBlob {
+    #[inline]
+    fn touch(&self, epoch_rev: u64) {
+        self.last_used_epoch_rev
+            .fetch_max(epoch_rev, Ordering::Relaxed);
+    }
+
+    fn raw_safetensors_bytes(&self) -> Result<Arc<Vec<u8>>> {
+        if let Some(existing) = self.raw_st.get() {
+            return Ok(Arc::clone(existing));
+        }
+        let st_bytes = Arc::new(self.weights.to_safetensors_bytes(self.wire_dtype, false)?);
+        let _ = self.raw_st.set(Arc::clone(&st_bytes));
+        Ok(st_bytes)
+    }
+
     fn compressed_bytes(&self) -> Result<Arc<Vec<u8>>> {
         if let Some(existing) = self.compressed_gz.get() {
             return Ok(Arc::clone(existing));
         }
-        let st_bytes = self.weights.to_safetensors_bytes(self.wire_dtype, false)?;
+        let st_bytes = self.raw_safetensors_bytes()?;
         let gz = Arc::new(gzip_compress_fast(&st_bytes)?);
         let _ = self.compressed_gz.set(Arc::clone(&gz));
         Ok(gz)
+    }
+
+    fn delta_compressed_bytes(
+        &self,
+        base_key: &str,
+        base_blob: &LazyModelBlob,
+    ) -> Result<Option<Arc<Vec<u8>>>> {
+        {
+            let guard = self.delta_gz_by_base.lock();
+            if let Some(existing) = guard.get(base_key) {
+                return Ok(Some(Arc::clone(existing)));
+            }
+        }
+        let base_bytes = base_blob.raw_safetensors_bytes()?;
+        let new_bytes = self.raw_safetensors_bytes()?;
+        let (_bh, base_data) = split_safetensors_header_and_data(&base_bytes)?;
+        let (_nh, new_data) = split_safetensors_header_and_data(&new_bytes)?;
+        if base_data.len() != new_data.len() || !new_data.len().is_multiple_of(2) {
+            return Ok(None);
+        }
+        let delta_gz = Arc::new(encode_safetensors_xor_delta_gz(
+            base_key,
+            &base_bytes,
+            &new_bytes,
+        )?);
+        let mut guard = self.delta_gz_by_base.lock();
+        if guard.len() >= 8 {
+            guard.clear();
+        }
+        let entry = guard
+            .entry(base_key.to_string())
+            .or_insert_with(|| Arc::clone(&delta_gz));
+        Ok(Some(Arc::clone(entry)))
     }
 }
 
@@ -568,15 +822,25 @@ struct CoordSharedState {
     next_job_id: u64,
     next_lease_id: u64,
 
-    // Lazy-compressed model registry + immutable league/anchor hash memoization
+    // Lazy-compressed model registry + immutable league/anchor hash memoization + XOR delta baselines
     models: HashMap<String, Arc<LazyModelBlob>>,
     league_hash_memo: HashMap<(String, u64), String>,
     cached_ptr_hashes: HashMap<usize, String>,
+    published_learner_key: Option<String>,
+    published_learner_prev_key: Option<String>,
+    published_learner_sync_rev: u64,
+    published_learner_gen_id: u64,
+    protected_bases_by_oracle: [(Option<String>, Option<String>); 2],
+    delta_transfers_served: u64,
+    full_transfers_served: u64,
+    delta_bytes_served: u64,
+    full_bytes_served: u64,
 
     // Connected workers
     workers: HashMap<u64, ConnectedWorkerHandle>,
 
-    // Self-play job state & `max_lag <= 1` rollover buffer
+    // Self-play job state & `max_lag <= worker_sync_every` rollover buffer
+    max_sp_epoch_lag: u64,
     current_epoch_rev: u64,
     current_generation_id: u64,
     sp_target_games: usize,
@@ -596,7 +860,7 @@ struct CoordSharedState {
 }
 
 impl CoordSharedState {
-    fn new(wire_dtype: SafetensorsDtype) -> Self {
+    fn new(wire_dtype: SafetensorsDtype, max_sp_epoch_lag: u64) -> Self {
         Self {
             wire_dtype,
             active_job: ActiveJobSpec::Idle,
@@ -605,7 +869,17 @@ impl CoordSharedState {
             models: HashMap::new(),
             league_hash_memo: HashMap::new(),
             cached_ptr_hashes: HashMap::new(),
+            published_learner_key: None,
+            published_learner_prev_key: None,
+            published_learner_sync_rev: 0,
+            published_learner_gen_id: 0,
+            protected_bases_by_oracle: [(None, None), (None, None)],
+            delta_transfers_served: 0,
+            full_transfers_served: 0,
+            delta_bytes_served: 0,
+            full_bytes_served: 0,
             workers: HashMap::new(),
+            max_sp_epoch_lag: max_sp_epoch_lag.max(1),
             current_epoch_rev: 0,
             current_generation_id: 0,
             sp_target_games: 0,
@@ -629,22 +903,55 @@ impl CoordSharedState {
         cache_on_disk: bool,
         epoch_rev: u64,
     ) -> String {
+        let has_oracle = weights.config.has_oracle_critic;
         let key = hash_janri_weights(&weights, self.wire_dtype);
-        self.models.entry(key.clone()).or_insert_with(|| {
+        let blob = self.models.entry(key.clone()).or_insert_with(|| {
             Arc::new(LazyModelBlob {
                 weights,
                 wire_dtype: self.wire_dtype,
                 cache_on_disk,
                 created_epoch_rev: epoch_rev,
+                last_used_epoch_rev: AtomicU64::new(epoch_rev),
+                raw_st: OnceLock::new(),
                 compressed_gz: OnceLock::new(),
+                delta_gz_by_base: Mutex::new(HashMap::new()),
             })
         });
+        blob.touch(epoch_rev);
+
+        let slot = &mut self.protected_bases_by_oracle[usize::from(has_oracle)];
+        if slot.0.as_deref() != Some(key.as_str()) {
+            slot.1 = slot.0.take();
+            slot.0 = Some(key.clone());
+        }
         key
     }
 
     fn prune_stale_transient_models(&mut self, min_keep_epoch_rev: u64) {
-        self.models
-            .retain(|_, blob| blob.cache_on_disk || blob.created_epoch_rev >= min_keep_epoch_rev);
+        let ptr_pinned: HashSet<String> = self.cached_ptr_hashes.values().cloned().collect();
+        let disk_evict_before = min_keep_epoch_rev.saturating_sub(16);
+        let protected: HashSet<String> = [
+            self.published_learner_key.clone(),
+            self.published_learner_prev_key.clone(),
+            self.protected_bases_by_oracle[0].0.clone(),
+            self.protected_bases_by_oracle[0].1.clone(),
+            self.protected_bases_by_oracle[1].0.clone(),
+            self.protected_bases_by_oracle[1].1.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        self.models.retain(|k, blob| {
+            if protected.contains(k) || ptr_pinned.contains(k) {
+                return true;
+            }
+            if blob.cache_on_disk {
+                blob.last_used_epoch_rev.load(Ordering::Relaxed) >= disk_evict_before
+            } else {
+                blob.created_epoch_rev >= min_keep_epoch_rev
+            }
+        });
     }
 
     fn broadcast_active_job(&self) {
@@ -763,8 +1070,9 @@ impl WorkerCoordinator {
         } else {
             SafetensorsDtype::F32
         };
+        let max_sp_epoch_lag = cfg.worker_sync_every.max(1) as u64;
         let shared = Arc::new((
-            Mutex::new(CoordSharedState::new(wire_dtype)),
+            Mutex::new(CoordSharedState::new(wire_dtype, max_sp_epoch_lag)),
             Condvar::new(),
         ));
         let connected_count = Arc::new(AtomicUsize::new(0));
@@ -809,8 +1117,9 @@ impl WorkerCoordinator {
             .context("failed to spawn janri-coord-accept thread")?;
 
         eprintln!(
-            "[worker-pool] listening for hot-plug GPU workers on ws://{local_addr} (wire_dtype={:?}, auth={})",
+            "[worker-pool] listening for hot-plug GPU workers on ws://{local_addr} (wire_dtype={:?}, sync_every={}, auth={})",
             wire_dtype,
+            cfg.worker_sync_every.max(1),
             if cfg.auth_token.as_ref().is_some_and(|t| !t.is_empty()) {
                 "token"
             } else {
@@ -861,6 +1170,34 @@ impl WorkerCoordinator {
         cvar.notify_all();
     }
 
+    /// Whether [`run_self_play_games_distributed`] will publish a refreshed transient learner model
+    /// on `(epoch_rev, generation_id)` under `cfg.worker_sync_every`.
+    pub fn will_sync_on_epoch(&self, epoch_rev: u64, generation_id: u64) -> bool {
+        let sync_every = self.cfg.worker_sync_every.max(1) as u64;
+        if sync_every <= 1 {
+            return true;
+        }
+        let st = self.shared.0.lock();
+        match &st.published_learner_key {
+            Some(k) if st.models.contains_key(k) => {
+                st.published_learner_gen_id != generation_id
+                    || epoch_rev >= st.published_learner_sync_rev.saturating_add(sync_every)
+            }
+            _ => true,
+        }
+    }
+
+    /// Cumulative `(delta_transfers_served, full_transfers_served, delta_bytes_served, full_bytes_served)`.
+    pub fn transfer_stats(&self) -> (u64, u64, u64, u64) {
+        let st = self.shared.0.lock();
+        (
+            st.delta_transfers_served,
+            st.full_transfers_served,
+            st.delta_bytes_served,
+            st.full_bytes_served,
+        )
+    }
+
     /// Register an immutable [`InferenceEngine`] (such as a frozen `eval_anchor` or `magnet`) by `Arc` pointer
     /// so repeated evaluations reuse its memoized content hash without re-exporting from GPU.
     fn register_engine_memoized(
@@ -872,10 +1209,11 @@ impl WorkerCoordinator {
     ) -> String {
         let ptr_key = Arc::as_ptr(eng) as usize;
         if !force_refresh
-            && let Some(existing) = st.cached_ptr_hashes.get(&ptr_key)
-            && st.models.contains_key(existing)
+            && let Some(existing) = st.cached_ptr_hashes.get(&ptr_key).cloned()
+            && let Some(blob) = st.models.get(&existing)
         {
-            return existing.clone();
+            blob.touch(epoch_rev);
+            return existing;
         }
         let w = eng.export_weights();
         let hash = st.register_model(w, cache_on_disk, epoch_rev);
@@ -1143,29 +1481,65 @@ fn handle_worker_control_msg(
 ) -> Result<()> {
     match msg {
         WorkerToCoordMsg::Hello { .. } | WorkerToCoordMsg::Heartbeat { .. } => Ok(()),
-        WorkerToCoordMsg::FetchModel { model_key } => {
-            let blob_opt = {
+        WorkerToCoordMsg::FetchModel {
+            model_key,
+            base_model_key,
+            base_model_keys,
+        } => {
+            let (blob_opt, candidate_bases) = {
                 let st = shared.0.lock();
-                st.models.get(&model_key).cloned()
+                let target = st.models.get(&model_key).cloned();
+                let mut bases = Vec::new();
+                let mut seen = HashSet::new();
+                for bk in base_model_key.into_iter().chain(base_model_keys.into_iter()) {
+                    if bk != model_key
+                        && seen.insert(bk.clone())
+                        && let Some(b_blob) = st.models.get(&bk).cloned()
+                    {
+                        bases.push((bk, b_blob));
+                    }
+                }
+                (target, bases)
             };
             let Some(blob) = blob_opt else {
                 let not_found = CoordToWorkerMsg::ModelNotFound { model_key };
                 ws.send(Message::Text(serde_json::to_string(&not_found)?.into()))?;
                 return Ok(());
             };
-            let gz_bytes = blob.compressed_bytes()?;
-            let total_len = gz_bytes.len() as u64;
-            let total_chunks = gz_bytes.len().div_ceil(WEIGHT_CHUNK_BYTES).max(1) as u32;
+            let mut chosen_payload: Option<(Arc<Vec<u8>>, bool)> = None;
+            for (bk, b_blob) in &candidate_bases {
+                if let Ok(Some(delta_gz)) = blob.delta_compressed_bytes(bk, b_blob) {
+                    chosen_payload = Some((delta_gz, true));
+                    break;
+                }
+            }
+            let (payload_bytes, is_xor_delta) = match chosen_payload {
+                Some(pair) => pair,
+                None => (blob.compressed_bytes()?, false),
+            };
+            {
+                let mut st = shared.0.lock();
+                if is_xor_delta {
+                    st.delta_transfers_served += 1;
+                    st.delta_bytes_served += payload_bytes.len() as u64;
+                } else {
+                    st.full_transfers_served += 1;
+                    st.full_bytes_served += payload_bytes.len() as u64;
+                }
+            }
+            let total_len = payload_bytes.len() as u64;
+            let total_chunks = payload_bytes.len().div_ceil(WEIGHT_CHUNK_BYTES).max(1) as u32;
             for chunk_idx in 0..total_chunks {
                 let start = (chunk_idx as usize) * WEIGHT_CHUNK_BYTES;
-                let end = (start + WEIGHT_CHUNK_BYTES).min(gz_bytes.len());
+                let end = (start + WEIGHT_CHUNK_BYTES).min(payload_bytes.len());
                 let frame = encode_weight_chunk_frame(
                     &model_key,
                     blob.cache_on_disk,
+                    is_xor_delta,
                     chunk_idx,
                     total_chunks,
                     total_len,
-                    &gz_bytes[start..end],
+                    &payload_bytes[start..end],
                 )?;
                 ws.send(Message::Binary(frame.into()))?;
             }
@@ -1268,6 +1642,7 @@ fn handle_worker_binary_frame(
             let mut st = lock.lock();
             let cur_gen = st.current_generation_id;
             let cur_rev = st.current_epoch_rev;
+            let max_lag = st.max_sp_epoch_lag;
             let mut accepted_any = false;
             for g in games {
                 if let Some(lease) = st.sp_leases.get_mut(&g.lease_id) {
@@ -1276,10 +1651,10 @@ fn handle_worker_binary_frame(
                         st.sp_leases.remove(&g.lease_id);
                     }
                 }
-                // Enforce strict `max_lag <= 1` AND generation boundary (`Warmup Unfreeze` / `Magnet Promotion`) validity!
+                // Enforce strict `max_lag <= worker_sync_every` AND generation boundary (`Warmup Unfreeze` / `Magnet Promotion`) validity!
                 if g.generation_id == cur_gen
                     && g.epoch_rev <= cur_rev
-                    && g.epoch_rev.saturating_add(1) >= cur_rev
+                    && g.epoch_rev.saturating_add(max_lag) >= cur_rev
                     && st.sp_contexts.contains_key(&g.epoch_rev)
                 {
                     st.sp_inbox.push_back(g);
@@ -1354,8 +1729,10 @@ pub fn run_self_play_games_distributed(
 
     let learner_eng = learner.engine();
     let anchor_eng = ref_anchor.map(|c| c.engine());
+    let sync_every = coord.cfg.worker_sync_every.max(1) as u64;
+    let max_lag = sync_every;
 
-    // 1. Register models & publish `SelfPlay` job for `epoch_rev`, and drain valid `lag <= 1` rollover games!
+    // 1. Register models & publish `SelfPlay` job for `epoch_rev`, and drain valid `lag <= max_lag` rollover games!
     let mut initial_rollover_packets: Vec<(CompactSelfPlayGame, Arc<SelfPlayEpochContext>)> =
         Vec::new();
     let cur_ctx: Arc<SelfPlayEpochContext>;
@@ -1364,6 +1741,7 @@ pub fn run_self_play_games_distributed(
         let mut st = lock.lock();
         let job_id = st.next_job_id;
         st.next_job_id += 1;
+        st.max_sp_epoch_lag = max_lag;
         st.current_epoch_rev = epoch_rev;
         st.current_generation_id = generation_id;
         st.sp_target_games = target_games;
@@ -1371,18 +1749,48 @@ pub fn run_self_play_games_distributed(
         st.sp_requeued_seeds.clear();
         st.sp_leases.clear();
 
-        // Prune stale contexts (`lag >= 2` or old `generation_id`) and transient learner blobs
-        let min_valid_rev = epoch_rev.saturating_sub(1);
+        // Determine whether remote Workers should sync a fresh transient learner model this epoch
+        let need_learner_sync = match &st.published_learner_key {
+            Some(existing_key) if st.models.contains_key(existing_key) => {
+                st.published_learner_gen_id != generation_id
+                    || epoch_rev >= st.published_learner_sync_rev.saturating_add(sync_every)
+            }
+            _ => true,
+        };
+        let learner_key = if need_learner_sync {
+            let learner_w = learner_eng.export_weights();
+            let fresh_key = st.register_model(learner_w, /*cache_on_disk=*/ false, epoch_rev);
+            if st.published_learner_key.as_deref() != Some(fresh_key.as_str()) {
+                st.published_learner_prev_key = st.published_learner_key.take();
+            }
+            st.published_learner_key = Some(fresh_key.clone());
+            st.published_learner_sync_rev = epoch_rev;
+            st.published_learner_gen_id = generation_id;
+            fresh_key
+        } else {
+            let k = st
+                .published_learner_key
+                .clone()
+                .expect("verified published_learner_key present");
+            if let Some(blob) = st.models.get(&k) {
+                blob.touch(epoch_rev);
+            }
+            k
+        };
+
+        // Prune stale contexts (`lag > max_lag` or old `generation_id`) and transient learner blobs
+        // AFTER updating `published_learner_key` / `published_learner_prev_key` so active XOR baselines survive!
+        let min_valid_rev = epoch_rev.saturating_sub(max_lag);
         st.sp_contexts
             .retain(|&rev, ctx| rev >= min_valid_rev && ctx.generation_id == generation_id);
         st.prune_stale_transient_models(min_valid_rev);
 
-        // Drain up to `target_games` valid `lag <= 1` rollover packets already waiting in `sp_inbox`
+        // Drain up to `target_games` valid `lag <= max_lag` rollover packets already waiting in `sp_inbox`
         let mut kept_overflow = VecDeque::new();
         while let Some(pkt) = st.sp_inbox.pop_front() {
             if pkt.generation_id == generation_id
                 && pkt.epoch_rev <= epoch_rev
-                && pkt.epoch_rev.saturating_add(1) >= epoch_rev
+                && pkt.epoch_rev.saturating_add(max_lag) >= epoch_rev
                 && let Some(ctx) = st.sp_contexts.get(&pkt.epoch_rev).cloned()
             {
                 if initial_rollover_packets.len() < target_games {
@@ -1394,8 +1802,6 @@ pub fn run_self_play_games_distributed(
         }
         st.sp_inbox = kept_overflow;
 
-        let learner_w = learner_eng.export_weights();
-        let learner_key = st.register_model(learner_w, /*cache_on_disk=*/ false, epoch_rev);
         let ref_anchor_key = anchor_eng.map(|ae| {
             WorkerCoordinator::register_engine_memoized(&mut st, ae, false, true, epoch_rev)
         });
@@ -1408,9 +1814,13 @@ pub fn run_self_play_games_distributed(
             let mut entry_models = Vec::with_capacity(lg.len());
             for (idx, entry) in lg.entries().iter().enumerate() {
                 let memo_key = (entry.id.clone(), entry.snapshot_seq);
-                let hash = if let Some(existing) = st.league_hash_memo.get(&memo_key) {
-                    existing.clone()
-                } else if probs.get(idx).copied().unwrap_or(0.0) > 0.0 {
+                let active_prob = probs.get(idx).copied().unwrap_or(0.0);
+                let hash = if let Some(existing) = st.league_hash_memo.get(&memo_key).cloned()
+                    && let Some(blob) = st.models.get(&existing)
+                {
+                    blob.touch(epoch_rev);
+                    existing
+                } else if active_prob > 0.0 {
                     let w = entry.client.engine().export_weights();
                     let h = st.register_model(w, /*cache_on_disk=*/ true, epoch_rev);
                     st.league_hash_memo.insert(memo_key, h.clone());
@@ -1441,6 +1851,7 @@ pub fn run_self_play_games_distributed(
             job_id,
             epoch_rev,
             generation_id,
+            max_epoch_lag: max_lag,
             sp_cfg: *cfg,
             learner_key,
             ref_anchor_key,
@@ -1496,7 +1907,7 @@ pub fn run_self_play_games_distributed(
                     };
                     if pkt.generation_id == generation_id
                         && pkt.epoch_rev <= epoch_rev
-                        && pkt.epoch_rev.saturating_add(1) >= epoch_rev
+                        && pkt.epoch_rev.saturating_add(max_lag) >= epoch_rev
                         && let Some(ctx) = st.sp_contexts.get(&pkt.epoch_rev).cloned()
                     {
                         batch_pkts.push((pkt, ctx));
@@ -2349,8 +2760,14 @@ struct WorkerModelCache {
     use_cuda: bool,
     cuda_device: usize,
     use_bf16: bool,
+    wire_dtype: SafetensorsDtype,
     /// In-RAM / in-VRAM loaded engines (`model_key -> (Arc<InferenceEngine>, is_disk_cached)`).
     engines: HashMap<String, (Arc<InferenceEngine>, bool)>,
+    /// Most recently received transient primary model (`cache_on_disk == false`) `(model_key, raw_safetensors_bytes)`.
+    transient_base: Option<(String, Arc<Vec<u8>>)>,
+    /// Latest raw `.safetensors` bytes indexed by `tensor_data_section.len()` (`<= 2` entries:
+    /// `has_oracle_critic = true` and `has_oracle_critic = false`, ~100 MiB total RAM).
+    bases_by_data_len: HashMap<usize, (String, Arc<Vec<u8>>)>,
 }
 
 impl WorkerModelCache {
@@ -2360,8 +2777,61 @@ impl WorkerModelCache {
             use_cuda,
             cuda_device,
             use_bf16,
+            wire_dtype: if use_bf16 {
+                SafetensorsDtype::BF16
+            } else {
+                SafetensorsDtype::F32
+            },
             engines: HashMap::new(),
+            transient_base: None,
+            bases_by_data_len: HashMap::new(),
         }
+    }
+
+    fn set_wire_bf16(&mut self, wire_bf16: bool) {
+        let dt = if wire_bf16 {
+            SafetensorsDtype::BF16
+        } else {
+            SafetensorsDtype::F32
+        };
+        if self.wire_dtype != dt {
+            self.wire_dtype = dt;
+            self.transient_base = None;
+            self.bases_by_data_len.clear();
+        }
+    }
+
+    fn clear_xor_bases(&mut self) {
+        self.transient_base = None;
+        self.bases_by_data_len.clear();
+    }
+
+    fn candidate_base_keys(&self) -> (Option<String>, Vec<String>) {
+        let primary = self.transient_base.as_ref().map(|(k, _)| k.clone());
+        let mut all = Vec::with_capacity(self.bases_by_data_len.len() + 1);
+        if let Some(ref pk) = primary {
+            all.push(pk.clone());
+        }
+        for (k, _) in self.bases_by_data_len.values() {
+            if !all.contains(k) {
+                all.push(k.clone());
+            }
+        }
+        (primary, all)
+    }
+
+    fn lookup_base_bytes(&self, base_key: &str) -> Option<&[u8]> {
+        if let Some((ref k, ref b)) = self.transient_base
+            && k == base_key
+        {
+            return Some(b.as_slice());
+        }
+        for (k, b) in self.bases_by_data_len.values() {
+            if k == base_key {
+                return Some(b.as_slice());
+            }
+        }
+        None
     }
 
     fn disk_path(&self, model_key: &str) -> PathBuf {
@@ -2388,6 +2858,12 @@ impl WorkerModelCache {
                 self.use_bf16,
             )
         {
+            if let Ok((_, data_sec)) = split_safetensors_header_and_data(&st_bytes) {
+                let dlen = data_sec.len();
+                self.bases_by_data_len
+                    .entry(dlen)
+                    .or_insert_with(|| (model_key.to_string(), Arc::new(st_bytes)));
+            }
             let arc = Arc::new(eng);
             self.engines
                 .insert(model_key.to_string(), (Arc::clone(&arc), true));
@@ -2400,10 +2876,41 @@ impl WorkerModelCache {
         &mut self,
         model_key: String,
         cache_on_disk: bool,
-        gz_bytes: &[u8],
+        is_xor_delta: bool,
+        payload_gz: &[u8],
     ) -> Result<Arc<InferenceEngine>> {
-        let st_bytes = gzip_decompress(gz_bytes)?;
+        let st_bytes = if is_xor_delta {
+            decode_safetensors_xor_delta_gz(payload_gz, |bk| self.lookup_base_bytes(bk))?
+        } else {
+            gzip_decompress(payload_gz)?
+        };
         let weights = JanriWeights::load_safetensors_from_bytes(&st_bytes)?;
+        let actual_key = hash_janri_weights(&weights, self.wire_dtype);
+        if actual_key != model_key {
+            bail!(
+                "downloaded model canonical hash mismatch (is_xor_delta={is_xor_delta}): got {actual_key}, expected {model_key}"
+            );
+        }
+
+        let (_, data_sec) = split_safetensors_header_and_data(&st_bytes)?;
+        let data_len = data_sec.len();
+        let st_arc = Arc::new(st_bytes);
+        if !cache_on_disk {
+            self.transient_base = Some((model_key.clone(), Arc::clone(&st_arc)));
+        }
+        self.bases_by_data_len
+            .insert(data_len, (model_key.clone(), Arc::clone(&st_arc)));
+
+        if self.use_cuda {
+            eprintln!(
+                "[janri-worker] synced model {}.. ({}, {:.2} MiB wire -> {:.2} MiB safetensors)",
+                &model_key[..model_key.len().min(12)],
+                if is_xor_delta { "XOR-delta" } else { "full" },
+                (payload_gz.len() as f64) / (1024.0 * 1024.0),
+                (st_arc.len() as f64) / (1024.0 * 1024.0),
+            );
+        }
+
         if cache_on_disk {
             let _ = fs::create_dir_all(&self.cache_dir);
             let dst = self.disk_path(&model_key);
@@ -2412,7 +2919,12 @@ impl WorkerModelCache {
                 std::process::id(),
                 &model_key[..model_key.len().min(16)]
             ));
-            if fs::write(&tmp, gz_bytes).is_ok() {
+            let disk_gz_cow: std::borrow::Cow<'_, [u8]> = if is_xor_delta {
+                std::borrow::Cow::Owned(gzip_compress_fast(&st_arc)?)
+            } else {
+                std::borrow::Cow::Borrowed(payload_gz)
+            };
+            if fs::write(&tmp, &*disk_gz_cow).is_ok() {
                 let _ = fs::rename(&tmp, &dst);
             }
             self.cap_disk_cache_files(48);
@@ -2480,6 +2992,7 @@ struct ReadySelfPlaySpec {
     job_id: u64,
     epoch_rev: u64,
     generation_id: u64,
+    max_epoch_lag: u64,
     sp_cfg: SelfPlayConfig,
     learner_eng: Arc<InferenceEngine>,
     ref_anchor_eng: Option<Arc<InferenceEngine>>,
@@ -2533,6 +3046,7 @@ enum ComputeResultMsg {
 
 struct PartialWeightDownload {
     cache_on_disk: bool,
+    is_xor_delta: bool,
     total_chunks: u32,
     received_chunks: u32,
     chunks: Vec<Option<Vec<u8>>>,
@@ -2706,6 +3220,7 @@ fn run_single_worker_session(
                 worker_id,
                 wire_bf16,
             } => {
+                model_cache.write().set_wire_bf16(wire_bf16);
                 eprintln!(
                     "[janri-worker] connected to {} as worker #{worker_id} ({device_info}, num_envs={}, wire_bf16={wire_bf16})",
                     cfg.connect_url,
@@ -2760,20 +3275,27 @@ fn run_single_worker_session(
         };
         let req_keys = required_model_keys_for_job(job);
         let mut missing = Vec::new();
-        {
+        let (base_model_key, base_model_keys) = {
             let mut cache = model_cache.write();
             for k in &req_keys {
                 if cache.get_or_try_load_disk(k).is_none() {
                     missing.push(k.clone());
                 }
             }
-        }
+            cache.candidate_base_keys()
+        };
         if !missing.is_empty() {
-            for k in missing {
-                if requested_models.insert(k.clone()) {
-                    let fetch = WorkerToCoordMsg::FetchModel { model_key: k };
-                    ws.send(Message::Text(serde_json::to_string(&fetch)?.into()))?;
-                }
+            // Fetch missing models sequentially one at a time so each newly downloaded model
+            // immediately becomes an in-RAM `XOR` delta baseline for subsequent models in `missing`!
+            if requested_models.is_empty() {
+                let next_k = missing.into_iter().next().unwrap();
+                requested_models.insert(next_k.clone());
+                let fetch = WorkerToCoordMsg::FetchModel {
+                    model_key: next_k,
+                    base_model_key,
+                    base_model_keys,
+                };
+                ws.send(Message::Text(serde_json::to_string(&fetch)?.into()))?;
             }
             return Ok(());
         }
@@ -2797,6 +3319,7 @@ fn run_single_worker_session(
                 job_id,
                 epoch_rev,
                 generation_id,
+                max_epoch_lag,
                 sp_cfg,
                 learner_key,
                 ref_anchor_key,
@@ -2833,6 +3356,7 @@ fn run_single_worker_session(
                     job_id,
                     epoch_rev,
                     generation_id,
+                    max_epoch_lag: max_epoch_lag.max(1),
                     sp_cfg,
                     learner_eng,
                     ref_anchor_eng,
@@ -3002,6 +3526,7 @@ fn run_single_worker_session(
                         }
                         CoordToWorkerMsg::ModelNotFound { model_key } => {
                             requested_models.remove(&model_key);
+                            downloads.remove(&model_key);
                         }
                         CoordToWorkerMsg::Welcome { .. } | CoordToWorkerMsg::Reject { .. } => {}
                     }
@@ -3011,6 +3536,7 @@ fn run_single_worker_session(
                         let (
                             model_key,
                             cache_on_disk,
+                            is_xor_delta,
                             chunk_idx,
                             total_chunks,
                             total_compressed_len,
@@ -3019,6 +3545,7 @@ fn run_single_worker_session(
                         let entry = downloads.entry(model_key.clone()).or_insert_with(|| {
                             PartialWeightDownload {
                                 cache_on_disk,
+                                is_xor_delta,
                                 total_chunks,
                                 received_chunks: 0,
                                 chunks: vec![None; total_chunks as usize],
@@ -3035,11 +3562,31 @@ fn run_single_worker_session(
                             for part in completed.chunks.into_iter().flatten() {
                                 full_gz.extend_from_slice(&part);
                             }
-                            model_cache.write().insert_downloaded(
+                            let insert_res = model_cache.write().insert_downloaded(
                                 model_key.clone(),
                                 completed.cache_on_disk,
+                                completed.is_xor_delta,
                                 &full_gz,
-                            )?;
+                            );
+                            if let Err(err) = insert_res {
+                                if completed.is_xor_delta {
+                                    eprintln!(
+                                        "[janri-worker] XOR-delta fallback to full fetch for {}: {err:#}",
+                                        &model_key[..model_key.len().min(12)]
+                                    );
+                                    model_cache.write().clear_xor_bases();
+                                    let retry_fetch = WorkerToCoordMsg::FetchModel {
+                                        model_key: model_key.clone(),
+                                        base_model_key: None,
+                                        base_model_keys: Vec::new(),
+                                    };
+                                    ws.send(Message::Text(
+                                        serde_json::to_string(&retry_fetch)?.into(),
+                                    ))?;
+                                    continue;
+                                }
+                                return Err(err);
+                            }
                             requested_models.remove(&model_key);
                             try_activate_pending_job(
                                 &mut pending_job,
@@ -3298,12 +3845,13 @@ fn run_worker_compute_loop(
                     active_dup_count = 0;
 
                     sp_seed_queue.clear();
-                    // Enforce `max_lag <= 1` AND generation boundary (`Warmup Unfreeze` / `Magnet Promotion`)!
+                    // Enforce `max_lag <= new_spec.max_epoch_lag` AND generation boundary (`Warmup Unfreeze` / `Magnet Promotion`)!
+                    let allowed_lag = new_spec.max_epoch_lag.max(1);
                     for slot_opt in &mut sp_slots {
                         let keep = slot_opt.as_ref().is_some_and(|sl| {
                             sl.generation_id == new_spec.generation_id
                                 && sl.epoch_rev <= new_spec.epoch_rev
-                                && sl.epoch_rev.saturating_add(1) >= new_spec.epoch_rev
+                                && sl.epoch_rev.saturating_add(allowed_lag) >= new_spec.epoch_rev
                         });
                         if !keep && slot_opt.take().is_some() {
                             active_sp_count -= 1;
