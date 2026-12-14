@@ -15,13 +15,13 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Build zero-libtorch single binary
         run: |
           cargo build --release -p janri-cli --no-default-features --features pure-cpu
           tar -czf janri-linux-x86_64.tar.gz -C target/release janri
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           name: "Janri ${{ github.ref_name }}"
           files: janri-linux-x86_64.tar.gz

@@ -422,8 +422,9 @@ pub fn encode_safetensors_xor_delta_gz(
     let base_key_bytes = base_key.as_bytes();
     let half_n = new_data.len() / 2;
 
-    let mut raw =
-        Vec::with_capacity(8 + 2 + base_key_bytes.len() + 64 + 8 + new_hdr.len() + 8 + new_data.len());
+    let mut raw = Vec::with_capacity(
+        8 + 2 + base_key_bytes.len() + 64 + 8 + new_hdr.len() + 8 + new_data.len(),
+    );
     raw.extend_from_slice(&XOR_DELTA_MAGIC);
     raw.write_u16::<LittleEndian>(base_key_bytes.len() as u16)?;
     raw.extend_from_slice(base_key_bytes);
@@ -433,7 +434,12 @@ pub fn encode_safetensors_xor_delta_gz(
     raw.write_u64::<LittleEndian>(new_data.len() as u64)?;
 
     // Plane 1: High bytes (`sign + 7-bit exponent` MSB for BF16 — >95% zero runs across RL updates!)
-    for (nb, bb) in new_data.as_chunks::<2>().0.iter().zip(base_data.as_chunks::<2>().0.iter()) {
+    for (nb, bb) in new_data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(base_data.as_chunks::<2>().0.iter())
+    {
         raw.push(nb[1] ^ bb[1]);
     }
     debug_assert_eq!(
@@ -441,7 +447,12 @@ pub fn encode_safetensors_xor_delta_gz(
         8 + 2 + base_key_bytes.len() + 64 + 8 + new_hdr.len() + 8 + half_n
     );
     // Plane 2: Low bytes (`exponent LSB + 7-bit mantissa` for BF16)
-    for (nb, bb) in new_data.as_chunks::<2>().0.iter().zip(base_data.as_chunks::<2>().0.iter()) {
+    for (nb, bb) in new_data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(base_data.as_chunks::<2>().0.iter())
+    {
         raw.push(nb[0] ^ bb[0]);
     }
 
@@ -1491,7 +1502,7 @@ fn handle_worker_control_msg(
                 let target = st.models.get(&model_key).cloned();
                 let mut bases = Vec::new();
                 let mut seen = HashSet::new();
-                for bk in base_model_key.into_iter().chain(base_model_keys.into_iter()) {
+                for bk in base_model_key.into_iter().chain(base_model_keys) {
                     if bk != model_key
                         && seen.insert(bk.clone())
                         && let Some(b_blob) = st.models.get(&bk).cloned()

@@ -1220,7 +1220,9 @@ mod tests {
         };
 
         let learner_eng = make_tiny_v2_engine(5101);
-        let magnet_stripped = make_tiny_v2_engine(5102).export_weights().strip_oracle_critic();
+        let magnet_stripped = make_tiny_v2_engine(5102)
+            .export_weights()
+            .strip_oracle_critic();
         let magnet_eng = Arc::new(InferenceEngine::new_pure_cpu(magnet_stripped));
         let snap1 = Arc::new(InferenceEngine::new_pure_cpu(
             make_tiny_v2_engine(5103)
@@ -1350,7 +1352,8 @@ mod tests {
         // Epoch 5 (`gen = 2`, Magnet Promotion / Warmup Unfreeze 1 epoch after sync):
         // `generation_id` bump MUST immediately force sync via XOR delta AND drop stale gen=1 rollovers!
         perturb_engine(&learner_eng, 5.0);
-        let new_learner_key = hash_janri_weights(&learner_eng.export_weights(), SafetensorsDtype::BF16);
+        let new_learner_key =
+            hash_janri_weights(&learner_eng.export_weights(), SafetensorsDtype::BF16);
         assert!(!new_learner_key.is_empty());
         assert!(
             coord.will_sync_on_epoch(5, 2),
