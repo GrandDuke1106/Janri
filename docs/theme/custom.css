@@ -1,0 +1,77 @@
+/* Custom layout, math, and high-clarity Mermaid styling for Janri technical documentation */
+:root {
+    --content-max-width: 980px;
+}
+
+.janri-math-block {
+    display: block;
+    margin: 1.05em 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 0.25em 0;
+}
+
+.mermaid-card {
+    position: relative;
+    margin: 1.35em 0;
+    padding: 18px 16px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--table-border-color, rgba(128, 128, 128, 0.24));
+    background: var(--quote-bg, rgba(128, 128, 128, 0.06));
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    text-align: center;
+}
+
+.mermaid-card .mermaid {
+    display: inline-block;
+    min-width: min-content;
+    margin: 0 auto;
+    cursor: zoom-in;
+}
+
+.mermaid-card .mermaid svg {
+    display: block;
+    height: auto !important;
+    max-width: none !important;
+}
+
+.mermaid-zoom-hint {
+    margin-top: 8px;
+    font-size: 12px;
+    opacity: 0.62;
+    text-align: right;
+    user-select: none;
+}
+
+.mermaid-lightbox {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    background: rgba(10, 14, 23, 0.86);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    overflow: auto;
+    cursor: zoom-out;
+}
+
+.mermaid-lightbox-inner {
+    background: var(--bg, #ffffff);
+    color: var(--fg, #1f2328);
+    border: 1px solid var(--table-border-color, rgba(128, 128, 128, 0.35));
+    border-radius: 12px;
+    padding: 24px;
+    max-width: 96vw;
+    max-height: 92vh;
+    overflow: auto;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+}
+
+.mermaid-lightbox-inner svg {
+    display: block;
+    height: auto !important;
+    max-width: none !important;
+}

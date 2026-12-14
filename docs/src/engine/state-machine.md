@@ -18,25 +18,28 @@
 6. **`Finished`（小局终态）**：和牌（`Hora`）或流局（`Ryukyoku`）结算完毕，等待推进下一小局或终局结算。
 
 ```mermaid
-stateDiagram-v2
-    [*] --> SelfTurn: "发牌结束 / 摸牌 (tsumo)"
+flowchart TD
+    START(["发牌结束 / 摸牌 (tsumo)"]) --> ST["SelfTurn { actor }
+自摸主决策阶段"]
 
-    SelfTurn --> Finished: "Action 43 (Hora 自摸) / Action 44 (Ryukyoku 九种九牌)"
-    SelfTurn --> Claim: "Action 0..=36 (普通切牌 / 赤五切牌)"
-    SelfTurn --> ReachDiscard: "Action 37 (Reach 立直宣言)"
-    SelfTurn --> Claim: "Action 42 (Kan 单候选直接开杠, is_kakan/is_ankan 抢杠窗口或直摸岭上)"
-    SelfTurn --> KanSelect: "Action 42 (Kan 多候选进入杠选微步)"
+    ST -- "43: 自摸 / 44: 九种流局" --> FIN(["Finished 小局终态"])
+    ST -- "0..=36: 普通/赤五切牌" --> CL["Claim
+并发舍牌响应 / 抢杠窗口"]
+    ST -- "37: Reach 立直宣言" --> RD["ReachDiscard { actor }
+立直宣言切牌微步"]
+    ST -- "42: Kan (单候选直接开杠)" --> CL
+    ST -- "42: Kan (多候选杠牌)" --> KS["KanSelect { actor }
+独立杠选微步 (at_kan_select=1)"]
 
-    ReachDiscard --> Claim: "Action 0..=36 (打出维持听牌的宣言牌)"
-    MeldDiscard --> Claim: "Action 0..=36 (打出非 kuikae_forbidden 食替合法牌)"
-    KanSelect --> Claim: "Action 0..=33 (选定杠牌, 触发抢杠窗口或直摸岭上)"
+    RD -- "0..=36: 打出听牌宣言牌" --> CL
+    KS -- "0..=33: 选定杠牌" --> CL
 
-    Claim --> Finished: "最高优先级：荣和 / 枪杠荣和 (Atamahane / 双响 / 三家和)"
-    Claim --> MeldDiscard: "次优先级：碰 (41) / 下家吃 (38..=40)"
-    Claim --> SelfTurn: "大明杠 (42) 或加杠/暗杠无人枪杠 -> 摸岭上牌 (Rinshan)"
-    Claim --> SelfTurn: "常规舍牌全员 Pass (45) -> 下家摸牌 (无牌则转 Finished 荒牌流局)"
-
-    Finished --> [*]
+    CL -- "最高优先级: 荣和 / 枪杠 (43)" --> FIN
+    CL -- "次优先级: 碰 (41) / 吃 (38..=40)" --> MD["MeldDiscard { actor }
+副露食替约束切牌微步"]
+    MD -- "0..=36: 打出非食替合法牌" --> CL
+    CL -- "明杠/加杠/暗杠 -> 摸岭上牌" --> ST
+    CL -- "全员 Pass (45) -> 下家摸牌 / 荒牌流局" --> ST
 ```
 
 ### `is_micro_followup()` 状态不变量

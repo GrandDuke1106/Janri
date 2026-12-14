@@ -19,7 +19,7 @@
 
 ## 2. 桌面一致多规则采样 (Table-Coherent Multi-Ruleset Sampling)
 
-在 `janri-arena` 的并行自博弈环境中，每一桌新开启的对局首先从多规则分布 $\mathcal{D}_{\text{rules}}$ 中抽取一套完整配置 `RulesetConfig`（涵盖 `tenhou-hanchan`、`tenhou-tonpu`、`riichi-dev-openskill`、`mahjong-soul`、`m-league`，以及可选的连续顺位效用单纯形插值项 `dirichlet`）：
+在 `janri-arena` 的并行自博弈环境中，每一桌新开启的对局首先从多规则分布 $\mathcal{D}_{\text{rules}}$ 中抽取一套完整配置 `RulesetConfig`（涵盖 `tenhou-hanchan`、`riichi-dev-openskill`、`mahjong-soul`、`m-league`，以及可选的连续顺位效用单纯形插值项 `dirichlet`）：
 
 - **桌面规则与结算绝对一致性（Table Coherence）与极端条件扰动陪练（Conditioned League Exploiters）**：同一张麻将桌上的所有学习者席位与终局顺位结算始终共享 100% 相同的规则配置 `rules` 与顺位权重 $\Delta w$（保证四人终局效用严格零和）；对于非学习者的历史联盟陪练席位，则默认以 `15%` 概率（`--exploiter-prob 0.15`）为其推理查询注入极端争一 `(3.0, 0.4, -0.8, -2.6)` 或极端避四 `(1.5, 1.0, 0.5, -3.0)` 条件向量 $\Delta w_{\text{opp}}$，迫使学习者在自博弈中主动适应激进速攻与铁壁缩手等异质人类牌风；
 - **默认全平台课程配比**：内置 `RulesetMixConfig::v2_multi_ruleset()` 默认覆盖 **天凤 `30%` / `riichi.dev` OpenSkill `25%` / 雀魂 `15%` / `M-League` `20%` / `Dirichlet` 连续零和单纯形 `10%`**；
@@ -52,13 +52,18 @@ $$
 `v2_rnad.rs` 与 C++ `janri_torch_train_rl_step` 通过严格解耦 **跨步信用分配（Cross-Step GAE）** 与 **状态内局部磁铁锚定（Per-State Local Analytical KL）**，同时解决了上述两难问题：
 
 ```mermaid
-flowchart LR
-    S1["Step t: 复合动作触发步 / (SelfTurn/Claim: Reach / Chi / Pon / Kan) / is_micro_followup = false, is_kl_active = !is_forced"]
-    S2["Step t+1: 回合内后续微步 / (ReachDiscard / MeldDiscard / KanSelect) / is_micro_followup = true, is_kl_active = !is_forced"]
-    S3["Step t+2: 下一物理巡目 / is_micro_followup = false, is_kl_active = !is_forced"]
+flowchart TD
+    S3["Step t+2: 下一物理巡目
+is_micro_followup = false · is_kl_active = !is_forced"]
+    S2["Step t+1: 回合内后续微步 (ReachDiscard / MeldDiscard / KanSelect)
+is_micro_followup = true · is_kl_active = !is_forced"]
+    S1["Step t: 复合动作触发步 (Reach / Chi / Pon / Kan)
+is_micro_followup = false · is_kl_active = !is_forced"]
 
-    S3 -- "回传纯胜负效用 V_mix(s_{t+2}), γ=1, λ=0.95 (跨步 r_reg = 0)" --> S2
-    S2 -- "微步无损透传: γ_t = 1.0, λ_t = 1.0, 跨步 r_reg = 0 / 中间 V_mix(s_{t+1}) 代数相消，Step t 绝无双重 KL 惩罚!" --> S1
+    S3 -- "回传纯胜负效用 V_mix(s_{t+2})
+γ = 1.0, λ = 0.95, 跨步 r_reg = 0" --> S2
+    S2 -- "微步无损透传: γ_t = 1.0, λ_t = 1.0, 跨步 r_reg = 0
+中间 V_mix(s_{t+1}) 代数相消，消除双重 KL 惩罚" --> S1
 ```
 
 1. **跨步纯胜负无偏 GAE 与零跨步 `r_reg` 反向累加（微步/强制步 $\gamma_t = 1.0,\; \lambda_t = 1.0$）**：

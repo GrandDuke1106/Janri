@@ -35,21 +35,30 @@
 ## 系统全景数据流 (End-to-End Architecture Overview)
 
 ```mermaid
-flowchart LR
-    subgraph Env["janri-core & janri-obs"]
-        GS["KyokuState / (Tenhou / Majsoul / riichi.dev / M-League)"]
-        PO["PublicObs / Spatial [96, 34] + Global [64]"]
-        OO["OracleHandsView (Train Only) / Spatial [24, 34] + Global [24]"]
+flowchart TD
+    subgraph Env["1. 状态机与特征层 (janri-core & janri-obs)"]
+        GS["KyokuState 多平台状态机
+(Tenhou / Majsoul / riichi.dev / M-League)"]
+        PO["PublicObs 公开观测
+Spatial [96, 34] + Global [64]"]
+        OO["OracleHandsView (仅训练期)
+Spatial [24, 34] + Global [24]"]
         GS --> PO
-        GS -. "编译期隔绝 Wall" .-> OO
+        GS -. "编译期物理隔绝 Wall" .-> OO
     end
 
-    subgraph Model["janri-nn (Janri v2)"]
-        ST["InputStem + V2ExtraStem + 128-Event Cross-Attn -> [B, 35, 320]"]
-        BB["12x Hybrid Blocks / AdaRMSNorm(Δw) + SuitCleanConv / + 35x35 QK-RMSNorm Attn + SwiGLU"]
-        PH["Equivariant PolicyHead (0..=45) / + Dedicated kan_select_head"]
-        VH["Dual-Scale & Dual-Head Critic / V_public, V_oracle, V_table & 51-bin HL-Gauss"]
-        AH["AdvHead & Debiased AuxHiddenHead"]
+    subgraph Model["2. 等变神经网络层 (janri-nn · Janri v2)"]
+        ST["InputStem + V2ExtraStem
++ 128-Event Cross-Attn -> [B, 35, 320]"]
+        BB["12x Hybrid Equivariant Blocks
+AdaRMSNorm(Δw) + SuitCleanConv(k=5)
++ 35x35 QK-RMSNorm Attn + SwiGLU"]
+        PH["Equivariant PolicyHead (0..=45)
++ 独立杠选头 kan_select_head"]
+        VH["双尺度防剧透价值网络
+V_public · V_oracle · V_table · 51-bin HL-Gauss"]
+        AH["收缩优势头 AdvHead
+& 去偏读牌头 AuxHiddenHead"]
         PO --> ST --> BB
         BB --> PH
         BB --> VH
@@ -57,9 +66,10 @@ flowchart LR
         OO -. "α_t 退火融合" .-> VH
     end
 
-    subgraph Deploy["janri-search & janri-cli"]
-        BPS["Selective Blind Posterior Search / (按阈值触发高熵 / All-Last 盲推演)"]
-        CLI["janri bot | janri riichi-dev | janri review"]
+    subgraph Deploy["3. 推演与部署层 (janri-search & janri-cli)"]
+        BPS["Selective Blind Posterior Search
+(按阈值触发高熵 / All-Last 纯公开盲推演)"]
+        CLI["janri bot  |  janri riichi-dev  |  janri review"]
         PH --> BPS
         AH --> BPS
         VH --> BPS

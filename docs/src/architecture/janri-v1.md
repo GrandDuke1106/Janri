@@ -11,28 +11,47 @@
 
 ```mermaid
 flowchart TD
-    SP["PublicObs.spatial [B, 96, 34]"] --> STEM_T["Tile Token Stem / Per-Tile Linear(96 -> 320) + Equivariant Category Emb"]
-    GL["PublicObs.global [B, 64]"] --> STEM_G["Global CLS Stem / Linear(64 -> 320) + SiLU + Linear(320 -> 320)"]
-    STEM_T --> CAT["Concat Sequence [B, 35, 320] / (Tokens 0..33 = 34 Tiles, Token 34 = Global CLS)"]
+    SP["PublicObs.spatial
+[B, 96, 34]"] --> STEM_T["Tile Token Stem
+Per-Tile Linear(96 -> 320)
++ Equivariant Role Emb [16, 320]"]
+    GL["PublicObs.global
+[B, 64]"] --> STEM_G["Global CLS Stem
+Linear(64 -> 320) + SiLU
++ Linear(320 -> 320)"]
+    STEM_T --> CAT["Concat Sequence [B, 35, 320]
+(Tokens 0..33 = 34 Tiles, Token 34 = Global CLS)"]
     STEM_G --> CAT
 
-    subgraph Backbone["12x Hybrid Equivariant Block (d_model=320)"]
-        B1["Sub-block 1: Pre-RMSNorm -> SuitCleanConv(k=5) + HonorMixer + Global Gate -> LayerScale"]
-        B2["Sub-block 2: Pre-RMSNorm -> 35x35 QK-RMSNorm Tile-Graph Attention (5 Heads, dim=64) -> LayerScale"]
-        B3["Sub-block 3: Pre-RMSNorm -> SwiGLU FFN (320 -> 896 -> 320) -> LayerScale"]
+    subgraph Backbone["12x Hybrid Equivariant Block (d_model = 320)"]
+        B1["Sub-block 1: Pre-RMSNorm
+SuitCleanConv(k=5) + HonorMixer + Global Gate -> LayerScale"]
+        B2["Sub-block 2: Pre-RMSNorm
+35x35 QK-RMSNorm Tile-Graph Attention (5 Heads, dim=64) -> LayerScale"]
+        B3["Sub-block 3: Pre-RMSNorm
+SwiGLU FFN (320 -> 896 -> 320) -> LayerScale"]
         B1 --> B2 --> B3
     end
 
     CAT --> Backbone
-    Backbone --> TOK["Final RMSNorm Tile Tokens [B, 34, 320]"]
-    Backbone --> POOL["MultiQueryPool (4 Queries x 256 + CLS) -> [B, 1024]"]
+    Backbone --> TOK["Final RMSNorm
+Tile Tokens [B, 34, 320]"]
+    Backbone --> POOL["MultiQueryPool
+(4 Queries x 256 + CLS) -> [B, 1024]"]
 
-    TOK --> PH["1. Equivariant PolicyHead (46D) / discard_tile_head + aka_residual + pooled(37..45) / + at_kan_select -> kan_select_head"]
+    TOK --> PH["1. PolicyHead (46D)
+discard_tile + aka_residual
++ pooled(37..45) + kan_select_head"]
     POOL --> PH
-    POOL --> VH["2. Zero-Sum ValueHead (4D) / v_dp[4] = raw - mean(raw)"]
-    TOK --> ADV["3. Policy-Centered & EB-Shrunk AdvHead (46D) / lambda_shrink = 4e-4"]
+    POOL --> VH["2. Zero-Sum ValueHead (4D)
+v_dp[4] = raw - mean(raw)"]
+    TOK --> ADV["3. Shrunk AdvHead (46D)
+策略中心化 + EB 收缩
+(lambda_shrink = 4e-4)"]
     POOL --> ADV
-    TOK --> AUX["4. Debiased AuxHiddenHead [B, 3, 34] / wait_pos_weight = 6.0"]
+    TOK --> AUX["4. Debiased AuxHiddenHead
+对手持牌/听牌 [B, 3, 34]
+(wait_pos_weight = 6.0)"]
 ```
 
 ---

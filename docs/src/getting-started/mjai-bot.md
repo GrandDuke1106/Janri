@@ -51,8 +51,7 @@ janri bot \
 | `--ruleset` 参数值 | 对应引擎配置 (`RulesetConfig`) | 顺位效用权重 $w$ | 注入 `AdaRMSNorm` 的偏移量 $\Delta w$ | 核心规则特征 |
 | :--- | :--- | :--- | :--- | :--- |
 | `tenhou-hanchan` | `RulesetConfig::tenhou_hanchan()` | $(2.0, 1.0, 0.0, -3.0)$ | $(0.0, 0.0, 0.0, 0.0)$ | 25k/30k，重四位惩罚，双响三家和流局，有西入/击飞/和了止 |
-| `tenhou-tonpu` | `RulesetConfig::tenhou_tonpu()` | $(2.0, 1.0, 0.0, -3.0)$ | $(0.0, 0.0, 0.0, 0.0)$ | 4 局东风战 (`base_rounds = 4`)，快节奏防守与速攻平衡 |
-| `mahjong-soul` | `RulesetConfig::mahjong_soul_hanchan()` | $(1.80, 0.95, 0.15, -2.90)$ | $(-0.20, -0.05, +0.15, +0.10)$ | 25k/25k，玉/王座段位战强避四（3位仅 `-5pt`、4位重罚），允许三家和，单型双倍役满，严苛立直暗杠 |
+| `mahjong-soul` | `RulesetConfig::mahjong_soul_hanchan()` | $(1.80, 0.95, 0.15, -2.90)$ | $(-0.20, -0.05, +0.15, +0.10)$ | 25k/30k（无头名赏精算原点 25k，1 位完场线 30k），玉/王座段位战强避四（3位仅 `-5pt`、4位重罚），允许三家和，单型双倍役满，严苛立直暗杠 |
 | `mahjong-soul-tournament` | `RulesetConfig::mahjong_soul_tournament()` | $(1.5, 0.5, -0.5, -1.5)$ | $(-0.5, -0.5, -0.5, +1.5)$ | 雀魂桌面细则 + 大会/友人场对称马点 `+15/+5/-5/-15` |
 | `riichi-dev-openskill` | `RulesetConfig::riichi_dev_openskill()` | $(1.5, 0.5, -0.5, -1.5)$ | $(-0.5, -0.5, -0.5, +1.5)$ | 天凤半庄桌面细则 + OpenSkill 线性对称顺位效用 |
 | `m-league` | `RulesetConfig::m_league()` | $(2.5, 0.5, -0.5, -2.5)$ | $(+0.5, -0.5, -0.5, +0.5)$ | 25k/30k，头跳 (`Atamahane`)，切上满贯，无途中流局/无西入/无击飞，同分平分马点 |

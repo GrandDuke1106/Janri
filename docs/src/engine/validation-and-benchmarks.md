@@ -34,16 +34,23 @@
 在全部 **65,022,658** 次玩家决策步中，`verify_mjai_stream` 并非仅仅回放牌谱，而是对每一步执行双向严格断言：
 
 ```mermaid
-flowchart LR
-    E["读入下一条 mjai 事件"] --> M["计算当前四家精确合法掩码 / KyokuState::legal_actions(0..4)"]
-    M --> C1{"实战动作是否在 / legal_actions 中为 true?"}
-    C1 -- "否" --> ERR["立即报错中止! / 记录局号/巡目/手牌快照"]
-    C1 -- "是" --> C2{"是否涉及 Reach 或 / 多候选 KanSelect?"}
-    C2 -- "是" --> MS["展开二步微状态: / 校验 Step 1 触发器 + Step 2 宣言/杠选掩码"]
+flowchart TD
+    E["读入下一条 mjai 事件"] --> M["计算当前四家精确合法掩码
+KyokuState::legal_actions(0..4)"]
+    M --> C1{"实战动作是否在
+legal_actions 中为 true?"}
+    C1 -- "否" --> ERR["立即报错中止!
+记录局号 / 巡目 / 手牌快照"]
+    C1 -- "是" --> C2{"是否涉及 Reach 或
+多候选 KanSelect?"}
+    C2 -- "是" --> MS["展开二步微状态:
+校验 Step 1 触发器 + Step 2 宣言/杠选掩码"]
     C2 -- "否" --> AP["执行 KyokuState::apply_action"]
     MS --> AP
-    AP --> C3{"小局结束 hora / ryukyoku?"}
-    C3 -- "是" --> SC["独立运行 janri-shanten 高点法 / 比对番/符/供托/本场/包牌四家 deltas"]
+    AP --> C3{"小局结束
+hora / ryukyoku?"}
+    C3 -- "是" --> SC["独立运行 janri-shanten 高点法
+比对番 / 符 / 供托 / 本场 / 包牌四家 deltas"]
     C3 -- "否" --> E
     SC --> E
 ```

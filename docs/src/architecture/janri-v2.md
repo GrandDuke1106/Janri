@@ -41,20 +41,29 @@ $$
 `Janri v2` 为 `37..=45` 构建了专门的 Token 索引等变残差打分器 $\Delta \ell_{\text{eq}}[37..=45]$（末层线性层权重与偏置均初始化为 `0`），叠加在基础输出上：
 
 ```mermaid
-flowchart LR
-    T["骨干末层 34 牌表征 H_tiles [B, 34, 320]"]
-    P["桌面全局摘要 h_pool [B, 1024]"]
+flowchart TD
+    T["骨干末层 34 牌表征
+H_tiles [B, 34, 320]"]
+    P["桌面全局摘要
+h_pool [B, 1024]"]
 
-    T --> CHI["吃牌搭子等变评分器 (38, 39, 40) / 抽取 [tok_target || partner_mean_pool || h_ctx] / ch90 目标牌 + ch91/92/93 被消耗搭子均值池化 (3×d_model)"]
+    T --> CHI["吃牌搭子等变评分器 (38, 39, 40)
+抽取 [tok_target || partner_pool || h_ctx]
+ch90 目标牌 + ch91..93 消耗搭子均值"]
     P --> CHI
 
-    T --> PK["碰 / 杠目标牌评分器 (41, 42) / 抽取 ch90/ch94 激活 Token [tok_assoc || h_ctx]"]
+    T --> PK["碰 / 杠目标牌评分器 (41, 42)
+抽取 ch90 / ch94 激活牌 Token
+[tok_assoc || h_ctx]"]
     P --> PK
 
-    T --> RH["立直 / 和牌 / 流局 / Pass 评分器 (37, 43, 44, 45) / 汇聚 ch95 听牌宣言候选 / 13 幺九均值 / ch90 目标牌 + h_ctx"]
+    T --> RH["立直 / 和牌 / 流局 / Pass (37, 43..45)
+汇聚 ch95 听牌宣言候选
++ 13 幺九均值 + ch90 目标牌 + h_ctx"]
     P --> RH
 
-    CHI --> OUT["Zero-Init Linear -> Δℓ_eq[37..=45] / ℓ_v2[37..=45] = ℓ_base[37..=45] + Δℓ_eq[37..=45]"]
+    CHI --> OUT["Zero-Init Linear -> Δℓ_eq[37..=45]
+ℓ_v2[37..=45] = ℓ_base[37..=45] + Δℓ_eq[37..=45]"]
     PK --> OUT
     RH --> OUT
 ```
@@ -103,23 +112,34 @@ $$
 
 ```mermaid
 flowchart TD
-    HF["共享骨干末层公开序列 detach(h_final) [B, 35, 320]"]
-    EC["规则条件嵌入 detach(e_cond)"]
-    ORA["HandsOnlyOracleObs (零牌山剧透) / Spatial [B, 24, 34] + Global [B, 24]"]
-    VP["公开价值头 V_public(s_pub, c) / 零均值 v_dp_pub[4]"]
+    HF["共享骨干末层公开序列
+detach(h_final) [B, 35, 320]"]
+    EC["规则条件嵌入
+detach(e_cond)"]
+    ORA["HandsOnlyOracleObs (零牌山剧透)
+Spatial [B, 24, 34] + Global [B, 24]"]
+    VP["公开价值头 V_public(s_pub, c)
+零均值 v_dp_pub[4]"]
 
-    ORA --> STEM_O["Oracle Stem (oracle_dim = 160) / 34 Tile Tokens + 1 Global Token -> [B, 35, 160]"]
-    HF --> FUSE["35 Token 拼接融合投影 / [B, 35, 320 + 160] -> [B, 35, 160]"]
+    ORA --> STEM_O["Oracle Stem (oracle_dim = 160)
+34 Tile + 1 Global -> [B, 35, 160]"]
+    HF --> FUSE["35 Token 拼接融合投影
+[B, 35, 320 + 160] -> [B, 35, 160]"]
     STEM_O --> FUSE
-    EC --> BLK_O["轻量等变残差交互 & 池化头 / (head_fc2.weight = 0 全零初始化)"]
+    EC --> BLK_O["轻量等变残差交互 & 池化头
+(head_fc2.weight = 0 全零初始化)"]
     FUSE --> BLK_O
-    VP -. "detach(V_public) 残差基座" .-> RES["V_oracle = detach(V_public) + (raw - mean(raw))"]
+    VP -. "detach(V_public) 基座" .-> RES["V_oracle = detach(V_public)
++ (raw - mean(raw))"]
     BLK_O --> RES
 
-    VP --> MIX["训练期纯胜负 GAE 混合价值 / V_mix = (1 - α_t) V_public + α_t V_oracle / (α_0 = 0.5 -> α_end = 0.2)"]
+    VP --> MIX["训练期纯胜负 GAE 混合价值
+V_mix = (1 - α_t) V_public + α_t V_oracle
+(α_0 = 0.5 -> α_end = 0.2)"]
     RES --> MIX
 
-    VP ==> EXP["导出推理权重 (.safetensors, 25.14M) / 100% 物理剥离 v2.oracle_critic.* (0.62%)!"]
+    VP ==> EXP["导出推理权重 (.safetensors, 25.14M)
+100% 物理剥离 v2.oracle_critic.* (0.62%)"]
 ```
 
 ### 4.1 零初始化残差结构与冷启动零冲击保证

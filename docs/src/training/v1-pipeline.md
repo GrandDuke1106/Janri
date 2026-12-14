@@ -13,12 +13,19 @@
 
 ```mermaid
 flowchart TD
-    N0["天凤凤凰半庄 .mjson 牌谱 / 按时间戳严格编年切分 Train / Val"] --> N1["Stage 0: make-shards (shard.rs) / 100% 合法掩码审计 + 解析 Plackett-Luce GRP 价值目标"]
-    N1 --> N2["Stage 1: train-v1-sl (v1_sl.rs, ~200,000 steps) / 流式混洗采样 + S3 6× 花色增广 + AuxHiddenHead"]
-    N2 --> N3["Stage 2: train-v1-mpo (v1_mpo.rs, ~50,000 steps) / 策略中心化 + EB 收缩 AdvHead (β_mpo=4.0, λ_eb=4e-4)"]
-    N3 --> W_OFF["janri_v1_offline.safetensors / (离线基座 & 在线考官守门员)"]
-    W_OFF --> N4["Stage 3: train-v1-ppo (v1_ppo.rs, ~460,000+ 半庄) / 复式门控滚动 KL 锚点 + 置顶离线考官保底抽样 + LLRD(0.88)"]
-    N4 --> W_PPO["janri_v1_ppo.safetensors / (供 Janri v2 零损失热启动)"]
+    N0["天凤凤凰半庄 .mjson 牌谱
+按时间戳严格编年切分 Train / Val"] --> N1["Stage 0: make-shards (shard.rs)
+100% 合法掩码审计 + 解析 Plackett-Luce GRP 价值目标"]
+    N1 --> N2["Stage 1: train-v1-sl (v1_sl.rs, ~200,000 steps)
+流式混洗采样 + S3 6x 花色增广 + AuxHiddenHead"]
+    N2 --> N3["Stage 2: train-v1-mpo (v1_mpo.rs, ~50,000 steps)
+策略中心化 + EB 收缩 AdvHead (β_mpo=4.0, λ_eb=4e-4)"]
+    N3 --> W_OFF["janri_v1_offline.safetensors
+(离线基座 & 在线考官守门员)"]
+    W_OFF --> N4["Stage 3: train-v1-ppo (v1_ppo.rs, ~460,000+ 半庄)
+复式门控滚动 KL 锚点 + 置顶离线考官保底抽样 + LLRD(0.88)"]
+    N4 --> W_PPO["janri_v1_ppo.safetensors
+(供 Janri v2 零损失热启动)"]
 ```
 
 ---

@@ -9,6 +9,9 @@ src = "src"
 build-dir = "book"
 create-missing = false
 
+[preprocessor.math-protect]
+command = "python3 theme/math_preproc.py"
+
 [output.html]
 cname = "docs.janri.org"
 mathjax-support = false
@@ -17,6 +20,7 @@ default-theme = "light"
 preferred-dark-theme = "navy"
 git-repository-url = "https://github.com/GrandDuke1106/Janri"
 site-url = "/"
+additional-css = ["theme/custom.css"]
 additional-js = ["theme/math-mermaid.js"]
 no-section-label = false
 

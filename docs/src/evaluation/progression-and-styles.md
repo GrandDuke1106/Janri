@@ -190,14 +190,27 @@
 当使用 **完全相同的 `janri_v2_soup.safetensors` 文件**，仅改变运行时输入的规则配置 `RulesetConfig` 时，`PublicObs` 的规则感知标量（`return_score` 缺口、`self_wins_tie[3]`、`is_split_tie_rule`、`agariyame`）与主干 12 层 `AdaRMSNorm(x, Δw)` 协同诱导出了高度符合高阶麻将博弈论的三大战术相变：
 
 ```mermaid
-flowchart LR
-    W["同一份模型权重 / janri_v2_soup.safetensors"]
+flowchart TD
+    W["同一份模型权重
+janri_v2_soup.safetensors"]
 
-    W -- "Δw = (0, 0, 0, 0), ||Δw||_1 = 0 / Tenhou 00a9" --> TH["天凤避四相 (Survival-Weighted) / • 南场 3/4 位极强弃和与现物兜牌 / • 亲家 All-Last 满 30k 积极 1000 点速和止局 / • 严控对立直无筋冲牌阈值"]
+    W -- "Tenhou 00a9
+Δw = (0, 0, 0, 0)" --> TH["天凤避四相 (Survival-Weighted)
+• 南场 3/4 位强弃和与现物兜牌
+• 亲家南四满 30k 积极 1000 点速和止局
+• 严控对立直无筋冲牌阈值"]
 
-    W -- "Δw = (-0.5, -0.5, -0.5, +1.5), ||Δw||_1 = 3.0 / riichi.dev OpenSkill" --> OS["对称顺位相 (Linear Rank-EV) / • 四位与一位边际斜率对称 (各 1.0 步距) / • 劣势位积极立直对攻博取二/一位跃迁 / • 副露率与立直率均衡抬升"]
+    W -- "riichi.dev OpenSkill
+Δw = (-0.5, -0.5, -0.5, +1.5)" --> OS["对称顺位相 (Linear Rank-EV)
+• 四位与一位边际斜率对称 (各 1.0 步距)
+• 劣势位积极立直对攻博取二/一位跃迁
+• 副露率与立直率均衡抬升"]
 
-    W -- "Δw = (+0.5, -0.5, -0.5, +0.5), ||Δw||_1 = 2.0 / Official M-League" --> ML["争一高打点相 (Top-Heavy Placement) / • 头名与二名高达 40 ML pt 断层马点差距 -> 极致争一 / • 瞄准 4番30符 / 3番60符 切上满贯门清立直 / • 无击飞无和了止 -> 落后亲家南 4 持续连庄博取头名逆转"]
+    W -- "Official M-League
+Δw = (+0.5, -0.5, -0.5, +0.5)" --> ML["争一高打点相 (Top-Heavy Placement)
+• 头名与二名 40 ML pt 马点差驱动争一
+• 瞄准 4番30符/3番60符 切上满贯门清立直
+• 无击飞无和了止，落后亲家南四持续连庄逆转"]
 ```
 
 ### 2.1 三大规则下核心战术行为画像对比表

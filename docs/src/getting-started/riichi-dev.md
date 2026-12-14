@@ -23,8 +23,8 @@ sequenceDiagram
     D->>V: WebSocket TLS Handshake (Authorization: Bearer {JWT})
     V-->>D: 101 Switching Protocols + Match Validation Stream
     loop 沙盒测试手数
-        V->>D: {"type":"request_action", "request_id":"req_...", "observation":"{Base64 JSON}", "possible_actions":[...]}
-        D-->>V: {"type":"dahai","actor":1,"pai":"3p","tsumogiri":false,"request_id":"req_..."}
+        V->>D: request_action (request_id, Base64 observation, possible_actions)
+        D-->>V: {"type":"dahai", "actor":1, "pai":"3p", "request_id":"req_..."}
     end
     V-->>D: {"type":"validation_result", "passed":true}
 
@@ -35,8 +35,8 @@ sequenceDiagram
         D->>R: 每 20s 空闲发送 WebSocket Ping 帧
         R-->>D: 30s 超时窗口内返回 Pong 帧
     and 实时对局推演循环
-        R->>D: 下发 request_action (Base64 observation + request_id + possible_actions)
-        D->>D: Base64 解码 {"player_id", "events"} -> KyokuState 同步 -> 推理/盲搜索 -> possible_actions 零判负对齐
+        R->>D: 下发 request_action (request_id + Base64 observation)
+        D->>D: Base64 解码 -> KyokuState 同步 -> 推理/搜索 -> possible_actions 对齐
         D-->>R: 单层 mjai JSON 动作 (顶层注入 "request_id")
     end
 ```

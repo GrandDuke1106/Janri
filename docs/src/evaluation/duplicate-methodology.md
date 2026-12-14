@@ -16,13 +16,23 @@
 
 ```mermaid
 flowchart TD
-    SEED["牌山簇种子 Seed s (ChaCha8Rng) / 锁定各小局确定性 136 张牌山 W_{s, τ}"]
-    SEED --> G0["子对局 c = 0 / Seat 0(东起): A | Seat 1: B | Seat 2: B | Seat 3: B"]
-    SEED --> G1["子对局 c = 1 / Seat 0: B | Seat 1(南起): A | Seat 2: B | Seat 3: B"]
-    SEED --> G2["子对局 c = 2 / Seat 0: B | Seat 1: B | Seat 2(西起): A | Seat 3: B"]
-    SEED --> G3["子对局 c = 3 / Seat 0: B | Seat 1: B | Seat 2: B | Seat 3(北起): A"]
+    SEED["牌山簇种子 Seed s (ChaCha8Rng)
+锁定各小局确定性 136 张牌山 W_{s, τ}"]
+    SEED --> G0["子对局 c = 0
+Seat 0 (东起): A
+Seat 1, 2, 3: B"]
+    SEED --> G1["子对局 c = 1
+Seat 1 (南起): A
+Seat 0, 2, 3: B"]
+    SEED --> G2["子对局 c = 2
+Seat 2 (西起): A
+Seat 0, 1, 3: B"]
+    SEED --> G3["子对局 c = 3
+Seat 3 (北起): A
+Seat 0, 1, 2: B"]
 
-    G0 --> AGG["簇内配对均值 D_s = (u_A^{(s,0)} + u_A^{(s,1)} + u_A^{(s,2)} + u_A^{(s,3)}) / 4 / 对发牌好坏与起家破平优势实现一阶精确对冲!"]
+    G0 --> AGG["簇内配对均值 D_s = (u_A^{(s,0)} + u_A^{(s,1)} + u_A^{(s,2)} + u_A^{(s,3)}) / 4
+对发牌好坏与起家破平优势实现一阶精确对冲"]
     G1 --> AGG
     G2 --> AGG
     G3 --> AGG

@@ -8,7 +8,8 @@
 
 ```mermaid
 flowchart TD
-    ST[".safetensors 统一权重文件 / (Janri v1 / Janri v2)"]
+    ST[".safetensors 统一权重文件
+(Janri v1 / Janri v2)"]
     subgraph PureCPU["--features pure-cpu (100% Pure Safe Rust)"]
         PC1["纯安全 Rust 8 路展开序列 GEMM / Conv1D"]
         PC2["精确 RMSNorm / AdaRMSNorm / LayerScale / SwiGLU"]

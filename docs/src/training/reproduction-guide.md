@@ -365,7 +365,7 @@ mkdir -p checkpoints/v2_tabula_rasa models
 ```
 
 看板原生提供四大监控分区（支持左侧多实验同屏叠图、EMA 平滑滑块、鼠标悬停十字准星精确读数、里程碑竖线标注以及一键导出矢量 `.svg` 图表）：
-1. **战力爬升与 `95% CI` 置信阴影带**：对固定锚点（`--eval-anchor`，省略时默认锁定 `t=0` 初始权重）在固定种子复式牌山上的各赛制原生净胜效用 `mean_utility ± 95% CI`、天凤七段净胜 `tenhou_7dan_pt_ev ± 95% CI`、凤凰桌等价安定段位 `tenhou_phoenix_stable_dan`、雀魂玉/王座雀圣含素点净胜 `majsoul_pt_ev ± 95% CI`、`riichi.dev` OpenSkill `mean_rank ± 95% CI`、零和 `M-League` 马点 `m_league_pt_ev ± 95% CI` 以及一位/四位/击飞率演变（侧边栏支持按 `tenhou-hanchan`、`tenhou-tonpu`、`mahjong-soul`、`riichi-dev-openskill`、`m-league` 或任意动态发现的评测赛制过滤）；
+1. **战力爬升与 `95% CI` 置信阴影带**：对固定锚点（`--eval-anchor`，省略时默认锁定 `t=0` 初始权重）在固定种子复式牌山上的各赛制原生净胜效用 `mean_utility ± 95% CI`、天凤七段净胜 `tenhou_7dan_pt_ev ± 95% CI`、凤凰桌等价安定段位 `tenhou_phoenix_stable_dan`、雀魂玉/王座雀圣含素点净胜 `majsoul_pt_ev ± 95% CI`、`riichi.dev` OpenSkill `mean_rank ± 95% CI`、零和 `M-League` 马点 `m_league_pt_ev ± 95% CI` 以及一位/四位/击飞率演变（顶栏胶囊与侧边栏支持按 `tenhou-hanchan`、`mahjong-soul`、`riichi-dev-openskill`、`m-league` 或任意动态发现的评测赛制一键切换）；
 2. **雀风攻防与多规则分叉监控**：和牌率 `win_rate`、放铳率 `deal_in_rate`、副露率 `call_rate`、立直率 `riichi_rate`、流局听牌率、All-Last 首位亲家速攻副露率以及平均和牌素点 vs 平均放铳失点（直观观察 `AdaRMSNorm(Δw)` 在天凤与 M-League 之间的风格分化）；
 3. **强化学习与监督训练深度健康度**：`policy_loss`（含验证集曲线）、双头价值损失（$V_{\text{public}}$ vs $V_{\text{oracle}}$）、磁铁相对熵 `kl_div`、策略香农熵 `policy_entropy`、PPO 裁剪触发率 `clip_fraction`、梯度范数 `grad_norm`、离线 `top1_acc` 与联盟动态 `learner_elo`；
 4. **算力吞吐与退火日程**：实时 `games/sec` 或 `samples/sec`、学习率曲线与预计剩余时间 `ETA`。
