@@ -62,8 +62,8 @@ ch90 目标牌 + ch91..93 消耗搭子均值"]
 + 13 幺九均值 + ch90 目标牌 + h_ctx"]
     P --> RH
 
-    CHI --> OUT["Zero-Init Linear -> Δℓ_eq[37..=45]
-ℓ_v2[37..=45] = ℓ_base[37..=45] + Δℓ_eq[37..=45]"]
+    CHI --> OUT["零初始化线性层输出等变残差 Δℓ[37..=45]
+与基础策略头无损叠加: ℓ(v2) = ℓ(base) + Δℓ"]
     PK --> OUT
     RH --> OUT
 ```
@@ -134,8 +134,8 @@ Spatial [B, 24, 34] + Global [B, 24]"]
     BLK_O --> RES
 
     VP --> MIX["训练期纯胜负 GAE 混合价值
-V_mix = (1 - α_t) V_public + α_t V_oracle
-(α_0 = 0.5 -> α_end = 0.2)"]
+(1 - α) · V_public + α · V_oracle
+(混合权重 α 从 0.5 线性退火至 0.2)"]
     RES --> MIX
 
     VP ==> EXP["导出推理权重 (.safetensors, 25.14M)

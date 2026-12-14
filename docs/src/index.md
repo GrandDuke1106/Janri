@@ -63,7 +63,7 @@ V_public · V_oracle · V_table · 51-bin HL-Gauss"]
         BB --> PH
         BB --> VH
         BB --> AH
-        OO -. "α_t 退火融合" .-> VH
+        OO -. "α 权重退火融合" .-> VH
     end
 
     subgraph Deploy["3. 推演与部署层 (janri-search & janri-cli)"]

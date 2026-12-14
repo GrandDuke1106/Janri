@@ -53,17 +53,17 @@ $$
 
 ```mermaid
 flowchart TD
-    S3["Step t+2: 下一物理巡目
-is_micro_followup = false · is_kl_active = !is_forced"]
-    S2["Step t+1: 回合内后续微步 (ReachDiscard / MeldDiscard / KanSelect)
-is_micro_followup = true · is_kl_active = !is_forced"]
-    S1["Step t: 复合动作触发步 (Reach / Chi / Pon / Kan)
-is_micro_followup = false · is_kl_active = !is_forced"]
+    S3["Step t+2：下一物理巡目
+非后续微步 · 非强制状态施加局部磁铁 KL"]
+    S2["Step t+1：回合内后续微步 (ReachDiscard / MeldDiscard / KanSelect)
+微步标志开启 · 非强制状态独立施加局部磁铁 KL"]
+    S1["Step t：复合动作触发步 (Reach / Chi / Pon / Kan)
+非后续微步 · 非强制状态独立施加局部磁铁 KL"]
 
-    S3 -- "回传纯胜负效用 V_mix(s_{t+2})
-γ = 1.0, λ = 0.95, 跨步 r_reg = 0" --> S2
-    S2 -- "微步无损透传: γ_t = 1.0, λ_t = 1.0, 跨步 r_reg = 0
-中间 V_mix(s_{t+1}) 代数相消，消除双重 KL 惩罚" --> S1
+    S3 -- "回传纯胜负混合价值 V(t+2)
+γ = 1.0, λ = 0.95, 跨步正则回报恒为 0" --> S2
+    S2 -- "微步无损透传: γ = 1.0, λ = 1.0, 跨步正则回报恒为 0
+中间步估值 V(t+1) 正负代数相消，彻底消除双重 KL 惩罚" --> S1
 ```
 
 1. **跨步纯胜负无偏 GAE 与零跨步 `r_reg` 反向累加（微步/强制步 $\gamma_t = 1.0,\; \lambda_t = 1.0$）**：
@@ -87,17 +87,17 @@ is_micro_followup = false · is_kl_active = !is_forced"]
 
 ## 4. PFSP 历史对手联盟与 `EMA(0.9999)` 贪心模型汤 (`soup.rs`)
 
-### 4.1 多模型 GPU 合批 PFSP 联盟与可调离线考官保底机制 (`OpponentLeague`)
-借鉴 *AlphaStar*（Vinyals et al., *Nature*, 2019）的联盟训练机制，为抑制策略遗忘或对常规人类攻防风格的退化，`janri-arena` 维护一个支持 GPU 动态微批聚合的内存历史检查点联盟池（`league.rs`，默认容量 `24` 个快照）：
-- **单线程多模型 GPU 合批与每轮活跃分群（`MultiModelBatchQueue` + `--active-league-cohort 4`）**：联盟内所有历史对手与置顶考官共享单一后台批推理工作线程，按模型指针自动聚合并发请求执行 `BF16` `forward_batch`；同时每轮开头按 PFSP 权重无放回抽取 `4` 个活跃历史快照与置顶考官组成当轮陪练团，既保留跨轮次 24 快照的完整博弈多样性，又消除了 `Batch = 1` 的锁竞争与批尺寸碎片化；
+### 4.1 多模型 GPU 合批 PFSP 历史联盟与过渡种子退役机制 (`OpponentLeague`)
+这里需注意区分 **“损失函数零人类锚点”** 与 **“桌面自博弈对手池”** 两个正交概念：`--human-ce-weight 0.0` 指在策略梯度更新中**彻底移除人类牌谱交叉熵辅助损失**，使学习者不再向人类牌谱中的次优俗手妥协；而在自博弈采样端，借鉴 *AlphaStar*（Vinyals et al., *Nature*, 2019）的联盟训练机制，为防止四人非完美信息博弈出现非传递性循环克制（石头剪刀布效应），`janri-arena` 维护一个支持 GPU 动态微批聚合的内存历史检查点联盟池（`league.rs`，默认容量 `24` 个快照）：
+- **单线程多模型 GPU 合批与每轮活跃分群（`MultiModelBatchQueue` + `--active-league-cohort 4`）**：联盟池内所有在役历史快照共享单一后台批推理工作线程，按模型指针自动聚合并发请求执行 `BF16` `forward_batch`；同时每轮开头按 PFSP 权重无放回抽取 `4` 个活跃历史快照（过渡期内含热启动种子）组成当轮陪练团，既保留跨轮次 24 快照的完整博弈多样性，又消除了 `Batch = 1` 的锁竞争与批尺寸碎片化；
 - **席位采样与困难度优先权重**：按席位独立采样（默认学习者席位概率 `pfsp_self_play_prob = 0.75`，且每桌利用无东家偏置的随机置换保证至少 `min_learner_seats = 1` 个学习者席位）；非学习者席位从当轮活跃池中按优先虚拟自我对弈（PFSP）困难度幂次权重抽取（设 $p_i = \text{win\_score\_ema}_i \in [0, 1]$ 为当前学习者对该快照的成对胜率 EMA，幂次 `pfsp_power = 2.0`）：
   $$
   w_{\text{PFSP}}(i) = \bigl(\text{clamp}(1 - p_i,\; 0.05,\; 0.98)\bigr)^{2}
   $$
-- **分层纪元里程碑保留、新快照 `32` 场保护期与最高胜率冗余淘汰**：当联盟达到容量上限（默认 `24`）时，淘汰选择器绝不采用会遗忘早期战术的朴素 FIFO，而是永久保护置顶考官、锚定最多 `4` 个均匀跨度的历史纪元里程碑快照、为刚入池未满 `32` 场对局的新快照提供公平评估保护期，并在其余成熟快照中优先淘汰 **`win_score_ema` 最高（已被学习者彻底击穿、陪练价值最低）** 的冗余快照；
-- **两代差异化的考官调度与自动退役机制（`v1` 常驻保底 vs `v2` 过渡退役）**：
-  - 在单规则 `Janri v1` (`train-v1-ppo`) 中，离线基座 `janri_v1_offline` 作为常驻置顶考官保留 `examiner_floor_prob = 0.35` 的保底抽样下限，防止高胜率后 PFSP 权重 $(1 - p_{\text{exam}})^2$ 塌缩导致对常规牌风遗忘；
-  - 在多规则冲顶的 `Janri v2` (`train-v2-rnad`) 中，不再引入较弱的离线模型，而是仅将热启动源 `janri_v1_ppo` 作为开局过渡扶手，在前 `--examiner-retire-epochs 120` 轮内将其保底抽样率从 `0.25` 线性退火至 `0.0`；一旦满 `120` 轮且联盟池内已积累至少 `active_league_cohort`（`4` 枚）纯 `v2` 历史快照，自动触发 `retire_examiners()` 将初始 `v1` 模型物理移出 `OpponentLeague` 并释放显存，使中后期 100% 算力聚焦于高水平跨纪元 `v2` 快照之间的博弈均衡演化（若采用无 `--warm-start` 的从零直训模式，则开局即不设保底考官）。
+- **热启动种子过渡扶手与到期物理退役（`--examiner-retire-epochs 120`）**：
+  - 从 `janri_v1_ppo` 热启动训练 `Janri v2` 时，**不引入较弱的离线人类监督模型**，仅将起跑点这颗在线模型 `janri_v1_ppo` 注册为开局过渡陪练种子：在前 `120` 轮过渡期内免受容量淘汰，并将其保底抽样率从 `0.25` 线性退火至 `0.0`，防止开局新侧支与 Critic 刚解冻时对手池过于单一；
+  - 一旦满 `120` 轮（且池内已积累至少 `active_league_cohort = 4` 枚纯 `v2` 历史快照），训练器立即调用 `retire_examiners()` 将该初始 `v1` 种子**从对手池物理移除并释放显存**，此后直至收官全程均为 **100% 纯 `Janri v2` 跨纪元历史快照自博弈**（若采用无 `--warm-start` 的从零直训模式，则开局即无过渡种子；底层共享的 `OpponentLeague` 仅在第一代单规则 `train-v1-ppo` 中才开启不退役的常驻考官保底模式）；
+- **分层纪元里程碑保留、新快照 `32` 场保护期与最高胜率冗余淘汰**：当联盟达到容量上限（默认 `24`）时，淘汰选择器绝不采用会遗忘早期战术的朴素 FIFO，而是锚定最多 `4` 个均匀跨度的历史纪元里程碑快照（及尚未到期退役的过渡种子）、为刚入池未满 `32` 场对局的新快照提供公平评估保护期，并在其余成熟快照中优先淘汰 **`win_score_ema` 最高（已被学习者彻底击穿、陪练价值最低）** 的冗余快照。
 
 ### 4.2 尾段退火与复式验证贪心模型汤 (Duplicate-Validated Greedy Model Soup)
 在 `R-NaD` 训练的**最后 `15%` 步数（Tail Cooldown Phase）**：

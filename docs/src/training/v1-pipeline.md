@@ -19,7 +19,7 @@ flowchart TD
     N1 --> N2["Stage 1: train-v1-sl (v1_sl.rs, ~200,000 steps)
 流式混洗采样 + S3 6x 花色增广 + AuxHiddenHead"]
     N2 --> N3["Stage 2: train-v1-mpo (v1_mpo.rs, ~50,000 steps)
-策略中心化 + EB 收缩 AdvHead (β_mpo=4.0, λ_eb=4e-4)"]
+策略中心化 + EB 收缩 AdvHead (温度 β = 4.0, 收缩 λ = 4e-4)"]
     N3 --> W_OFF["janri_v1_offline.safetensors
 (离线基座 & 在线考官守门员)"]
     W_OFF --> N4["Stage 3: train-v1-ppo (v1_ppo.rs, ~460,000+ 半庄)
