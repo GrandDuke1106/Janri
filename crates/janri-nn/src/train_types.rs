@@ -309,6 +309,9 @@ pub struct RlBatch {
     pub target_v_dp: Vec<f32>,
     pub terminal_v_dp: Vec<f32>,
     pub kyoku_net_delta: Vec<f32>,
+    /// Per-step inverse kyoku step-count weight `1.0 / K` (`1.0` default) so every `(game, seat, kyoku)`
+    /// contributes equal `1.0` weight to `TableValueHead` and `HL-Gauss` regardless of post-Riichi skipped turns.
+    pub kyoku_step_weights: Vec<f32>,
     pub actor_active_mask: Vec<f32>,
     pub kl_active_mask: Vec<f32>,
     pub ora_sp: Option<Vec<f32>>,
@@ -339,6 +342,7 @@ impl RlBatch {
             target_v_dp: Vec::with_capacity(cap * 4),
             terminal_v_dp: Vec::with_capacity(cap * 4),
             kyoku_net_delta: Vec::with_capacity(cap),
+            kyoku_step_weights: Vec::with_capacity(cap),
             actor_active_mask: Vec::with_capacity(cap),
             kl_active_mask: Vec::with_capacity(cap),
             ora_sp: include_oracle.then(|| Vec::with_capacity(cap * ORACLE_SPATIAL_FLOATS)),
@@ -367,6 +371,7 @@ impl RlBatch {
         self.target_v_dp.clear();
         self.terminal_v_dp.clear();
         self.kyoku_net_delta.clear();
+        self.kyoku_step_weights.clear();
         self.actor_active_mask.clear();
         self.kl_active_mask.clear();
         if let Some(sp) = &mut self.ora_sp {
@@ -430,6 +435,44 @@ impl RlBatch {
         is_actor_active: bool,
         is_kl_active: bool,
     ) {
+        self.push_v2_weighted(
+            pub_obs,
+            ora_obs,
+            rank_weights,
+            legal_mask,
+            action,
+            old_log_prob,
+            ref_log_probs,
+            advantage,
+            raw_advantage,
+            target_v_dp,
+            terminal_v_dp,
+            kyoku_net_delta,
+            1.0,
+            is_actor_active,
+            is_kl_active,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_v2_weighted(
+        &mut self,
+        pub_obs: &PublicObs,
+        ora_obs: Option<&HandsOnlyOracleObs>,
+        rank_weights: RankWeights,
+        legal_mask: LegalActionMask,
+        action: usize,
+        old_log_prob: f32,
+        ref_log_probs: &[f32; NUM_ACTIONS],
+        advantage: f32,
+        raw_advantage: f32,
+        target_v_dp: &[f32; 4],
+        terminal_v_dp: &[f32; 4],
+        kyoku_net_delta: f32,
+        kyoku_step_weight: f32,
+        is_actor_active: bool,
+        is_kl_active: bool,
+    ) {
         self.batch_size += 1;
         self.pub_sp.extend_from_slice(&pub_obs.spatial);
         self.pub_gl.extend_from_slice(&pub_obs.global);
@@ -450,6 +493,7 @@ impl RlBatch {
         self.target_v_dp.extend_from_slice(target_v_dp);
         self.terminal_v_dp.extend_from_slice(terminal_v_dp);
         self.kyoku_net_delta.push(kyoku_net_delta);
+        self.kyoku_step_weights.push(kyoku_step_weight);
         self.actor_active_mask
             .push(if is_actor_active { 1.0 } else { 0.0 });
         self.kl_active_mask
@@ -939,10 +983,16 @@ impl PureCpuSmokeTrainer {
                 }
             }
             if batch.terminal_v_dp.len() >= (i + 1) * 4 {
+                let kw = batch
+                    .kyoku_step_weights
+                    .get(i)
+                    .copied()
+                    .unwrap_or(1.0)
+                    .max(0.0);
                 let term_v = &batch.terminal_v_dp[i * 4..(i + 1) * 4];
                 for (&pred, &target) in out.table_v_dp.iter().zip(term_v.iter()) {
                     let diff = pred - target;
-                    tbl_val_loss += 0.25 * vw * diff * diff * inv_b;
+                    tbl_val_loss += 0.25 * vw * kw * diff * diff * inv_b;
                 }
             }
         }

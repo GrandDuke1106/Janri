@@ -40,7 +40,8 @@ pub use v1_ppo::{V1PpoConfig, V1PpoReport, run_v1_ppo};
 pub use v1_sl::{V1SlConfig, V1SlReport, run_v1_sl};
 pub use v2_rnad::{
     V2RnadConfig, V2RnadReport, check_magnet_non_regression, compute_rnad_gae_episode,
-    compute_rnad_gae_episode_v2, run_v2_rnad, verify_v1_to_v2_step0_equivalence,
+    compute_rnad_gae_episode_v2, compute_rnad_gae_episode_v2_with_mix, run_v2_rnad,
+    verify_v1_to_v2_step0_equivalence,
 };
 
 #[cfg(test)]
@@ -1252,5 +1253,168 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_rms_w_physical_scale_alignment_and_soft_kyoku_bootstrap() {
+        use crate::v2_rnad::{
+            PreparedRlSample, align_rnad_advantages_by_rms_w, compute_kyoku_step_weights,
+        };
+
+        // 1. Deterministic `RankWeights::rms()` constants
+        assert!((RankWeights::TENHOU.rms() - 3.5_f32.sqrt()).abs() < 1e-6);
+        assert!((RankWeights::OPENSKILL.rms() - 1.25_f32.sqrt()).abs() < 1e-6);
+        assert!((RankWeights::M_LEAGUE.rms() - 3.25_f32.sqrt()).abs() < 1e-6);
+        assert!((RankWeights::MAHJONG_SOUL.rms() - 1.773_062_4).abs() < 1e-5);
+
+        let mk_sample =
+            |rw: RankWeights, kyoku_seq: u16, is_forced: bool, adv: f32| PreparedRlSample {
+                step: StepRecord {
+                    game_id: 1,
+                    seat: 0,
+                    kyoku_seq,
+                    is_micro_followup: false,
+                    is_forced,
+                    pub_obs: PublicObs::default(),
+                    ora_obs: None,
+                    rank_weights: rw,
+                    legal_mask: LegalActionMask(0b11),
+                    action: Action(0),
+                    behavior_log_prob: -0.5,
+                    ref_log_probs: [f32::NEG_INFINITY; NUM_ACTIONS],
+                    v_public_pred: [0.0; 4],
+                    v_oracle_pred: None,
+                    kyoku_net_delta: 0.0,
+                    post_kyoku_table_v_dp: None,
+                    terminal_v_dp: [0.0; 4],
+                    terminal_utility: 0.0,
+                },
+                advantage: adv,
+                raw_advantage: adv,
+                target_v_dp: [0.0; 4],
+                kyoku_step_weight: 1.0,
+            };
+
+        // 2. Cross-ruleset physical unit alignment + near-equilibrium ΔQ -> 0 decay (no dynamic std amplification!)
+        let mut batch_hi = vec![
+            mk_sample(
+                RankWeights::TENHOU,
+                0,
+                false,
+                0.50 * RankWeights::TENHOU.rms(),
+            ),
+            mk_sample(
+                RankWeights::TENHOU,
+                0,
+                false,
+                -0.50 * RankWeights::TENHOU.rms(),
+            ),
+            mk_sample(
+                RankWeights::OPENSKILL,
+                0,
+                false,
+                0.50 * RankWeights::OPENSKILL.rms(),
+            ),
+            mk_sample(
+                RankWeights::OPENSKILL,
+                0,
+                false,
+                -0.50 * RankWeights::OPENSKILL.rms(),
+            ),
+            mk_sample(RankWeights::TENHOU, 0, true, 9.99),
+        ];
+        let mut batch_lo = vec![
+            mk_sample(
+                RankWeights::TENHOU,
+                0,
+                false,
+                0.05 * RankWeights::TENHOU.rms(),
+            ),
+            mk_sample(
+                RankWeights::TENHOU,
+                0,
+                false,
+                -0.05 * RankWeights::TENHOU.rms(),
+            ),
+            mk_sample(
+                RankWeights::OPENSKILL,
+                0,
+                false,
+                0.05 * RankWeights::OPENSKILL.rms(),
+            ),
+            mk_sample(
+                RankWeights::OPENSKILL,
+                0,
+                false,
+                -0.05 * RankWeights::OPENSKILL.rms(),
+            ),
+            mk_sample(RankWeights::TENHOU, 0, true, 9.99),
+        ];
+        align_rnad_advantages_by_rms_w(&mut batch_hi);
+        align_rnad_advantages_by_rms_w(&mut batch_lo);
+
+        // Tenhou and OpenSkill receive identical dimensionless aligned magnitudes (`+0.50` / `-0.50`)
+        assert!((batch_hi[0].advantage - 0.50).abs() < 1e-6);
+        assert!((batch_hi[2].advantage - 0.50).abs() < 1e-6);
+        // Raw physical rank-utility advantage stays unscaled for `AdvHead`
+        assert!((batch_hi[0].raw_advantage - 0.50 * RankWeights::TENHOU.rms()).abs() < 1e-6);
+        assert_eq!(batch_hi[4].advantage, 0.0);
+        assert_eq!(batch_hi[4].raw_advantage, 0.0);
+        // Shrinking physical ΔQ by 10x genuinely shrinks aligned advantages by 10x (`0.05` vs `0.50`)!
+        assert!((batch_lo[0].advantage - 0.05).abs() < 1e-6);
+        assert!((batch_lo[2].advantage - 0.05).abs() < 1e-6);
+
+        // 3. Equal-per-kyoku inverse step weighting (`5`-step Riichi kyoku vs `15`-step passive kyoku)
+        let mut steps_ep = Vec::new();
+        for _ in 0..5 {
+            steps_ep.push(mk_sample(RankWeights::TENHOU, 0, false, 0.0).step);
+        }
+        for _ in 0..15 {
+            steps_ep.push(mk_sample(RankWeights::TENHOU, 1, false, 0.0).step);
+        }
+        let kws = compute_kyoku_step_weights(&steps_ep);
+        let sum_k0: f32 = kws[0..5].iter().sum();
+        let sum_k1: f32 = kws[5..20].iter().sum();
+        assert!((sum_k0 - 1.0).abs() < 1e-6);
+        assert!((sum_k1 - 1.0).abs() < 1e-6);
+
+        // 4. Soft cross-kyoku bootstrap homotopy (`mix = 0.0`, `mix = 0.70`, `mix = 1.0`)
+        let rw = RankWeights::TENHOU;
+        let mut s0 = mk_sample(rw, 0, false, 0.0).step;
+        s0.v_public_pred = [0.10, 0.05, -0.05, -0.10];
+        s0.post_kyoku_table_v_dp = Some([0.20, 0.05, -0.05, -0.20]);
+        s0.terminal_v_dp = [-0.25, -0.25, -0.25, 0.75];
+        s0.terminal_utility = -3.0;
+
+        let mut s1 = mk_sample(rw, 1, false, 0.0).step;
+        s1.v_public_pred = [-0.10, -0.05, 0.05, 0.10];
+        s1.terminal_v_dp = [-0.25, -0.25, -0.25, 0.75];
+        s1.terminal_utility = -3.0;
+
+        let ep = PlayerEpisode {
+            game_id: 99,
+            seat: 0,
+            rank_weights: rw,
+            final_rank: 3,
+            final_utility: -3.0,
+            steps: vec![s0, s1],
+        };
+        let (adv_mc, tv_mc) = compute_rnad_gae_episode_v2(&ep, 1.0, 0.95, 0.0, false);
+        let (adv_hard, tv_hard) = compute_rnad_gae_episode_v2(&ep, 1.0, 0.95, 0.0, true);
+        let (adv_m0, _) = compute_rnad_gae_episode_v2_with_mix(&ep, 1.0, 0.95, 0.0, 0.0);
+        let (adv_m1, _) = compute_rnad_gae_episode_v2_with_mix(&ep, 1.0, 0.95, 0.0, 1.0);
+        let (adv_m70, tv_m70) = compute_rnad_gae_episode_v2_with_mix(&ep, 1.0, 0.95, 0.0, 0.70);
+
+        assert!((adv_m0[0] - adv_mc[0]).abs() < 1e-6);
+        assert!((adv_m1[0] - adv_hard[0]).abs() < 1e-6);
+        let expected_70 = 0.70 * adv_hard[0] + 0.30 * adv_mc[0];
+        assert!(
+            (adv_m70[0] - expected_70).abs() < 1e-5,
+            "soft mix=0.70 must equal 0.70*hard + 0.30*mc: got {} vs {expected_70}",
+            adv_m70[0]
+        );
+        let sum_tv70: f32 = tv_m70[0].iter().sum();
+        assert!(sum_tv70.abs() < 1e-6);
+        let _ = (tv_mc, tv_hard);
     }
 }

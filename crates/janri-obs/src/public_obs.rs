@@ -867,8 +867,8 @@ pub fn encode_v2_extensions_into(
         kyoku.round_wind,
         kyoku.kyoku_idx,
         kyoku.honba,
-        kyoku.kyotaku,
-        kyoku.scores,
+        kyoku.start_kyotaku,
+        kyoku.start_scores,
         hero_seat,
         table_obs,
     );

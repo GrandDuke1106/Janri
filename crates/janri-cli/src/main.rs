@@ -768,7 +768,8 @@ pub struct TrainV2RnadArgs {
     pub gae_lambda: f32,
     #[arg(long, default_value_t = 0.18)]
     pub clip_eps: f32,
-    #[arg(long, default_value_t = 0.014)]
+    /// `R-NaD` Nash regularization magnet KL coefficient aligned with deterministic `rms(w)` physical utility scale (`0.05` default).
+    #[arg(long, default_value_t = 0.05)]
     pub eta_rnad: f32,
     /// Adaptive policy entropy floor in nats (`0.26` default; `0.0` disables entropy guard).
     #[arg(long, default_value_t = 0.26)]
@@ -810,9 +811,15 @@ pub struct TrainV2RnadArgs {
     /// Maximum number of non-pinned historical PFSP snapshots active per epoch cohort (`0` = all active).
     #[arg(long, default_value_t = 4)]
     pub active_league_cohort: usize,
-    /// Per-opponent-seat probability (`0.15` default) of injecting extreme top-heavy / 4th-avoiding `Δw_opp` onto historical league seats.
-    #[arg(long, default_value_t = 0.15)]
+    /// Per-opponent-seat probability (`0.0` default = pure symmetric table payoffs) of injecting extreme top-heavy / 4th-avoiding `Δw_opp` onto historical league seats.
+    #[arg(long, default_value_t = 0.0)]
     pub exploiter_prob: f32,
+    /// Soft cross-kyoku `V_table` bootstrap blend (`0.70` default = `70%` centered `V_table` + `30%` downstream TD(λ) return; `1.0` = hard truncation, `0.0` = full-game Monte Carlo).
+    #[arg(long, default_value_t = 0.70)]
+    pub kyoku_bootstrap_mix: f32,
+    /// Disable dual-anchor Magnet non-regression gating against the initial `t=0` warm-start / `--eval-anchor` policy.
+    #[arg(long)]
+    pub no_dual_magnet_gate: bool,
     /// Rolling Nash regularization magnet promotion interval in epochs (`0` = static magnet).
     #[arg(long, default_value_t = 25)]
     pub magnet_update_interval: usize,
@@ -825,7 +832,7 @@ pub struct TrainV2RnadArgs {
     /// Maximum historical snapshots retained in the PFSP opponent league.
     #[arg(long, default_value_t = 24)]
     pub max_league_snapshots: usize,
-    #[arg(long, default_value_t = 0.999)]
+    #[arg(long, default_value_t = 0.9995)]
     pub ema_decay: f32,
     #[arg(long, default_value_t = 0.15)]
     pub tail_fraction: f32,
@@ -1891,6 +1898,8 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 },
                 active_league_cohort: args.active_league_cohort,
                 exploiter_cond_prob: args.exploiter_prob.clamp(0.0, 1.0),
+                kyoku_bootstrap_mix: args.kyoku_bootstrap_mix.clamp(0.0, 1.0),
+                dual_anchor_magnet_gate: !args.no_dual_magnet_gate,
                 magnet_update_interval: args.magnet_update_interval,
                 magnet_eval_wall_sets: args.magnet_eval_wall_sets.unwrap_or(if args.tiny_smoke {
                     1

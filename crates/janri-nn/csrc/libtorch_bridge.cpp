@@ -2272,6 +2272,7 @@ void janri_torch_train_rl_step(
     const float* target_v_dp,     // [B, 4] terminal/bootstrapped zero-sum rank target
     const float* terminal_v_dp_nullable, // [B, 4] exact unbiased Hanchan terminal rank target for TableValueHead
     const float* kyoku_net_delta_nullable, // [B] single-kyoku net point delta in points for HL-Gauss
+    const float* kyoku_step_weights_nullable, // [B] inverse kyoku step-count weights `1.0 / K` for unbiased TableValueHead & HL-Gauss
     const float* actor_active_mask, // [B] 0.0 on forced steps (`is_forced`), 1.0 on active steps
     const float* kl_active_mask,    // [B] 1.0 iff `!is_forced` (local analytical KL anchor)
     const float* ora_sp_nullable, // [B, 24, 34] optional for v2 Dual-Head Critic & online Aux anti-forgetting
@@ -2293,6 +2294,7 @@ void janri_torch_train_rl_step(
     const bool has_ora = (ora_sp_nullable != nullptr && ora_gl_nullable != nullptr);
     const bool has_term_vdp = eng->is_v2 && (terminal_v_dp_nullable != nullptr);
     const bool has_kyoku_delta = eng->is_v2 && (kyoku_net_delta_nullable != nullptr);
+    const bool has_kyoku_weights = eng->is_v2 && (kyoku_step_weights_nullable != nullptr);
 
     auto run_rl_fwd_loss_bwd = [&](
         const torch::Tensor& t_sp,
@@ -2317,6 +2319,7 @@ void janri_torch_train_rl_step(
         const c10::optional<torch::Tensor>& t_tbl,
         const c10::optional<torch::Tensor>& t_term_opt,
         const c10::optional<torch::Tensor>& t_kdelta_opt,
+        const c10::optional<torch::Tensor>& t_kweight_opt,
         const torch::Tensor& t_scalars4 // [clip_eps, beta_kl, entropy_bonus_coef, ora_active_flag]
     ) -> torch::Tensor {
         const int64_t cur_B = t_sp.size(0);
@@ -2350,27 +2353,35 @@ void janri_torch_train_rl_step(
 
         auto v_weight = torch::where(t_active > 0.5f, torch::ones_like(t_active), torch::full_like(t_active, 0.25f));
         auto v_denom = v_weight.sum().clamp_min(1.0f);
+        auto rms_w_sq = eng->is_v2
+            ? t_rw.pow(2).mean(-1).clamp_min(0.0625f)
+            : torch::ones_like(t_active);
         auto target_u = (t_rw * t_vdp).sum(-1);
         auto pred_u = (t_rw * fwd.v_dp_fp32).sum(-1);
-        auto per_pub_v = (fwd.v_dp_fp32 - t_vdp).pow(2).mean(-1) + 0.5f * (pred_u - target_u).pow(2);
+        auto per_pub_v = (fwd.v_dp_fp32 - t_vdp).pow(2).mean(-1) + 0.5f * (pred_u - target_u).pow(2) / rms_w_sq;
         auto pub_val_loss = (per_pub_v * v_weight).sum() / v_denom;
 
         auto zero_f32 = torch::zeros({}, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
         torch::Tensor ora_val_loss = zero_f32;
         if (fwd.oracle_v_dp_fp32.has_value()) {
             auto pred_ora_u = (t_rw * fwd.oracle_v_dp_fp32.value()).sum(-1);
-            auto per_ora_v = (fwd.oracle_v_dp_fp32.value() - t_vdp).pow(2).mean(-1) + 0.5f * (pred_ora_u - target_u).pow(2);
+            auto per_ora_v = (fwd.oracle_v_dp_fp32.value() - t_vdp).pow(2).mean(-1) + 0.5f * (pred_ora_u - target_u).pow(2) / rms_w_sq;
             ora_val_loss = (per_ora_v * v_weight).sum() / v_denom;
         }
 
         torch::Tensor tbl_val_loss = zero_f32;
         torch::Tensor hlg_loss = zero_f32;
         if (eng->is_v2) {
+            auto kw = t_kweight_opt.has_value()
+                ? (v_weight * t_kweight_opt.value().clamp_min(0.0f))
+                : v_weight;
+            auto kw_denom = kw.sum().clamp_min(1e-6f);
+
             const auto& t_term_vdp = t_term_opt.has_value() ? t_term_opt.value() : t_vdp;
             auto term_u = (t_rw * t_term_vdp).sum(-1);
             auto pred_tbl_u = (t_rw * fwd.table_v_dp_fp32).sum(-1);
-            auto per_tbl_v = (fwd.table_v_dp_fp32 - t_term_vdp).pow(2).mean(-1) + 0.5f * (pred_tbl_u - term_u).pow(2);
-            tbl_val_loss = (per_tbl_v * v_weight).sum() / v_denom;
+            auto per_tbl_v = (fwd.table_v_dp_fp32 - t_term_vdp).pow(2).mean(-1) + 0.5f * (pred_tbl_u - term_u).pow(2) / rms_w_sq;
+            tbl_val_loss = (per_tbl_v * kw).sum() / kw_denom;
 
             if (t_kdelta_opt.has_value()) {
                 auto mu = t_kdelta_opt.value().clamp(kHlGaussMinPts, kHlGaussMaxPts);
@@ -2383,10 +2394,10 @@ void janri_torch_train_rl_step(
                 auto p_hlg = (cdf_hi - cdf_lo).clamp_min(0.0f);
 
                 auto pub_hlg_ce = -(p_hlg * torch::log_softmax(fwd.pub_hlg_logits_fp32, -1)).sum(-1);
-                hlg_loss = (pub_hlg_ce * v_weight).sum() / v_denom;
+                hlg_loss = (pub_hlg_ce * kw).sum() / kw_denom;
                 if (fwd.ora_hlg_logits_fp32.has_value()) {
                     auto ora_hlg_ce = -(p_hlg * torch::log_softmax(fwd.ora_hlg_logits_fp32.value(), -1)).sum(-1);
-                    hlg_loss = hlg_loss + (ora_hlg_ce * v_weight).sum() / v_denom;
+                    hlg_loss = hlg_loss + (ora_hlg_ce * kw).sum() / kw_denom;
                 }
             }
         }
@@ -2416,7 +2427,7 @@ void janri_torch_train_rl_step(
         }
 
         auto pred_a_taken = fwd.adv_fp32.gather(1, t_act).squeeze(1);
-        auto aux_adv_loss = ((pred_a_taken - t_raw_adv).pow(2) * t_active).sum() / active_denom;
+        auto aux_adv_loss = (((pred_a_taken - t_raw_adv).pow(2) / rms_w_sq) * t_active).sum() / active_denom;
 
         auto total_loss = pol_loss
             + b_kl * kl_loss
@@ -2480,6 +2491,7 @@ void janri_torch_train_rl_step(
     c10::optional<torch::Tensor> t_tbl = c10::nullopt;
     c10::optional<torch::Tensor> t_term_opt = c10::nullopt;
     c10::optional<torch::Tensor> t_kd_opt = c10::nullopt;
+    c10::optional<torch::Tensor> t_kw_opt = c10::nullopt;
     if (eng->is_v2) {
         if (v2_sp_nullable != nullptr) {
             t_v2sp = torch::from_blob(const_cast<float*>(v2_sp_nullable), {B, 24, 34}, torch::kFloat32).to(dev);
@@ -2516,6 +2528,9 @@ void janri_torch_train_rl_step(
         if (has_kyoku_delta) {
             t_kd_opt = torch::from_blob(const_cast<float*>(kyoku_net_delta_nullable), {B, 1}, torch::kFloat32).to(dev);
         }
+        if (has_kyoku_weights) {
+            t_kw_opt = torch::from_blob(const_cast<float*>(kyoku_step_weights_nullable), {B}, torch::kFloat32).to(dev);
+        }
     }
 
     auto packed = run_rl_fwd_loss_bwd(
@@ -2523,7 +2538,7 @@ void janri_torch_train_rl_step(
         t_old_lp, t_ref_lp, t_adv, t_raw_adv, t_vdp,
         t_active, t_kl_active, t_osp, t_ogl,
         t_v2sp, t_v2gl, t_ev_tok, t_ev_len, t_tbl,
-        t_term_opt, t_kd_opt, t_scalars4
+        t_term_opt, t_kd_opt, t_kw_opt, t_scalars4
     ).to(torch::kCPU);
     float gnorm = eng->step_adamw(base_lr, max_grad_norm, ema_decay);
 

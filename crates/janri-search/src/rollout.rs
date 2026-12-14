@@ -555,15 +555,17 @@ impl PosteriorSearchEngine {
                     Some((nr, nh, nk, next_scores)) => {
                         if is_v2_engine {
                             table_leaf_indices.push(idx);
-                            table_leaf_obs.push(encode_table_obs(
-                                &sim.rules,
-                                nr / 4,
-                                nr % 4,
-                                nh,
-                                nk,
-                                next_scores,
-                                observer_seat,
-                            ));
+                            for seat in 0..4u8 {
+                                table_leaf_obs.push(encode_table_obs(
+                                    &sim.rules,
+                                    nr / 4,
+                                    nr % 4,
+                                    nh,
+                                    nk,
+                                    next_scores,
+                                    seat,
+                                ));
+                            }
                         } else {
                             let next_pub = build_next_kyoku_public_obs(
                                 &sim.rules,
@@ -588,8 +590,28 @@ impl PosteriorSearchEngine {
             let tbl_rws = vec![rank_weights; table_leaf_obs.len()];
             let tbl_vs = engine.forward_table_values(&table_leaf_obs, &tbl_rws);
             let w = rank_weights.0;
-            for (&idx, tv) in table_leaf_indices.iter().zip(tbl_vs.iter()) {
-                traj_utilities[idx] = w[0] * tv[0] + w[1] * tv[1] + w[2] * tv[2] + w[3] * tv[3];
+            let obs_s = (observer_seat as usize) & 3;
+            for (&idx, quad_tv) in table_leaf_indices.iter().zip(tbl_vs.as_chunks::<4>().0) {
+                let mut col_mean = [0.0f32; 4];
+                for row in quad_tv {
+                    for (cm, &val) in col_mean.iter_mut().zip(row.iter()) {
+                        *cm += 0.25 * val;
+                    }
+                }
+                let mut centered = [
+                    quad_tv[obs_s][0] - col_mean[0],
+                    quad_tv[obs_s][1] - col_mean[1],
+                    quad_tv[obs_s][2] - col_mean[2],
+                    quad_tv[obs_s][3] - col_mean[3],
+                ];
+                let row_mean = 0.25 * (centered[0] + centered[1] + centered[2] + centered[3]);
+                for v in &mut centered {
+                    *v -= row_mean;
+                }
+                traj_utilities[idx] = w[0] * centered[0]
+                    + w[1] * centered[1]
+                    + w[2] * centered[2]
+                    + w[3] * centered[3];
             }
         }
 

@@ -521,6 +521,7 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
                     advantage: adv,
                     raw_advantage: adv,
                     target_v_dp: tv,
+                    kyoku_step_weight: 1.0,
                 });
             }
         }

@@ -197,6 +197,7 @@ unsafe extern "C" {
         target_v_dp: *const f32,
         terminal_v_dp_nullable: *const f32,
         kyoku_net_delta_nullable: *const f32,
+        kyoku_step_weights_nullable: *const f32,
         actor_active_mask: *const f32,
         kl_active_mask: *const f32,
         ora_sp_nullable: *const f32,
@@ -1057,6 +1058,11 @@ impl TorchEngine {
         } else {
             std::ptr::null()
         };
+        let kweight_ptr = if is_v2 && batch.kyoku_step_weights.len() == b {
+            batch.kyoku_step_weights.as_ptr()
+        } else {
+            std::ptr::null()
+        };
 
         let guard = self.handle.lock();
         unsafe {
@@ -1081,6 +1087,7 @@ impl TorchEngine {
                 batch.target_v_dp.as_ptr(),
                 term_vdp_ptr,
                 kdelta_ptr,
+                kweight_ptr,
                 batch.actor_active_mask.as_ptr(),
                 batch.kl_active_mask.as_ptr(),
                 osp_ptr,

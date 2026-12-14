@@ -67,7 +67,11 @@ const fn default_entropy_coef_max() -> f32 {
 }
 
 const fn default_exploiter_cond_prob() -> f32 {
-    0.15
+    0.0
+}
+
+const fn default_kyoku_bootstrap_mix() -> f32 {
+    0.70
 }
 
 const fn default_v2_side_lr_mult() -> f64 {
@@ -106,10 +110,42 @@ pub(crate) struct PreparedRlSample {
     pub advantage: f32,
     pub raw_advantage: f32,
     pub target_v_dp: [f32; 4],
+    pub kyoku_step_weight: f32,
+}
+
+/// Compute per-step inverse kyoku step-count weights `1.0 / K` across an episode so every
+/// `(game, seat, kyoku_seq)` receives equal `1.0` total supervision weight in `TableValueHead`
+/// and `HL-Gauss`, eliminating post-Riichi skipped-forced-turn survivor bias.
+pub(crate) fn compute_kyoku_step_weights(steps: &[StepRecord]) -> Vec<f32> {
+    let n = steps.len();
+    let mut weights = vec![1.0f32; n];
+    let mut i = 0usize;
+    while i < n {
+        let kseq = steps[i].kyoku_seq;
+        let mut j = i + 1;
+        while j < n && steps[j].kyoku_seq == kseq {
+            j += 1;
+        }
+        let mut weighted_sum = 0.0f32;
+        for s in &steps[i..j] {
+            weighted_sum += if s.is_forced { 0.25 } else { 1.0 };
+        }
+        let inv = if weighted_sum > 1e-6 {
+            1.0 / weighted_sum
+        } else {
+            1.0
+        };
+        for w_slot in &mut weights[i..j] {
+            *w_slot = inv;
+        }
+        i = j;
+    }
+    weights
 }
 
 /// Normalize advantages (`mean = 0, std = 1`) strictly across active (`!step.is_forced`) decisions,
-/// zeroing forced-step advantages (`is_forced == true`) while preserving physical `raw_advantage` for `AdvHead`.
+/// zeroing forced-step advantages (`is_forced == true`) while preserving physical `raw_advantage` for `AdvHead`
+/// (used by `Janri v1` single-ruleset KL-PPO).
 pub(crate) fn normalize_active_advantages(samples: &mut [PreparedRlSample]) {
     let mut count = 0usize;
     let mut sum = 0.0f64;
@@ -149,6 +185,37 @@ pub(crate) fn normalize_active_advantages(samples: &mut [PreparedRlSample]) {
     }
 }
 
+/// Deterministic physical-scale cross-ruleset advantage alignment for `Janri v2` `R-NaD`:
+/// divides each active sample's physical advantage by its ruleset constant `rms(w) = sqrt(0.25 * sum_r w_r^2)`
+/// (`1.8708` Tenhou, `1.7731` Mahjong Soul, `1.8028` M-League, `1.1180` OpenSkill) and subtracts ONLY
+/// the active-batch mean (never dividing by dynamic residual `std`!).
+///
+/// Preserves true `ΔQ -> 0` gradient decay at the `R-NaD` Nash fixed point while guaranteeing that a
+/// single `--eta-rnad` exerts identical physical regularization across all rulesets.
+pub(crate) fn align_rnad_advantages_by_rms_w(samples: &mut [PreparedRlSample]) {
+    let mut count = 0usize;
+    let mut sum = 0.0f64;
+    for s in samples.iter_mut() {
+        if s.step.is_forced {
+            s.advantage = 0.0;
+            s.raw_advantage = 0.0;
+        } else {
+            let rms_w = s.step.rank_weights.rms().max(0.25);
+            s.advantage /= rms_w;
+            sum += s.advantage as f64;
+            count += 1;
+        }
+    }
+    if count >= 2 {
+        let mean = (sum / (count as f64)) as f32;
+        for s in samples.iter_mut() {
+            if !s.step.is_forced {
+                s.advantage -= mean;
+            }
+        }
+    }
+}
+
 /// Exact Unbiased Micro-Step-Invariant Dual-Head Critic GAE estimator:
 /// - Evaluates $V_{\text{mix}}(s_t) = (1 - \alpha) \langle w, v_{\text{pub}, t} \rangle + \alpha \langle w, v_{\text{ora}, t} \rangle$.
 /// - Computes pure outcome TD($\lambda$) advantages aligned 1:1 with the pure-outcome Dual-Head Critic
@@ -181,11 +248,33 @@ pub fn compute_rnad_gae_episode_v2(
     oracle_alpha: f32,
     use_table_bootstrap: bool,
 ) -> (Vec<f32>, Vec<[f32; 4]>) {
+    compute_rnad_gae_episode_v2_with_mix(
+        ep,
+        gamma,
+        gae_lambda,
+        oracle_alpha,
+        if use_table_bootstrap { 1.0 } else { 0.0 },
+    )
+}
+
+/// Soft cross-kyoku `TableValueHead` GAE estimator (`kyoku_bootstrap_mix` in `[0.0, 1.0]`):
+/// - `0.0`: exact full-Hanchan TD($\lambda$) without cross-kyoku truncation;
+/// - `1.0`: hard cross-kyoku truncation at 4-seat doubly-zero-sum centered `post_kyoku_table_v_dp`;
+/// - `0.70` (default): `70%` centered `V_table(s_{j+1})` + `30%` true downstream TD($\lambda$) return,
+///   cutting future deal-shuffle variance by `91%` (`0.30^2 = 0.09`) while retaining `30%` true outcome anchor.
+pub fn compute_rnad_gae_episode_v2_with_mix(
+    ep: &PlayerEpisode,
+    gamma: f32,
+    gae_lambda: f32,
+    oracle_alpha: f32,
+    kyoku_bootstrap_mix: f32,
+) -> (Vec<f32>, Vec<[f32; 4]>) {
     let t_len = ep.steps.len();
     if t_len == 0 {
         return (Vec::new(), Vec::new());
     }
 
+    let mix = kyoku_bootstrap_mix.clamp(0.0, 1.0);
     let w = ep.rank_weights.0;
     let alpha = oracle_alpha.clamp(0.0, 1.0);
     let one_minus_alpha = 1.0 - alpha;
@@ -213,10 +302,14 @@ pub fn compute_rnad_gae_episode_v2(
 
     for t in (0..t_len).rev() {
         if t == t_len - 1 {
-            if use_table_bootstrap && let Some(tv) = ep.steps[t].post_kyoku_table_v_dp {
-                gae = dot4(w, tv) - v_mix[t];
+            if mix > 0.0
+                && let Some(tv) = ep.steps[t].post_kyoku_table_v_dp
+            {
+                let blended_u = mix * dot4(w, tv) + (1.0 - mix) * ep.final_utility;
+                gae = blended_u - v_mix[t];
                 for r in 0..4 {
-                    gae4[r] = tv[r] - v4_mix[t][r];
+                    let blended_4 = mix * tv[r] + (1.0 - mix) * ep.steps[t].terminal_v_dp[r];
+                    gae4[r] = blended_4 - v4_mix[t][r];
                 }
             } else {
                 let delta_t = ep.final_utility - v_mix[t];
@@ -225,26 +318,31 @@ pub fn compute_rnad_gae_episode_v2(
                     gae4[r] = ep.steps[t].terminal_v_dp[r] - v4_mix[t][r];
                 }
             }
-        } else if use_table_bootstrap
-            && ep.steps[t].kyoku_seq != ep.steps[t + 1].kyoku_seq
-            && let Some(tv) = ep.steps[t].post_kyoku_table_v_dp
-        {
-            // Cross-kyoku deal boundary: truncate future deal-shuffle noise via hand-free `V_table(s_{j+1})`!
-            gae = dot4(w, tv) - v_mix[t];
-            for r in 0..4 {
-                gae4[r] = tv[r] - v4_mix[t][r];
-            }
         } else {
             let no_discount = ep.steps[t + 1].is_micro_followup || ep.steps[t + 1].is_forced;
             let gamma_t = if no_discount { 1.0 } else { gamma };
             let lambda_t = if no_discount { 1.0 } else { gae_lambda };
 
-            let delta_t = gamma_t * v_mix[t + 1] - v_mix[t];
-            gae = delta_t + gamma_t * lambda_t * gae;
+            if mix > 0.0
+                && ep.steps[t].kyoku_seq != ep.steps[t + 1].kyoku_seq
+                && let Some(tv) = ep.steps[t].post_kyoku_table_v_dp
+            {
+                let downstream_u = gamma_t * (v_mix[t + 1] + lambda_t * gae);
+                let blended_u = mix * dot4(w, tv) + (1.0 - mix) * downstream_u;
+                gae = blended_u - v_mix[t];
+                for r in 0..4 {
+                    let downstream_4 = gamma_t * (v4_mix[t + 1][r] + lambda_t * gae4[r]);
+                    let blended_4 = mix * tv[r] + (1.0 - mix) * downstream_4;
+                    gae4[r] = blended_4 - v4_mix[t][r];
+                }
+            } else {
+                let delta_t = gamma_t * v_mix[t + 1] - v_mix[t];
+                gae = delta_t + gamma_t * lambda_t * gae;
 
-            for r in 0..4 {
-                let d4 = gamma_t * v4_mix[t + 1][r] - v4_mix[t][r];
-                gae4[r] = d4 + gamma_t * lambda_t * gae4[r];
+                for r in 0..4 {
+                    let d4 = gamma_t * v4_mix[t + 1][r] - v4_mix[t][r];
+                    gae4[r] = d4 + gamma_t * lambda_t * gae4[r];
+                }
             }
         }
 
@@ -531,9 +629,15 @@ pub struct V2RnadConfig {
     /// Maximum number of non-pinned historical PFSP snapshots active per epoch (`0` = all active; default `4`).
     #[serde(default = "default_active_league_cohort")]
     pub active_league_cohort: usize,
-    /// Per-opponent-seat probability (`0.15` default) of injecting extreme top-heavy / 4th-avoiding `Δw_opp` onto historical league opponents.
+    /// Per-opponent-seat probability (`0.0` default = pure symmetric same-ruleset payoffs) of injecting extreme top-heavy / 4th-avoiding `Δw_opp` onto historical league opponents.
     #[serde(default = "default_exploiter_cond_prob")]
     pub exploiter_cond_prob: f32,
+    /// Cross-kyoku soft `V_table` bootstrap weight (`0.70` default = `70%` centered `V_table` + `30%` true downstream return).
+    #[serde(default = "default_kyoku_bootstrap_mix")]
+    pub kyoku_bootstrap_mix: f32,
+    /// Require Magnet promotion to pass non-regression against BOTH the current rolling Magnet AND the initial `t=0` warm-start / fixed anchor (`true` default).
+    #[serde(default = "default_true")]
+    pub dual_anchor_magnet_gate: bool,
     pub magnet_update_interval: usize,
     /// Number of 4-seat duplicate wall sets (`4 * N` games) used to gate rolling magnet promotion (`0` disables gate).
     #[serde(default = "default_magnet_eval_wall_sets")]
@@ -615,7 +719,7 @@ impl Default for V2RnadConfig {
             gamma: 1.0,
             gae_lambda: 0.95,
             clip_eps: 0.18,
-            eta_rnad: 0.014,
+            eta_rnad: 0.05,
             entropy_floor: 0.26,
             entropy_coef_max: 0.015,
             oracle_alpha_start: 0.5,
@@ -630,12 +734,14 @@ impl Default for V2RnadConfig {
             examiner_floor_end_prob: None,
             examiner_retire_epochs: Some(120),
             active_league_cohort: 4,
-            exploiter_cond_prob: 0.15,
+            exploiter_cond_prob: 0.0,
+            kyoku_bootstrap_mix: 0.70,
+            dual_anchor_magnet_gate: true,
             magnet_update_interval: 25,
             magnet_eval_wall_sets: 128,
             league_snapshot_interval: 20,
             max_league_snapshots: 24,
-            ema_decay: 0.999,
+            ema_decay: 0.9995,
             tail_fraction: 0.15,
             tail_lr_scale: 0.20,
             tail_ema_decay: 0.9999,
@@ -904,7 +1010,12 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
         cfg.cuda_device,
         cfg.use_bf16,
     )?);
-    let fixed_eval_anchor_eng = if cfg.eval_interval > 0 && cfg.eval_wall_sets > 0 {
+    let need_fixed_anchor = (cfg.eval_interval > 0 && cfg.eval_wall_sets > 0)
+        || (cfg.dual_anchor_magnet_gate
+            && cfg.magnet_update_interval > 0
+            && cfg.magnet_eval_wall_sets > 0
+            && (!is_tabula_rasa || cfg.eval_anchor_path.is_some() || loaded_resume.is_some()));
+    let fixed_eval_anchor_eng = if need_fixed_anchor {
         if let Some(p) = &cfg.eval_anchor_path {
             let mut ew = JanriWeights::load_safetensors(p)?;
             if ew.config.has_oracle_critic {
@@ -1197,25 +1308,38 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
         let drained = ring.drain_all();
 
         let use_table_bootstrap = !in_critic_warmup && (!is_tabula_rasa || epoch_idx >= 3);
+        let eff_bootstrap_mix = if use_table_bootstrap {
+            cfg.kyoku_bootstrap_mix.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let mut samples = Vec::with_capacity(stats.total_steps.max(64));
         for ep in drained {
-            let (advs, target_v_dps) = compute_rnad_gae_episode_v2(
+            let kyoku_weights = compute_kyoku_step_weights(&ep.steps);
+            let (advs, target_v_dps) = compute_rnad_gae_episode_v2_with_mix(
                 &ep,
                 cfg.gamma,
                 cfg.gae_lambda,
                 cur_oracle_alpha,
-                use_table_bootstrap,
+                eff_bootstrap_mix,
             );
-            for ((step, adv), tv) in ep.steps.into_iter().zip(advs).zip(target_v_dps) {
+            for (((step, adv), tv), kw) in ep
+                .steps
+                .into_iter()
+                .zip(advs)
+                .zip(target_v_dps)
+                .zip(kyoku_weights)
+            {
                 samples.push(PreparedRlSample {
                     step,
                     advantage: adv,
                     raw_advantage: adv,
                     target_v_dp: tv,
+                    kyoku_step_weight: kw,
                 });
             }
         }
-        normalize_active_advantages(&mut samples);
+        align_rnad_advantages_by_rms_w(&mut samples);
 
         if !samples.is_empty() {
             let eff_batch = cfg.batch_size.max(1).min(samples.len());
@@ -1254,7 +1378,7 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
                         let s = &samples[idx];
                         let is_actor_active = !s.step.is_forced;
                         let is_kl_active = !s.step.is_forced;
-                        rl_batch.push_v2(
+                        rl_batch.push_v2_weighted(
                             &s.step.pub_obs,
                             s.step.ora_obs.as_ref(),
                             s.step.rank_weights,
@@ -1267,6 +1391,7 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
                             &s.target_v_dp,
                             &s.step.terminal_v_dp,
                             s.step.kyoku_net_delta,
+                            s.kyoku_step_weight,
                             is_actor_active,
                             is_kl_active,
                         );
@@ -1332,14 +1457,15 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
         }
 
         let mut magnet_status = String::new();
-        // Rolling Nash regularization magnet update (`ref_anchor <- EMA`), gated on 4-seat duplicate non-regression!
+        // Rolling Nash regularization magnet update (`ref_anchor <- EMA`), gated on 4-seat duplicate non-regression
+        // against BOTH current rolling `magnet_client` AND (once `magnet_updates >= 1`) the initial `t=0` warm-start / fixed anchor!
         if need_magnet {
             let ema_w = epoch_ema.as_ref().expect("epoch_ema exported");
             let gate_seed = cfg
                 .seed
                 .wrapping_add(0x4D41_474E)
                 .wrapping_add((epoch_idx as u64).wrapping_mul(7_919));
-            let (passed, gate_u) = check_magnet_non_regression_multi(
+            let (passed_prev, gate_u_prev) = check_magnet_non_regression_multi(
                 ema_w,
                 &magnet_client,
                 &cfg.ruleset_mix,
@@ -1350,6 +1476,42 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
                 cfg.use_bf16,
                 coordinator.as_ref(),
             )?;
+
+            let need_second_anchor = passed_prev
+                && cfg.dual_anchor_magnet_gate
+                && cfg.magnet_eval_wall_sets > 0
+                && (magnet_updates > 0
+                    || (cfg.eval_anchor_path.is_some()
+                        && cfg.eval_anchor_path != cfg.warm_start_path));
+
+            let (passed_init, gate_u_init_opt) =
+                if need_second_anchor && let Some(ref anchor_eng) = fixed_eval_anchor_eng {
+                    let init_cli = match &fixed_eval_queue {
+                        Some(q) => q.client(),
+                        None => BatchClient::direct(Arc::clone(anchor_eng)),
+                    };
+                    let (ok_init, u_init) = check_magnet_non_regression_multi(
+                        ema_w,
+                        &init_cli,
+                        &cfg.ruleset_mix,
+                        cfg.magnet_eval_wall_sets,
+                        gate_seed ^ 0xA5C0_1234,
+                        cfg.use_cuda,
+                        cfg.cuda_device,
+                        cfg.use_bf16,
+                        coordinator.as_ref(),
+                    )?;
+                    (ok_init, Some(u_init))
+                } else {
+                    (true, None)
+                };
+
+            let passed = passed_prev && passed_init;
+            let gate_u = match gate_u_init_opt {
+                Some(u_init) => gate_u_prev.min(u_init),
+                None => gate_u_prev,
+            };
+
             if passed {
                 let ema_pub = if ema_w.config.has_oracle_critic {
                     ema_w.strip_oracle_critic()
@@ -1361,28 +1523,36 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
                     coord.invalidate_engine_cache(&magnet_eng);
                 }
                 magnet_updates += 1;
-                magnet_status = format!(" | magnet ACCEPT({gate_u:+.4})");
+                let detail = match gate_u_init_opt {
+                    Some(u_init) => format!("prev {gate_u_prev:+.4}, init {u_init:+.4}"),
+                    None => format!("{gate_u_prev:+.4}"),
+                };
+                magnet_status = format!(" | magnet ACCEPT({detail})");
                 telemetry.log(
                     TelemetryRecord::Event {
                         step: total_rl_steps,
                         epoch: Some(epoch_idx + 1),
                         elapsed_sec: elapsed_sec_offset + t_start.elapsed().as_secs_f64(),
                         event_type: "magnet_accept".to_string(),
-                        label: format!("Magnet Promoted #{magnet_updates} ({gate_u:+.4})"),
+                        label: format!("Magnet Promoted #{magnet_updates} ({detail})"),
                         value: Some(gate_u),
                     },
                     1,
                 )?;
             } else {
                 magnet_updates_rejected += 1;
-                magnet_status = format!(" | magnet REJECT({gate_u:+.4})");
+                let detail = match gate_u_init_opt {
+                    Some(u_init) => format!("prev {gate_u_prev:+.4}, init {u_init:+.4}"),
+                    None => format!("{gate_u_prev:+.4}"),
+                };
+                magnet_status = format!(" | magnet REJECT({detail})");
                 telemetry.log(
                     TelemetryRecord::Event {
                         step: total_rl_steps,
                         epoch: Some(epoch_idx + 1),
                         elapsed_sec: elapsed_sec_offset + t_start.elapsed().as_secs_f64(),
                         event_type: "magnet_reject".to_string(),
-                        label: format!("Magnet Rejected ({gate_u:+.4})"),
+                        label: format!("Magnet Rejected ({detail})"),
                         value: Some(gate_u),
                     },
                     1,

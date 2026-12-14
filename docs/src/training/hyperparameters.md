@@ -75,15 +75,15 @@
 | `discount_gamma` ($\gamma_t$) | **`1.0`** | 终局顺位零和博弈无时间折扣（含微步 $\gamma_t = 1.0$） |
 | `gae_lambda` ($\lambda_{\text{gae}}$) | **`0.95`** | 常规巡目间纯胜负 GAE 迹衰减（跨步零 `r_reg` 累加）；**跨越后续微步 (`is_micro_followup`) 或强制步时强制置 $\lambda_t = 1.0$** |
 | `clip_eps` ($\epsilon_{\text{clip}}$) | **`0.18`** | 近端重要性采样比率裁剪区间 $[0.82, 1.18]$ |
-| `beta_kl` / `eta_rnad` / `entropy_floor` | **`0.015` (`v1`) / `0.014` (`v2`), `0.26` nats** | 局部全分布解析磁铁相对熵系数（`is_kl_active = !is_forced`）；当策略熵低于 `0.26` nats 时自适应上调 $\eta_{\text{rnad}}$ 并激活最高 `0.015` 直接熵奖励护栏 |
-| `exploiter_cond_prob` (`v2`) | **`0.15` (`15%`)** | 非学习者历史联盟陪练席位以 `15%` 概率注入极端争一 `(3.0, 0.4, -0.8, -2.6)` 或极端避四 `(1.5, 1.0, 0.5, -3.0)` 条件向量 |
+| `beta_kl` / `eta_rnad` / `entropy_floor` | **`0.015` (`v1`) / `0.05` (`v2`, 配 $\text{rms}(w)$ 物理尺度对齐), `0.26` nats** | `v2` 优势按确定性常数 $\text{rms}(w)$ 对齐而不除以动态残差 `std`（保证 $\Delta Q \to 0$ 不动点收敛与跨赛制等强度正则）；策略熵低于 `0.26` nats 时激活自适应熵护栏 |
+| `kyoku_bootstrap_mix` / `exploiter_cond_prob` (`v2`) | **`0.70` / `0.0`** | 跨小局边界以 `70%` 四家双零和 $V_{\text{table}}$ + `30%` 下游真实 TD($\lambda$) 回报软截断；默认 `0.0` 保持全桌四家对称同规则零和博弈 |
 | `human_anchor_ce_weight` (`v2`) | **`0.0` (`0.0%`)** | **`Janri v2` 零人类牌谱交叉熵权重**，纯博弈论不动点驱动 |
 | `dual_critic_alpha` ($\alpha_t$, `v2`) | **`0.5` $\to$ `0.2`** | $V_{\text{mix}} = (1-\alpha_t)V_{\text{public}} + \alpha_t V_{\text{oracle}}$ 从 `0.5` 线性退火至 `0.2` |
 | `pfsp_league_ratio` | **`0.45` (`v1`) / `0.25` (`v2`)** | 学习者席位概率分别为 `55%` (`v1`) 与 `75%` (`v2`)；非学习者席位走共享单线程 `MultiModelBatchQueue` GPU 合批推理 |
-| `examiner_floor_prob` / `examiner_retire_epochs` | **`0.35` 常驻 (`v1`) / `0.25 -> 0.0` 第 `120` 轮退役 (`v2`)** | `v1 KL-PPO` 常驻保留 `35%` 离线基座考官防遗忘；`v2 R-NaD` 热启动仅在前 `120` 轮用初始 `v1_ppo` 过渡扶正，随后调用 `retire_examiners()` 物理移出联盟释放显存 |
+| `examiner_floor_prob` / `examiner_retire_epochs` | **`0.35` 常驻 (`v1`) / `0.20 -> 0.05` 或第 `120` 轮退役 (`v2`)** | `v1 KL-PPO` 常驻保留 `35%` 离线基座考官防遗忘；`v2 R-NaD` 支持长尾保留 `20% -> 5%` 初始在线种子陪练（`--no-examiner-retire`）或在过渡期后物理退役 |
 | `active_league_cohort` / `league_snapshot_interval` | **`4` 个活跃分群 / 每 `10` (`v1`) 或 `30` (`v2`) 轮入池** | 每轮从上限 `24` 枚的分层历史联盟中按 PFSP 无放回激活 `4` 个历史快照集中陪练，大幅提升对手模型 GPU 微批尺寸 |
-| `magnet_update_interval` / `wall_sets` | **`50` 轮 × `128` 簇 (`v1`) / `120` 轮 × 每赛制 `1250` 簇 (`v2`)** | `v2` 生产级每次在四活跃赛制各跑 `1,250` 组 4 座复式牌山（每赛制 `5,000` 场、合计 **`20,000` 场 `AIVAT`**）执行不退化门控（$\overline{\Delta u}_{\text{AIVAT}} \ge -10^{-4}$）后滚动晋升磁铁 |
-| `ema_decay` (Main Phase) | **`0.999`** | 常规在线自博弈期 EMA 平滑系数（亦用于生成下一代磁铁 $\pi_{\text{reg}}^{(k+1)}$） |
+| `magnet_update_interval` / `wall_sets` | **`50` 轮 × `128` 簇 (`v1`) / `120` 轮 × 每赛制 `1250` 簇双门控 (`v2`)** | `v2` 生产级每次在四活跃赛制各跑 `5,000` 场（合计 **`20,000` 场 `AIVAT`**），同时对上一代滚动磁铁与初始 `t=0` 锚点通过双门控不退化检验（$\overline{\Delta u}_{\text{AIVAT}} \ge -10^{-4}$）后晋升 |
+| `ema_decay` (Main Phase) | **`0.999` (`v1`) / `0.9995` (`v2`)** | 常规在线自博弈期 EMA 平滑系数（`v2` 采用 `0.9995` 稳态半衰期生成候选磁铁与评测权重） |
 | `tail_cooldown_fraction` / `tail_save_interval` | **最后 `15%` 步数，每 `25` 轮存盘（上限 `24` 枚）** | 余弦退火将全网各组学习率同步降至 **`0.20x`**，同时将 EMA 提升至 **`ema_decay = 0.9999`**，每 `25` 轮（含首尾轮，最多保留 `24` 枚均匀跨度快照）保存无损 `FP32` 候选供 `janri soup --max-candidates 16` 流式融合 |
 
 ---

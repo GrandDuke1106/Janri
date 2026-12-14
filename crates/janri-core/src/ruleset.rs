@@ -47,6 +47,15 @@ impl RankWeights {
             self.0[3] - Self::TENHOU.0[3],
         ]
     }
+
+    /// Deterministic physical root-mean-square utility scale `rms(w) = sqrt(0.25 * sum_{r=0}^3 w_r^2)`
+    /// (`1.8708` Tenhou, `1.7731` Mahjong Soul, `1.8028` M-League, `1.1180` OpenSkill),
+    /// used by `Janri v2` `R-NaD` to align cross-ruleset physical advantages without dynamic residual `std` amplification.
+    #[inline]
+    pub fn rms(self) -> f32 {
+        let [w0, w1, w2, w3] = self.0;
+        ((w0 * w0 + w1 * w1 + w2 * w2 + w3 * w3) * 0.25).sqrt()
+    }
 }
 
 impl Default for RankWeights {

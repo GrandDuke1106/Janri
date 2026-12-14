@@ -33,10 +33,11 @@ use crate::duplicate::{
 use crate::league::{LeagueSamplingSpec, OpponentLeague};
 use crate::runner::{
     ActiveSelfPlayTable, CompactLearnerStep, CompactSelfPlayGame, CompletedGameOutcome,
-    MAX_CONCURRENT_SELF_PLAY_TABLES, MAX_FORWARD_SUBBATCH, SelfPlayConfig, SelfPlayStats,
-    advance_table_to_next_neural_decision, aggregate_self_play_outcomes, finalize_table_outcome,
-    forward_engine_chunked, init_self_play_table, init_self_play_table_from_spec,
-    replay_compact_self_play_game, sample_policy_action,
+    MAX_CONCURRENT_SELF_PLAY_TABLES, SelfPlayConfig, SelfPlayStats,
+    advance_table_to_next_neural_decision, aggregate_self_play_outcomes,
+    eval_centered_table_values_4seat, finalize_table_outcome, forward_engine_chunked,
+    init_self_play_table, init_self_play_table_from_spec, replay_compact_self_play_game,
+    sample_policy_action,
 };
 use anyhow::{Context, Result, bail};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
@@ -2190,35 +2191,33 @@ pub fn run_self_play_games_distributed(
         finished_local_tables.truncate(take_local);
 
         if learner_eng.config().generation == ModelGeneration::V2 {
-            let total_tv_queries: usize = finished_local_tables
+            let total_boundaries: usize = finished_local_tables
                 .iter()
                 .map(|t| t.pending_table_queries.len())
                 .sum();
-            if total_tv_queries > 0 {
-                let mut tv_meta = Vec::with_capacity(total_tv_queries);
-                let mut tv_obs = Vec::with_capacity(total_tv_queries);
-                let mut tv_rws = Vec::with_capacity(total_tv_queries);
+            if total_boundaries > 0 {
+                let mut tv_meta = Vec::with_capacity(total_boundaries);
+                let mut quad_obs = Vec::with_capacity(total_boundaries);
+                let mut quad_rws = Vec::with_capacity(total_boundaries);
                 for (g_idx, tbl) in finished_local_tables.iter().enumerate() {
                     for q in &tbl.pending_table_queries {
-                        tv_meta.push((g_idx, q.seat as usize, q.step_start, q.step_end));
-                        tv_obs.push(q.table_obs);
-                        tv_rws.push(tbl.rank_weights);
+                        tv_meta.push((g_idx, q.seat_ranges));
+                        quad_obs.push(q.table_obs_4seat);
+                        quad_rws.push(tbl.rank_weights);
                     }
                 }
-                let mut tv_outs = Vec::with_capacity(total_tv_queries);
-                let mut start = 0usize;
-                while start < total_tv_queries {
-                    let end = (start + MAX_FORWARD_SUBBATCH).min(total_tv_queries);
-                    let mut part =
-                        learner_eng.forward_table_values(&tv_obs[start..end], &tv_rws[start..end]);
-                    tv_outs.append(&mut part);
-                    start = end;
-                }
-                for ((g_idx, s_idx, step_start, step_end), tv) in tv_meta.into_iter().zip(tv_outs) {
-                    for step in
-                        &mut finished_local_tables[g_idx].seat_steps[s_idx][step_start..step_end]
-                    {
-                        step.post_kyoku_table_v_dp = Some(tv);
+                let centered_quads =
+                    eval_centered_table_values_4seat(learner_eng, &quad_obs, &quad_rws);
+                for ((g_idx, seat_ranges), centered_4) in tv_meta.into_iter().zip(centered_quads) {
+                    for (s_idx, range_opt) in seat_ranges.into_iter().enumerate() {
+                        if let Some((step_start, step_end)) = range_opt {
+                            let tv = centered_4[s_idx];
+                            for step in &mut finished_local_tables[g_idx].seat_steps[s_idx]
+                                [step_start..step_end]
+                            {
+                                step.post_kyoku_table_v_dp = Some(tv);
+                            }
+                        }
                     }
                 }
             }
@@ -3662,7 +3661,7 @@ struct WorkerSpTableSlot {
     seat_step_counts: [usize; 4],
     non_forced_actions: Vec<u8>,
     compact_learner_steps: Vec<CompactLearnerStep>,
-    post_kyoku_table_obs: Vec<[f32; TABLE_OBS_DIM]>,
+    post_kyoku_boundaries: Vec<(u8, [[f32; TABLE_OBS_DIM]; 4])>,
 }
 
 struct WorkerPendingSpDecision {
@@ -3688,6 +3687,7 @@ fn advance_worker_sp_slot(
                 let nh = s.tbl.game.honba;
                 let nk = s.tbl.game.kyotaku;
                 let next_sc = s.tbl.game.scores;
+                let mut active_seat_mask = 0u8;
                 for seat in 0..4usize {
                     if !s.tbl.is_learner[seat] {
                         continue;
@@ -3695,7 +3695,13 @@ fn advance_worker_sp_slot(
                     let start_i = s.tbl.kyoku_step_start_idx[seat];
                     let end_i = s.seat_step_counts[seat];
                     if end_i > start_i {
-                        s.post_kyoku_table_obs.push(encode_table_obs(
+                        active_seat_mask |= 1u8 << seat;
+                    }
+                    s.tbl.kyoku_step_start_idx[seat] = end_i;
+                }
+                if active_seat_mask != 0 {
+                    let table_obs_4seat: [[f32; TABLE_OBS_DIM]; 4] = std::array::from_fn(|seat| {
+                        encode_table_obs(
                             &s.tbl.game.rules,
                             nr / 4,
                             nr % 4,
@@ -3703,9 +3709,10 @@ fn advance_worker_sp_slot(
                             nk,
                             next_sc,
                             seat as u8,
-                        ));
-                    }
-                    s.tbl.kyoku_step_start_idx[seat] = end_i;
+                        )
+                    });
+                    s.post_kyoku_boundaries
+                        .push((active_seat_mask, table_obs_4seat));
                 }
                 s.tbl.cur_kyoku_seq = s.tbl.cur_kyoku_seq.saturating_add(1);
                 s.tbl.kyoku_start_scores = s.tbl.game.kyoku.scores;
@@ -3761,11 +3768,21 @@ fn advance_worker_sp_slot(
 
 fn finalize_worker_sp_slot(s: WorkerSpTableSlot) -> CompactSelfPlayGame {
     let post_kyoku_table_v_dps = if s.learner_eng.config().generation == ModelGeneration::V2
-        && !s.post_kyoku_table_obs.is_empty()
+        && !s.post_kyoku_boundaries.is_empty()
     {
-        let rws = vec![s.tbl.rank_weights; s.post_kyoku_table_obs.len()];
-        s.learner_eng
-            .forward_table_values(&s.post_kyoku_table_obs, &rws)
+        let quad_obs: Vec<[[f32; TABLE_OBS_DIM]; 4]> =
+            s.post_kyoku_boundaries.iter().map(|(_, q)| *q).collect();
+        let rws = vec![s.tbl.rank_weights; quad_obs.len()];
+        let centered_quads = eval_centered_table_values_4seat(&s.learner_eng, &quad_obs, &rws);
+        let mut flat = Vec::with_capacity(centered_quads.len() * 4);
+        for ((mask, _), centered_4) in s.post_kyoku_boundaries.iter().zip(centered_quads) {
+            for (seat, tv) in centered_4.into_iter().enumerate() {
+                if (mask & (1u8 << seat)) != 0 {
+                    flat.push(tv);
+                }
+            }
+        }
+        flat
     } else {
         Vec::new()
     };
@@ -3983,7 +4000,7 @@ fn run_worker_compute_loop(
                                 seat_step_counts: [0; 4],
                                 non_forced_actions: Vec::with_capacity(280),
                                 compact_learner_steps: Vec::with_capacity(180),
-                                post_kyoku_table_obs: Vec::with_capacity(24),
+                                post_kyoku_boundaries: Vec::with_capacity(12),
                             },
                         )
                     })

@@ -21,7 +21,7 @@
 
 在 `janri-arena` 的并行自博弈环境中，每一桌新开启的对局首先从多规则分布 $\mathcal{D}_{\text{rules}}$ 中抽取一套完整配置 `RulesetConfig`（涵盖 `tenhou-hanchan`、`riichi-dev-openskill`、`mahjong-soul`、`m-league`，以及可选的连续顺位效用单纯形插值项 `dirichlet`）：
 
-- **桌面规则与结算绝对一致性（Table Coherence）与极端条件扰动陪练（Conditioned League Exploiters）**：同一张麻将桌上的所有学习者席位与终局顺位结算始终共享 100% 相同的规则配置 `rules` 与顺位权重 $\Delta w$（保证四人终局效用严格零和）；对于非学习者的历史联盟陪练席位，则默认以 `15%` 概率（`--exploiter-prob 0.15`）为其推理查询注入极端争一 `(3.0, 0.4, -0.8, -2.6)` 或极端避四 `(1.5, 1.0, 0.5, -3.0)` 条件向量 $\Delta w_{\text{opp}}$，迫使学习者在自博弈中主动适应激进速攻与铁壁缩手等异质人类牌风；
+- **桌面规则与对称零和结算一致性（Table Coherence）**：同一张麻将桌上的四个席位与终局顺位结算默认共享 100% 相同的规则配置 `rules` 与顺位权重 $\Delta w$（`--exploiter-prob 0.0`，确保四家博弈目标严格对称零和；亦支持按需开启可选的极端条件扰动陪练参数 `--exploiter-prob`）；
 - **默认全平台课程配比**：内置 `RulesetMixConfig::v2_multi_ruleset()` 默认覆盖 **天凤 `30%` / `riichi.dev` OpenSkill `25%` / 雀魂 `15%` / `M-League` `20%` / `Dirichlet` 连续零和单纯形 `10%`**；
 - **微批异构并行（Cross-Table Batch Heterogeneity）**：GPU Micro-Batcher 在同一轮 `B = 1024` 前向/训练批次中自由混合来自不同桌面的不同 `(PublicObs, Δw)` 样本，令 `AdaRMSNorm(x, Δw)` 在每个梯度更新步同时接收到全部规则集的对比梯度，实现平滑零干扰的多任务收敛。
 
@@ -77,11 +77,17 @@ flowchart TD
    - 由于局部解析 KL 仅对当前状态 $s_t$ 自身的策略分布 $\pi_\theta(\cdot \mid s_t)$ 求梯度而不反向注入前一步的 GAE 回报：一方面第 $t$ 步触发 `Chi / Pon / Reach / Kan` 不会受到第 $t+1$ 步 KL 的跨步叠加惩罚；另一方面所有非强制的 `ReachDiscard`（多听牌宣言选择）、`MeldDiscard`（副露后切牌选择）与 `KanSelect`（多杠牌选择）自身依然保持对磁铁策略 $\pi_{\text{reg}}^{(k)}$ 的稳固局部锚定！
    - 立直后自动摸切等强制步（`is_forced == true`）既不计入策略/KL 损失，也在 Critic 损失中自动降权至 `0.25x`，把价值网络容量集中于活跃决策局面；
    - 利用训练期已加载的零牌山剧透 `HandsOnlyOracleObs` 同步施加 `0.05` 权重的在线 `AuxHiddenHead`（待牌 + 三家暗手持牌）防遗忘 BCE 监督，确保长程自博弈后 `janri-search` 的后验读牌校准度依然锐利。
-3. **跨小局洗牌边界 `TableValueHead` ($V_{\text{table}}$) 截断与 `51`-bin `HL-Gauss` 双尺度监督**：
-   在开局 `warmup_critic_epochs`（生产推荐 `4` 轮，CLI 缺省 `3` 轮）预热完成后，每当轨迹跨越小局洗牌边界（`step[t].kyoku_seq != step[t+1].kyoku_seq`），`compute_rnad_gae_episode_v2` 自动以无手牌势函数 $V_{\text{table}}(s_{\text{table}, j+1}, \Delta w)$ 截断跨局反向递推（完全阻断未来第 $j+1 \dots J$ 局的配牌随机噪声倒灌入第 $j$ 局动作优势），同时以 `0.10` 权重同步优化公开与 `OracleCritic` 双头 `51`-bin 单局净分差 `HL-Gauss` 分布损失。
-4. **自适应策略熵下限护栏 (`--entropy-floor 0.26`) 与多赛制 `AIVAT` 磁铁晋升门控**：
+3. **跨规则确定性物理尺度对齐 ($\text{rms}(w)$) 与不动点梯度收敛**：
+   在单规则 PPO 中常见的“除以每轮动态残差标准差 $\text{std}(\hat{A})$”会把趋近纳什均衡时自然衰减的微小优势波动 $\Delta Q \to 0$ 重新放大至单位方差 `1.0`，打破策略优势与磁铁相对熵 $\eta_{\text{rnad}} D_{\text{KL}}(\pi_\theta \parallel \pi_{\text{reg}}^{(k)})$ 之间的不动点力学平衡。因此，`Janri v2` 在 `v2_rnad.rs`（以及 C++ 三价值头与 `AdvHead` 的标量效用均方误差项）中**严禁除以动态残差方差**，而是用每条样本所属赛制权重向量 $w$ 的确定性理论均方根常数做无量纲物理尺度对齐（仅做活跃步批次均值归零）：
+   $$
+   \text{rms}(w) = \sqrt{\frac{1}{4}\sum_{r=0}^3 w_r^2}, \qquad \hat{A}_t^{\text{aligned}} = \frac{\hat{A}_t}{\text{rms}(w_t)} - \overline{\left(\frac{\hat{A}}{\text{rms}(w)}\right)}_{\text{active}}
+   $$
+   其中天凤 $\text{rms}(w) \approx 1.871$、雀魂 $\approx 1.773$、`M-League` $\approx 1.803$、`OpenSkill` $\approx 1.118$。该变换既保证当 $\Delta Q \to 0$ 时策略梯度真实衰减并锁死在 `R-NaD` 不动点上，又令单一 `--eta-rnad 0.05` 在全部四套平台规则及 Dirichlet 随机权重上施加 100% 一致的物理正则力度！
+4. **跨小局四家双零和 `TableValueHead` ($V_{\text{table}}$) 软截断引导与按局等权监督**：
+   在开局 `warmup_critic_epochs`（生产推荐 `4` 轮，CLI 缺省 `3` 轮）预热完成后，每当轨迹跨越小局洗牌边界（`step[t].kyoku_seq != step[t+1].kyoku_seq`），系统对下一局局首记分牌同步评估四家 `TableValueHead` 并投影至四家双零和子空间，以默认 `--kyoku-bootstrap-mix 0.70`（`70%` 双零和 $V_{\text{table}}$ + `30%` 下游真实 TD($\lambda$) 回报）软截断跨局递推（削减 `91%` 后续配牌随机噪声且保留 `30%` 真实终局锚点）；同时 `TableValueHead` 与 `51`-bin `HL-Gauss` 严格按单局逆步数权重 $1/K$ 等权聚合损失，彻底消除立直后自动摸切快进导致的步数存活偏差。
+5. **自适应策略熵下限护栏 (`--entropy-floor 0.26`) 与双锚点多赛制 `AIVAT` 磁铁晋升门控**：
    - 实时跟踪活跃决策步策略熵 EMA：一旦策略熵低于 `0.26` nats，自动按缺口比例温和上调当步有效 $\eta_{\text{eff}}$（最高 `2.0x`）并同步激活最高 `0.015` 权重的直接策略熵奖励项 $c_{\text{ent}}\,\mathcal{H}^{\text{active}}(\pi_\theta)$，彻底防止数百万局长程无人值守自博弈中的策略过早硬化坍缩；
-   - 每隔 `magnet_update_interval`（生产推荐 `120` 轮，CLI 缺省 `25` 轮）准备晋升新一代纳什磁铁 $\pi_{\text{reg}}^{(k+1)}$ 前，自动在课程内各活跃赛制的 4 座对称复式牌山上运行 **13 张配牌四手轮换无偏 `AIVAT`** 门控校验（生产配置每赛制 `1,250` 组复式牌山即 `5,000` 场、四赛制合计 `20,000` 场半庄），仅当跨赛制加权净胜效用 $\overline{\Delta u}_{\text{AIVAT}} \ge -10^{-4}$ 时才执行磁铁更替。
+   - 每隔 `magnet_update_interval`（生产推荐 `120` 轮，CLI 缺省 `25` 轮）准备晋升新一代纳什磁铁 $\pi_{\text{reg}}^{(k+1)}$ 前，自动在课程内各活跃赛制的 4 座对称复式牌山上运行 **双锚点 13 张配牌四手轮换无偏 `AIVAT`** 门控校验（同时对当前滚动磁铁 $\pi_{\text{reg}}^{(k)}$ 与初始热启动/固定基准锚点 $\pi^{(0)}$ 检验跨赛制加权净胜效用 $\overline{\Delta u}_{\text{AIVAT}} \ge -10^{-4}$），从物理上阻断任何非传递性循环漂移污染磁铁序列。
 
 ---
 
@@ -102,7 +108,7 @@ flowchart TD
 ### 4.2 尾段退火与复式验证贪心模型汤 (Duplicate-Validated Greedy Model Soup)
 在 `R-NaD` 训练的**最后 `15%` 步数（Tail Cooldown Phase）**：
 1. 学习率按余弦曲线平滑退火至基础学习率的 **`0.20x`**（例如顶层骨干与策略头从 `1.5e-5` 降至 `3.0e-6`）；
-2. 指数移动平均衰减率从常规期的 `ema_decay = 0.999` 提升至超长平滑窗口 **`ema_decay = 0.9999`**，并在尾段轨迹上按 `--tail-save-interval`（默认每 `25` 轮，含首轮与末轮，且由 `--max-tail-checkpoints 24` 自动执行最小间隔内点稀疏化封顶，防止超长训练占满磁盘）保存一组处于同一局部极小值盆地（Same Loss Basin）的候选检查点 $\{\theta_1, \theta_2, \dots, \theta_M\}$。
+2. 指数移动平均衰减率从常规期的 `ema_decay = 0.9995` 提升至超长平滑窗口 **`ema_decay = 0.9999`**，并在尾段轨迹上按 `--tail-save-interval`（默认每 `25` 轮，含首轮与末轮，且由 `--max-tail-checkpoints 24` 自动执行最小间隔内点稀疏化封顶，防止超长训练占满磁盘）保存一组处于同一局部极小值盆地（Same Loss Basin）的候选检查点 $\{\theta_1, \theta_2, \dots, \theta_M\}$。
 3. **流式贪心模型汤融合 (`janri soup`)**：
    借鉴 *Model Soups*（Wortsman et al., *ICML*, 2022）在平坦损失盆地内对多检查点求参数平均的思想，并针对多智能体博弈将录取准则从静态验证集交叉熵替换为 **4 座对称复式牌山（4-Seat Symmetric Duplicate）跨规则总净胜效用 $\overline{\Delta u}$**（按需从磁盘流式读取并以 `FP64` 精确累加参数，常驻 RAM `< 300 MB`，默认通过 `--max-candidates 16` 控制最大精选候选数防多重比较过拟合）：
    - 按单模型复式评测得分降序排列候选集，以第一名 $\theta_{(1)}$ 初始化模型汤 $\mathcal{S} = \{\theta_{(1)}\}$；

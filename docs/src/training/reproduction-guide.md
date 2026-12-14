@@ -156,8 +156,8 @@ mkdir -p checkpoints/v1_sl checkpoints/v1_mpo checkpoints/v1_ppo models \
 获得 `models/janri_v1_ppo.safetensors` 后，直接从在线强化学习模型启动 `train-v2-rnad`（无需再将离线模型放入对手池，避免中后期算力浪费在针对低段离线漏洞的剥削上）。训练器会自动执行零损失热启动升级：
 - 注入零初始化精细扩展茎 `V2ExtraStem`、`128` 步 $S_3$ 等变 `EventHistory` 注意力编码器与全动作等变残差头（`37..=45`，含有序搭子吃牌评分器），并以 `--v2-side-lr-mult 3.5` 加速新侧支特征吸收；
 - 将全网 `RMSNorm` 升级为零初始化 `AdaRMSNorm(x, Δw)`；
-- 挂载编译期防剧透 `OracleHandsView` 驱动的零初始化残差双头 Critic $V_{\text{oracle}}$、无手牌记分牌势函数头 `TableValueHead` ($V_{\text{table}}$) 与 `51`-bin `HL-Gauss` 单局净分差头，在前 `4` 轮（`--warmup-critic-epochs 4`）冻结 Actor 平稳预热 Critic 后启用跨局洗牌边界 $V_{\text{table}}$ 截断；
-- 初始 `janri_v1_ppo` 快照仅在开局前 `--examiner-retire-epochs 120` 轮内从 `25%` 线性过渡至 `0%` 充当冷启动扶手，待池内攒满新一代 `v2` 快照后**自动退役移出 `OpponentLeague` 并释放显存**，使后续全周期 100% 由跨纪元 `v2` 强者快照（配合 `--exploiter-prob 0.15` 极端条件扰动陪练）互博冲顶：
+- 挂载编译期防剧透 `OracleHandsView` 驱动的零初始化残差双头 Critic $V_{\text{oracle}}$、局首无污染四家双零和记分牌势函数头 `TableValueHead` ($V_{\text{table}}$) 与按局等权 `51`-bin `HL-Gauss` 单局净分差头，在前 `4` 轮（`--warmup-critic-epochs 4`）冻结 Actor 平稳预热 Critic 后启用 `--kyoku-bootstrap-mix 0.70` 跨局软截断引导；
+- 以确定性赛制常数 $\text{rms}(w)$ 对齐跨规则物理优势尺度并配 `--eta-rnad 0.05` 锁死纳什不动点，同时结合双锚点磁铁不退化门控（同时对上一代磁铁与初始 `janri_v1_ppo` 校验 `AIVAT >= 0`）与长尾 `20% -> 5%` 锚点陪练保底防止非传递性风格漂移：
 
 ```bash
 mkdir -p checkpoints/v2_rnad
@@ -165,8 +165,9 @@ mkdir -p checkpoints/v2_rnad
 # 大规模多规则冲顶示例：512 games/ep × 6,000 epochs = 3,072,000 场多规则对局
 ./target/release/janri train-v2-rnad \
   --warm-start models/janri_v1_ppo.safetensors \
-  --examiner-floor-prob 0.25 \
-  --examiner-retire-epochs 120 \
+  --examiner-floor-prob 0.20 \
+  --examiner-floor-end-prob 0.05 \
+  --no-examiner-retire \
   --active-league-cohort 4 \
   --warmup-critic-epochs 4 \
   --rulesets tenhou-hanchan,riichi-dev-openskill,mahjong-soul,m-league,dirichlet \
@@ -185,10 +186,11 @@ mkdir -p checkpoints/v2_rnad
   --wd-critic 1e-4 \
   --gae-lambda 0.95 \
   --clip-eps 0.18 \
-  --eta-rnad 0.014 \
+  --eta-rnad 0.05 \
   --entropy-floor 0.26 \
   --entropy-coef-max 0.015 \
-  --exploiter-prob 0.15 \
+  --exploiter-prob 0.0 \
+  --kyoku-bootstrap-mix 0.70 \
   --oracle-alpha-start 0.5 \
   --oracle-alpha-end 0.2 \
   --pfsp-ratio 0.25 \
@@ -196,7 +198,7 @@ mkdir -p checkpoints/v2_rnad
   --magnet-eval-wall-sets 1250 \
   --league-snapshot-interval 30 \
   --max-league-snapshots 24 \
-  --ema-decay 0.999 \
+  --ema-decay 0.9995 \
   --tail-fraction 0.15 \
   --tail-lr-scale 0.20 \
   --tail-ema-decay 0.9999 \
@@ -250,10 +252,11 @@ mkdir -p checkpoints/v2_tabula_rasa models
   --wd-critic 1e-4 \
   --gae-lambda 0.95 \
   --clip-eps 0.18 \
-  --eta-rnad 0.010 \
+  --eta-rnad 0.03 \
   --entropy-floor 0.26 \
   --entropy-coef-max 0.015 \
-  --exploiter-prob 0.15 \
+  --exploiter-prob 0.0 \
+  --kyoku-bootstrap-mix 0.70 \
   --oracle-alpha-start 0.5 \
   --oracle-alpha-end 0.2 \
   --pfsp-ratio 0.25 \
@@ -261,7 +264,7 @@ mkdir -p checkpoints/v2_tabula_rasa models
   --magnet-eval-wall-sets 250 \
   --league-snapshot-interval 15 \
   --max-league-snapshots 24 \
-  --ema-decay 0.999 \
+  --ema-decay 0.9995 \
   --tail-fraction 0.15 \
   --tail-lr-scale 0.15 \
   --tail-ema-decay 0.9999 \
@@ -295,13 +298,13 @@ mkdir -p checkpoints/v2_tabula_rasa models
 | :--- | :---: | :--- |
 | `--epochs` / `--num-envs` | `100` / `64` | 生产推荐：`v1` 为 `1200 × 384`（`460,800` 场），`v2` 热启动为 `6000 × 512`（`3,072,000` 场；内部滚动桌池并发上限 `512`） |
 | `--ppo-epochs` / `--temperature` | `2` / `1.0` | 每批自博弈轨迹的优化复用遍数与采样温度 |
-| `--magnet-update-interval` / `--magnet-eval-wall-sets` | `50` (`v1`) / `25` (`v2`)，每赛制 `128` | 生产推荐 `v2` 设 **`120` 轮 + 每赛制 `1250` 簇**（每赛制 `5,000` 场、四活跃赛制合计 **`20,000` 场对称复式 `AIVAT`** 门控校验后滚动晋升磁铁） |
-| `--examiner-floor-prob` / `--examiner-retire-epochs` | `0.35` (`v1`) / `0.25` & `120` (`v2`) | `v1` 常驻 `35%` 离线考官防遗忘；`v2` 热启动将初始 `v1_ppo` 在前 `120` 轮从 `25% -> 0%` 退火后物理移出 `OpponentLeague` 释放显存（从零直训自动置 `0`） |
+| `--magnet-update-interval` / `--magnet-eval-wall-sets` | `50` (`v1`) / `25` (`v2`)，每赛制 `128` | 生产推荐 `v2` 设 **`120` 轮 + 每赛制 `1250` 簇**（四活跃赛制合计 **`20,000` 场对称复式 `AIVAT`** 双锚点不退化门控校验后滚动晋升磁铁） |
+| `--examiner-floor-prob` / `--no-examiner-retire` | `0.35` (`v1`) / `0.25` & `120` 轮退役 (`v2`) | `v1` 常驻 `35%` 离线考官；`v2` 热启动生产推荐 `--examiner-floor-prob 0.20 --examiner-floor-end-prob 0.05 --no-examiner-retire` 长尾保留锚点防风格漂移（或省略 `--no-examiner-retire` 按指定轮次自动退役） |
 | `--league-snapshot-interval` / `--max-league-snapshots` | `10` (`v1`) / `20` (`v2`)，`24` | 生产推荐 `v2` 每 **`30` 轮**向 PFSP 历史对手池压入新 EMA 快照，保留跨纪元分层快照上限 `24` 枚 |
 | `--tail-fraction` | `0.15` | 最后多少比例的轮次进入尾段余弦退火收官期（当 `epoch / epochs >= 1 - tail_fraction` 时激活） |
-| `--tail-lr-scale` / `--tail-ema-decay` | `0.20` / `0.9999` | 尾段退火期的终末学习率缩放倍率与超长窗口 EMA 衰减系数 |
+| `--tail-lr-scale` / `--tail-ema-decay` | `0.20` / `0.9999` | 尾段退火期的终末学习率缩放倍率与超长窗口 EMA 衰减系数（常规期 `v2` 默认 `--ema-decay 0.9995`） |
 | `--tail-save-interval` / `--max-tail-checkpoints` | `25` / `24` | 尾段退火期内每隔多少轮落盘一枚 `tail_epoch_XXXX.safetensors` 及磁盘最大保留快照上限（超限时自动最小间隔稀疏化，首尾必留） |
-| `--entropy-floor` / `--exploiter-prob` / `--v2-side-lr-mult` | `0.26` / `0.15` / `3.5` | (`v2` 专用) 策略香农熵自适应护栏下限、历史联盟极端条件扰动陪练比例与新增零初始化 `v2` 侧支学习率倍率 |
+| `--eta-rnad` / `--kyoku-bootstrap-mix` / `--v2-side-lr-mult` | `0.05` / `0.70` / `3.5` | (`v2` 专用) 配合 $\text{rms}(w)$ 物理尺度对齐的纳什磁铁 KL 系数、跨小局双零和 $V_{\text{table}}$ 软截断比例与新增零初始化 `v2` 侧支学习率倍率 |
 
 #### 实战技巧 1：如何提前切入尾段退火收官（Early Cooldown & Soup Harvest）
 因为退火进度按当前轮次占比 $p = E / \text{epochs} \ge 1 - \text{tail\_fraction}$ 动态计算，当你在 `janri board` 实时看板上观察到第 $E$ 轮（例如第 `850` 轮）对固定锚点的 `+pt` 曲线已经充分收敛横盘、希望**立刻切入尾段退火收官攒 `tail_*.safetensors` 做 Model Soup** 时：

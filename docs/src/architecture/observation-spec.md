@@ -83,8 +83,8 @@
 2. **`events: [u32; 128]` 与 `event_len: u8`（公开原子事件流 `MAX_PUBLIC_EVENTS = 128`）**：
    - 每小局维护最多 `128` 步（足以完整覆盖多副露与海底牌局，无截断溢出）的 4 字节紧凑打包 `PublicAtomicEvent`（记录相对行动者 `0..3`、`14` 类公开动作 `DoraReveal / Tedashi / Tsumogiri / RiichiTedashi / RiichiTsumogiri / ChiLow / ChiMid / ChiHigh / PonFromShimo / PonFromToimen / PonFromKami / Daiminkan / Kakan / Ankan`、目标牌 `0..33`、赤宝标志与巡目分桶）；
    - 通过三花色共享序数角色 `tile_role_index (0..16)` 与 **17 桶有向同花色数字差偏置 $\Delta r = r_a - r_b \in [-8, +8]$** 喂入 `EventHistory` 注意力层，在严格满足 $S_3$ 花色置换等变性的同时精确区分 `1->2` 边张拆解与 `2->1` 里筋迷彩！
-3. **`table_obs: [48]`（严格无手牌、无牌山、无宝牌的记分牌场况向量）**：
-   - 仅由 `(RulesetConfig, round_wind, kyoku_idx, honba, kyotaku, scores, hero_seat)` 编码场风/局序/起家同分占优、多尺度 `tanh` 分差与 All-Last / 西入返点缺口，专供 `TableValueHead` ($V_{\text{table}}$) 在跨小局洗牌边界评估纯记分牌势函数。
+3. **`table_obs: [48]`（严格无手牌、无牌山、无宝牌的局首记分牌场况向量）**：
+   - 仅由 `(RulesetConfig, round_wind, kyoku_idx, honba, start_kyotaku, start_scores, hero_seat)` 编码每小局开局锁定的场风/局序/起家同分占优、多尺度 `tanh` 分差与 All-Last / 西入返点缺口（严格屏蔽局中立直 `-1000` 点供托造成的顺位阶跃伪相关），专供 `TableValueHead` ($V_{\text{table}}$) 在跨小局洗牌边界执行四家双零和中心化势函数评估。
 
 ---
 

@@ -1394,4 +1394,92 @@ mod tests {
         let _ = worker_handle.join();
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
+
+    #[test]
+    fn test_table_obs_pre_kyoku_invariance_and_4seat_doubly_zero_sum() {
+        use crate::runner::eval_centered_table_values_4seat;
+        use janri_core::GameState;
+        use janri_obs::{PublicObs, encode_table_obs};
+
+        // 1. Verify `PublicObs.table_obs` remains strictly invariant across mid-kyoku `-1000` Riichi stick deductions!
+        let rules = RulesetConfig::tenhou_hanchan();
+        let mut game = GameState::new(rules, 77_777);
+        let pre_obs_0 = PublicObs::encode(&game.kyoku, 0);
+        let pre_obs_1 = PublicObs::encode(&game.kyoku, 1);
+
+        // Simulate a mid-kyoku accepted Riichi (`-1000` points, `kyotaku += 1`) while `start_scores` & `start_kyotaku` stay pinned
+        game.kyoku.scores[0] -= 1_000;
+        game.kyoku.kyotaku += 1;
+        game.kyoku.players[0].is_riichi = true;
+
+        let post_obs_0 = PublicObs::encode(&game.kyoku, 0);
+        let post_obs_1 = PublicObs::encode(&game.kyoku, 1);
+
+        assert_eq!(
+            pre_obs_0.table_obs, post_obs_0.table_obs,
+            "table_obs must encode immutable kyoku-entry (start_kyotaku, start_scores) without mid-kyoku -1000 Riichi pollution"
+        );
+        assert_eq!(pre_obs_1.table_obs, post_obs_1.table_obs);
+        // Meanwhile, live mid-kyoku `global` features DO reflect the updated `-1000` score & `+1` kyotaku
+        assert_ne!(pre_obs_0.global, post_obs_0.global);
+
+        // 2. Verify `eval_centered_table_values_4seat` enforces exact row AND column zero-sum (`sum_r == 0` AND `sum_s == 0`)
+        //    plus exact 4-seat scalar utility zero-sum across all 4 supported rulesets!
+        let mut v2_w = make_tiny_v2_engine(8801).export_weights();
+        for t_name in ["v2.table_value.fc3.bias", "v2.table_value.fc2.bias"] {
+            if let Some(b) = v2_w.get_mut(t_name) {
+                for (i, slot) in b.data.iter_mut().enumerate() {
+                    *slot += ((i as f32) * 0.37).sin() * 0.5;
+                }
+            }
+        }
+        let eng = InferenceEngine::new_pure_cpu(v2_w);
+
+        let test_scores = [
+            [25_000, 25_000, 25_000, 25_000],
+            [38_400, 24_100, 21_500, 15_000],
+        ];
+        let test_rulesets = [
+            RulesetConfig::tenhou_hanchan(),
+            RulesetConfig::mahjong_soul_hanchan(),
+            RulesetConfig::m_league(),
+            RulesetConfig::riichi_dev_openskill(),
+        ];
+
+        for rs in test_rulesets {
+            let mut quads = Vec::new();
+            let mut rws = Vec::new();
+            for (idx, sc) in test_scores.into_iter().enumerate() {
+                let q: [[f32; janri_obs::TABLE_OBS_DIM]; 4] = std::array::from_fn(|s| {
+                    encode_table_obs(&rs, (idx as u8) % 2, 2, 1, 1, sc, s as u8)
+                });
+                quads.push(q);
+                rws.push(rs.rank_weights);
+            }
+            let centered_quads = eval_centered_table_values_4seat(&eng, &quads, &rws);
+            let w = rs.rank_weights.0;
+            for cq in centered_quads {
+                let mut total_table_u = 0.0f32;
+                for row in &cq {
+                    let row_sum: f32 = row.iter().sum();
+                    assert!(
+                        row_sum.abs() < 1e-6,
+                        "per-seat rank offset sum must be 0, got {row_sum}"
+                    );
+                    total_table_u += w[0] * row[0] + w[1] * row[1] + w[2] * row[2] + w[3] * row[3];
+                }
+                for r in 0..4 {
+                    let col_sum = cq[0][r] + cq[1][r] + cq[2][r] + cq[3][r];
+                    assert!(
+                        col_sum.abs() < 1e-6,
+                        "4-seat rank-{r} column sum must be 0, got {col_sum}"
+                    );
+                }
+                assert!(
+                    total_table_u.abs() < 1e-6,
+                    "4-seat total table utility must be strictly zero-sum, got {total_table_u}"
+                );
+            }
+        }
+    }
 }
