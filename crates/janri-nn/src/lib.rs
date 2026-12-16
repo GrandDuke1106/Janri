@@ -27,7 +27,7 @@ pub use safetensors_io::SafetensorsDtype;
 pub use torch_backend::TorchEngine;
 pub use train_types::{
     MpoBatch, MpoStepMetrics, OptimGroupConfig, OptimizerState, PureCpuSmokeTrainer, RlBatch,
-    RlStepMetrics, SlBatch, SlStepMetrics,
+    RlSampleView, RlStepMetrics, SlBatch, SlStepMetrics,
 };
 
 use anyhow::Result;
@@ -1496,6 +1496,125 @@ mod tests {
                     "multi-device MPO EMA drift on {}: {a} vs {b}",
                     t1.name
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn test_rl_batch_parallel_padded_parity_and_llrd_grouped_adamw() {
+        use janri_obs::OracleHandsView;
+
+        let mut cfg = ModelConfig::tiny_smoke(ModelGeneration::V2);
+        cfg.has_oracle_critic = true;
+        let init_w = JanriWeights::init(cfg, 2027);
+
+        let mut pubs = Vec::new();
+        let mut oras = Vec::new();
+        let mut masks = Vec::new();
+        for seed in 0..3u64 {
+            let gs = GameState::new(RulesetConfig::tenhou_hanchan(), 77_000 + seed);
+            let actor = gs.kyoku.oya;
+            pubs.push(PublicObs::encode(&gs.kyoku, actor));
+            oras.push(HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(
+                &gs.kyoku, actor,
+            )));
+            masks.push(gs.kyoku.legal_actions(actor));
+        }
+
+        let ref_lp = [-3.0f32; NUM_ACTIONS];
+        let target_v = [0.30f32, 0.05, -0.10, -0.25];
+        let term_v = [0.40f32, -0.05, -0.15, -0.20];
+
+        let mut unpadded = RlBatch::with_capacity(3, true);
+        for i in 0..3 {
+            let act = masks[i].first_action().unwrap().index();
+            let is_active = i != 1; // mix active (1.0) and forced (0.0) steps!
+            unpadded.push_v2_weighted(
+                &pubs[i],
+                Some(&oras[i]),
+                RankWeights::TENHOU,
+                masks[i],
+                act,
+                -1.2,
+                &ref_lp,
+                0.25 * (i as f32 + 1.0),
+                0.15 * (i as f32 + 1.0),
+                &target_v,
+                &term_v,
+                2400.0 * (i as f32 - 1.0),
+                0.5,
+                is_active,
+                is_active,
+            );
+        }
+
+        let mut padded = RlBatch::with_capacity(8, true);
+        padded.pack_v2_parallel(8, 3, true, |i| {
+            let act = masks[i].first_action().unwrap().index();
+            let is_active = i != 1;
+            RlSampleView {
+                pub_obs: &pubs[i],
+                ora_obs: Some(&oras[i]),
+                rank_weights: RankWeights::TENHOU,
+                legal_mask: masks[i],
+                action: act,
+                old_log_prob: -1.2,
+                ref_log_probs: &ref_lp,
+                advantage: 0.25 * (i as f32 + 1.0),
+                raw_advantage: 0.15 * (i as f32 + 1.0),
+                target_v_dp: &target_v,
+                terminal_v_dp: &term_v,
+                kyoku_net_delta: 2400.0 * (i as f32 - 1.0),
+                kyoku_step_weight: 0.5,
+                is_actor_active: is_active,
+                is_kl_active: is_active,
+            }
+        });
+        assert_eq!(padded.batch_size, 8);
+
+        // 1. PureCpuSmokeTrainer padded vs unpadded parity
+        let cpu_a = PureCpuSmokeTrainer::new(init_w.clone());
+        let cpu_b = PureCpuSmokeTrainer::new(init_w.clone());
+        let cm_a = cpu_a.train_rl_step(&unpadded, 0.18, 0.02, 0.4, 1.5e-5, 1.0, 0.99);
+        let cm_b = cpu_b.train_rl_step(&padded, 0.18, 0.02, 0.4, 1.5e-5, 1.0, 0.99);
+        assert!((cm_a.policy_loss - cm_b.policy_loss).abs() < 1e-6);
+        assert!((cm_a.value_loss - cm_b.value_loss).abs() < 1e-6);
+        assert!((cm_a.kl_div - cm_b.kl_div).abs() < 1e-6);
+
+        // 2. C++20 libtorch LLRD grouped `_foreach` AdamW + all 8 v2 loss terms padded vs unpadded parity
+        #[cfg(feature = "libtorch")]
+        {
+            let optim_cfg = OptimGroupConfig {
+                llrd_decay: 0.88,
+                policy_lr_mult: 1.0,
+                v2_side_lr_mult: 3.5,
+                critic_lr_mult: 8.0,
+                backbone_policy_wd_2d: 0.0,
+                critic_wd_2d: 1e-4,
+            };
+            let t_a = TorchEngine::new_on_devices(&init_w, optim_cfg, false, &[0], false).unwrap();
+            let t_b = TorchEngine::new_on_devices(&init_w, optim_cfg, false, &[0], false).unwrap();
+            for _ in 0..2 {
+                let ma = t_a.train_rl_step(&unpadded, 0.18, 0.02, 0.4, 1.5e-4, 1.0, 0.99);
+                let mb = t_b.train_rl_step(&padded, 0.18, 0.02, 0.4, 1.5e-4, 1.0, 0.99);
+                assert!((ma.policy_loss - mb.policy_loss).abs() < 1e-5);
+                assert!((ma.value_loss - mb.value_loss).abs() < 1e-5);
+                assert!((ma.oracle_value_loss - mb.oracle_value_loss).abs() < 1e-5);
+                assert!((ma.table_value_loss - mb.table_value_loss).abs() < 1e-5);
+                assert!((ma.hl_gauss_loss - mb.hl_gauss_loss).abs() < 1e-5);
+                assert!((ma.kl_div - mb.kl_div).abs() < 1e-5);
+                assert!((ma.grad_norm - mb.grad_norm).abs() < 1e-4);
+            }
+            let wa = t_a.export_weights();
+            let wb = t_b.export_weights();
+            for (ta, tb) in wa.tensors.iter().zip(wb.tensors.iter()) {
+                for (&va, &vb) in ta.data.iter().zip(tb.data.iter()) {
+                    assert!(
+                        (va - vb).abs() < 1e-5,
+                        "padded RlBatch LLRD drift on {}: {va} vs {vb}",
+                        ta.name
+                    );
+                }
             }
         }
     }

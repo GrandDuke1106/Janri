@@ -14,15 +14,16 @@ use crate::v2_rnad::{
     compute_rnad_gae_episode, normalize_active_advantages,
 };
 use anyhow::{Result, bail};
+use crossbeam_channel::bounded;
 use janri_arena::{
     BatchClient, BatchInferenceQueue, DuplicateConfig, OpponentLeague, RulesetMixConfig,
-    SeatAssignmentConfig, SelfPlayConfig, TrajectoryRingBuffer, WorkerCoordinator,
-    WorkerCoordinatorConfig, evaluate_duplicate_4seat_distributed, run_self_play_games_distributed,
+    SeatAssignmentConfig, SelfPlayConfig, WorkerCoordinator, WorkerCoordinatorConfig,
+    evaluate_duplicate_4seat_distributed, run_self_play_games_distributed,
 };
 use janri_core::RulesetConfig;
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, JanriWeights, ModelConfig, OptimGroupConfig, RlBatch,
-    RlStepMetrics, SafetensorsDtype, TrainEngine,
+    RlSampleView, RlStepMetrics, SafetensorsDtype, TrainEngine,
 };
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
@@ -358,7 +359,6 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
         league.enable_batch_queue(queue_max_b, 250);
     }
 
-    let ring = TrajectoryRingBuffer::with_capacity(cfg.games_per_epoch * 4);
     let cooldown = RlCooldownSchedule {
         tail_fraction: cfg.tail_fraction,
         tail_lr_scale: cfg.tail_lr_scale,
@@ -497,7 +497,7 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
                 .wrapping_add((epoch_idx as u64).wrapping_mul(100_003)),
         };
 
-        let (episodes, stats) = run_self_play_games_distributed(
+        let (mut episodes, stats) = run_self_play_games_distributed(
             &learner_client,
             Some(&ref_anchor_client),
             Some(&mut league),
@@ -508,11 +508,9 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
         )?;
         total_games += stats.games_completed;
 
-        ring.push_episodes(episodes);
-        let drained = ring.drain_all();
-
+        episodes.reverse();
         let mut samples = Vec::with_capacity(stats.total_steps.max(64));
-        for ep in drained {
+        while let Some(ep) = episodes.pop() {
             let (advs, target_v_dps) =
                 compute_rnad_gae_episode(&ep, cfg.gamma, cfg.gae_lambda, 0.0);
             for ((step, adv), tv) in ep.steps.into_iter().zip(advs).zip(target_v_dps) {
@@ -525,6 +523,7 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
                 });
             }
         }
+        drop(episodes);
         normalize_active_advantages(&mut samples);
 
         if !samples.is_empty() {
@@ -535,9 +534,8 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
                 1
             };
             let include_ora = samples.iter().all(|s| s.step.ora_obs.is_some());
-            let mut rl_batch = RlBatch::with_capacity(eff_batch, include_ora);
             let mut indices: Vec<usize> = (0..samples.len()).collect();
-
+            let mut scheduled_chunks: Vec<Vec<usize>> = Vec::new();
             for _ in 0..cfg.ppo_epochs_per_rollout.max(1) {
                 indices.shuffle(&mut rng);
                 for chunk in indices.chunks(eff_batch) {
@@ -546,46 +544,80 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
                     {
                         continue;
                     }
-                    rl_batch.clear();
-                    for &idx in chunk {
-                        let s = &samples[idx];
-                        let is_actor_active = !s.step.is_forced;
-                        let is_kl_active = !s.step.is_forced;
-                        rl_batch.push(
-                            &s.step.pub_obs,
-                            s.step.ora_obs.as_ref(),
-                            s.step.rank_weights,
-                            s.step.legal_mask,
-                            s.step.action.index(),
-                            s.step.behavior_log_prob,
-                            &s.step.ref_log_probs,
-                            s.advantage,
-                            s.raw_advantage,
-                            &s.target_v_dp,
-                            is_actor_active,
-                            is_kl_active,
-                        );
-                    }
-                    let m = trainer.train_rl_step(
-                        &rl_batch,
-                        cfg.clip_eps,
-                        cfg.beta_kl,
-                        0.0,
-                        cur_lr,
-                        cfg.max_grad_norm,
-                        cur_ema_decay,
-                    );
-                    if total_rl_steps == 0 {
-                        initial_metrics = m;
-                    }
-                    final_metrics = m;
-                    total_rl_steps += 1;
+                    scheduled_chunks.push(chunk.to_vec());
                 }
+            }
+            drop(indices);
+
+            if !scheduled_chunks.is_empty() {
+                let samples_ref: &[PreparedRlSample] = &samples;
+                let chunks_ref: &[Vec<usize>] = &scheduled_chunks;
+                let n_bufs = scheduled_chunks.len().min(3);
+                let (free_tx, free_rx) = bounded::<RlBatch>(3);
+                let (ready_tx, ready_rx) = bounded::<RlBatch>(2);
+                for _ in 0..n_bufs {
+                    let _ = free_tx.send(RlBatch::with_capacity(eff_batch, include_ora));
+                }
+
+                std::thread::scope(|scope| {
+                    let prod_free_rx = free_rx;
+                    let prod_ready_tx = ready_tx;
+                    scope.spawn(move || {
+                        for chunk in chunks_ref {
+                            let Ok(mut batch) = prod_free_rx.recv() else {
+                                break;
+                            };
+                            batch.pack_v2_parallel(eff_batch, chunk.len(), include_ora, |row_i| {
+                                let s = &samples_ref[chunk[row_i]];
+                                let active = !s.step.is_forced;
+                                RlSampleView {
+                                    pub_obs: &s.step.pub_obs,
+                                    ora_obs: s.step.ora_obs.as_ref(),
+                                    rank_weights: s.step.rank_weights,
+                                    legal_mask: s.step.legal_mask,
+                                    action: s.step.action.index(),
+                                    old_log_prob: s.step.behavior_log_prob,
+                                    ref_log_probs: &s.step.ref_log_probs,
+                                    advantage: s.advantage,
+                                    raw_advantage: s.raw_advantage,
+                                    target_v_dp: &s.target_v_dp,
+                                    terminal_v_dp: &s.target_v_dp,
+                                    kyoku_net_delta: 0.0,
+                                    kyoku_step_weight: 1.0,
+                                    is_actor_active: active,
+                                    is_kl_active: active,
+                                }
+                            });
+                            if prod_ready_tx.send(batch).is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    while let Ok(rl_batch) = ready_rx.recv() {
+                        let m = trainer.train_rl_step(
+                            &rl_batch,
+                            cfg.clip_eps,
+                            cfg.beta_kl,
+                            0.0,
+                            cur_lr,
+                            cfg.max_grad_norm,
+                            cur_ema_decay,
+                        );
+                        let _ = free_tx.send(rl_batch);
+                        if total_rl_steps == 0 {
+                            initial_metrics = m;
+                        }
+                        final_metrics = m;
+                        total_rl_steps += 1;
+                    }
+                });
             }
 
             let updated_live = trainer.export_weights();
             learner_eng.import_weights(&updated_live)?;
         }
+        drop(samples);
 
         let need_magnet =
             cfg.magnet_update_interval > 0 && (epoch_idx + 1) % cfg.magnet_update_interval == 0;

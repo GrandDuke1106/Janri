@@ -305,6 +305,8 @@ enum WorkerToCoordMsg {
         worker_name: String,
         device_info: String,
         num_envs: usize,
+        #[serde(default)]
+        instance_id: u64,
     },
     Heartbeat {
         active_tables: usize,
@@ -328,6 +330,8 @@ enum CoordToWorkerMsg {
     Welcome {
         worker_id: u64,
         wire_bf16: bool,
+        #[serde(default)]
+        revoked_lease_ids: Vec<u64>,
     },
     Reject {
         reason: String,
@@ -835,9 +839,11 @@ struct SelfPlayEpochContext {
 
 struct SpLeaseRecord {
     worker_id: u64,
+    owner_instance_id: u64,
     job_id: u64,
     epoch_rev: u64,
     remaining_seeds: Vec<u32>,
+    disconnected_at: Option<Instant>,
 }
 
 struct DupLeaseRecord {
@@ -849,6 +855,7 @@ struct DupLeaseRecord {
 
 struct ConnectedWorkerHandle {
     worker_id: u64,
+    instance_id: u64,
     worker_name: String,
     num_envs: usize,
     outbound_tx: Sender<CoordToWorkerMsg>,
@@ -859,6 +866,7 @@ struct CoordSharedState {
     active_job: ActiveJobSpec,
     next_job_id: u64,
     next_lease_id: u64,
+    sp_reconnect_grace: Duration,
 
     // Lazy-compressed model registry + immutable league/anchor hash memoization + XOR delta baselines
     models: HashMap<String, Arc<LazyModelBlob>>,
@@ -877,7 +885,7 @@ struct CoordSharedState {
     // Connected workers
     workers: HashMap<u64, ConnectedWorkerHandle>,
 
-    // Self-play job state & `max_lag <= worker_sync_every` rollover buffer
+    // Self-play job state & decoupled `max_sp_epoch_lag` rollover buffer
     max_sp_epoch_lag: u64,
     current_epoch_rev: u64,
     current_generation_id: u64,
@@ -885,6 +893,8 @@ struct CoordSharedState {
     sp_next_game_idx: u32,
     sp_requeued_seeds: VecDeque<u32>,
     sp_leases: HashMap<u64, SpLeaseRecord>,
+    revoked_lease_ids: VecDeque<u64>,
+    revoked_lease_set: HashSet<u64>,
     sp_contexts: HashMap<u64, Arc<SelfPlayEpochContext>>,
     sp_inbox: VecDeque<CompactSelfPlayGame>,
     sp_completed_keys: HashSet<(u64, u32)>,
@@ -899,12 +909,17 @@ struct CoordSharedState {
 }
 
 impl CoordSharedState {
-    fn new(wire_dtype: SafetensorsDtype, max_sp_epoch_lag: u64) -> Self {
+    fn new(
+        wire_dtype: SafetensorsDtype,
+        max_sp_epoch_lag: u64,
+        sp_reconnect_grace: Duration,
+    ) -> Self {
         Self {
             wire_dtype,
             active_job: ActiveJobSpec::Idle,
             next_job_id: 1,
             next_lease_id: 1,
+            sp_reconnect_grace,
             models: HashMap::new(),
             league_hash_memo: HashMap::new(),
             cached_ptr_hashes: HashMap::new(),
@@ -925,6 +940,8 @@ impl CoordSharedState {
             sp_next_game_idx: 0,
             sp_requeued_seeds: VecDeque::new(),
             sp_leases: HashMap::new(),
+            revoked_lease_ids: VecDeque::new(),
+            revoked_lease_set: HashSet::new(),
             sp_contexts: HashMap::new(),
             sp_inbox: VecDeque::new(),
             sp_completed_keys: HashSet::new(),
@@ -1010,15 +1027,85 @@ impl CoordSharedState {
         self.workers.values().map(|w| w.num_envs.max(1)).sum()
     }
 
+    fn record_revoked_lease(&mut self, lease_id: u64) {
+        if self.revoked_lease_set.insert(lease_id) {
+            self.revoked_lease_ids.push_back(lease_id);
+            while self.revoked_lease_ids.len() > 4096 {
+                if let Some(old) = self.revoked_lease_ids.pop_front() {
+                    self.revoked_lease_set.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn reap_expired_sp_leases_locked(&mut self, grace: Duration) -> usize {
+        let mut sp_requeued = 0usize;
+        let cur_rev = self.current_epoch_rev;
+        let cur_job_id = match &self.active_job {
+            ActiveJobSpec::SelfPlay { job_id, .. } => Some(*job_id),
+            _ => None,
+        };
+        let mut expired_lids = Vec::new();
+        for (&lid, rec) in &self.sp_leases {
+            if rec.disconnected_at.is_some_and(|t| t.elapsed() >= grace) {
+                expired_lids.push(lid);
+            }
+        }
+        for lid in expired_lids {
+            if let Some(rec) = self.sp_leases.remove(&lid) {
+                self.record_revoked_lease(lid);
+                if Some(rec.job_id) == cur_job_id && rec.epoch_rev == cur_rev {
+                    for seed in rec.remaining_seeds.into_iter().rev() {
+                        if !self.sp_completed_keys.contains(&(cur_rev, seed)) {
+                            self.sp_requeued_seeds.push_front(seed);
+                            sp_requeued += 1;
+                        }
+                    }
+                }
+            }
+        }
+        sp_requeued
+    }
+
+    fn resume_worker_instance_leases(&mut self, new_worker_id: u64, instance_id: u64) -> usize {
+        if instance_id == 0 {
+            return 0;
+        }
+        let _ = self.reap_expired_sp_leases_locked(self.sp_reconnect_grace);
+        let mut resumed_seeds = 0usize;
+        for rec in self.sp_leases.values_mut() {
+            if rec.owner_instance_id == instance_id && rec.disconnected_at.is_some() {
+                rec.worker_id = new_worker_id;
+                rec.disconnected_at = None;
+                resumed_seeds += rec.remaining_seeds.len();
+            }
+        }
+        resumed_seeds
+    }
+
     fn claim_sp_seeds_locked(&mut self, max_items: usize, cap_total: u32) -> Vec<u32> {
+        let base_grace = self.sp_reconnect_grace;
+        let _ = self.reap_expired_sp_leases_locked(base_grace);
+        let cur_rev = self.current_epoch_rev;
         let mut out = Vec::with_capacity(max_items);
         while out.len() < max_items {
             if let Some(requeued) = self.sp_requeued_seeds.pop_front() {
-                out.push(requeued);
+                if !self.sp_completed_keys.contains(&(cur_rev, requeued)) {
+                    out.push(requeued);
+                }
             } else if self.sp_next_game_idx < cap_total {
-                out.push(self.sp_next_game_idx);
+                let candidate = self.sp_next_game_idx;
                 self.sp_next_game_idx += 1;
+                if !self.sp_completed_keys.contains(&(cur_rev, candidate)) {
+                    out.push(candidate);
+                }
             } else {
+                // Epoch seed ceiling reached: accelerate grace expiry for disconnected workers so
+                // a genuinely dead VM never holds up end-of-epoch completion.
+                let tail_grace = (base_grace / 3).min(Duration::from_secs(5));
+                if self.reap_expired_sp_leases_locked(tail_grace) > 0 {
+                    continue;
+                }
                 break;
             }
         }
@@ -1039,27 +1126,44 @@ impl CoordSharedState {
         out
     }
 
-    fn requeue_worker_leases(&mut self, worker_id: u64) -> (usize, usize) {
+    fn disconnect_worker_leases(
+        &mut self,
+        worker_id: u64,
+        hold_sp_in_grace: bool,
+    ) -> (usize, usize, usize) {
         let mut sp_requeued = 0usize;
+        let mut sp_held_grace = 0usize;
         let cur_rev = self.current_epoch_rev;
         let cur_job_id = match &self.active_job {
             ActiveJobSpec::SelfPlay { job_id, .. } => Some(*job_id),
             _ => None,
         };
-        let mut dead_sp_leases = Vec::new();
-        for (&lid, rec) in &self.sp_leases {
-            if rec.worker_id == worker_id {
-                dead_sp_leases.push(lid);
+        if hold_sp_in_grace {
+            let now = Instant::now();
+            for rec in self.sp_leases.values_mut() {
+                if rec.worker_id == worker_id {
+                    rec.disconnected_at = Some(now);
+                    sp_held_grace += rec.remaining_seeds.len();
+                }
             }
-        }
-        for lid in dead_sp_leases {
-            if let Some(rec) = self.sp_leases.remove(&lid)
-                && Some(rec.job_id) == cur_job_id
-                && rec.epoch_rev == cur_rev
-            {
-                for seed in rec.remaining_seeds.into_iter().rev() {
-                    self.sp_requeued_seeds.push_front(seed);
-                    sp_requeued += 1;
+        } else {
+            let mut dead_sp_leases = Vec::new();
+            for (&lid, rec) in &self.sp_leases {
+                if rec.worker_id == worker_id {
+                    dead_sp_leases.push(lid);
+                }
+            }
+            for lid in dead_sp_leases {
+                if let Some(rec) = self.sp_leases.remove(&lid) {
+                    self.record_revoked_lease(lid);
+                    if Some(rec.job_id) == cur_job_id && rec.epoch_rev == cur_rev {
+                        for seed in rec.remaining_seeds.into_iter().rev() {
+                            if !self.sp_completed_keys.contains(&(cur_rev, seed)) {
+                                self.sp_requeued_seeds.push_front(seed);
+                                sp_requeued += 1;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1086,22 +1190,25 @@ impl CoordSharedState {
                 }
             }
         }
-        (sp_requeued, dup_requeued)
+        (sp_requeued, sp_held_grace, dup_requeued)
     }
 }
 
 struct LocalSpTableSlot {
     epoch_rev: u64,
     generation_id: u64,
+    game_idx: u32,
     opp_engines: [Option<Arc<InferenceEngine>>; 4],
     opp_ids: [Option<String>; 4],
     tbl: ActiveSelfPlayTable,
 }
 
+type LocalFinalizedSpOutcome = (CompletedGameOutcome, u64, u64, u32, [Option<String>; 4]);
+
 #[derive(Default)]
 struct LocalMasterSpPool {
     slots: Vec<Option<LocalSpTableSlot>>,
-    overflow_outcomes: VecDeque<(CompletedGameOutcome, u64, u64, [Option<String>; 4])>,
+    overflow_outcomes: VecDeque<LocalFinalizedSpOutcome>,
 }
 
 enum OutcomeAttribution {
@@ -1133,9 +1240,16 @@ impl WorkerCoordinator {
         } else {
             SafetensorsDtype::F32
         };
-        let max_sp_epoch_lag = cfg.worker_sync_every.max(1) as u64;
+        let sync_every_u64 = cfg.worker_sync_every.max(1) as u64;
+        let max_sp_epoch_lag = (sync_every_u64 + 2).max(4);
+        let sp_reconnect_grace =
+            (cfg.heartbeat_timeout / 2).clamp(Duration::from_millis(200), Duration::from_secs(18));
         let shared = Arc::new((
-            Mutex::new(CoordSharedState::new(wire_dtype, max_sp_epoch_lag)),
+            Mutex::new(CoordSharedState::new(
+                wire_dtype,
+                max_sp_epoch_lag,
+                sp_reconnect_grace,
+            )),
             Condvar::new(),
         ));
         let connected_count = Arc::new(AtomicUsize::new(0));
@@ -1388,6 +1502,7 @@ fn handle_worker_connection(
         worker_name,
         device_info,
         num_envs,
+        instance_id,
     }) = hello
     else {
         let _ = ws.close(None);
@@ -1418,9 +1533,18 @@ fn handle_worker_connection(
         return;
     }
 
+    let (outbound_tx, outbound_rx) = unbounded::<CoordToWorkerMsg>();
+    let (resumed_sp_seeds, revoked_lease_ids) = {
+        let mut st = shared.0.lock();
+        let resumed = st.resume_worker_instance_leases(worker_id, instance_id);
+        let revoked: Vec<u64> = st.revoked_lease_ids.iter().copied().collect();
+        (resumed, revoked)
+    };
+
     let welcome = CoordToWorkerMsg::Welcome {
         worker_id,
         wire_bf16: cfg.wire_bf16,
+        revoked_lease_ids,
     };
     if ws
         .send(Message::Text(
@@ -1428,6 +1552,10 @@ fn handle_worker_connection(
         ))
         .is_err()
     {
+        if resumed_sp_seeds > 0 {
+            let mut st = shared.0.lock();
+            let _ = st.disconnect_worker_leases(worker_id, /*hold_sp_in_grace=*/ true);
+        }
         return;
     }
 
@@ -1435,7 +1563,6 @@ fn handle_worker_connection(
         .get_ref()
         .set_read_timeout(Some(Duration::from_millis(20)));
 
-    let (outbound_tx, outbound_rx) = unbounded::<CoordToWorkerMsg>();
     {
         let (lock, cvar) = &*shared;
         let mut st = lock.lock();
@@ -1447,6 +1574,7 @@ fn handle_worker_connection(
             worker_id,
             ConnectedWorkerHandle {
                 worker_id,
+                instance_id,
                 worker_name: worker_name.clone(),
                 num_envs: num_envs.max(1),
                 outbound_tx,
@@ -1456,14 +1584,23 @@ fn handle_worker_connection(
         cvar.notify_all();
     }
 
-    eprintln!(
-        "[worker-pool] + worker #{worker_id} '{}' ({device_info}, num_envs={num_envs}, peer={peer_addr}) joined ({} connected)",
-        worker_name,
-        connected_count.load(Ordering::Relaxed)
-    );
+    if resumed_sp_seeds > 0 {
+        eprintln!(
+            "[worker-pool] + worker #{worker_id} '{}' ({device_info}, num_envs={num_envs}, peer={peer_addr}) rejoined (resumed {resumed_sp_seeds} in-flight self-play seed(s); {} connected)",
+            worker_name,
+            connected_count.load(Ordering::Relaxed)
+        );
+    } else {
+        eprintln!(
+            "[worker-pool] + worker #{worker_id} '{}' ({device_info}, num_envs={num_envs}, peer={peer_addr}) joined ({} connected)",
+            worker_name,
+            connected_count.load(Ordering::Relaxed)
+        );
+    }
 
     let mut last_seen = Instant::now();
     let mut last_ping_sent = Instant::now();
+    let mut clean_close = false;
     let ping_interval =
         (cfg.heartbeat_timeout / 3).clamp(Duration::from_millis(80), Duration::from_secs(15));
 
@@ -1537,7 +1674,10 @@ fn handle_worker_connection(
                         }
                     }
                     Message::Pong(_) => {}
-                    Message::Close(_) => break,
+                    Message::Close(_) => {
+                        clean_close = true;
+                        break;
+                    }
                     Message::Frame(_) => {}
                 }
             }
@@ -1551,19 +1691,26 @@ fn handle_worker_connection(
     }
 
     let _ = ws.close(None);
-    let (sp_req, dup_req, rem_workers) = {
+    let hold_sp_in_grace = !clean_close && instance_id != 0 && !shutdown.load(Ordering::Relaxed);
+    let (sp_req, sp_held, dup_req, rem_workers) = {
         let (lock, cvar) = &*shared;
         let mut st = lock.lock();
         let _ = st.workers.remove(&worker_id);
         let rem = st.workers.len();
         connected_count.store(rem, Ordering::SeqCst);
-        let (sp_r, dup_r) = st.requeue_worker_leases(worker_id);
+        let (sp_r, sp_h, dup_r) = st.disconnect_worker_leases(worker_id, hold_sp_in_grace);
         cvar.notify_all();
-        (sp_r, dup_r, rem)
+        (sp_r, sp_h, dup_r, rem)
     };
-    eprintln!(
-        "[worker-pool] - worker #{worker_id} ('{worker_name}') disconnected (requeued {sp_req} self-play + {dup_req} duplicate seed(s); {rem_workers} connected)"
-    );
+    if sp_held > 0 {
+        eprintln!(
+            "[worker-pool] ~ worker #{worker_id} ('{worker_name}') socket dropped (holding {sp_held} self-play seed(s) in reconnect grace + requeued {dup_req} duplicate seed(s); {rem_workers} connected)"
+        );
+    } else {
+        eprintln!(
+            "[worker-pool] - worker #{worker_id} ('{worker_name}') disconnected (requeued {sp_req} self-play + {dup_req} duplicate seed(s); {rem_workers} connected)"
+        );
+    }
 }
 
 fn handle_worker_control_msg(
@@ -1656,13 +1803,22 @@ fn handle_worker_control_msg(
                     } if *active_jid == job_id => {
                         let ep_rev = *epoch_rev;
                         let gen_id = *generation_id;
-                        let cap_total = if allow_rollover_overshoot {
-                            (st.sp_target_games + st.total_worker_envs()).min(u32::MAX as usize)
-                                as u32
+                        let owner_inst = st.workers.get(&worker_id).map_or(0, |w| w.instance_id);
+                        let inbox_cap_limit = st.sp_target_games.saturating_mul(3) / 2;
+                        let seeds = if allow_rollover_overshoot
+                            && st.sp_inbox.len() >= inbox_cap_limit.max(st.sp_target_games)
+                        {
+                            Vec::new()
                         } else {
-                            st.sp_target_games.min(u32::MAX as usize) as u32
+                            let cap_total = if allow_rollover_overshoot {
+                                (st.sp_target_games.saturating_mul(2)
+                                    + st.total_worker_envs().saturating_mul(2))
+                                .min(u32::MAX as usize) as u32
+                            } else {
+                                st.sp_target_games.min(u32::MAX as usize) as u32
+                            };
+                            st.claim_sp_seeds_locked(req_n, cap_total)
                         };
-                        let seeds = st.claim_sp_seeds_locked(req_n, cap_total);
                         let lease_id = if seeds.is_empty() {
                             0
                         } else {
@@ -1672,9 +1828,11 @@ fn handle_worker_control_msg(
                                 lid,
                                 SpLeaseRecord {
                                     worker_id,
+                                    owner_instance_id: owner_inst,
                                     job_id,
                                     epoch_rev: ep_rev,
                                     remaining_seeds: seeds.clone(),
+                                    disconnected_at: None,
                                 },
                             );
                             lid
@@ -1836,7 +1994,37 @@ pub fn run_self_play_games_distributed(
     let learner_eng = learner.engine();
     let anchor_eng = ref_anchor.map(|c| c.engine());
     let sync_every = coord.cfg.worker_sync_every.max(1) as u64;
-    let max_lag = sync_every;
+    let max_lag = (sync_every + 2).max(4);
+
+    let mut completed_outcomes: Vec<(CompletedGameOutcome, OutcomeAttribution)> =
+        Vec::with_capacity(target_games + 16);
+    let master_participates = coord.cfg.master_participates;
+    let allow_rollover = coord.cfg.allow_rollover_overshoot;
+
+    // 0. Drain valid Master-side `overflow_outcomes` FIRST so already-finalized host GPU games
+    //    never starve in RAM when remote Workers continuously saturate `sp_inbox`!
+    {
+        let mut local_pool = coord.local_sp_pool.lock();
+        let mut kept_local_overflow = VecDeque::new();
+        while let Some((out, o_rev, o_gen, o_gidx, o_ids)) =
+            local_pool.overflow_outcomes.pop_front()
+        {
+            if master_participates
+                && allow_rollover
+                && o_gen == generation_id
+                && o_rev <= epoch_rev
+                && o_rev.saturating_add(max_lag) >= epoch_rev
+            {
+                if completed_outcomes.len() < target_games {
+                    completed_outcomes.push((out, OutcomeAttribution::Local(o_ids)));
+                } else {
+                    kept_local_overflow.push_back((out, o_rev, o_gen, o_gidx, o_ids));
+                }
+            }
+        }
+        local_pool.overflow_outcomes = kept_local_overflow;
+    }
+    let prefilled_local_overflow = completed_outcomes.len();
 
     // 1. Register models & publish `SelfPlay` job for `epoch_rev`, and drain valid `lag <= max_lag` rollover games!
     let mut initial_rollover_packets: Vec<(CompactSelfPlayGame, Arc<SelfPlayEpochContext>)> =
@@ -1849,6 +2037,10 @@ pub fn run_self_play_games_distributed(
         st.next_job_id += 1;
         st.max_sp_epoch_lag = max_lag;
         st.current_epoch_rev = epoch_rev;
+        if st.current_generation_id != generation_id {
+            st.revoked_lease_ids.clear();
+            st.revoked_lease_set.clear();
+        }
         st.current_generation_id = generation_id;
         st.sp_target_games = target_games;
         st.sp_next_game_idx = 0;
@@ -1893,7 +2085,8 @@ pub fn run_self_play_games_distributed(
             .retain(|&(rev, _)| rev >= min_valid_rev);
         st.prune_stale_transient_models(min_valid_rev);
 
-        // Drain up to `target_games` valid `lag <= max_lag` rollover packets already waiting in `sp_inbox`
+        // Drain up to remaining `target_games - prefilled_local_overflow` valid `lag <= max_lag` rollover packets
+        let max_remote_take = target_games.saturating_sub(prefilled_local_overflow);
         let mut kept_overflow = VecDeque::new();
         while let Some(pkt) = st.sp_inbox.pop_front() {
             if pkt.generation_id == generation_id
@@ -1901,7 +2094,7 @@ pub fn run_self_play_games_distributed(
                 && pkt.epoch_rev.saturating_add(max_lag) >= epoch_rev
                 && let Some(ctx) = st.sp_contexts.get(&pkt.epoch_rev).cloned()
             {
-                if initial_rollover_packets.len() < target_games {
+                if initial_rollover_packets.len() < max_remote_take {
                     initial_rollover_packets.push((pkt, ctx));
                 } else {
                     kept_overflow.push_back(pkt);
@@ -1969,9 +2162,6 @@ pub fn run_self_play_games_distributed(
         st.broadcast_active_job();
     }
 
-    let mut completed_outcomes: Vec<(CompletedGameOutcome, OutcomeAttribution)> =
-        Vec::with_capacity(target_games + 16);
-
     if !initial_rollover_packets.is_empty() {
         let replayed: Vec<(CompletedGameOutcome, OutcomeAttribution)> = initial_rollover_packets
             .into_par_iter()
@@ -1985,19 +2175,15 @@ pub fn run_self_play_games_distributed(
     }
 
     // 2. Hybrid Master + Remote Worker persistent rolling vectorized self-play loop:
-    //    Master's in-flight tables (`coord.local_sp_pool`) persist across epochs (`lag <= max_lag`)
-    //    and across `DuplicateEval` pauses (clearing strictly on `generation_id` boundaries), eliminating
-    //    both end-of-epoch South-round table waste and short-game survivor bias on the host GPU!
-    let master_participates = coord.cfg.master_participates;
-    let allow_rollover = coord.cfg.allow_rollover_overshoot;
+    //    - Master checks `sp_completed_keys` so requeued seeds never produce duplicate samples.
+    //    - When remote Workers are online, Master only spawns tables up to the actual unfulfilled
+    //      deficit (`<= 128` tables, zero blind `256`-table overshoot), and smoothly drains any
+    //      leftover in-flight Master tables across 1-2 short bursts (`<= 64` steps) even when
+    //      remote rollover already filled `target_games`, completely eliminating Master table starvation!
     let max_local_slots = if !master_participates {
         0
     } else if coord.connected_workers() > 0 {
-        if allow_rollover {
-            256
-        } else {
-            target_games.min(256)
-        }
+        target_games.min(128)
     } else if allow_rollover {
         MAX_CONCURRENT_SELF_PLAY_TABLES
     } else {
@@ -2010,17 +2196,21 @@ pub fn run_self_play_games_distributed(
     {
         let mut local_pool = coord.local_sp_pool.lock();
 
-        // Prune stale or generation-crossed Master in-flight tables & overflow outcomes
-        for slot_opt in &mut local_pool.slots {
-            let keep = slot_opt.as_ref().is_some_and(|sl| {
-                master_participates
-                    && allow_rollover
-                    && sl.generation_id == generation_id
-                    && sl.epoch_rev <= epoch_rev
-                    && sl.epoch_rev.saturating_add(max_lag) >= epoch_rev
-            });
-            if !keep {
-                *slot_opt = None;
+        // Prune stale, generation-crossed, or already-remotely-completed Master in-flight tables
+        {
+            let st = coord.shared.0.lock();
+            for slot_opt in &mut local_pool.slots {
+                let keep = slot_opt.as_ref().is_some_and(|sl| {
+                    master_participates
+                        && allow_rollover
+                        && sl.generation_id == generation_id
+                        && sl.epoch_rev <= epoch_rev
+                        && sl.epoch_rev.saturating_add(max_lag) >= epoch_rev
+                        && !st.sp_completed_keys.contains(&(sl.epoch_rev, sl.game_idx))
+                });
+                if !keep {
+                    *slot_opt = None;
+                }
             }
         }
         if max_local_slots == 0 {
@@ -2029,25 +2219,10 @@ pub fn run_self_play_games_distributed(
             local_pool.slots.resize_with(max_local_slots, || None);
         }
 
-        let mut kept_local_overflow = VecDeque::new();
-        while let Some((out, o_rev, o_gen, o_ids)) = local_pool.overflow_outcomes.pop_front() {
-            if master_participates
-                && allow_rollover
-                && o_gen == generation_id
-                && o_rev <= epoch_rev
-                && o_rev.saturating_add(max_lag) >= epoch_rev
-            {
-                if completed_outcomes.len() < target_games {
-                    completed_outcomes.push((out, OutcomeAttribution::Local(o_ids)));
-                } else {
-                    kept_local_overflow.push_back((out, o_rev, o_gen, o_ids));
-                }
-            }
-        }
-        local_pool.overflow_outcomes = kept_local_overflow;
-
         let mut active_local_count = local_pool.slots.iter().filter(|s| s.is_some()).count();
         let mut finished_local_slots: Vec<LocalSpTableSlot> = Vec::new();
+        let mut leftover_drain_steps = 0usize;
+        const MAX_LEFTOVER_DRAIN_STEPS: usize = 64;
 
         // Helper closure to drain newly arrived remote Worker packets and replay them on Rayon CPU
         let drain_remote_into =
@@ -2086,15 +2261,32 @@ pub fn run_self_play_games_distributed(
                 }
             };
 
-        while completed_outcomes.len() + finished_local_slots.len() < target_games {
-            drain_remote_into(&mut completed_outcomes);
-            if completed_outcomes.len() + finished_local_slots.len() >= target_games {
-                break;
+        loop {
+            let need_more_for_epoch =
+                completed_outcomes.len() + finished_local_slots.len() < target_games;
+            if need_more_for_epoch {
+                drain_remote_into(&mut completed_outcomes);
+            }
+            let still_need_for_epoch =
+                completed_outcomes.len() + finished_local_slots.len() < target_games;
+            if !still_need_for_epoch {
+                // Epoch target is already satisfied! If Master still holds leftover in-flight tables
+                // from an earlier shortfall, advance them up to `MAX_LEFTOVER_DRAIN_STEPS` batched
+                // neural steps (`< 0.35s` on GPU) without spawning new tables so they finish cleanly
+                // into `overflow_outcomes` instead of starving across epochs.
+                if !allow_rollover
+                    || active_local_count == 0
+                    || leftover_drain_steps >= MAX_LEFTOVER_DRAIN_STEPS
+                {
+                    break;
+                }
+                leftover_drain_steps += 1;
             }
 
-            if max_local_slots > 0 {
-                let desired_cap = if coord.connected_workers() > 0 {
-                    max_local_slots.min(256)
+            if still_need_for_epoch && max_local_slots > 0 {
+                let n_remote = coord.connected_workers();
+                let desired_cap = if n_remote > 0 {
+                    max_local_slots.min(128)
                 } else {
                     max_local_slots
                 };
@@ -2102,12 +2294,11 @@ pub fn run_self_play_games_distributed(
                     local_pool.slots.resize_with(desired_cap, || None);
                 }
                 let done_so_far = completed_outcomes.len() + finished_local_slots.len();
-                let can_spawn = if allow_rollover {
-                    desired_cap.saturating_sub(active_local_count)
+                let deficit = target_games.saturating_sub(done_so_far + active_local_count);
+                let can_spawn = if n_remote > 0 || !allow_rollover {
+                    deficit.min(desired_cap.saturating_sub(active_local_count))
                 } else {
-                    target_games
-                        .saturating_sub(done_so_far + active_local_count)
-                        .min(desired_cap.saturating_sub(active_local_count))
+                    desired_cap.saturating_sub(active_local_count)
                 };
 
                 if can_spawn > 0 {
@@ -2123,9 +2314,8 @@ pub fn run_self_play_games_distributed(
                     if !empty_slot_indices.is_empty() {
                         let claimed_seeds = {
                             let mut st = coord.shared.0.lock();
-                            let cap_total = if allow_rollover {
-                                (target_games + desired_cap + st.total_worker_envs() + 64)
-                                    .min(u32::MAX as usize) as u32
+                            let cap_total = if n_remote == 0 && allow_rollover {
+                                (target_games + desired_cap + 64).min(u32::MAX as usize) as u32
                             } else {
                                 target_games.min(u32::MAX as usize) as u32
                             };
@@ -2133,17 +2323,19 @@ pub fn run_self_play_games_distributed(
                         };
                         if !claimed_seeds.is_empty() {
                             empty_slot_indices.truncate(claimed_seeds.len());
-                            let new_tables: Vec<(usize, ActiveSelfPlayTable)> = empty_slot_indices
-                                .into_par_iter()
-                                .zip(claimed_seeds.into_par_iter())
-                                .map(|(slot_idx, g_idx)| {
-                                    (
-                                        slot_idx,
-                                        init_self_play_table(g_idx as usize, league_ref, cfg),
-                                    )
-                                })
-                                .collect();
-                            for (slot_idx, tbl) in new_tables {
+                            let new_tables: Vec<(usize, u32, ActiveSelfPlayTable)> =
+                                empty_slot_indices
+                                    .into_par_iter()
+                                    .zip(claimed_seeds.into_par_iter())
+                                    .map(|(slot_idx, g_idx)| {
+                                        (
+                                            slot_idx,
+                                            g_idx,
+                                            init_self_play_table(g_idx as usize, league_ref, cfg),
+                                        )
+                                    })
+                                    .collect();
+                            for (slot_idx, g_idx, tbl) in new_tables {
                                 let opp_engines: [Option<Arc<InferenceEngine>>; 4] =
                                     std::array::from_fn(|seat| {
                                         if tbl.is_learner[seat] {
@@ -2170,6 +2362,7 @@ pub fn run_self_play_games_distributed(
                                 local_pool.slots[slot_idx] = Some(LocalSpTableSlot {
                                     epoch_rev,
                                     generation_id,
+                                    game_idx: g_idx,
                                     opp_engines,
                                     opp_ids,
                                     tbl,
@@ -2182,6 +2375,9 @@ pub fn run_self_play_games_distributed(
             }
 
             if active_local_count == 0 {
+                if !still_need_for_epoch {
+                    break;
+                }
                 let (lock, cvar) = &*coord.shared;
                 let mut st = lock.lock();
                 if st.sp_inbox.is_empty() {
@@ -2220,8 +2416,10 @@ pub fn run_self_play_games_distributed(
                 }
             }
 
-            if completed_outcomes.len() + finished_local_slots.len() >= target_games
-                || pending.is_empty()
+            if pending.is_empty()
+                || (still_need_for_epoch
+                    && completed_outcomes.len() + finished_local_slots.len() >= target_games
+                    && active_local_count == 0)
             {
                 continue;
             }
@@ -2413,21 +2611,32 @@ pub fn run_self_play_games_distributed(
                 }
             }
 
-            let finalized_local: Vec<(CompletedGameOutcome, u64, u64, [Option<String>; 4])> =
-                finished_local_slots
-                    .into_par_iter()
-                    .map(|sl| {
-                        finalize_table_outcome(sl.tbl)
-                            .map(|out| (out, sl.epoch_rev, sl.generation_id, sl.opp_ids))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-            for (out, f_rev, f_gen, f_ids) in finalized_local {
-                if completed_outcomes.len() < target_games {
-                    completed_outcomes.push((out, OutcomeAttribution::Local(f_ids)));
-                } else if allow_rollover {
-                    local_pool
-                        .overflow_outcomes
-                        .push_back((out, f_rev, f_gen, f_ids));
+            let finalized_local: Vec<LocalFinalizedSpOutcome> = finished_local_slots
+                .into_par_iter()
+                .map(|sl| {
+                    finalize_table_outcome(sl.tbl)
+                        .map(|out| (out, sl.epoch_rev, sl.generation_id, sl.game_idx, sl.opp_ids))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            {
+                let mut st = coord.shared.0.lock();
+                let cur_rev_now = st.current_epoch_rev;
+                for (out, f_rev, f_gen, f_gidx, f_ids) in finalized_local {
+                    if f_rev == cur_rev_now {
+                        st.sp_requeued_seeds.retain(|&s| s != f_gidx);
+                    }
+                    if !st.sp_completed_keys.insert((f_rev, f_gidx)) {
+                        // A remote Worker already submitted this exact `(epoch_rev, game_idx)` after a
+                        // lease requeue race — drop Master's duplicate copy so it never enters training!
+                        continue;
+                    }
+                    if completed_outcomes.len() < target_games {
+                        completed_outcomes.push((out, OutcomeAttribution::Local(f_ids)));
+                    } else if allow_rollover {
+                        local_pool
+                            .overflow_outcomes
+                            .push_back((out, f_rev, f_gen, f_gidx, f_ids));
+                    }
                 }
             }
         }
@@ -3282,6 +3491,7 @@ enum ComputeJobCmd {
         lease_id: u64,
         wall_sets: Vec<u32>,
     },
+    RevokeLeases(Vec<u64>),
     Shutdown,
 }
 
@@ -3424,6 +3634,7 @@ pub fn run_worker(cfg: WorkerClientConfig) -> Result<()> {
         })
         .context("failed to spawn janri-worker-compute thread")?;
 
+    let worker_instance_id = rand::random::<u64>() | 1;
     let mut sessions_run = 0usize;
     let mut backoff_ms = 250u64;
     let mut fatal_err: Option<anyhow::Error> = None;
@@ -3436,7 +3647,14 @@ pub fn run_worker(cfg: WorkerClientConfig) -> Result<()> {
         }
         sessions_run += 1;
 
-        match run_single_worker_session(&cfg, &device_info, &model_cache, &cmd_tx, &res_rx) {
+        match run_single_worker_session(
+            &cfg,
+            &device_info,
+            worker_instance_id,
+            &model_cache,
+            &cmd_tx,
+            &res_rx,
+        ) {
             Ok(()) => {
                 backoff_ms = 250;
             }
@@ -3477,6 +3695,7 @@ pub fn run_worker(cfg: WorkerClientConfig) -> Result<()> {
 fn run_single_worker_session(
     cfg: &WorkerClientConfig,
     device_info: &str,
+    worker_instance_id: u64,
     model_cache: &Arc<RwLock<WorkerModelCache>>,
     cmd_tx: &Sender<ComputeJobCmd>,
     res_rx: &Receiver<ComputeResultMsg>,
@@ -3516,6 +3735,7 @@ fn run_single_worker_session(
         worker_name: cfg.worker_name.clone(),
         device_info: device_info.to_string(),
         num_envs: cfg.num_envs.max(1),
+        instance_id: worker_instance_id,
     };
     ws.send(Message::Text(serde_json::to_string(&hello)?.into()))?;
 
@@ -3525,8 +3745,12 @@ fn run_single_worker_session(
             CoordToWorkerMsg::Welcome {
                 worker_id,
                 wire_bf16,
+                revoked_lease_ids,
             } => {
                 model_cache.write().set_wire_bf16(wire_bf16);
+                if !revoked_lease_ids.is_empty() {
+                    let _ = cmd_tx.send(ComputeJobCmd::RevokeLeases(revoked_lease_ids));
+                }
                 eprintln!(
                     "[janri-worker] connected to {} as worker #{worker_id} ({device_info}, num_envs={}, wire_bf16={wire_bf16})",
                     cfg.connect_url,
@@ -3933,11 +4157,10 @@ fn run_single_worker_session(
         }
     }
 
-    let _ = ws.close(None);
-
     if let Some(e) = session_err {
         return Err(e);
     }
+    let _ = ws.close(None);
     Ok(())
 }
 
@@ -4234,6 +4457,21 @@ fn run_worker_compute_loop(
                             dup_ws_queue.push_back((lease_id, ws_idx));
                             for seat in 0..4u8 {
                                 dup_flat_queue.push_back((lease_id, ws_idx, seat));
+                            }
+                        }
+                    }
+                }
+                ComputeJobCmd::RevokeLeases(revoked) => {
+                    if !revoked.is_empty() {
+                        let rev_set: HashSet<u64> = revoked.into_iter().collect();
+                        sp_seed_queue.retain(|(lid, _)| !rev_set.contains(lid));
+                        for slot_opt in &mut sp_slots {
+                            if slot_opt
+                                .as_ref()
+                                .is_some_and(|sl| rev_set.contains(&sl.lease_id))
+                                && slot_opt.take().is_some()
+                            {
+                                active_sp_count -= 1;
                             }
                         }
                     }

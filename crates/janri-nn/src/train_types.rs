@@ -12,6 +12,7 @@ use janri_obs::{
     V2_EXTRA_SPATIAL_FLOATS,
 };
 use parking_lot::Mutex;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 const fn default_v2_side_lr_mult() -> f64 {
@@ -320,7 +321,287 @@ pub struct RlBatch {
     pub entropy_bonus_coef: f32,
 }
 
+/// Borrowed view of one prepared online RL sample for parallel vectorized [`RlBatch::pack_v2_parallel`] gathering.
+#[derive(Clone, Copy)]
+pub struct RlSampleView<'a> {
+    pub pub_obs: &'a PublicObs,
+    pub ora_obs: Option<&'a HandsOnlyOracleObs>,
+    pub rank_weights: RankWeights,
+    pub legal_mask: LegalActionMask,
+    pub action: usize,
+    pub old_log_prob: f32,
+    pub ref_log_probs: &'a [f32; NUM_ACTIONS],
+    pub advantage: f32,
+    pub raw_advantage: f32,
+    pub target_v_dp: &'a [f32; 4],
+    pub terminal_v_dp: &'a [f32; 4],
+    pub kyoku_net_delta: f32,
+    pub kyoku_step_weight: f32,
+    pub is_actor_active: bool,
+    pub is_kl_active: bool,
+}
+
 impl RlBatch {
+    /// Gather `real_count` scattered RL samples in parallel across Rayon threads into `padded_batch_size`
+    /// (`padded_batch_size >= real_count > 0`), filling any tail `real_count..padded_batch_size` slots
+    /// with zero-weight dummy rows (`actor_active_mask = -1.0`, `kl_active_mask = 0.0`, `legal_mask = 1`)
+    /// so static-shape GPU CUDA Graphs never need to recapture on epoch remainder minibatches.
+    pub fn pack_v2_parallel<'a, F>(
+        &mut self,
+        padded_batch_size: usize,
+        real_count: usize,
+        include_oracle: bool,
+        fetch: F,
+    ) where
+        F: Fn(usize) -> RlSampleView<'a> + Sync,
+    {
+        assert!(real_count > 0 && padded_batch_size >= real_count);
+        let b = padded_batch_size;
+        self.batch_size = b;
+        self.entropy_bonus_coef = 0.0;
+
+        self.pub_sp.resize(b * PUBLIC_SPATIAL_FLOATS, 0.0);
+        self.pub_gl.resize(b * PUBLIC_GLOBAL_DIM, 0.0);
+        self.v2_sp.resize(b * V2_EXTRA_SPATIAL_FLOATS, 0.0);
+        self.v2_gl.resize(b * V2_EXTRA_GLOBAL_DIM, 0.0);
+        self.events_u32.resize(b * MAX_PUBLIC_EVENTS, 0);
+        self.event_lens.resize(b, 0);
+        self.table_obs.resize(b * TABLE_OBS_DIM, 0.0);
+        self.delta_w.resize(b * 4, 0.0);
+        self.rank_w.resize(b * 4, 0.0);
+        self.legal_masks.resize(b, 1);
+        self.actions.resize(b, 0);
+        self.old_log_probs.resize(b, 0.0);
+        self.ref_log_probs.resize(b * NUM_ACTIONS, 0.0);
+        self.advantages.resize(b, 0.0);
+        self.raw_advantages.resize(b, 0.0);
+        self.target_v_dp.resize(b * 4, 0.0);
+        self.terminal_v_dp.resize(b * 4, 0.0);
+        self.kyoku_net_delta.resize(b, 0.0);
+        self.kyoku_step_weights.resize(b, 0.0);
+        self.actor_active_mask.resize(b, -1.0);
+        self.kl_active_mask.resize(b, 0.0);
+
+        if include_oracle {
+            self.ora_sp
+                .get_or_insert_with(|| Vec::with_capacity(b * ORACLE_SPATIAL_FLOATS))
+                .resize(b * ORACLE_SPATIAL_FLOATS, 0.0);
+            self.ora_gl
+                .get_or_insert_with(|| Vec::with_capacity(b * ORACLE_GLOBAL_DIM))
+                .resize(b * ORACLE_GLOBAL_DIM, 0.0);
+        } else {
+            self.ora_sp = None;
+            self.ora_gl = None;
+        }
+
+        const STRIPE: usize = 32;
+        let pub_sp_stripes = self.pub_sp.par_chunks_mut(STRIPE * PUBLIC_SPATIAL_FLOATS);
+        let pub_gl_stripes = self.pub_gl.par_chunks_mut(STRIPE * PUBLIC_GLOBAL_DIM);
+        let v2_sp_stripes = self.v2_sp.par_chunks_mut(STRIPE * V2_EXTRA_SPATIAL_FLOATS);
+        let v2_gl_stripes = self.v2_gl.par_chunks_mut(STRIPE * V2_EXTRA_GLOBAL_DIM);
+        let ev_u32_stripes = self.events_u32.par_chunks_mut(STRIPE * MAX_PUBLIC_EVENTS);
+        let ev_len_stripes = self.event_lens.par_chunks_mut(STRIPE);
+        let tbl_stripes = self.table_obs.par_chunks_mut(STRIPE * TABLE_OBS_DIM);
+        let dw_stripes = self.delta_w.par_chunks_mut(STRIPE * 4);
+        let rw_stripes = self.rank_w.par_chunks_mut(STRIPE * 4);
+        let mask_stripes = self.legal_masks.par_chunks_mut(STRIPE);
+        let act_stripes = self.actions.par_chunks_mut(STRIPE);
+        let old_lp_stripes = self.old_log_probs.par_chunks_mut(STRIPE);
+        let ref_lp_stripes = self.ref_log_probs.par_chunks_mut(STRIPE * NUM_ACTIONS);
+        let adv_stripes = self.advantages.par_chunks_mut(STRIPE);
+        let raw_adv_stripes = self.raw_advantages.par_chunks_mut(STRIPE);
+        let vdp_stripes = self.target_v_dp.par_chunks_mut(STRIPE * 4);
+        let term_stripes = self.terminal_v_dp.par_chunks_mut(STRIPE * 4);
+        let kd_stripes = self.kyoku_net_delta.par_chunks_mut(STRIPE);
+        let kw_stripes = self.kyoku_step_weights.par_chunks_mut(STRIPE);
+        let act_m_stripes = self.actor_active_mask.par_chunks_mut(STRIPE);
+        let kl_m_stripes = self.kl_active_mask.par_chunks_mut(STRIPE);
+
+        pub_sp_stripes
+            .zip(pub_gl_stripes)
+            .zip(v2_sp_stripes)
+            .zip(v2_gl_stripes)
+            .zip(ev_u32_stripes)
+            .zip(ev_len_stripes)
+            .zip(tbl_stripes)
+            .zip(dw_stripes)
+            .zip(rw_stripes)
+            .zip(mask_stripes)
+            .zip(act_stripes)
+            .zip(old_lp_stripes)
+            .zip(ref_lp_stripes)
+            .zip(adv_stripes)
+            .zip(raw_adv_stripes)
+            .zip(vdp_stripes)
+            .zip(term_stripes)
+            .zip(kd_stripes)
+            .zip(kw_stripes)
+            .zip(act_m_stripes)
+            .zip(kl_m_stripes)
+            .enumerate()
+            .for_each(|(stripe_idx, nested)| {
+                let (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                (
+                                                                                    (
+                                                                                        (
+                                                                                            (
+                                                                                                s_psp,
+                                                                                                s_pgl,
+                                                                                            ),
+                                                                                            s_v2sp,
+                                                                                        ),
+                                                                                        s_v2gl,
+                                                                                    ),
+                                                                                    s_ev,
+                                                                                ),
+                                                                                s_evl,
+                                                                            ),
+                                                                            s_tbl,
+                                                                        ),
+                                                                        s_dw,
+                                                                    ),
+                                                                    s_rw,
+                                                                ),
+                                                                s_msk,
+                                                            ),
+                                                            s_act,
+                                                        ),
+                                                        s_olp,
+                                                    ),
+                                                    s_rlp,
+                                                ),
+                                                s_adv,
+                                            ),
+                                            s_radv,
+                                        ),
+                                        s_vdp,
+                                    ),
+                                    s_term,
+                                ),
+                                s_kd,
+                            ),
+                            s_kw,
+                        ),
+                        s_am,
+                    ),
+                    s_km,
+                ) = nested;
+
+                let base_i = stripe_idx * STRIPE;
+                let n_rows = s_evl.len();
+                for local_i in 0..n_rows {
+                    let row_i = base_i + local_i;
+                    if row_i < real_count {
+                        let sv = fetch(row_i);
+                        s_psp[local_i * PUBLIC_SPATIAL_FLOATS
+                            ..(local_i + 1) * PUBLIC_SPATIAL_FLOATS]
+                            .copy_from_slice(&sv.pub_obs.spatial);
+                        s_pgl[local_i * PUBLIC_GLOBAL_DIM..(local_i + 1) * PUBLIC_GLOBAL_DIM]
+                            .copy_from_slice(&sv.pub_obs.global);
+                        s_v2sp[local_i * V2_EXTRA_SPATIAL_FLOATS
+                            ..(local_i + 1) * V2_EXTRA_SPATIAL_FLOATS]
+                            .copy_from_slice(&sv.pub_obs.v2_spatial);
+                        s_v2gl[local_i * V2_EXTRA_GLOBAL_DIM..(local_i + 1) * V2_EXTRA_GLOBAL_DIM]
+                            .copy_from_slice(&sv.pub_obs.v2_global);
+                        s_ev[local_i * MAX_PUBLIC_EVENTS..(local_i + 1) * MAX_PUBLIC_EVENTS]
+                            .copy_from_slice(&sv.pub_obs.events);
+                        s_evl[local_i] = sv.pub_obs.event_len;
+                        s_tbl[local_i * TABLE_OBS_DIM..(local_i + 1) * TABLE_OBS_DIM]
+                            .copy_from_slice(&sv.pub_obs.table_obs);
+                        s_dw[local_i * 4..(local_i + 1) * 4]
+                            .copy_from_slice(&sv.rank_weights.delta_from_tenhou());
+                        s_rw[local_i * 4..(local_i + 1) * 4].copy_from_slice(&sv.rank_weights.0);
+                        s_msk[local_i] = sv.legal_mask.0;
+                        s_act[local_i] = sv.action as i64;
+                        s_olp[local_i] = sv.old_log_prob;
+                        s_rlp[local_i * NUM_ACTIONS..(local_i + 1) * NUM_ACTIONS]
+                            .copy_from_slice(sv.ref_log_probs);
+                        s_adv[local_i] = sv.advantage;
+                        s_radv[local_i] = sv.raw_advantage;
+                        s_vdp[local_i * 4..(local_i + 1) * 4].copy_from_slice(sv.target_v_dp);
+                        s_term[local_i * 4..(local_i + 1) * 4].copy_from_slice(sv.terminal_v_dp);
+                        s_kd[local_i] = sv.kyoku_net_delta;
+                        s_kw[local_i] = sv.kyoku_step_weight;
+                        s_am[local_i] = if sv.is_actor_active { 1.0 } else { 0.0 };
+                        s_km[local_i] = if sv.is_kl_active { 1.0 } else { 0.0 };
+                    } else {
+                        s_psp[local_i * PUBLIC_SPATIAL_FLOATS
+                            ..(local_i + 1) * PUBLIC_SPATIAL_FLOATS]
+                            .fill(0.0);
+                        s_pgl[local_i * PUBLIC_GLOBAL_DIM..(local_i + 1) * PUBLIC_GLOBAL_DIM]
+                            .fill(0.0);
+                        s_v2sp[local_i * V2_EXTRA_SPATIAL_FLOATS
+                            ..(local_i + 1) * V2_EXTRA_SPATIAL_FLOATS]
+                            .fill(0.0);
+                        s_v2gl[local_i * V2_EXTRA_GLOBAL_DIM..(local_i + 1) * V2_EXTRA_GLOBAL_DIM]
+                            .fill(0.0);
+                        s_ev[local_i * MAX_PUBLIC_EVENTS..(local_i + 1) * MAX_PUBLIC_EVENTS]
+                            .fill(0);
+                        s_evl[local_i] = 0;
+                        s_tbl[local_i * TABLE_OBS_DIM..(local_i + 1) * TABLE_OBS_DIM].fill(0.0);
+                        s_dw[local_i * 4..(local_i + 1) * 4].fill(0.0);
+                        s_rw[local_i * 4..(local_i + 1) * 4]
+                            .copy_from_slice(&RankWeights::TENHOU.0);
+                        s_msk[local_i] = 1;
+                        s_act[local_i] = 0;
+                        s_olp[local_i] = 0.0;
+                        s_rlp[local_i * NUM_ACTIONS..(local_i + 1) * NUM_ACTIONS].fill(0.0);
+                        s_adv[local_i] = 0.0;
+                        s_radv[local_i] = 0.0;
+                        s_vdp[local_i * 4..(local_i + 1) * 4].fill(0.0);
+                        s_term[local_i * 4..(local_i + 1) * 4].fill(0.0);
+                        s_kd[local_i] = 0.0;
+                        s_kw[local_i] = 0.0;
+                        s_am[local_i] = -1.0;
+                        s_km[local_i] = 0.0;
+                    }
+                }
+            });
+
+        if let (Some(osp), Some(ogl)) = (&mut self.ora_sp, &mut self.ora_gl) {
+            osp.par_chunks_mut(STRIPE * ORACLE_SPATIAL_FLOATS)
+                .zip(ogl.par_chunks_mut(STRIPE * ORACLE_GLOBAL_DIM))
+                .enumerate()
+                .for_each(|(stripe_idx, (s_osp, s_ogl))| {
+                    let base_i = stripe_idx * STRIPE;
+                    let n_rows = s_ogl.len() / ORACLE_GLOBAL_DIM;
+                    for local_i in 0..n_rows {
+                        let row_i = base_i + local_i;
+                        if row_i < real_count
+                            && let Some(ora) = fetch(row_i).ora_obs
+                        {
+                            s_osp[local_i * ORACLE_SPATIAL_FLOATS
+                                ..(local_i + 1) * ORACLE_SPATIAL_FLOATS]
+                                .copy_from_slice(&ora.spatial);
+                            s_ogl[local_i * ORACLE_GLOBAL_DIM..(local_i + 1) * ORACLE_GLOBAL_DIM]
+                                .copy_from_slice(&ora.global);
+                        } else {
+                            s_osp[local_i * ORACLE_SPATIAL_FLOATS
+                                ..(local_i + 1) * ORACLE_SPATIAL_FLOATS]
+                                .fill(0.0);
+                            s_ogl[local_i * ORACLE_GLOBAL_DIM..(local_i + 1) * ORACLE_GLOBAL_DIM]
+                                .fill(0.0);
+                        }
+                    }
+                });
+        }
+    }
+
     pub fn with_capacity(cap: usize, include_oracle: bool) -> Self {
         Self {
             batch_size: 0,
@@ -861,15 +1142,28 @@ impl PureCpuSmokeTrainer {
     ) -> RlStepMetrics {
         let mut guard = self.inner.lock();
         guard.step += 1;
-        let b = batch.batch_size.max(1);
-        let inv_b = 1.0 / (b as f32);
+        let real_b = batch
+            .actor_active_mask
+            .iter()
+            .filter(|&&v| v >= -0.25)
+            .count()
+            .max(1);
+        let inv_b = 1.0 / (real_b as f32);
         let active_sum: f32 = batch
             .actor_active_mask
             .iter()
             .copied()
+            .filter(|&v| v > 0.5)
             .sum::<f32>()
             .max(1.0);
-        let kl_active_sum: f32 = batch.kl_active_mask.iter().copied().sum::<f32>().max(1.0);
+        let kl_active_sum: f32 = batch
+            .kl_active_mask
+            .iter()
+            .zip(batch.actor_active_mask.iter())
+            .filter(|&(_, &am)| am >= -0.25)
+            .map(|(&km, _)| km)
+            .sum::<f32>()
+            .max(1.0);
 
         let mut pol_loss = 0.0f32;
         let mut val_loss = 0.0f32;
@@ -882,6 +1176,9 @@ impl PureCpuSmokeTrainer {
         let mut g_val = [0.0f32; 4];
 
         for i in 0..batch.batch_size {
+            if batch.actor_active_mask[i] < -0.25 {
+                continue;
+            }
             let (mut obs, rw) =
                 Self::unpack_item_obs(&batch.pub_sp, &batch.pub_gl, &batch.delta_w, i);
             if batch.v2_sp.len() >= (i + 1) * V2_EXTRA_SPATIAL_FLOATS {

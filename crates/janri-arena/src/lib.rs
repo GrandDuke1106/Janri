@@ -1667,4 +1667,94 @@ mod tests {
         let _ = w_handle.join();
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
+
+    #[test]
+    fn test_distributed_hybrid_master_rollover_drain_and_unique_games() {
+        use std::collections::HashSet;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let coord = WorkerCoordinator::bind(WorkerCoordinatorConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            auth_token: None,
+            wire_bf16: true,
+            heartbeat_timeout: std::time::Duration::from_secs(10),
+            master_participates: true, // Hybrid Master + Remote Worker active together!
+            allow_rollover_overshoot: true,
+            worker_sync_every: 3,
+        })
+        .unwrap();
+        let ws_url = format!("ws://{}", coord.local_addr());
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "janri_hybrid_rollover_test_{}_{}",
+            std::process::id(),
+            coord.local_addr().port()
+        ));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_cl = Arc::clone(&stop_flag);
+        let w_cache = cache_dir.clone();
+        let w_handle = thread::spawn(move || {
+            let _ = run_worker(WorkerClientConfig {
+                connect_url: ws_url,
+                worker_name: "fast-rollover-worker".to_string(),
+                num_envs: 6,
+                cache_dir: w_cache,
+                max_sessions: None,
+                stop_flag: stop_cl,
+                ..WorkerClientConfig::default()
+            });
+        });
+
+        let t0 = std::time::Instant::now();
+        while coord.connected_workers() == 0 && t0.elapsed() < std::time::Duration::from_secs(5) {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let learner_eng = make_tiny_v2_engine(7101);
+        let anchor_eng = Arc::new(InferenceEngine::new_pure_cpu(
+            make_tiny_v2_engine(7102)
+                .export_weights()
+                .strip_oracle_critic(),
+        ));
+        let learner_cli = BatchClient::direct(Arc::clone(&learner_eng));
+        let anchor_cli = BatchClient::direct(Arc::clone(&anchor_eng));
+
+        for ep_rev in 1..=6u64 {
+            // Pause briefly on ep 2..6 to let remote worker pre-fill rollover inbox while Master
+            // still drains any leftover local slots cleanly without duplicate `game_id`s!
+            if ep_rev >= 2 {
+                thread::sleep(std::time::Duration::from_millis(40));
+            }
+            let (eps, st) = run_self_play_games_distributed(
+                &learner_cli,
+                Some(&anchor_cli),
+                None,
+                &SelfPlayConfig {
+                    num_games: 4,
+                    temperature: 1.0,
+                    collect_oracle_obs: true,
+                    ruleset_mix: RulesetMixConfig::v1_tenhou_only(),
+                    exploiter_cond_prob: 0.0,
+                    base_seed: 900_000 + ep_rev * 10_000,
+                },
+                ep_rev,
+                1,
+                Some(&coord),
+            )
+            .unwrap();
+            assert_eq!(st.games_completed, 4);
+            let unique_game_ids: HashSet<u64> = eps.iter().map(|e| e.game_id).collect();
+            assert_eq!(
+                unique_game_ids.len(),
+                4,
+                "every epoch must consume 4 distinct games with zero duplicates (ep {ep_rev})"
+            );
+        }
+
+        stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(coord);
+        let _ = w_handle.join();
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
 }

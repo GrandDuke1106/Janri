@@ -290,6 +290,31 @@ struct TorchEngineImpl {
         torch::Tensor g_sp, g_gl, g_dw, g_mask, g_pol, g_vdp, g_wait, g_own, g_metrics4;
     } sl_graph;
 
+    struct RlCudaGraphState {
+        bool captured = false;
+        int64_t B = 0;
+        bool has_ora = false;
+        bool has_v2_sp = false;
+        bool has_v2_gl = false;
+        bool has_tbl = false;
+        bool has_ev = false;
+        bool has_term_vdp = false;
+        bool has_kyoku_delta = false;
+        bool has_kyoku_weights = false;
+        c10::optional<at::cuda::CUDAStream> stream;
+        std::unique_ptr<at::cuda::CUDAGraph> graph;
+        // Device static graph buffers
+        torch::Tensor g_sp, g_gl, g_dw, g_rw, g_mask, g_act, g_old_lp, g_ref_lp;
+        torch::Tensor g_adv, g_raw_adv, g_vdp, g_active, g_kl_active, g_scalars4;
+        torch::Tensor g_osp, g_ogl, g_v2sp, g_v2gl, g_tbl, g_ev_tok_i32, g_ev_len_u8;
+        torch::Tensor g_term_vdp, g_kdelta, g_kweight, g_metrics8;
+        // Pinned host staging buffers for zero-driver-stall async PCIe H2D DMA
+        torch::Tensor h_sp, h_gl, h_dw, h_rw, h_mask, h_act, h_old_lp, h_ref_lp;
+        torch::Tensor h_adv, h_raw_adv, h_vdp, h_active, h_kl_active, h_scalars4;
+        torch::Tensor h_osp, h_ogl, h_v2sp, h_v2gl, h_tbl, h_ev_tok_i32, h_ev_len_u8;
+        torch::Tensor h_term_vdp, h_kdelta, h_kweight;
+    } rl_graph;
+
     void reset_sl_cuda_graph() {
         if (sl_graph.captured) {
             c10::OptionalDeviceGuard dev_guard(device);
@@ -305,8 +330,25 @@ struct TorchEngineImpl {
             }
         }
     }
+
+    void reset_rl_cuda_graph() {
+        if (rl_graph.captured) {
+            c10::OptionalDeviceGuard dev_guard(device);
+            if (device.is_cuda()) {
+                torch::cuda::synchronize(device.index());
+            }
+            rl_graph.graph.reset();
+            rl_graph = RlCudaGraphState{};
+            for (auto& p : master_params) {
+                if (p.grad().defined()) {
+                    p.mutable_grad().reset();
+                }
+            }
+        }
+    }
 #else
     void reset_sl_cuda_graph() {}
+    void reset_rl_cuda_graph() {}
 #endif
 
     // Indexed parameter handles
@@ -1125,18 +1167,58 @@ struct TorchEngineImpl {
                 torch::_foreach_add_(denoms, 1e-8);
                 torch::_foreach_addcdiv_(active_params, active_m1, denoms, -lr_0 / bc1);
             } else {
+                // Group LLRD parameters by `(lr_i, wd_i, step_i)` (~15-18 depth buckets instead of ~360
+                // single-tensor launches) so multi-tensor `torch::_foreach_*` eliminates ~1,400 WDDM
+                // kernel launch thunks on every RL update step!
+                struct LLRDAdamwGroup {
+                    double lr_i;
+                    double wd_i;
+                    int64_t step_i;
+                    std::vector<torch::Tensor> params;
+                    std::vector<torch::Tensor> m1;
+                    std::vector<torch::Tensor> denoms;
+                };
+                std::vector<LLRDAdamwGroup> groups;
+                groups.reserve(24);
                 for (size_t k = 0; k < active_idx.size(); ++k) {
                     const size_t idx = active_idx[k];
                     const double lr_i = base_lr * param_lr_mult[idx];
                     const double wd_i = param_wd[idx];
-                    if (wd_i > 0.0) {
-                        active_params[k].mul_(1.0 - lr_i * wd_i);
+                    const int64_t step_i = param_step[idx];
+                    size_t found = groups.size();
+                    for (size_t g = 0; g < groups.size(); ++g) {
+                        if (groups[g].step_i == step_i
+                            && std::abs(groups[g].lr_i - lr_i) <= 1e-15
+                            && std::abs(groups[g].wd_i - wd_i) <= 1e-15) {
+                            found = g;
+                            break;
+                        }
                     }
-                    const double step_d = static_cast<double>(param_step[idx]);
+                    if (found == groups.size()) {
+                        LLRDAdamwGroup ng;
+                        ng.lr_i = lr_i;
+                        ng.wd_i = wd_i;
+                        ng.step_i = step_i;
+                        ng.params.reserve(32);
+                        ng.m1.reserve(32);
+                        ng.denoms.reserve(32);
+                        groups.push_back(std::move(ng));
+                    }
+                    groups[found].params.push_back(active_params[k]);
+                    groups[found].m1.push_back(active_m1[k]);
+                    groups[found].denoms.push_back(denoms[k]);
+                }
+
+                for (auto& g : groups) {
+                    if (g.wd_i > 0.0) {
+                        torch::_foreach_mul_(g.params, 1.0 - g.lr_i * g.wd_i);
+                    }
+                    const double step_d = static_cast<double>(g.step_i);
                     const double bc1 = 1.0 - std::pow(beta1, step_d);
                     const double bc2 = 1.0 - std::pow(beta2, step_d);
-                    denoms[k].div_(std::sqrt(bc2)).add_(1e-8);
-                    active_params[k].addcdiv_(active_m1[k], denoms[k], -lr_i / bc1);
+                    torch::_foreach_div_(g.denoms, std::sqrt(bc2));
+                    torch::_foreach_add_(g.denoms, 1e-8);
+                    torch::_foreach_addcdiv_(g.params, g.m1, g.denoms, -g.lr_i / bc1);
                 }
             }
 
@@ -1160,15 +1242,20 @@ struct TorchEngineImpl {
     }
 };
 
-torch::Tensor masks_u64_to_bool(const uint64_t* masks, int64_t B, torch::Device dev) {
-    std::vector<uint8_t> buf(static_cast<size_t>(B * kNumActions), 0);
+inline void unpack_masks_u64_to_bool(const uint64_t* masks, int64_t B, bool* out_bool) {
     for (int64_t b = 0; b < B; ++b) {
-        uint64_t m = masks[b];
+        const uint64_t m = masks[b];
+        bool* row = out_bool + b * kNumActions;
         for (int a = 0; a < kNumActions; ++a) {
-            buf[static_cast<size_t>(b * kNumActions + a)] = ((m >> a) & 1ULL) ? 1 : 0;
+            row[a] = ((m >> a) & 1ULL) != 0ULL;
         }
     }
-    return torch::from_blob(buf.data(), {B, kNumActions}, torch::kUInt8).to(torch::kBool).clone().to(dev);
+}
+
+torch::Tensor masks_u64_to_bool(const uint64_t* masks, int64_t B, torch::Device dev) {
+    auto cpu_bool = torch::empty({B, kNumActions}, torch::TensorOptions().dtype(torch::kBool).device(torch::kCPU));
+    unpack_masks_u64_to_bool(masks, B, cpu_bool.data_ptr<bool>());
+    return dev.is_cpu() ? cpu_bool : cpu_bool.to(dev);
 }
 
 std::unique_ptr<TorchEngineImpl> create_single_device_impl(
@@ -1598,9 +1685,11 @@ void janri_torch_destroy(void* handle) {
     auto* eng = static_cast<TorchEngineImpl*>(handle);
     if (eng != nullptr) {
         eng->reset_sl_cuda_graph();
+        eng->reset_rl_cuda_graph();
         for (auto& rep : eng->replicas) {
             if (rep != nullptr) {
                 rep->reset_sl_cuda_graph();
+                rep->reset_rl_cuda_graph();
             }
         }
         eng->replicas.clear();
@@ -1636,6 +1725,9 @@ void janri_torch_import_params(void* handle, const float* const* in_ptrs, const 
             eng->bf16_infer_params[i].copy_(eng->master_params[i].to(eng->compute_dtype));
         }
     }
+    if (eng->device.is_cuda()) {
+        torch::cuda::synchronize(eng->device.index());
+    }
     eng->broadcast_params_to_replicas();
 }
 
@@ -1661,6 +1753,9 @@ void janri_torch_import_ema_params(void* handle, const float* const* in_ptrs, co
     for (size_t i = 0; i < eng->ema_params.size(); ++i) {
         auto src = torch::from_blob(const_cast<float*>(in_ptrs[i]), {numels[i]}, torch::kFloat32);
         eng->ema_params[i].view({numels[i]}).copy_(src.to(eng->device));
+    }
+    if (eng->device.is_cuda()) {
+        torch::cuda::synchronize(eng->device.index());
     }
 }
 
@@ -1710,6 +1805,9 @@ void janri_torch_import_optim_state(
         eng->exp_avg[i].view({numels[i]}).copy_(m1.to(eng->device));
         eng->exp_avg_sq[i].view({numels[i]}).copy_(m2.to(eng->device));
         eng->param_step[i] = in_param_steps[i];
+    }
+    if (eng->device.is_cuda()) {
+        torch::cuda::synchronize(eng->device.index());
     }
 }
 
@@ -1972,6 +2070,7 @@ void janri_torch_train_sl_step(
     };
 
 #ifdef JANRI_HAS_CUDA_GRAPH
+    eng->reset_rl_cuda_graph();
     const bool allow_graph = dev.is_cuda()
         && (B >= 64)
         && (std::getenv("JANRI_DISABLE_CUDA_GRAPH") == nullptr);
@@ -2139,6 +2238,7 @@ void janri_torch_train_mpo_step(
 ) {
     auto* eng = static_cast<TorchEngineImpl*>(handle);
     eng->reset_sl_cuda_graph();
+    eng->reset_rl_cuda_graph();
     auto dev = eng->device;
     c10::OptionalDeviceGuard dev_guard(dev);
 
@@ -2337,21 +2437,30 @@ void janri_torch_train_rl_step(
         auto new_lp = fwd.masked_log_probs_fp32.gather(1, t_act).squeeze(1);
         auto ratio = torch::exp((new_lp - t_old_lp).clamp(-10.0f, 10.0f));
         auto surr1 = ratio * t_adv;
+        // `t_active` encodes: `1.0` = active real step, `0.0` = forced real step, `-1.0` = zero-weight padded row
+        auto real_row = (t_active >= -0.25f).to(torch::kFloat32);
+        auto act_mask = (t_active > 0.5f).to(torch::kFloat32);
+        auto kl_mask = (t_kl_active > 0.5f).to(torch::kFloat32) * real_row;
+
         auto ratio_clipped = torch::minimum(torch::maximum(ratio, 1.0f - c_eps), 1.0f + c_eps);
         auto surr2 = ratio_clipped * t_adv;
-        auto active_denom = t_active.sum().clamp_min(1.0f);
-        auto pol_loss = -(torch::min(surr1, surr2) * t_active).sum() / active_denom;
+        auto active_denom = act_mask.sum().clamp_min(1.0f);
+        auto pol_loss = -(torch::min(surr1, surr2) * act_mask).sum() / active_denom;
 
         auto s_lp = torch::where(t_mask, fwd.masked_log_probs_fp32, torch::zeros_like(t_ref_lp));
         auto r_lp = torch::where(t_mask, t_ref_lp, torch::zeros_like(t_ref_lp));
         auto kl_per_state = (fwd.probs_fp32 * (s_lp - r_lp)).sum(-1);
-        auto kl_denom = t_kl_active.sum().clamp_min(1.0f);
-        auto kl_loss = (kl_per_state * t_kl_active).sum() / kl_denom;
+        auto kl_denom = kl_mask.sum().clamp_min(1.0f);
+        auto kl_loss = (kl_per_state * kl_mask).sum() / kl_denom;
 
         auto ent_per_state_live = -(fwd.probs_fp32 * s_lp).sum(-1);
-        auto pol_entropy_live = (ent_per_state_live * t_active).sum() / active_denom;
+        auto pol_entropy_live = (ent_per_state_live * act_mask).sum() / active_denom;
 
-        auto v_weight = torch::where(t_active > 0.5f, torch::ones_like(t_active), torch::full_like(t_active, 0.25f));
+        auto v_weight = torch::where(
+            t_active > 0.5f,
+            torch::ones_like(t_active),
+            torch::where(t_active >= -0.25f, torch::full_like(t_active, 0.25f), torch::zeros_like(t_active))
+        );
         auto v_denom = v_weight.sum().clamp_min(1.0f);
         auto rms_w_sq = eng->is_v2
             ? t_rw.pow(2).mean(-1).clamp_min(0.0625f)
@@ -2417,17 +2526,27 @@ void janri_torch_train_rl_step(
             }
             auto t_own_gt = torch::stack(own_vec, 1);
             auto t_wait_gt = torch::stack(wait_vec, 1);
-            auto wl = F::binary_cross_entropy_with_logits(
+            auto wl_elem = F::binary_cross_entropy_with_logits(
                 fwd.wait_logits_fp32,
                 t_wait_gt,
-                F::BinaryCrossEntropyWithLogitsFuncOptions().pos_weight(eng->wait_pw_tensor)
+                F::BinaryCrossEntropyWithLogitsFuncOptions()
+                    .pos_weight(eng->wait_pw_tensor)
+                    .reduction(torch::kNone)
             );
-            auto ol = F::binary_cross_entropy_with_logits(fwd.own_logits_fp32, t_own_gt);
+            auto ol_elem = F::binary_cross_entropy_with_logits(
+                fwd.own_logits_fp32,
+                t_own_gt,
+                F::BinaryCrossEntropyWithLogitsFuncOptions().reduction(torch::kNone)
+            );
+            auto row_mask3 = real_row.view({cur_B, 1, 1});
+            auto aux_denom = real_row.sum().clamp_min(1.0f) * static_cast<float>(3 * kNumTiles);
+            auto wl = (wl_elem * row_mask3).sum() / aux_denom;
+            auto ol = (ol_elem * row_mask3).sum() / aux_denom;
             aux_online_loss = wl + 0.5f * ol;
         }
 
         auto pred_a_taken = fwd.adv_fp32.gather(1, t_act).squeeze(1);
-        auto aux_adv_loss = (((pred_a_taken - t_raw_adv).pow(2) / rms_w_sq) * t_active).sum() / active_denom;
+        auto aux_adv_loss = (((pred_a_taken - t_raw_adv).pow(2) / rms_w_sq) * act_mask).sum() / active_denom;
 
         auto total_loss = pol_loss
             + b_kl * kl_loss
@@ -2440,7 +2559,7 @@ void janri_torch_train_rl_step(
             - ent_coef * pol_entropy_live;
 
         auto pol_entropy = pol_entropy_live.detach();
-        auto clip_frac = ((torch::abs(ratio.detach() - 1.0f) > c_eps).to(torch::kFloat32) * t_active).sum() / active_denom;
+        auto clip_frac = ((torch::abs(ratio.detach() - 1.0f) > c_eps).to(torch::kFloat32) * act_mask).sum() / active_denom;
 
         total_loss.backward();
         return torch::stack({
@@ -2461,6 +2580,245 @@ void janri_torch_train_rl_step(
         (entropy_bonus_coef > 0.0f) ? entropy_bonus_coef : 0.0f,
         (oracle_critic_weight > 0.0f) ? 1.0f : 0.0f
     };
+
+#ifdef JANRI_HAS_CUDA_GRAPH
+    const bool has_v2_sp = eng->is_v2 && (v2_sp_nullable != nullptr);
+    const bool has_v2_gl = eng->is_v2 && (v2_gl_nullable != nullptr);
+    const bool has_tbl = eng->is_v2 && (table_obs_nullable != nullptr);
+    const bool has_ev = eng->is_v2 && (events_u32_nullable != nullptr && event_lens_nullable != nullptr);
+    const bool allow_rl_graph = dev.is_cuda()
+        && eng->replicas.empty()
+        && (B >= 64)
+        && (std::getenv("JANRI_DISABLE_CUDA_GRAPH") == nullptr);
+
+    if (allow_rl_graph) {
+        auto& gs = eng->rl_graph;
+        const bool same_sig = gs.captured
+            && gs.B == B
+            && gs.has_ora == has_ora
+            && gs.has_v2_sp == has_v2_sp
+            && gs.has_v2_gl == has_v2_gl
+            && gs.has_tbl == has_tbl
+            && gs.has_ev == has_ev
+            && gs.has_term_vdp == has_term_vdp
+            && gs.has_kyoku_delta == has_kyoku_delta
+            && gs.has_kyoku_weights == has_kyoku_weights;
+
+        auto stage_and_enqueue_h2d = [&]() {
+            auto copy_f32 = [](torch::Tensor& h_buf, torch::Tensor& g_buf, const float* src, size_t n_elems) {
+                std::memcpy(h_buf.data_ptr<float>(), src, n_elems * sizeof(float));
+                g_buf.copy_(h_buf, /*non_blocking=*/true);
+            };
+            const size_t b_sz = static_cast<size_t>(B);
+            copy_f32(gs.h_sp, gs.g_sp, pub_sp, b_sz * 96 * 34);
+            copy_f32(gs.h_gl, gs.g_gl, pub_gl, b_sz * 64);
+            copy_f32(gs.h_dw, gs.g_dw, delta_w, b_sz * 4);
+            copy_f32(gs.h_rw, gs.g_rw, rank_w, b_sz * 4);
+            unpack_masks_u64_to_bool(legal_masks, B, gs.h_mask.data_ptr<bool>());
+            gs.g_mask.copy_(gs.h_mask, /*non_blocking=*/true);
+            std::memcpy(gs.h_act.data_ptr<int64_t>(), actions, b_sz * sizeof(int64_t));
+            gs.g_act.copy_(gs.h_act, /*non_blocking=*/true);
+            copy_f32(gs.h_old_lp, gs.g_old_lp, old_log_probs, b_sz);
+            copy_f32(gs.h_ref_lp, gs.g_ref_lp, ref_log_probs, b_sz * kNumActions);
+            copy_f32(gs.h_adv, gs.g_adv, advantages, b_sz);
+            copy_f32(gs.h_raw_adv, gs.g_raw_adv, raw_advantages, b_sz);
+            copy_f32(gs.h_vdp, gs.g_vdp, target_v_dp, b_sz * 4);
+            copy_f32(gs.h_active, gs.g_active, actor_active_mask, b_sz);
+            copy_f32(gs.h_kl_active, gs.g_kl_active, kl_active_mask, b_sz);
+            copy_f32(gs.h_scalars4, gs.g_scalars4, host_scalars4, 4);
+            if (has_ora) {
+                copy_f32(gs.h_osp, gs.g_osp, ora_sp_nullable, b_sz * 24 * 34);
+                copy_f32(gs.h_ogl, gs.g_ogl, ora_gl_nullable, b_sz * 24);
+            }
+            if (has_v2_sp) {
+                copy_f32(gs.h_v2sp, gs.g_v2sp, v2_sp_nullable, b_sz * 24 * 34);
+            }
+            if (has_v2_gl) {
+                copy_f32(gs.h_v2gl, gs.g_v2gl, v2_gl_nullable, b_sz * 32);
+            }
+            if (has_tbl) {
+                copy_f32(gs.h_tbl, gs.g_tbl, table_obs_nullable, b_sz * 48);
+            }
+            if (has_ev) {
+                std::memcpy(gs.h_ev_tok_i32.data_ptr<int32_t>(), events_u32_nullable, b_sz * kMaxEvents * sizeof(uint32_t));
+                gs.g_ev_tok_i32.copy_(gs.h_ev_tok_i32, /*non_blocking=*/true);
+                std::memcpy(gs.h_ev_len_u8.data_ptr<uint8_t>(), event_lens_nullable, b_sz * sizeof(uint8_t));
+                gs.g_ev_len_u8.copy_(gs.h_ev_len_u8, /*non_blocking=*/true);
+            }
+            if (has_term_vdp) {
+                copy_f32(gs.h_term_vdp, gs.g_term_vdp, terminal_v_dp_nullable, b_sz * 4);
+            }
+            if (has_kyoku_delta) {
+                copy_f32(gs.h_kdelta, gs.g_kdelta, kyoku_net_delta_nullable, b_sz);
+            }
+            if (has_kyoku_weights) {
+                copy_f32(gs.h_kweight, gs.g_kweight, kyoku_step_weights_nullable, b_sz);
+            }
+        };
+
+        auto invoke_graph_body = [&]() -> torch::Tensor {
+            c10::optional<torch::Tensor> osp_opt = has_ora ? c10::optional<torch::Tensor>(gs.g_osp) : c10::nullopt;
+            c10::optional<torch::Tensor> ogl_opt = has_ora ? c10::optional<torch::Tensor>(gs.g_ogl) : c10::nullopt;
+            c10::optional<torch::Tensor> v2sp_opt = has_v2_sp ? c10::optional<torch::Tensor>(gs.g_v2sp) : c10::nullopt;
+            c10::optional<torch::Tensor> v2gl_opt = has_v2_gl ? c10::optional<torch::Tensor>(gs.g_v2gl) : c10::nullopt;
+            c10::optional<torch::Tensor> tbl_opt = has_tbl ? c10::optional<torch::Tensor>(gs.g_tbl) : c10::nullopt;
+            c10::optional<torch::Tensor> ev_tok_opt = c10::nullopt;
+            c10::optional<torch::Tensor> ev_len_opt = c10::nullopt;
+            if (has_ev) {
+                ev_tok_opt = gs.g_ev_tok_i32.to(torch::kInt64);
+                ev_len_opt = gs.g_ev_len_u8.to(torch::kInt64).clamp_max(kMaxEvents);
+            }
+            c10::optional<torch::Tensor> term_opt = has_term_vdp ? c10::optional<torch::Tensor>(gs.g_term_vdp) : c10::nullopt;
+            c10::optional<torch::Tensor> kd_opt = has_kyoku_delta ? c10::optional<torch::Tensor>(gs.g_kdelta) : c10::nullopt;
+            c10::optional<torch::Tensor> kw_opt = has_kyoku_weights ? c10::optional<torch::Tensor>(gs.g_kweight) : c10::nullopt;
+            return run_rl_fwd_loss_bwd(
+                gs.g_sp, gs.g_gl, gs.g_dw, gs.g_rw, gs.g_mask, gs.g_act,
+                gs.g_old_lp, gs.g_ref_lp, gs.g_adv, gs.g_raw_adv, gs.g_vdp,
+                gs.g_active, gs.g_kl_active, osp_opt, ogl_opt,
+                v2sp_opt, v2gl_opt, ev_tok_opt, ev_len_opt, tbl_opt,
+                term_opt, kd_opt, kw_opt, gs.g_scalars4
+            );
+        };
+
+        if (!same_sig) {
+            eng->reset_rl_cuda_graph();
+            torch::cuda::synchronize(dev.index());
+            gs.B = B;
+            gs.has_ora = has_ora;
+            gs.has_v2_sp = has_v2_sp;
+            gs.has_v2_gl = has_v2_gl;
+            gs.has_tbl = has_tbl;
+            gs.has_ev = has_ev;
+            gs.has_term_vdp = has_term_vdp;
+            gs.has_kyoku_delta = has_kyoku_delta;
+            gs.has_kyoku_weights = has_kyoku_weights;
+            gs.stream = at::cuda::getStreamFromPool(false, dev.index());
+            gs.graph = std::make_unique<at::cuda::CUDAGraph>();
+
+            auto gf = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+            auto gb = torch::TensorOptions().dtype(torch::kBool).device(dev);
+            auto gi64 = torch::TensorOptions().dtype(torch::kInt64).device(dev);
+            auto gi32 = torch::TensorOptions().dtype(torch::kInt32).device(dev);
+            auto gu8 = torch::TensorOptions().dtype(torch::kUInt8).device(dev);
+
+            auto hf = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU).pinned_memory(true);
+            auto hb = torch::TensorOptions().dtype(torch::kBool).device(torch::kCPU).pinned_memory(true);
+            auto hi64 = torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU).pinned_memory(true);
+            auto hi32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU).pinned_memory(true);
+            auto hu8 = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU).pinned_memory(true);
+
+            gs.g_sp = torch::empty({B, 96, 34}, gf);       gs.h_sp = torch::empty({B, 96, 34}, hf);
+            gs.g_gl = torch::empty({B, 64}, gf);           gs.h_gl = torch::empty({B, 64}, hf);
+            gs.g_dw = torch::empty({B, 4}, gf);            gs.h_dw = torch::empty({B, 4}, hf);
+            gs.g_rw = torch::empty({B, 4}, gf);            gs.h_rw = torch::empty({B, 4}, hf);
+            gs.g_mask = torch::empty({B, kNumActions}, gb);gs.h_mask = torch::empty({B, kNumActions}, hb);
+            gs.g_act = torch::empty({B, 1}, gi64);         gs.h_act = torch::empty({B, 1}, hi64);
+            gs.g_old_lp = torch::empty({B}, gf);           gs.h_old_lp = torch::empty({B}, hf);
+            gs.g_ref_lp = torch::empty({B, kNumActions}, gf); gs.h_ref_lp = torch::empty({B, kNumActions}, hf);
+            gs.g_adv = torch::empty({B}, gf);              gs.h_adv = torch::empty({B}, hf);
+            gs.g_raw_adv = torch::empty({B}, gf);          gs.h_raw_adv = torch::empty({B}, hf);
+            gs.g_vdp = torch::empty({B, 4}, gf);           gs.h_vdp = torch::empty({B, 4}, hf);
+            gs.g_active = torch::empty({B}, gf);           gs.h_active = torch::empty({B}, hf);
+            gs.g_kl_active = torch::empty({B}, gf);        gs.h_kl_active = torch::empty({B}, hf);
+            gs.g_scalars4 = torch::empty({4}, gf);         gs.h_scalars4 = torch::empty({4}, hf);
+            if (has_ora) {
+                gs.g_osp = torch::empty({B, 24, 34}, gf);  gs.h_osp = torch::empty({B, 24, 34}, hf);
+                gs.g_ogl = torch::empty({B, 24}, gf);      gs.h_ogl = torch::empty({B, 24}, hf);
+            }
+            if (has_v2_sp) {
+                gs.g_v2sp = torch::empty({B, 24, 34}, gf); gs.h_v2sp = torch::empty({B, 24, 34}, hf);
+            }
+            if (has_v2_gl) {
+                gs.g_v2gl = torch::empty({B, 32}, gf);     gs.h_v2gl = torch::empty({B, 32}, hf);
+            }
+            if (has_tbl) {
+                gs.g_tbl = torch::empty({B, 48}, gf);      gs.h_tbl = torch::empty({B, 48}, hf);
+            }
+            if (has_ev) {
+                gs.g_ev_tok_i32 = torch::empty({B, kMaxEvents}, gi32); gs.h_ev_tok_i32 = torch::empty({B, kMaxEvents}, hi32);
+                gs.g_ev_len_u8 = torch::empty({B}, gu8);               gs.h_ev_len_u8 = torch::empty({B}, hu8);
+            }
+            if (has_term_vdp) {
+                gs.g_term_vdp = torch::empty({B, 4}, gf);  gs.h_term_vdp = torch::empty({B, 4}, hf);
+            }
+            if (has_kyoku_delta) {
+                gs.g_kdelta = torch::empty({B, 1}, gf);    gs.h_kdelta = torch::empty({B, 1}, hf);
+            }
+            if (has_kyoku_weights) {
+                gs.g_kweight = torch::empty({B}, gf);      gs.h_kweight = torch::empty({B}, hf);
+            }
+            gs.g_metrics8 = torch::zeros({8}, gf);
+
+            at::cuda::CUDAStreamGuard guard(gs.stream.value());
+            stage_and_enqueue_h2d();
+
+            for (int w = 0; w < 2; ++w) {
+                for (auto& p : eng->master_params) {
+                    if (p.grad().defined()) {
+                        p.grad().zero_();
+                    }
+                }
+                auto tmp_m8 = invoke_graph_body();
+                (void)tmp_m8;
+            }
+            gs.stream.value().synchronize();
+            c10::cuda::CUDACachingAllocator::emptyCache();
+
+            {
+                std::vector<torch::Tensor> cap_grads;
+                cap_grads.reserve(eng->master_params.size());
+                for (auto& p : eng->master_params) {
+                    if (p.grad().defined()) {
+                        cap_grads.push_back(p.grad());
+                    }
+                }
+                gs.graph->capture_begin();
+                if (!cap_grads.empty()) {
+                    torch::_foreach_zero_(cap_grads);
+                }
+                auto m8 = invoke_graph_body();
+                gs.g_metrics8.copy_(m8);
+                gs.graph->capture_end();
+            }
+            gs.stream.value().synchronize();
+            gs.captured = true;
+
+            gs.graph->replay();
+            float gnorm = eng->step_adamw(base_lr, max_grad_norm, ema_decay, /*keep_grad_buffers=*/true);
+            auto packed_cpu = gs.g_metrics8.to(torch::kCPU);
+            const float* p_ptr = packed_cpu.data_ptr<float>();
+            out_metrics9[0] = p_ptr[0];
+            out_metrics9[1] = p_ptr[1];
+            out_metrics9[2] = p_ptr[2];
+            out_metrics9[3] = p_ptr[3];
+            out_metrics9[4] = gnorm;
+            out_metrics9[5] = p_ptr[4];
+            out_metrics9[6] = p_ptr[5];
+            out_metrics9[7] = p_ptr[6];
+            out_metrics9[8] = p_ptr[7];
+            return;
+        }
+
+        // Fast steady-state RL CUDA Graph replay: async pinned H2D + 1 graph launch for all ~2,200 fwd/bwd kernels!
+        at::cuda::CUDAStreamGuard guard(gs.stream.value());
+        stage_and_enqueue_h2d();
+        gs.graph->replay();
+        float gnorm = eng->step_adamw(base_lr, max_grad_norm, ema_decay, /*keep_grad_buffers=*/true);
+        auto packed_cpu = gs.g_metrics8.to(torch::kCPU);
+        const float* p_ptr = packed_cpu.data_ptr<float>();
+        out_metrics9[0] = p_ptr[0];
+        out_metrics9[1] = p_ptr[1];
+        out_metrics9[2] = p_ptr[2];
+        out_metrics9[3] = p_ptr[3];
+        out_metrics9[4] = gnorm;
+        out_metrics9[5] = p_ptr[4];
+        out_metrics9[6] = p_ptr[5];
+        out_metrics9[7] = p_ptr[6];
+        out_metrics9[8] = p_ptr[7];
+        return;
+    }
+    eng->reset_rl_cuda_graph();
+#endif
 
     auto t_sp = torch::from_blob(const_cast<float*>(pub_sp), {B, 96, 34}, torch::kFloat32).to(dev);
     auto t_gl = torch::from_blob(const_cast<float*>(pub_gl), {B, 64}, torch::kFloat32).to(dev);
@@ -2533,6 +2891,11 @@ void janri_torch_train_rl_step(
         }
     }
 
+    for (auto& p : eng->master_params) {
+        if (p.grad().defined()) {
+            p.mutable_grad().reset();
+        }
+    }
     auto packed = run_rl_fwd_loss_bwd(
         t_sp, t_gl, t_dw, t_rw, t_mask, t_act,
         t_old_lp, t_ref_lp, t_adv, t_raw_adv, t_vdp,
