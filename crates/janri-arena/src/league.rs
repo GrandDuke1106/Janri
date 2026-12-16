@@ -453,12 +453,13 @@ impl OpponentLeague {
         probs
     }
 
-    /// Refresh the active non-pinned PFSP cohort for the upcoming epoch:
+    /// Refresh the active non-pinned PFSP cohort for the upcoming sync cycle:
     /// - All `pinned` / `is_examiner` entries remain active every epoch.
-    /// - Up to `cfg.active_cohort_size` non-pinned snapshots are sampled without replacement
-    ///   proportional to `pfsp_weight` (`0` = keep all snapshots active).
-    ///
-    /// Concentrating each epoch onto `pinned + K` models prevents fragmenting GPU micro-batches across 24 models.
+    /// - Up to `cfg.active_cohort_size` non-pinned snapshots are kept active (`0` = keep all snapshots active).
+    /// - When a valid `k`-sized non-pinned cohort is already active and inactive historical snapshots exist,
+    ///   smoothly rotates **1** slot (preferentially retiring the most thoroughly beaten active snapshot and
+    ///   drawing 1 PFSP-weighted replacement from inactive snapshots) so `k - 1` models remain resident in
+    ///   GPU VRAM / Worker RAM with 75% less cohort churn while preserving full PFSP coverage over time.
     pub fn refresh_epoch_cohort(&mut self, rng: &mut impl Rng) {
         let n = self.entries.len();
         self.active_mask.resize(n, true);
@@ -468,48 +469,104 @@ impl OpponentLeague {
             return;
         }
 
-        let mut non_pinned_indices = Vec::new();
+        let mut cur_active_np = Vec::new();
+        let mut cur_inactive_np = Vec::new();
         for (i, e) in self.entries.iter().enumerate() {
             if e.pinned || e.is_examiner {
                 self.active_mask[i] = true;
+            } else if self.active_mask[i] {
+                cur_active_np.push(i);
             } else {
-                self.active_mask[i] = false;
-                non_pinned_indices.push(i);
+                cur_inactive_np.push(i);
             }
         }
 
-        if non_pinned_indices.len() <= k {
-            for idx in non_pinned_indices {
+        let total_np = cur_active_np.len() + cur_inactive_np.len();
+        if total_np <= k {
+            for idx in cur_active_np.into_iter().chain(cur_inactive_np) {
                 self.active_mask[idx] = true;
             }
             return;
         }
 
-        // Weighted PFSP sampling without replacement for `k` active historical snapshots.
-        let mut candidates: Vec<(usize, f64)> = non_pinned_indices
-            .into_iter()
-            .map(|idx| (idx, self.entries[idx].pfsp_weight(self.cfg.pfsp_power)))
-            .collect();
-        for _ in 0..k {
-            let total_w: f64 = candidates.iter().map(|&(_, w)| w).sum();
-            let pick_pos = if total_w > 0.0 {
-                let target = rng.random::<f64>() * total_w;
-                let mut cum = 0.0;
-                let mut chosen_pos = candidates.len() - 1;
-                for (pos, &(_, w)) in candidates.iter().enumerate() {
-                    cum += w;
-                    if target < cum {
-                        chosen_pos = pos;
-                        break;
-                    }
+        fn sample_pfsp_into<R: Rng + ?Sized>(
+            pool: &mut Vec<(usize, f64)>,
+            count: usize,
+            mask: &mut [bool],
+            rng: &mut R,
+        ) {
+            for _ in 0..count {
+                if pool.is_empty() {
+                    break;
                 }
-                chosen_pos
-            } else {
-                rng.random_range(0..candidates.len())
-            };
-            let (picked_idx, _) = candidates.swap_remove(pick_pos);
-            self.active_mask[picked_idx] = true;
+                let total_w: f64 = pool.iter().map(|&(_, w)| w).sum();
+                let pick_pos = if total_w > 0.0 {
+                    let target = rng.random::<f64>() * total_w;
+                    let mut cum = 0.0;
+                    let mut chosen_pos = pool.len() - 1;
+                    for (pos, &(_, w)) in pool.iter().enumerate() {
+                        cum += w;
+                        if target < cum {
+                            chosen_pos = pos;
+                            break;
+                        }
+                    }
+                    chosen_pos
+                } else {
+                    rng.random_range(0..pool.len())
+                };
+                let (picked_idx, _) = pool.swap_remove(pick_pos);
+                mask[picked_idx] = true;
+            }
         }
+
+        if !cur_active_np.is_empty() && cur_active_np.len() <= k {
+            // Smooth 1-slot rotation: if already at capacity `k`, rotate out 1 active non-pinned model
+            // (weighted by `win_score_ema` so easier/already-beaten snapshots rotate out faster)
+            // and fill open slot(s) from previously inactive historical snapshots via PFSP weighting.
+            if cur_active_np.len() == k && !cur_inactive_np.is_empty() {
+                let retire_weights: Vec<f64> = cur_active_np
+                    .iter()
+                    .map(|&idx| self.entries[idx].win_score_ema.clamp(0.05, 1.0))
+                    .collect();
+                let sum_rw: f64 = retire_weights.iter().sum();
+                let drop_pos = if sum_rw > 0.0 {
+                    let target = rng.random::<f64>() * sum_rw;
+                    let mut cum = 0.0;
+                    let mut chosen = cur_active_np.len() - 1;
+                    for (pos, &rw) in retire_weights.iter().enumerate() {
+                        cum += rw;
+                        if target < cum {
+                            chosen = pos;
+                            break;
+                        }
+                    }
+                    chosen
+                } else {
+                    rng.random_range(0..cur_active_np.len())
+                };
+                let dropped_idx = cur_active_np.swap_remove(drop_pos);
+                self.active_mask[dropped_idx] = false;
+            }
+
+            let need = k.saturating_sub(cur_active_np.len());
+            if need > 0 {
+                let mut candidates: Vec<(usize, f64)> = cur_inactive_np
+                    .into_iter()
+                    .map(|idx| (idx, self.entries[idx].pfsp_weight(self.cfg.pfsp_power)))
+                    .collect();
+                sample_pfsp_into(&mut candidates, need, &mut self.active_mask, rng);
+            }
+            return;
+        }
+
+        // Initial / oversized cohort reset: sample `k` non-pinned snapshots without replacement by PFSP weight.
+        let mut all_np = Vec::with_capacity(total_np);
+        for idx in cur_active_np.into_iter().chain(cur_inactive_np) {
+            self.active_mask[idx] = false;
+            all_np.push((idx, self.entries[idx].pfsp_weight(self.cfg.pfsp_power)));
+        }
+        sample_pfsp_into(&mut all_np, k, &mut self.active_mask, rng);
     }
 
     fn wrap_engine_client(&self, engine: Arc<InferenceEngine>) -> BatchClient {

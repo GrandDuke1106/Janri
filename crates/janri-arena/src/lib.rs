@@ -1482,4 +1482,189 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_hybrid_master_rollover_cache_upgrade_zigzag_carry_and_smooth_cohort() {
+        use janri_nn::SafetensorsDtype;
+
+        // 1. Verify `ZigZag-u16` delta eliminates BF16 power-of-2 mantissa carry avalanches (`0x3F3F <-> 0x3F40`).
+        let mut base_w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 9901);
+        for pt in &mut base_w.tensors {
+            for v in &mut pt.data {
+                *v = f32::from_bits(0x3F3F_0000); // exact BF16 `0x3F3F` (`0b0_01111100_0111111`)
+            }
+        }
+        let mut next_w = base_w.clone();
+        for pt in &mut next_w.tensors {
+            for (i, v) in pt.data.iter_mut().enumerate() {
+                // Alternate `+1 ULP` (`0x3F40`, crosses 6-bit carry!) and `-1 ULP` (`0x3F3E`)
+                *v = if i % 2 == 0 {
+                    f32::from_bits(0x3F40_0000)
+                } else {
+                    f32::from_bits(0x3F3E_0000)
+                };
+            }
+        }
+        let b_st = base_w
+            .to_safetensors_bytes(SafetensorsDtype::BF16, false)
+            .unwrap();
+        let n_st = next_w
+            .to_safetensors_bytes(SafetensorsDtype::BF16, false)
+            .unwrap();
+        let zz_gz = encode_safetensors_xor_delta_gz("carry_base", &b_st, &n_st).unwrap();
+        // Because every parameter changed by identically +1 or -1 ULP (`zz = 2` or `1`, `hi = 0`),
+        // `ZigZag-u16` compresses the entire carry-crossing tensor update down to < 10% of raw size!
+        assert!(
+            zz_gz.len() * 5 < n_st.len(),
+            "ZigZag-u16 carry delta ({} B) should be < 20% of raw safetensors ({} B)",
+            zz_gz.len(),
+            n_st.len()
+        );
+        let rec_st = decode_safetensors_xor_delta_gz(&zz_gz, |k| {
+            (k == "carry_base").then_some(b_st.as_slice())
+        })
+        .unwrap();
+        assert_eq!(rec_st, n_st);
+
+        // 2. Verify smooth 1-slot cohort rotation preserves `k - 1` active snapshots per cycle.
+        let mut lg = OpponentLeague::new(
+            12,
+            SeatAssignmentConfig {
+                self_play_seat_prob: 0.5,
+                pfsp_power: 2.0,
+                min_learner_seats: 1,
+                examiner_floor_prob: 0.0,
+                active_cohort_size: 4,
+            },
+        );
+        for i in 0..8 {
+            lg.add_snapshot(format!("s_{i}"), make_tiny_v2_engine(7000 + i as u64));
+        }
+        let mut rng = ChaCha8Rng::seed_from_u64(12345);
+        lg.refresh_epoch_cohort(&mut rng);
+        let p1: Vec<bool> = lg
+            .sampling_probabilities()
+            .into_iter()
+            .map(|p| p > 0.0)
+            .collect();
+        assert_eq!(p1.iter().filter(|&&b| b).count(), 4);
+        lg.refresh_epoch_cohort(&mut rng);
+        let p2: Vec<bool> = lg
+            .sampling_probabilities()
+            .into_iter()
+            .map(|p| p > 0.0)
+            .collect();
+        assert_eq!(p2.iter().filter(|&&b| b).count(), 4);
+        let kept_overlap = p1.iter().zip(p2.iter()).filter(|&(&a, &b)| a && b).count();
+        assert_eq!(
+            kept_overlap, 3,
+            "smooth 1-slot cohort rotation must retain k-1=3 active snapshots, got {kept_overlap}"
+        );
+
+        // 3. Verify Hybrid Master (`master_participates: true`, `allow_rollover_overshoot: true`) + Worker
+        //    AND `cache_on_disk` upgrade when an evaluated `challenger` joins `OpponentLeague`!
+        let cache_dir = unique_arena_test_dir("hybrid_rollover_cache_upgrade");
+        let coord = WorkerCoordinator::bind(WorkerCoordinatorConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            auth_token: None,
+            wire_bf16: true,
+            worker_sync_every: 3,
+            master_participates: true,
+            allow_rollover_overshoot: true,
+            ..WorkerCoordinatorConfig::default()
+        })
+        .unwrap();
+        let ws_url = format!("ws://{}", coord.local_addr());
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_cl = Arc::clone(&stop_flag);
+        let w_cache = cache_dir.join("w0");
+        let w_cache_check = w_cache.clone();
+        let w_handle = thread::spawn(move || {
+            let _ = run_worker(WorkerClientConfig {
+                connect_url: ws_url,
+                worker_name: "hybrid-worker".to_string(),
+                num_envs: 3,
+                cache_dir: w_cache,
+                max_sessions: None,
+                stop_flag: stop_cl,
+                ..WorkerClientConfig::default()
+            });
+        });
+
+        let t0 = std::time::Instant::now();
+        while coord.connected_workers() == 0 && t0.elapsed() < std::time::Duration::from_secs(5) {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let learner_eng = make_tiny_v2_engine(6201);
+        let cand_stripped = Arc::new(InferenceEngine::new_pure_cpu(
+            make_tiny_v2_engine(6202)
+                .export_weights()
+                .strip_oracle_critic(),
+        ));
+        let base_stripped = Arc::new(InferenceEngine::new_pure_cpu(
+            make_tiny_v2_engine(6203)
+                .export_weights()
+                .strip_oracle_critic(),
+        ));
+        let cand_hash = hash_janri_weights(&cand_stripped.export_weights(), SafetensorsDtype::BF16);
+
+        let learner_cli = BatchClient::direct(Arc::clone(&learner_eng));
+        let cand_cli = BatchClient::direct(Arc::clone(&cand_stripped));
+        let base_cli = BatchClient::direct(Arc::clone(&base_stripped));
+
+        // Step A: Evaluate `cand_stripped` via `evaluate_duplicate_4seat_distributed` (registers `cache_on_disk = false`!)
+        let dup_rep = evaluate_duplicate_4seat_distributed(
+            &cand_cli,
+            &base_cli,
+            &DuplicateConfig {
+                num_wall_sets: 2,
+                ruleset: RulesetConfig::tenhou_hanchan(),
+                base_seed: 333_000,
+                ..DuplicateConfig::default()
+            },
+            Some(&coord),
+        );
+        assert_eq!(dup_rep.total_games, 8);
+
+        // Step B: Promote that exact `cand_stripped` into `OpponentLeague` (`cache_on_disk` MUST upgrade to `true`
+        // AND Worker MUST promote its in-RAM copy to `.safetensors.gz` on disk with 0 re-download!).
+        let mut hybrid_lg = OpponentLeague::new(4, SeatAssignmentConfig::default());
+        hybrid_lg.add_snapshot("ep_600_promoted", Arc::clone(&cand_stripped));
+
+        for ep_rev in [1u64, 2u64] {
+            let (eps, st) = run_self_play_games_distributed(
+                &learner_cli,
+                Some(&base_cli),
+                Some(&mut hybrid_lg),
+                &SelfPlayConfig {
+                    num_games: 4,
+                    temperature: 1.0,
+                    collect_oracle_obs: true,
+                    ruleset_mix: RulesetMixConfig::v1_tenhou_only(),
+                    exploiter_cond_prob: 0.0,
+                    base_seed: 400_000 + ep_rev * 1_000,
+                },
+                ep_rev,
+                1,
+                Some(&coord),
+            )
+            .unwrap();
+            assert_eq!(st.games_completed, 4);
+            assert!(!eps.is_empty());
+        }
+
+        // Verify `cand_hash` was promoted onto Worker disk cache `.janri_worker_cache/<hash>.safetensors.gz`!
+        let promoted_path = w_cache_check.join(format!("{cand_hash}.safetensors.gz"));
+        assert!(
+            promoted_path.is_file(),
+            "cand_stripped evaluated before joining league must be promoted to Worker disk cache: {:?}",
+            promoted_path
+        );
+
+        stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(coord);
+        let _ = w_handle.join();
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
 }

@@ -82,7 +82,7 @@ flowchart TD
    $$
    \text{rms}(w) = \sqrt{\frac{1}{4}\sum_{r=0}^3 w_r^2}, \qquad \hat{A}_t^{\text{aligned}} = \frac{\hat{A}_t}{\text{rms}(w_t)} - \overline{\left(\frac{\hat{A}}{\text{rms}(w)}\right)}_{\text{active}}
    $$
-   其中天凤 $\text{rms}(w) \approx 1.871$、雀魂 $\approx 1.773$、`M-League` $\approx 1.803$、`OpenSkill` $\approx 1.118$。该变换既保证当 $\Delta Q \to 0$ 时策略梯度真实衰减并锁死在 `R-NaD` 不动点上，又令单一 `--eta-rnad 0.05` 在全部四套平台规则及 Dirichlet 随机权重上施加 100% 一致的物理正则力度！
+   其中天凤 $\text{rms}(w) \approx 1.871$、雀魂 $\approx 1.773$、`M-League` $\approx 1.803$、`OpenSkill` $\approx 1.118$。该变换既保证当 $\Delta Q \to 0$ 时策略梯度真实衰减并锁死在 `R-NaD` 不动点上，又令单一 `--eta-rnad 0.018` 在全部四套平台规则及 Dirichlet 随机权重上施加 100% 一致的物理正则力度！
 4. **跨小局四家双零和 `TableValueHead` ($V_{\text{table}}$) 软截断引导与按局等权监督**：
    在开局 `warmup_critic_epochs`（生产推荐 `4` 轮，CLI 缺省 `3` 轮）预热完成后，每当轨迹跨越小局洗牌边界（`step[t].kyoku_seq != step[t+1].kyoku_seq`），系统对下一局局首记分牌同步评估四家 `TableValueHead` 并投影至四家双零和子空间，以默认 `--kyoku-bootstrap-mix 0.70`（`70%` 双零和 $V_{\text{table}}$ + `30%` 下游真实 TD($\lambda$) 回报）软截断跨局递推（削减 `91%` 后续配牌随机噪声且保留 `30%` 真实终局锚点）；同时 `TableValueHead` 与 `51`-bin `HL-Gauss` 严格按单局逆步数权重 $1/K$ 等权聚合损失，彻底消除立直后自动摸切快进导致的步数存活偏差。
 5. **自适应策略熵下限护栏 (`--entropy-floor 0.26`) 与双锚点多赛制 `AIVAT` 磁铁晋升门控**：

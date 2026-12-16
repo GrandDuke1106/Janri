@@ -719,7 +719,7 @@ impl Default for V2RnadConfig {
             gamma: 1.0,
             gae_lambda: 0.95,
             clip_eps: 0.18,
-            eta_rnad: 0.05,
+            eta_rnad: 0.018,
             entropy_floor: 0.26,
             entropy_coef_max: 0.015,
             oracle_alpha_start: 0.5,

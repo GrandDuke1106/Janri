@@ -75,7 +75,7 @@
 | `discount_gamma` ($\gamma_t$) | **`1.0`** | 终局顺位零和博弈无时间折扣（含微步 $\gamma_t = 1.0$） |
 | `gae_lambda` ($\lambda_{\text{gae}}$) | **`0.95`** | 常规巡目间纯胜负 GAE 迹衰减（跨步零 `r_reg` 累加）；**跨越后续微步 (`is_micro_followup`) 或强制步时强制置 $\lambda_t = 1.0$** |
 | `clip_eps` ($\epsilon_{\text{clip}}$) | **`0.18`** | 近端重要性采样比率裁剪区间 $[0.82, 1.18]$ |
-| `beta_kl` / `eta_rnad` / `entropy_floor` | **`0.015` (`v1`) / `0.05` (`v2`, 配 $\text{rms}(w)$ 物理尺度对齐), `0.26` nats** | `v2` 优势按确定性常数 $\text{rms}(w)$ 对齐而不除以动态残差 `std`（保证 $\Delta Q \to 0$ 不动点收敛与跨赛制等强度正则）；策略熵低于 `0.26` nats 时激活自适应熵护栏 |
+| `beta_kl` / `eta_rnad` / `entropy_floor` | **`0.015` (`v1`) / `0.018` (`v2`, 配 $\text{rms}(w)$ 物理尺度对齐), `0.26` nats** | `v2` 优势按确定性常数 $\text{rms}(w)$ 对齐而不除以动态残差 `std`（保证 $\Delta Q \to 0$ 不动点收敛与跨赛制等强度正则）；策略熵低于 `0.26` nats 时激活自适应熵护栏 |
 | `kyoku_bootstrap_mix` / `exploiter_cond_prob` (`v2`) | **`0.70` / `0.0`** | 跨小局边界以 `70%` 四家双零和 $V_{\text{table}}$ + `30%` 下游真实 TD($\lambda$) 回报软截断；默认 `0.0` 保持全桌四家对称同规则零和博弈 |
 | `human_anchor_ce_weight` (`v2`) | **`0.0` (`0.0%`)** | **`Janri v2` 零人类牌谱交叉熵权重**，纯博弈论不动点驱动 |
 | `dual_critic_alpha` ($\alpha_t$, `v2`) | **`0.5` $\to$ `0.2`** | $V_{\text{mix}} = (1-\alpha_t)V_{\text{public}} + \alpha_t V_{\text{oracle}}$ 从 `0.5` 线性退火至 `0.2` |

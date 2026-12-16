@@ -82,6 +82,7 @@ const BIN_TAG_DUPLICATE_BATCH: u8 = 0x03;
 const WEIGHT_FLAG_CACHE_ON_DISK: u8 = 0x01;
 const WEIGHT_FLAG_XOR_DELTA: u8 = 0x02;
 const XOR_DELTA_MAGIC: [u8; 8] = *b"JRXD\x01\x00\x00\x00";
+const ZZ16_DELTA_MAGIC: [u8; 8] = *b"JRZD\x02\x00\x00\x00";
 
 const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -426,7 +427,7 @@ pub fn encode_safetensors_xor_delta_gz(
     let mut raw = Vec::with_capacity(
         8 + 2 + base_key_bytes.len() + 64 + 8 + new_hdr.len() + 8 + new_data.len(),
     );
-    raw.extend_from_slice(&XOR_DELTA_MAGIC);
+    raw.extend_from_slice(&ZZ16_DELTA_MAGIC);
     raw.write_u16::<LittleEndian>(base_key_bytes.len() as u16)?;
     raw.extend_from_slice(base_key_bytes);
     raw.extend_from_slice(target_sha256.as_bytes());
@@ -434,34 +435,39 @@ pub fn encode_safetensors_xor_delta_gz(
     raw.extend_from_slice(new_hdr);
     raw.write_u64::<LittleEndian>(new_data.len() as u64)?;
 
-    // Plane 1: High bytes (`sign + 7-bit exponent` MSB for BF16 — >95% zero runs across RL updates!)
+    // ZigZag-encoded `u16::wrapping_sub` High/Low Byte-Plane split:
+    // Eliminates power-of-2 mantissa carry avalanches (`0x3F -> 0x40` is `d = +1 -> zz = 2` instead of `0x7F`!)
+    // AND maps both positive and negative small RL updates (`|d| <= 127` ULPs) to `hi_byte == 0x00`.
     for (nb, bb) in new_data
         .as_chunks::<2>()
         .0
         .iter()
         .zip(base_data.as_chunks::<2>().0.iter())
     {
-        raw.push(nb[1] ^ bb[1]);
+        let d = u16::from_le_bytes(*nb).wrapping_sub(u16::from_le_bytes(*bb)) as i16;
+        let zz = ((d << 1) ^ (d >> 15)) as u16;
+        raw.push((zz >> 8) as u8);
     }
     debug_assert_eq!(
         raw.len(),
         8 + 2 + base_key_bytes.len() + 64 + 8 + new_hdr.len() + 8 + half_n
     );
-    // Plane 2: Low bytes (`exponent LSB + 7-bit mantissa` for BF16)
     for (nb, bb) in new_data
         .as_chunks::<2>()
         .0
         .iter()
         .zip(base_data.as_chunks::<2>().0.iter())
     {
-        raw.push(nb[0] ^ bb[0]);
+        let d = u16::from_le_bytes(*nb).wrapping_sub(u16::from_le_bytes(*bb)) as i16;
+        let zz = ((d << 1) ^ (d >> 15)) as u16;
+        raw.push((zz & 0xFF) as u8);
     }
 
     gzip_compress_default(&raw)
 }
 
-/// Reconstruct bit-exact `.safetensors` bytes from a `flate2`-compressed High/Low Byte-Plane `XOR`
-/// delta stream, verifying full-file `SHA-256` integrity before returning.
+/// Reconstruct bit-exact `.safetensors` bytes from a `flate2`-compressed High/Low Byte-Plane
+/// `ZigZag-u16` (or legacy `XOR`) delta stream, verifying full-file `SHA-256` integrity before returning.
 pub fn decode_safetensors_xor_delta_gz<'a, F>(
     compressed_gz: &[u8],
     lookup_base: F,
@@ -470,8 +476,13 @@ where
     F: FnOnce(&str) -> Option<&'a [u8]>,
 {
     let raw = gzip_decompress(compressed_gz)?;
-    if raw.len() < 8 || raw[..8] != XOR_DELTA_MAGIC {
-        bail!("invalid XOR delta magic header");
+    if raw.len() < 8 {
+        bail!("truncated delta magic header");
+    }
+    let is_zz16 = raw[..8] == ZZ16_DELTA_MAGIC;
+    let is_xor_v1 = raw[..8] == XOR_DELTA_MAGIC;
+    if !is_zz16 && !is_xor_v1 {
+        bail!("invalid delta magic header");
     }
     let mut cur = Cursor::new(raw.as_slice());
     cur.set_position(8);
@@ -526,21 +537,36 @@ where
 
     let mut out = Vec::with_capacity(new_hdr_len + data_len);
     out.extend_from_slice(new_hdr);
-    for ((bb, &hi_xor), &lo_xor) in base_data
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .zip(hi_plane.iter())
-        .zip(lo_plane.iter())
-    {
-        out.push(bb[0] ^ lo_xor);
-        out.push(bb[1] ^ hi_xor);
+    if is_zz16 {
+        for ((bb, &hi_b), &lo_b) in base_data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(hi_plane.iter())
+            .zip(lo_plane.iter())
+        {
+            let zz = u16::from_le_bytes([lo_b, hi_b]);
+            let d = ((zz >> 1) as i16) ^ (-((zz & 1) as i16));
+            let rec = u16::from_le_bytes(*bb).wrapping_add(d as u16);
+            out.extend_from_slice(&rec.to_le_bytes());
+        }
+    } else {
+        for ((bb, &hi_xor), &lo_xor) in base_data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(hi_plane.iter())
+            .zip(lo_plane.iter())
+        {
+            out.push(bb[0] ^ lo_xor);
+            out.push(bb[1] ^ hi_xor);
+        }
     }
 
     let actual_sha256 = sha256_hex(&out);
     if actual_sha256 != expected_sha256 {
         bail!(
-            "XOR delta reconstructed SHA-256 mismatch: got {actual_sha256}, expected {expected_sha256}"
+            "delta reconstructed SHA-256 mismatch: got {actual_sha256}, expected {expected_sha256}"
         );
     }
     Ok(out)
@@ -704,7 +730,7 @@ pub struct WorkerCoordinatorConfig {
     /// Workers (`1` default = every epoch; `> 1` reuses the published learner for `N - 1` intermediate
     /// epochs with `0 MB` traffic while immediately forcing sync on `generation_id` changes).
     pub worker_sync_every: usize,
-    /// Dead-worker watchdog timeout (`45s` default; uncompleted leases are requeued automatically on expiry).
+    /// Dead-worker watchdog timeout (`120s` default so multi-worker WAN weight uploads over home uplinks never false-timeout; uncompleted leases are requeued automatically on expiry).
     pub heartbeat_timeout: Duration,
     /// Whether the Master process also runs local tables alongside connected Workers (`true` default;
     /// can be set to `false` in pure-loopback tests to force 100% execution through remote Workers).
@@ -721,7 +747,7 @@ impl Default for WorkerCoordinatorConfig {
             auth_token: None,
             wire_bf16: true,
             worker_sync_every: 1,
-            heartbeat_timeout: Duration::from_secs(45),
+            heartbeat_timeout: Duration::from_secs(120),
             master_participates: true,
             allow_rollover_overshoot: true,
         }
@@ -731,7 +757,7 @@ impl Default for WorkerCoordinatorConfig {
 struct LazyModelBlob {
     weights: JanriWeights,
     wire_dtype: SafetensorsDtype,
-    cache_on_disk: bool,
+    cache_on_disk: AtomicBool,
     created_epoch_rev: u64,
     last_used_epoch_rev: AtomicU64,
     raw_st: OnceLock<Arc<Vec<u8>>>,
@@ -861,6 +887,7 @@ struct CoordSharedState {
     sp_leases: HashMap<u64, SpLeaseRecord>,
     sp_contexts: HashMap<u64, Arc<SelfPlayEpochContext>>,
     sp_inbox: VecDeque<CompactSelfPlayGame>,
+    sp_completed_keys: HashSet<(u64, u32)>,
 
     // Duplicate evaluation job state
     dup_job_id: u64,
@@ -900,6 +927,7 @@ impl CoordSharedState {
             sp_leases: HashMap::new(),
             sp_contexts: HashMap::new(),
             sp_inbox: VecDeque::new(),
+            sp_completed_keys: HashSet::new(),
             dup_job_id: 0,
             dup_total_wall_sets: 0,
             dup_pending_wall_sets: VecDeque::new(),
@@ -921,7 +949,7 @@ impl CoordSharedState {
             Arc::new(LazyModelBlob {
                 weights,
                 wire_dtype: self.wire_dtype,
-                cache_on_disk,
+                cache_on_disk: AtomicBool::new(cache_on_disk),
                 created_epoch_rev: epoch_rev,
                 last_used_epoch_rev: AtomicU64::new(epoch_rev),
                 raw_st: OnceLock::new(),
@@ -929,6 +957,9 @@ impl CoordSharedState {
                 delta_gz_by_base: Mutex::new(HashMap::new()),
             })
         });
+        if cache_on_disk {
+            blob.cache_on_disk.store(true, Ordering::Relaxed);
+        }
         blob.touch(epoch_rev);
 
         let slot = &mut self.protected_bases_by_oracle[usize::from(has_oracle)];
@@ -958,7 +989,7 @@ impl CoordSharedState {
             if protected.contains(k) || ptr_pinned.contains(k) {
                 return true;
             }
-            if blob.cache_on_disk {
+            if blob.cache_on_disk.load(Ordering::Relaxed) {
                 blob.last_used_epoch_rev.load(Ordering::Relaxed) >= disk_evict_before
             } else {
                 blob.created_epoch_rev >= min_keep_epoch_rev
@@ -1059,11 +1090,31 @@ impl CoordSharedState {
     }
 }
 
+struct LocalSpTableSlot {
+    epoch_rev: u64,
+    generation_id: u64,
+    opp_engines: [Option<Arc<InferenceEngine>>; 4],
+    opp_ids: [Option<String>; 4],
+    tbl: ActiveSelfPlayTable,
+}
+
+#[derive(Default)]
+struct LocalMasterSpPool {
+    slots: Vec<Option<LocalSpTableSlot>>,
+    overflow_outcomes: VecDeque<(CompletedGameOutcome, u64, u64, [Option<String>; 4])>,
+}
+
+enum OutcomeAttribution {
+    Remote(Arc<SelfPlayEpochContext>),
+    Local([Option<String>; 4]),
+}
+
 /// Persistent WebSocket Coordinator managing hot-pluggable local, LAN, and WAN GPU Workers.
 pub struct WorkerCoordinator {
     cfg: WorkerCoordinatorConfig,
     local_addr: SocketAddr,
     shared: Arc<(Mutex<CoordSharedState>, Condvar)>,
+    local_sp_pool: Mutex<LocalMasterSpPool>,
     connected_count: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
@@ -1143,6 +1194,7 @@ impl WorkerCoordinator {
             cfg,
             local_addr,
             shared,
+            local_sp_pool: Mutex::new(LocalMasterSpPool::default()),
             connected_count,
             shutdown,
             accept_thread: Some(accept_thread),
@@ -1224,6 +1276,9 @@ impl WorkerCoordinator {
             && let Some(existing) = st.cached_ptr_hashes.get(&ptr_key).cloned()
             && let Some(blob) = st.models.get(&existing)
         {
+            if cache_on_disk {
+                blob.cache_on_disk.store(true, Ordering::Relaxed);
+            }
             blob.touch(epoch_rev);
             return existing;
         }
@@ -1250,6 +1305,28 @@ impl Drop for WorkerCoordinator {
             let _ = h.join();
         }
     }
+}
+
+fn ws_send_coord(ws: &mut WebSocket<TcpStream>, msg: Message) -> Result<()> {
+    let _ = ws.get_ref().set_read_timeout(Some(Duration::from_secs(60)));
+    let mut res = ws.send(msg);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while let Err(WsError::Io(ref io_err)) = res {
+        if matches!(
+            io_err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ) && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(2));
+            res = ws.flush();
+        } else {
+            break;
+        }
+    }
+    let _ = ws
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(20)));
+    res.map_err(Into::into)
 }
 
 fn verify_bearer_or_raw_token(expected: &str, provided: &str) -> bool {
@@ -1395,7 +1472,7 @@ fn handle_worker_connection(
         let mut send_failed = false;
         while let Ok(out_msg) = outbound_rx.try_recv() {
             if let Ok(txt) = serde_json::to_string(&out_msg)
-                && ws.send(Message::Text(txt.into())).is_err()
+                && ws_send_coord(&mut ws, Message::Text(txt.into())).is_err()
             {
                 send_failed = true;
                 break;
@@ -1408,7 +1485,7 @@ fn handle_worker_connection(
         // 2. Periodic WebSocket Ping keepalive
         if last_ping_sent.elapsed() >= ping_interval {
             last_ping_sent = Instant::now();
-            if ws.send(Message::Ping(Vec::new().into())).is_err() {
+            if ws_send_coord(&mut ws, Message::Ping(Vec::new().into())).is_err() {
                 break;
             }
         }
@@ -1443,14 +1520,19 @@ fn handle_worker_connection(
                         {
                             break;
                         }
+                        // Refresh `last_seen` after serving control requests (especially multi-chunk
+                        // `FetchModel` weight uploads that may take >30-60s over residential uplinks)
+                        // so the next loop iteration never misclassifies upload time as worker silence.
+                        last_seen = Instant::now();
                     }
                     Message::Binary(bin) => {
                         if handle_worker_binary_frame(worker_id, &bin, &shared).is_err() {
                             break;
                         }
+                        last_seen = Instant::now();
                     }
                     Message::Ping(payload) => {
-                        if ws.send(Message::Pong(payload)).is_err() {
+                        if ws_send_coord(&mut ws, Message::Pong(payload)).is_err() {
                             break;
                         }
                     }
@@ -1515,7 +1597,10 @@ fn handle_worker_control_msg(
             };
             let Some(blob) = blob_opt else {
                 let not_found = CoordToWorkerMsg::ModelNotFound { model_key };
-                ws.send(Message::Text(serde_json::to_string(&not_found)?.into()))?;
+                ws_send_coord(
+                    &mut *ws,
+                    Message::Text(serde_json::to_string(&not_found)?.into()),
+                )?;
                 return Ok(());
             };
             let mut chosen_payload: Option<(Arc<Vec<u8>>, bool)> = None;
@@ -1539,6 +1624,7 @@ fn handle_worker_control_msg(
                     st.full_bytes_served += payload_bytes.len() as u64;
                 }
             }
+            let cache_disk_flag = blob.cache_on_disk.load(Ordering::Relaxed);
             let total_len = payload_bytes.len() as u64;
             let total_chunks = payload_bytes.len().div_ceil(WEIGHT_CHUNK_BYTES).max(1) as u32;
             for chunk_idx in 0..total_chunks {
@@ -1546,14 +1632,14 @@ fn handle_worker_control_msg(
                 let end = (start + WEIGHT_CHUNK_BYTES).min(payload_bytes.len());
                 let frame = encode_weight_chunk_frame(
                     &model_key,
-                    blob.cache_on_disk,
+                    cache_disk_flag,
                     is_xor_delta,
                     chunk_idx,
                     total_chunks,
                     total_len,
                     &payload_bytes[start..end],
                 )?;
-                ws.send(Message::Binary(frame.into()))?;
+                ws_send_coord(&mut *ws, Message::Binary(frame.into()))?;
             }
             Ok(())
         }
@@ -1632,7 +1718,10 @@ fn handle_worker_control_msg(
             };
 
             if let Some(grant) = grant_opt {
-                ws.send(Message::Text(serde_json::to_string(&grant)?.into()))?;
+                ws_send_coord(
+                    &mut *ws,
+                    Message::Text(serde_json::to_string(&grant)?.into()),
+                )?;
             }
             Ok(())
         }
@@ -1663,11 +1752,16 @@ fn handle_worker_binary_frame(
                         st.sp_leases.remove(&g.lease_id);
                     }
                 }
-                // Enforce strict `max_lag <= worker_sync_every` AND generation boundary (`Warmup Unfreeze` / `Magnet Promotion`) validity!
+                if g.epoch_rev == cur_rev {
+                    st.sp_requeued_seeds.retain(|&s| s != g.game_idx);
+                }
+                // Enforce strict `max_lag <= worker_sync_every`, generation boundary validity,
+                // AND `(epoch_rev, game_idx)` deduplication across persistent-compute reconnects!
                 if g.generation_id == cur_gen
                     && g.epoch_rev <= cur_rev
                     && g.epoch_rev.saturating_add(max_lag) >= cur_rev
                     && st.sp_contexts.contains_key(&g.epoch_rev)
+                    && st.sp_completed_keys.insert((g.epoch_rev, g.game_idx))
                 {
                     st.sp_inbox.push_back(g);
                     accepted_any = true;
@@ -1795,6 +1889,8 @@ pub fn run_self_play_games_distributed(
         let min_valid_rev = epoch_rev.saturating_sub(max_lag);
         st.sp_contexts
             .retain(|&rev, ctx| rev >= min_valid_rev && ctx.generation_id == generation_id);
+        st.sp_completed_keys
+            .retain(|&(rev, _)| rev >= min_valid_rev);
         st.prune_stale_transient_models(min_valid_rev);
 
         // Drain up to `target_games` valid `lag <= max_lag` rollover packets already waiting in `sp_inbox`
@@ -1830,6 +1926,7 @@ pub fn run_self_play_games_distributed(
                 let hash = if let Some(existing) = st.league_hash_memo.get(&memo_key).cloned()
                     && let Some(blob) = st.models.get(&existing)
                 {
+                    blob.cache_on_disk.store(true, Ordering::Relaxed);
                     blob.touch(epoch_rev);
                     existing
                 } else if active_prob > 0.0 {
@@ -1872,63 +1969,108 @@ pub fn run_self_play_games_distributed(
         st.broadcast_active_job();
     }
 
-    // Tagged outcomes: `(CompletedGameOutcome, Option<Arc<SelfPlayEpochContext>>)` where `Some(ctx)` is remote replay.
-    let mut completed_outcomes: Vec<(CompletedGameOutcome, Option<Arc<SelfPlayEpochContext>>)> =
+    let mut completed_outcomes: Vec<(CompletedGameOutcome, OutcomeAttribution)> =
         Vec::with_capacity(target_games + 16);
 
     if !initial_rollover_packets.is_empty() {
-        let replayed: Vec<(CompletedGameOutcome, Option<Arc<SelfPlayEpochContext>>)> =
-            initial_rollover_packets
-                .into_par_iter()
-                .filter_map(|(pkt, ctx)| {
-                    replay_compact_self_play_game(&pkt, ctx.league_spec.as_ref(), &ctx.sp_cfg)
-                        .ok()
-                        .map(|out| (out, Some(ctx)))
-                })
-                .collect();
+        let replayed: Vec<(CompletedGameOutcome, OutcomeAttribution)> = initial_rollover_packets
+            .into_par_iter()
+            .filter_map(|(pkt, ctx)| {
+                replay_compact_self_play_game(&pkt, ctx.league_spec.as_ref(), &ctx.sp_cfg)
+                    .ok()
+                    .map(|out| (out, OutcomeAttribution::Remote(ctx)))
+            })
+            .collect();
         completed_outcomes.extend(replayed);
     }
 
-    // 2. Hybrid Master + Remote Worker rolling vectorized self-play loop
+    // 2. Hybrid Master + Remote Worker persistent rolling vectorized self-play loop:
+    //    Master's in-flight tables (`coord.local_sp_pool`) persist across epochs (`lag <= max_lag`)
+    //    and across `DuplicateEval` pauses (clearing strictly on `generation_id` boundaries), eliminating
+    //    both end-of-epoch South-round table waste and short-game survivor bias on the host GPU!
     let master_participates = coord.cfg.master_participates;
+    let allow_rollover = coord.cfg.allow_rollover_overshoot;
     let max_local_slots = if !master_participates {
         0
     } else if coord.connected_workers() > 0 {
-        target_games.min(256)
+        if allow_rollover {
+            256
+        } else {
+            target_games.min(256)
+        }
+    } else if allow_rollover {
+        MAX_CONCURRENT_SELF_PLAY_TABLES
     } else {
         target_games.min(MAX_CONCURRENT_SELF_PLAY_TABLES)
     };
 
     let gating = InferenceGatingConfig::default();
     let league_ref: Option<&OpponentLeague> = league.as_deref();
-    let num_league_entries = league_ref.map_or(0, |lg| lg.len());
 
-    let mut slots: Vec<Option<ActiveSelfPlayTable>> = (0..max_local_slots).map(|_| None).collect();
-    let mut active_local_count = 0usize;
-    let mut finished_local_tables: Vec<ActiveSelfPlayTable> = Vec::new();
+    {
+        let mut local_pool = coord.local_sp_pool.lock();
 
-    // Helper closure to drain any newly arrived remote Worker packets and replay them on Rayon CPU
-    let drain_remote_into =
-        |completed: &mut Vec<(CompletedGameOutcome, Option<Arc<SelfPlayEpochContext>>)>| {
-            let mut batch_pkts: Vec<(CompactSelfPlayGame, Arc<SelfPlayEpochContext>)> = Vec::new();
+        // Prune stale or generation-crossed Master in-flight tables & overflow outcomes
+        for slot_opt in &mut local_pool.slots {
+            let keep = slot_opt.as_ref().is_some_and(|sl| {
+                master_participates
+                    && allow_rollover
+                    && sl.generation_id == generation_id
+                    && sl.epoch_rev <= epoch_rev
+                    && sl.epoch_rev.saturating_add(max_lag) >= epoch_rev
+            });
+            if !keep {
+                *slot_opt = None;
+            }
+        }
+        if max_local_slots == 0 {
+            local_pool.slots.clear();
+        } else if local_pool.slots.len() < max_local_slots {
+            local_pool.slots.resize_with(max_local_slots, || None);
+        }
+
+        let mut kept_local_overflow = VecDeque::new();
+        while let Some((out, o_rev, o_gen, o_ids)) = local_pool.overflow_outcomes.pop_front() {
+            if master_participates
+                && allow_rollover
+                && o_gen == generation_id
+                && o_rev <= epoch_rev
+                && o_rev.saturating_add(max_lag) >= epoch_rev
             {
-                let mut st = coord.shared.0.lock();
-                while completed.len() + batch_pkts.len() < target_games {
-                    let Some(pkt) = st.sp_inbox.pop_front() else {
-                        break;
-                    };
-                    if pkt.generation_id == generation_id
-                        && pkt.epoch_rev <= epoch_rev
-                        && pkt.epoch_rev.saturating_add(max_lag) >= epoch_rev
-                        && let Some(ctx) = st.sp_contexts.get(&pkt.epoch_rev).cloned()
-                    {
-                        batch_pkts.push((pkt, ctx));
-                    }
+                if completed_outcomes.len() < target_games {
+                    completed_outcomes.push((out, OutcomeAttribution::Local(o_ids)));
+                } else {
+                    kept_local_overflow.push_back((out, o_rev, o_gen, o_ids));
                 }
             }
-            if !batch_pkts.is_empty() {
-                let replayed: Vec<(CompletedGameOutcome, Option<Arc<SelfPlayEpochContext>>)> =
-                    batch_pkts
+        }
+        local_pool.overflow_outcomes = kept_local_overflow;
+
+        let mut active_local_count = local_pool.slots.iter().filter(|s| s.is_some()).count();
+        let mut finished_local_slots: Vec<LocalSpTableSlot> = Vec::new();
+
+        // Helper closure to drain newly arrived remote Worker packets and replay them on Rayon CPU
+        let drain_remote_into =
+            |completed: &mut Vec<(CompletedGameOutcome, OutcomeAttribution)>| {
+                let mut batch_pkts: Vec<(CompactSelfPlayGame, Arc<SelfPlayEpochContext>)> =
+                    Vec::new();
+                {
+                    let mut st = coord.shared.0.lock();
+                    while completed.len() + batch_pkts.len() < target_games {
+                        let Some(pkt) = st.sp_inbox.pop_front() else {
+                            break;
+                        };
+                        if pkt.generation_id == generation_id
+                            && pkt.epoch_rev <= epoch_rev
+                            && pkt.epoch_rev.saturating_add(max_lag) >= epoch_rev
+                            && let Some(ctx) = st.sp_contexts.get(&pkt.epoch_rev).cloned()
+                        {
+                            batch_pkts.push((pkt, ctx));
+                        }
+                    }
+                }
+                if !batch_pkts.is_empty() {
+                    let replayed: Vec<(CompletedGameOutcome, OutcomeAttribution)> = batch_pkts
                         .into_par_iter()
                         .filter_map(|(pkt, ctx)| {
                             replay_compact_self_play_game(
@@ -1937,324 +2079,390 @@ pub fn run_self_play_games_distributed(
                                 &ctx.sp_cfg,
                             )
                             .ok()
-                            .map(|out| (out, Some(ctx)))
+                            .map(|out| (out, OutcomeAttribution::Remote(ctx)))
                         })
                         .collect();
-                completed.extend(replayed);
-            }
-        };
-
-    while completed_outcomes.len() + finished_local_tables.len() < target_games {
-        drain_remote_into(&mut completed_outcomes);
-        if completed_outcomes.len() + finished_local_tables.len() >= target_games {
-            break;
-        }
-
-        // Dynamically replenish empty Master slots while total `(done + active_local) < target_games`
-        if max_local_slots > 0 {
-            let desired_cap = if coord.connected_workers() > 0 {
-                max_local_slots.min(256)
-            } else {
-                max_local_slots
+                    completed.extend(replayed);
+                }
             };
-            let done_so_far = completed_outcomes.len() + finished_local_tables.len();
-            let can_spawn = target_games
-                .saturating_sub(done_so_far + active_local_count)
-                .min(desired_cap.saturating_sub(active_local_count));
 
-            if can_spawn > 0 {
-                let claimed_seeds = {
-                    let mut st = coord.shared.0.lock();
-                    let cap_total =
-                        (target_games + st.total_worker_envs() + 64).min(u32::MAX as usize) as u32;
-                    st.claim_sp_seeds_locked(can_spawn, cap_total)
+        while completed_outcomes.len() + finished_local_slots.len() < target_games {
+            drain_remote_into(&mut completed_outcomes);
+            if completed_outcomes.len() + finished_local_slots.len() >= target_games {
+                break;
+            }
+
+            if max_local_slots > 0 {
+                let desired_cap = if coord.connected_workers() > 0 {
+                    max_local_slots.min(256)
+                } else {
+                    max_local_slots
                 };
-                if !claimed_seeds.is_empty() {
-                    let mut empty_slot_indices = Vec::with_capacity(claimed_seeds.len());
-                    for (s_idx, s_opt) in slots.iter().enumerate() {
+                if local_pool.slots.len() < desired_cap {
+                    local_pool.slots.resize_with(desired_cap, || None);
+                }
+                let done_so_far = completed_outcomes.len() + finished_local_slots.len();
+                let can_spawn = if allow_rollover {
+                    desired_cap.saturating_sub(active_local_count)
+                } else {
+                    target_games
+                        .saturating_sub(done_so_far + active_local_count)
+                        .min(desired_cap.saturating_sub(active_local_count))
+                };
+
+                if can_spawn > 0 {
+                    let mut empty_slot_indices = Vec::with_capacity(can_spawn);
+                    for (s_idx, s_opt) in local_pool.slots.iter().take(desired_cap).enumerate() {
                         if s_opt.is_none() {
                             empty_slot_indices.push(s_idx);
-                            if empty_slot_indices.len() == claimed_seeds.len() {
+                            if empty_slot_indices.len() == can_spawn {
                                 break;
                             }
                         }
                     }
-                    let new_tables: Vec<(usize, ActiveSelfPlayTable)> = empty_slot_indices
-                        .into_par_iter()
-                        .zip(claimed_seeds.into_par_iter())
-                        .map(|(slot_idx, g_idx)| {
-                            (
-                                slot_idx,
-                                init_self_play_table(g_idx as usize, league_ref, cfg),
-                            )
-                        })
-                        .collect();
-                    for (slot_idx, tbl) in new_tables {
-                        slots[slot_idx] = Some(tbl);
-                        active_local_count += 1;
+                    if !empty_slot_indices.is_empty() {
+                        let claimed_seeds = {
+                            let mut st = coord.shared.0.lock();
+                            let cap_total = if allow_rollover {
+                                (target_games + desired_cap + st.total_worker_envs() + 64)
+                                    .min(u32::MAX as usize) as u32
+                            } else {
+                                target_games.min(u32::MAX as usize) as u32
+                            };
+                            st.claim_sp_seeds_locked(empty_slot_indices.len(), cap_total)
+                        };
+                        if !claimed_seeds.is_empty() {
+                            empty_slot_indices.truncate(claimed_seeds.len());
+                            let new_tables: Vec<(usize, ActiveSelfPlayTable)> = empty_slot_indices
+                                .into_par_iter()
+                                .zip(claimed_seeds.into_par_iter())
+                                .map(|(slot_idx, g_idx)| {
+                                    (
+                                        slot_idx,
+                                        init_self_play_table(g_idx as usize, league_ref, cfg),
+                                    )
+                                })
+                                .collect();
+                            for (slot_idx, tbl) in new_tables {
+                                let opp_engines: [Option<Arc<InferenceEngine>>; 4] =
+                                    std::array::from_fn(|seat| {
+                                        if tbl.is_learner[seat] {
+                                            None
+                                        } else {
+                                            tbl.opp_indices[seat].and_then(|idx| {
+                                                league_ref
+                                                    .and_then(|lg| lg.entries().get(idx))
+                                                    .map(|e| Arc::clone(e.client.engine()))
+                                            })
+                                        }
+                                    });
+                                let opp_ids: [Option<String>; 4] = std::array::from_fn(|seat| {
+                                    if tbl.is_learner[seat] {
+                                        None
+                                    } else {
+                                        tbl.opp_indices[seat].and_then(|idx| {
+                                            league_ref
+                                                .and_then(|lg| lg.entries().get(idx))
+                                                .map(|e| e.id.clone())
+                                        })
+                                    }
+                                });
+                                local_pool.slots[slot_idx] = Some(LocalSpTableSlot {
+                                    epoch_rev,
+                                    generation_id,
+                                    opp_engines,
+                                    opp_ids,
+                                    tbl,
+                                });
+                                active_local_count += 1;
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        if active_local_count == 0 {
-            // Master is waiting purely on remote Workers (either `master_participates == false` or local quota filled)
-            let (lock, cvar) = &*coord.shared;
-            let mut st = lock.lock();
-            if st.sp_inbox.is_empty() {
-                cvar.wait_for(&mut st, Duration::from_millis(20));
+            if active_local_count == 0 {
+                let (lock, cvar) = &*coord.shared;
+                let mut st = lock.lock();
+                if st.sp_inbox.is_empty() {
+                    cvar.wait_for(&mut st, Duration::from_millis(20));
+                }
+                continue;
             }
-            continue;
-        }
 
-        // Advance active local Master tables in parallel
-        let first_pass: Vec<(usize, Option<crate::runner::PendingTableDecision>)> = slots
-            .par_iter_mut()
-            .enumerate()
-            .filter_map(|(slot_idx, slot_opt)| {
-                slot_opt.as_mut().map(|tbl| {
-                    advance_table_to_next_neural_decision(slot_idx, tbl, cfg.collect_oracle_obs)
+            let pool_len = local_pool.slots.len();
+            let first_pass: Vec<(usize, Option<crate::runner::PendingTableDecision>)> = local_pool
+                .slots
+                .par_iter_mut()
+                .enumerate()
+                .filter_map(|(slot_idx, slot_opt)| {
+                    slot_opt.as_mut().map(|sl| {
+                        advance_table_to_next_neural_decision(
+                            slot_idx,
+                            &mut sl.tbl,
+                            cfg.collect_oracle_obs,
+                        )
                         .map(|dec| (slot_idx, dec))
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>>>()?;
+                .collect::<Result<Vec<_>>>()?;
 
-        let mut pending = Vec::with_capacity(active_local_count);
-        for (slot_idx, dec_opt) in first_pass {
-            if let Some(dec) = dec_opt {
-                pending.push(dec);
-            } else {
-                let done_tbl = slots[slot_idx].take().expect("finished slot occupied");
-                active_local_count -= 1;
-                finished_local_tables.push(done_tbl);
-            }
-        }
-
-        if completed_outcomes.len() + finished_local_tables.len() >= target_games
-            || pending.is_empty()
-        {
-            continue;
-        }
-
-        let p_len = pending.len();
-        let mut resolved: Vec<Option<crate::runner::ResolvedTableDecision>> =
-            (0..p_len).map(|_| None).collect();
-
-        let mut lrn_indices = Vec::with_capacity(p_len);
-        let mut lrn_pubs = Vec::with_capacity(p_len);
-        let mut lrn_oras = cfg.collect_oracle_obs.then(|| Vec::with_capacity(p_len));
-        let mut lrn_masks = Vec::with_capacity(p_len);
-        let mut lrn_rws = Vec::with_capacity(p_len);
-        let mut opp_buckets: Vec<Vec<usize>> = vec![Vec::new(); num_league_entries];
-
-        for (p_idx, req) in pending.iter().enumerate() {
-            if req.is_learner_seat {
-                lrn_indices.push(p_idx);
-                lrn_pubs.push(req.pub_obs.clone());
-                if let Some(ref mut oras_vec) = lrn_oras {
-                    oras_vec.push(
-                        req.ora_obs
-                            .clone()
-                            .expect("learner decision collected ora_obs"),
-                    );
+            let mut pending = Vec::with_capacity(active_local_count);
+            for (slot_idx, dec_opt) in first_pass {
+                if let Some(dec) = dec_opt {
+                    pending.push(dec);
+                } else {
+                    let done_sl = local_pool.slots[slot_idx]
+                        .take()
+                        .expect("finished slot occupied");
+                    active_local_count -= 1;
+                    finished_local_slots.push(done_sl);
                 }
-                lrn_masks.push(req.legal_mask);
-                lrn_rws.push(req.rank_weights);
-            } else if let Some(e_idx) = req.opp_entry_idx
-                && e_idx < num_league_entries
+            }
+
+            if completed_outcomes.len() + finished_local_slots.len() >= target_games
+                || pending.is_empty()
             {
-                opp_buckets[e_idx].push(p_idx);
-            } else {
-                opp_buckets.resize(num_league_entries + 1, Vec::new());
-                opp_buckets[num_league_entries].push(p_idx);
+                continue;
             }
-        }
 
-        if !lrn_indices.is_empty() {
-            let lrn_outs = forward_engine_chunked(
-                learner_eng,
-                &lrn_pubs,
-                lrn_oras.as_deref(),
-                &lrn_masks,
-                &lrn_rws,
-                gating,
-            );
-            if let Some(a_eng) = anchor_eng {
-                let anc_outs =
-                    forward_engine_chunked(a_eng, &lrn_pubs, None, &lrn_masks, &lrn_rws, gating);
-                for ((&p_idx, out), a_out) in lrn_indices.iter().zip(lrn_outs).zip(anc_outs) {
-                    resolved[p_idx] = Some(crate::runner::ResolvedTableDecision {
-                        out,
-                        ref_log_probs: Some(a_out.masked_log_probs),
-                    });
+            let p_len = pending.len();
+            let mut resolved: Vec<Option<crate::runner::ResolvedTableDecision>> =
+                (0..p_len).map(|_| None).collect();
+
+            let mut lrn_indices = Vec::with_capacity(p_len);
+            let mut lrn_pubs = Vec::with_capacity(p_len);
+            let mut lrn_oras = cfg.collect_oracle_obs.then(|| Vec::with_capacity(p_len));
+            let mut lrn_masks = Vec::with_capacity(p_len);
+            let mut lrn_rws = Vec::with_capacity(p_len);
+            let mut opp_groups: HashMap<usize, (Arc<InferenceEngine>, Vec<usize>)> = HashMap::new();
+
+            for (p_idx, req) in pending.iter().enumerate() {
+                if req.is_learner_seat {
+                    lrn_indices.push(p_idx);
+                    lrn_pubs.push(req.pub_obs.clone());
+                    if let Some(ref mut oras_vec) = lrn_oras {
+                        oras_vec.push(
+                            req.ora_obs
+                                .clone()
+                                .expect("learner decision collected ora_obs"),
+                        );
+                    }
+                    lrn_masks.push(req.legal_mask);
+                    lrn_rws.push(req.rank_weights);
+                } else {
+                    let opp_eng = local_pool.slots[req.table_slot]
+                        .as_ref()
+                        .and_then(|sl| sl.opp_engines[req.seat as usize].as_ref())
+                        .cloned()
+                        .unwrap_or_else(|| Arc::clone(learner_eng));
+                    let ptr_key = Arc::as_ptr(&opp_eng) as usize;
+                    opp_groups
+                        .entry(ptr_key)
+                        .or_insert_with(|| (opp_eng, Vec::new()))
+                        .1
+                        .push(p_idx);
                 }
-            } else {
-                for (&p_idx, out) in lrn_indices.iter().zip(lrn_outs) {
+            }
+
+            if !lrn_indices.is_empty() {
+                let lrn_outs = forward_engine_chunked(
+                    learner_eng,
+                    &lrn_pubs,
+                    lrn_oras.as_deref(),
+                    &lrn_masks,
+                    &lrn_rws,
+                    gating,
+                );
+                if let Some(a_eng) = anchor_eng {
+                    let anc_outs = forward_engine_chunked(
+                        a_eng, &lrn_pubs, None, &lrn_masks, &lrn_rws, gating,
+                    );
+                    for ((&p_idx, out), a_out) in lrn_indices.iter().zip(lrn_outs).zip(anc_outs) {
+                        resolved[p_idx] = Some(crate::runner::ResolvedTableDecision {
+                            out,
+                            ref_log_probs: Some(a_out.masked_log_probs),
+                        });
+                    }
+                } else {
+                    for (&p_idx, out) in lrn_indices.iter().zip(lrn_outs) {
+                        resolved[p_idx] = Some(crate::runner::ResolvedTableDecision {
+                            out,
+                            ref_log_probs: None,
+                        });
+                    }
+                }
+            }
+
+            for (_ptr_key, (opp_eng, bucket)) in opp_groups {
+                let mut b_pubs = Vec::with_capacity(bucket.len());
+                let mut b_masks = Vec::with_capacity(bucket.len());
+                let mut b_rws = Vec::with_capacity(bucket.len());
+                for &p_idx in &bucket {
+                    let req = &pending[p_idx];
+                    b_pubs.push(req.pub_obs.clone());
+                    b_masks.push(req.legal_mask);
+                    b_rws.push(req.rank_weights);
+                }
+                let b_outs =
+                    forward_engine_chunked(&opp_eng, &b_pubs, None, &b_masks, &b_rws, gating);
+                for (p_idx, out) in bucket.into_iter().zip(b_outs) {
                     resolved[p_idx] = Some(crate::runner::ResolvedTableDecision {
                         out,
                         ref_log_probs: None,
                     });
                 }
             }
-        }
 
-        for (b_idx, bucket) in opp_buckets.into_iter().enumerate() {
-            if bucket.is_empty() {
-                continue;
+            let mut by_slot: Vec<
+                Option<(
+                    crate::runner::PendingTableDecision,
+                    crate::runner::ResolvedTableDecision,
+                )>,
+            > = (0..pool_len).map(|_| None).collect();
+            for (req, res_opt) in pending.into_iter().zip(resolved) {
+                let slot = req.table_slot;
+                by_slot[slot] = Some((req, res_opt.expect("every pending decision resolved")));
             }
-            let opp_eng = if b_idx < num_league_entries {
-                league_ref
-                    .and_then(|lg| lg.entries().get(b_idx))
-                    .map(|e| e.client.engine())
-                    .unwrap_or(learner_eng)
-            } else {
-                learner_eng
-            };
-            let mut b_pubs = Vec::with_capacity(bucket.len());
-            let mut b_masks = Vec::with_capacity(bucket.len());
-            let mut b_rws = Vec::with_capacity(bucket.len());
-            for &p_idx in &bucket {
-                let req = &pending[p_idx];
-                b_pubs.push(req.pub_obs.clone());
-                b_masks.push(req.legal_mask);
-                b_rws.push(req.rank_weights);
-            }
-            let b_outs = forward_engine_chunked(opp_eng, &b_pubs, None, &b_masks, &b_rws, gating);
-            for (&p_idx, out) in bucket.iter().zip(b_outs) {
-                resolved[p_idx] = Some(crate::runner::ResolvedTableDecision {
-                    out,
-                    ref_log_probs: None,
-                });
-            }
-        }
 
-        let mut by_slot: Vec<
-            Option<(
-                crate::runner::PendingTableDecision,
-                crate::runner::ResolvedTableDecision,
-            )>,
-        > = (0..max_local_slots).map(|_| None).collect();
-        for (req, res_opt) in pending.into_iter().zip(resolved) {
-            let slot = req.table_slot;
-            by_slot[slot] = Some((req, res_opt.expect("every pending decision resolved")));
-        }
-
-        slots
-            .par_iter_mut()
-            .zip(by_slot.into_par_iter())
-            .try_for_each(|(slot_opt, item_opt)| -> Result<()> {
-                let (Some(tbl), Some((req, res))) = (slot_opt.as_mut(), item_opt) else {
-                    return Ok(());
-                };
-                let (action, behavior_log_prob) =
-                    sample_policy_action(&res.out, req.legal_mask, cfg.temperature, &mut tbl.rng);
-                if req.is_learner_seat {
-                    let ref_lp = res.ref_log_probs.unwrap_or(res.out.masked_log_probs);
-                    tbl.seat_steps[req.seat as usize].push(crate::buffer::StepRecord {
-                        game_id: tbl.game_id,
-                        seat: req.seat,
-                        kyoku_seq: req.kyoku_seq,
-                        is_micro_followup: req.is_micro_followup,
-                        is_forced: req.is_forced,
-                        pub_obs: req.pub_obs,
-                        ora_obs: req.ora_obs,
-                        rank_weights: req.rank_weights,
-                        legal_mask: req.legal_mask,
-                        action,
-                        behavior_log_prob,
-                        ref_log_probs: ref_lp,
-                        v_public_pred: res.out.v_dp,
-                        v_oracle_pred: res.out.oracle_v_dp,
-                        kyoku_net_delta: 0.0,
-                        post_kyoku_table_v_dp: None,
-                        terminal_v_dp: [0.0; 4],
-                        terminal_utility: 0.0,
-                    });
-                }
-                if !tbl.game.kyoku.apply_action(req.seat, action) {
-                    bail!(
-                        "Failed to apply legal action {:?} for seat {} in phase {:?}",
-                        action,
-                        req.seat,
-                        tbl.game.kyoku.phase
+            local_pool
+                .slots
+                .par_iter_mut()
+                .zip(by_slot.into_par_iter())
+                .try_for_each(|(slot_opt, item_opt)| -> Result<()> {
+                    let (Some(sl), Some((req, res))) = (slot_opt.as_mut(), item_opt) else {
+                        return Ok(());
+                    };
+                    let tbl = &mut sl.tbl;
+                    let (action, behavior_log_prob) = sample_policy_action(
+                        &res.out,
+                        req.legal_mask,
+                        cfg.temperature,
+                        &mut tbl.rng,
                     );
-                }
-                Ok(())
-            })?;
-    }
-
-    // 3. Batch-evaluate `TableValueHead` strictly on Master's locally completed tables (remote Worker packets already include `post_kyoku_table_v_dps`!)
-    if !finished_local_tables.is_empty() {
-        let take_local = target_games
-            .saturating_sub(completed_outcomes.len())
-            .min(finished_local_tables.len());
-        finished_local_tables.truncate(take_local);
-
-        if learner_eng.config().generation == ModelGeneration::V2 {
-            let total_boundaries: usize = finished_local_tables
-                .iter()
-                .map(|t| t.pending_table_queries.len())
-                .sum();
-            if total_boundaries > 0 {
-                let mut tv_meta = Vec::with_capacity(total_boundaries);
-                let mut quad_obs = Vec::with_capacity(total_boundaries);
-                let mut quad_rws = Vec::with_capacity(total_boundaries);
-                for (g_idx, tbl) in finished_local_tables.iter().enumerate() {
-                    for q in &tbl.pending_table_queries {
-                        tv_meta.push((g_idx, q.seat_ranges));
-                        quad_obs.push(q.table_obs_4seat);
-                        quad_rws.push(tbl.rank_weights);
+                    if req.is_learner_seat {
+                        let ref_lp = res.ref_log_probs.unwrap_or(res.out.masked_log_probs);
+                        tbl.seat_steps[req.seat as usize].push(crate::buffer::StepRecord {
+                            game_id: tbl.game_id,
+                            seat: req.seat,
+                            kyoku_seq: req.kyoku_seq,
+                            is_micro_followup: req.is_micro_followup,
+                            is_forced: req.is_forced,
+                            pub_obs: req.pub_obs,
+                            ora_obs: req.ora_obs,
+                            rank_weights: req.rank_weights,
+                            legal_mask: req.legal_mask,
+                            action,
+                            behavior_log_prob,
+                            ref_log_probs: ref_lp,
+                            v_public_pred: res.out.v_dp,
+                            v_oracle_pred: res.out.oracle_v_dp,
+                            kyoku_net_delta: 0.0,
+                            post_kyoku_table_v_dp: None,
+                            terminal_v_dp: [0.0; 4],
+                            terminal_utility: 0.0,
+                        });
                     }
-                }
-                let centered_quads =
-                    eval_centered_table_values_4seat(learner_eng, &quad_obs, &quad_rws);
-                for ((g_idx, seat_ranges), centered_4) in tv_meta.into_iter().zip(centered_quads) {
-                    for (s_idx, range_opt) in seat_ranges.into_iter().enumerate() {
-                        if let Some((step_start, step_end)) = range_opt {
-                            let tv = centered_4[s_idx];
-                            for step in &mut finished_local_tables[g_idx].seat_steps[s_idx]
-                                [step_start..step_end]
-                            {
-                                step.post_kyoku_table_v_dp = Some(tv);
+                    if !tbl.game.kyoku.apply_action(req.seat, action) {
+                        bail!(
+                            "Failed to apply legal action {:?} for seat {} in phase {:?}",
+                            action,
+                            req.seat,
+                            tbl.game.kyoku.phase
+                        );
+                    }
+                    Ok(())
+                })?;
+        }
+
+        // 3. Batch-evaluate `TableValueHead` across ALL locally finished Master tables (zero truncation:
+        //    any surplus outcomes beyond `target_games` roll cleanly into `local_pool.overflow_outcomes`!).
+        if !finished_local_slots.is_empty() {
+            if learner_eng.config().generation == ModelGeneration::V2 {
+                let total_boundaries: usize = finished_local_slots
+                    .iter()
+                    .map(|sl| sl.tbl.pending_table_queries.len())
+                    .sum();
+                if total_boundaries > 0 {
+                    let mut tv_meta = Vec::with_capacity(total_boundaries);
+                    let mut quad_obs = Vec::with_capacity(total_boundaries);
+                    let mut quad_rws = Vec::with_capacity(total_boundaries);
+                    for (g_idx, sl) in finished_local_slots.iter().enumerate() {
+                        for q in &sl.tbl.pending_table_queries {
+                            tv_meta.push((g_idx, q.seat_ranges));
+                            quad_obs.push(q.table_obs_4seat);
+                            quad_rws.push(sl.tbl.rank_weights);
+                        }
+                    }
+                    let centered_quads =
+                        eval_centered_table_values_4seat(learner_eng, &quad_obs, &quad_rws);
+                    for ((g_idx, seat_ranges), centered_4) in
+                        tv_meta.into_iter().zip(centered_quads)
+                    {
+                        for (s_idx, range_opt) in seat_ranges.into_iter().enumerate() {
+                            if let Some((step_start, step_end)) = range_opt {
+                                let tv = centered_4[s_idx];
+                                for step in &mut finished_local_slots[g_idx].tbl.seat_steps[s_idx]
+                                    [step_start..step_end]
+                                {
+                                    step.post_kyoku_table_v_dp = Some(tv);
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        let finalized_local: Vec<CompletedGameOutcome> = finished_local_tables
-            .into_par_iter()
-            .map(finalize_table_outcome)
-            .collect::<Result<Vec<_>>>()?;
-        for out in finalized_local {
-            completed_outcomes.push((out, None));
+            let finalized_local: Vec<(CompletedGameOutcome, u64, u64, [Option<String>; 4])> =
+                finished_local_slots
+                    .into_par_iter()
+                    .map(|sl| {
+                        finalize_table_outcome(sl.tbl)
+                            .map(|out| (out, sl.epoch_rev, sl.generation_id, sl.opp_ids))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+            for (out, f_rev, f_gen, f_ids) in finalized_local {
+                if completed_outcomes.len() < target_games {
+                    completed_outcomes.push((out, OutcomeAttribution::Local(f_ids)));
+                } else if allow_rollover {
+                    local_pool
+                        .overflow_outcomes
+                        .push_back((out, f_rev, f_gen, f_ids));
+                }
+            }
         }
     }
 
     completed_outcomes.truncate(target_games);
     completed_outcomes.sort_by_key(|(o, _)| o.episodes.first().map_or(u64::MAX, |e| e.game_id));
 
-    // 4. Update `OpponentLeague` Elo & winrates (mapping `lag == 1` remote games by `snapshot_id`)
+    // 4. Update `OpponentLeague` Elo & winrates resolving opponent IDs safely across epoch & eviction boundaries
     if let Some(lg) = league.as_mut() {
-        for (out, remote_ctx_opt) in &completed_outcomes {
-            if let Some(ctx) = remote_ctx_opt
-                && ctx.epoch_rev != epoch_rev
-            {
-                let mut opp_ids: [Option<&str>; 4] = [None; 4];
-                if let Some(ref spec) = ctx.league_spec {
-                    for (s, opp_slot) in opp_ids.iter_mut().enumerate() {
-                        if !out.is_learner[s]
-                            && let Some(idx) = out.opp_indices[s]
-                            && let Some((id_str, _)) = spec.entry_models.get(idx)
-                        {
-                            *opp_slot = Some(id_str.as_str());
+        for (out, attr) in &completed_outcomes {
+            match attr {
+                OutcomeAttribution::Remote(ctx) => {
+                    if ctx.epoch_rev != epoch_rev {
+                        let mut opp_ids: [Option<&str>; 4] = [None; 4];
+                        if let Some(ref spec) = ctx.league_spec {
+                            for (s, opp_slot) in opp_ids.iter_mut().enumerate() {
+                                if !out.is_learner[s]
+                                    && let Some(idx) = out.opp_indices[s]
+                                    && let Some((id_str, _)) = spec.entry_models.get(idx)
+                                {
+                                    *opp_slot = Some(id_str.as_str());
+                                }
+                            }
                         }
+                        lg.record_game_outcome_by_ids(&opp_ids, &out.is_learner, out.final_ranks);
+                    } else {
+                        lg.record_game_outcome(&out.opp_indices, &out.is_learner, out.final_ranks);
                     }
                 }
-                lg.record_game_outcome_by_ids(&opp_ids, &out.is_learner, out.final_ranks);
-            } else {
-                lg.record_game_outcome(&out.opp_indices, &out.is_learner, out.final_ranks);
+                OutcomeAttribution::Local(local_ids) => {
+                    let opp_ids: [Option<&str>; 4] =
+                        std::array::from_fn(|s| local_ids[s].as_deref());
+                    lg.record_game_outcome_by_ids(&opp_ids, &out.is_learner, out.final_ranks);
+                }
             }
         }
     }
@@ -2950,6 +3158,46 @@ impl WorkerModelCache {
         Ok(eng)
     }
 
+    /// Promote an already-resident RAM/VRAM model (such as a `challenger` just evaluated in `DuplicateEval`
+    /// that subsequently entered `OpponentLeague` or became `Magnet`) to disk-backed immutable status
+    /// so `retain_active_and_cap_ram` never evicts it without a `.safetensors.gz` disk backup.
+    fn promote_immutable_to_disk(&mut self, model_key: &str) {
+        let needs_disk_write = match self.engines.get_mut(model_key) {
+            Some((_, disk_cached)) if !*disk_cached => {
+                *disk_cached = true;
+                !self.disk_path(model_key).is_file()
+            }
+            _ => false,
+        };
+        if needs_disk_write {
+            let raw_opt: Option<Vec<u8>> = self
+                .lookup_base_bytes(model_key)
+                .map(|b| b.to_vec())
+                .or_else(|| {
+                    self.engines.get(model_key).and_then(|(eng, _)| {
+                        eng.export_weights()
+                            .to_safetensors_bytes(self.wire_dtype, false)
+                            .ok()
+                    })
+                });
+            if let Some(raw_st) = raw_opt
+                && let Ok(gz) = gzip_compress_fast(&raw_st)
+            {
+                let _ = fs::create_dir_all(&self.cache_dir);
+                let dst = self.disk_path(model_key);
+                let tmp = self.cache_dir.join(format!(
+                    ".tmp_prom_{}_{}.gz",
+                    std::process::id(),
+                    &model_key[..model_key.len().min(16)]
+                ));
+                if fs::write(&tmp, &gz).is_ok() {
+                    let _ = fs::rename(&tmp, &dst);
+                }
+                self.cap_disk_cache_files(48);
+            }
+        }
+    }
+
     /// Prune transient (`!cache_on_disk`) models not referenced by `retain_keys`, and cap total in-VRAM
     /// cached models so Worker VRAM remains strictly bounded (`< 2.5 GiB`) across multi-thousand-epoch runs.
     fn retain_active_and_cap_ram(&mut self, retain_keys: &HashSet<String>) {
@@ -3079,6 +3327,30 @@ fn set_maybe_tls_read_timeout(
     }
 }
 
+/// Reliable outbound WebSocket send over `ws://` & `rustls` `wss://`:
+/// Temporarily widens the underlying `TcpStream` read timeout (preventing the 15ms poll timeout
+/// from aborting `rustls::StreamOwned::complete_io` during TLS write backpressure) and flushes
+/// `tungstenite`'s queued frame buffer across transient `WouldBlock / TimedOut` conditions.
+fn ws_send_worker(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>, msg: Message) -> Result<()> {
+    set_maybe_tls_read_timeout(ws, Some(Duration::from_secs(45)));
+    let mut res = ws.send(msg);
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while let Err(WsError::Io(ref io_err)) = res {
+        if matches!(
+            io_err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ) && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(2));
+            res = ws.flush();
+        } else {
+            break;
+        }
+    }
+    set_maybe_tls_read_timeout(ws, Some(Duration::from_millis(15)));
+    res.map_err(Into::into)
+}
+
 fn required_model_keys_for_job(job: &ActiveJobSpec) -> Vec<String> {
     let mut keys = Vec::new();
     match job {
@@ -3137,8 +3409,24 @@ pub fn run_worker(cfg: WorkerClientConfig) -> Result<()> {
         "CPU (FP32)".to_string()
     };
 
+    let (cmd_tx, cmd_rx) = unbounded::<ComputeJobCmd>();
+    let (res_tx, res_rx) = unbounded::<ComputeResultMsg>();
+    let compute_stop = Arc::clone(&cfg.stop_flag);
+    let worker_num_envs = cfg.num_envs.max(1);
+
+    // Persistent GPU/CPU rollout thread survives transient WebSocket / tunnel reconnects so
+    // in-flight Hanchan tables keep advancing on GPU with 0 lost compute!
+    let compute_thread = thread::Builder::new()
+        .name("janri-worker-compute".to_string())
+        .stack_size(WORKER_THREAD_STACK_BYTES)
+        .spawn(move || {
+            run_worker_compute_loop(worker_num_envs, cmd_rx, res_tx, compute_stop);
+        })
+        .context("failed to spawn janri-worker-compute thread")?;
+
     let mut sessions_run = 0usize;
     let mut backoff_ms = 250u64;
+    let mut fatal_err: Option<anyhow::Error> = None;
 
     while !cfg.stop_flag.load(Ordering::Relaxed) {
         if let Some(max_s) = cfg.max_sessions
@@ -3148,7 +3436,7 @@ pub fn run_worker(cfg: WorkerClientConfig) -> Result<()> {
         }
         sessions_run += 1;
 
-        match run_single_worker_session(&cfg, &device_info, &model_cache) {
+        match run_single_worker_session(&cfg, &device_info, &model_cache, &cmd_tx, &res_rx) {
             Ok(()) => {
                 backoff_ms = 250;
             }
@@ -3157,10 +3445,11 @@ pub fn run_worker(cfg: WorkerClientConfig) -> Result<()> {
                     break;
                 }
                 if cfg.max_sessions.is_some_and(|m| sessions_run >= m) {
-                    return Err(err);
+                    fatal_err = Some(err);
+                    break;
                 }
                 eprintln!(
-                    "[janri-worker] session disconnected ({err:#}); reconnecting in {backoff_ms}ms..."
+                    "[janri-worker] session disconnected ({err:#}); reconnecting in {backoff_ms}ms (GPU tables still running)..."
                 );
             }
         }
@@ -3177,6 +3466,11 @@ pub fn run_worker(cfg: WorkerClientConfig) -> Result<()> {
         backoff_ms = (backoff_ms * 2).min(10_000);
     }
 
+    let _ = cmd_tx.send(ComputeJobCmd::Shutdown);
+    let _ = compute_thread.join();
+    if let Some(err) = fatal_err {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -3184,6 +3478,8 @@ fn run_single_worker_session(
     cfg: &WorkerClientConfig,
     device_info: &str,
     model_cache: &Arc<RwLock<WorkerModelCache>>,
+    cmd_tx: &Sender<ComputeJobCmd>,
+    res_rx: &Receiver<ComputeResultMsg>,
 ) -> Result<()> {
     let mut req = cfg
         .connect_url
@@ -3247,21 +3543,9 @@ fn run_single_worker_session(
 
     set_maybe_tls_read_timeout(&ws, Some(Duration::from_millis(15)));
 
-    let (cmd_tx, cmd_rx) = unbounded::<ComputeJobCmd>();
-    let (res_tx, res_rx) = unbounded::<ComputeResultMsg>();
-    let compute_stop = Arc::clone(&cfg.stop_flag);
-    let worker_num_envs = cfg.num_envs.max(1);
-
-    let compute_thread = thread::Builder::new()
-        .name("janri-worker-compute".to_string())
-        .stack_size(WORKER_THREAD_STACK_BYTES)
-        .spawn(move || {
-            run_worker_compute_loop(worker_num_envs, cmd_rx, res_tx, compute_stop);
-        })
-        .context("failed to spawn janri-worker-compute thread")?;
-
     let mut pending_job: Option<ActiveJobSpec> = None;
     let mut prev_epoch_retain_keys: Vec<String> = Vec::new();
+    let mut last_sp_retain_keys: Vec<String> = Vec::new();
     let mut active_job_id: u64 = 0;
     let mut lease_in_flight = false;
     let mut lease_retry_after: Option<Instant> = None;
@@ -3274,6 +3558,7 @@ fn run_single_worker_session(
 
     let try_activate_pending_job = |pending_job: &mut Option<ActiveJobSpec>,
                                     prev_retain: &mut Vec<String>,
+                                    last_sp_retain: &mut Vec<String>,
                                     active_job_id: &mut u64,
                                     lease_in_flight: &mut bool,
                                     lease_retry_after: &mut Option<Instant>,
@@ -3295,8 +3580,6 @@ fn run_single_worker_session(
             cache.candidate_base_keys()
         };
         if !missing.is_empty() {
-            // Fetch missing models sequentially one at a time so each newly downloaded model
-            // immediately becomes an in-RAM `XOR` delta baseline for subsequent models in `missing`!
             if requested_models.is_empty() {
                 let next_k = missing.into_iter().next().unwrap();
                 requested_models.insert(next_k.clone());
@@ -3305,16 +3588,23 @@ fn run_single_worker_session(
                     base_model_key,
                     base_model_keys,
                 };
-                ws.send(Message::Text(serde_json::to_string(&fetch)?.into()))?;
+                ws_send_worker(ws, Message::Text(serde_json::to_string(&fetch)?.into()))?;
             }
             return Ok(());
         }
 
         // All required models for `job` are loaded in RAM/VRAM! Activate immediately on compute thread!
         let job_owned = pending_job.take().unwrap();
-        let mut keep_set: HashSet<String> = prev_retain.iter().cloned().collect();
+        let mut keep_set: HashSet<String> = prev_retain
+            .iter()
+            .chain(last_sp_retain.iter())
+            .cloned()
+            .collect();
         for k in &req_keys {
             keep_set.insert(k.clone());
+        }
+        if matches!(job_owned, ActiveJobSpec::SelfPlay { .. }) {
+            *last_sp_retain = req_keys.clone();
         }
         *prev_retain = req_keys;
 
@@ -3340,6 +3630,7 @@ fn run_single_worker_session(
                     .get_or_try_load_disk(&learner_key)
                     .expect("verified learner_key loaded");
                 let ref_anchor_eng = ref_anchor_key.as_ref().map(|rk| {
+                    cache.promote_immutable_to_disk(rk);
                     cache
                         .get_or_try_load_disk(rk)
                         .expect("verified anchor loaded")
@@ -3350,6 +3641,7 @@ fn run_single_worker_session(
                     for ((_, hk), &prob) in spec.entry_models.iter().zip(spec.sampling_probs.iter())
                     {
                         if prob > 0.0 {
+                            cache.promote_immutable_to_disk(hk);
                             opp_engines.push(cache.get_or_try_load_disk(hk));
                         } else {
                             opp_engines.push(None);
@@ -3381,6 +3673,9 @@ fn run_single_worker_session(
                 anchor_key,
             } => {
                 let mut cache = model_cache.write();
+                if anchor_key != challenger_key {
+                    cache.promote_immutable_to_disk(&anchor_key);
+                }
                 let challenger_eng = cache
                     .get_or_try_load_disk(&challenger_key)
                     .expect("verified challenger_key loaded");
@@ -3415,10 +3710,11 @@ fn run_single_worker_session(
                     if job_id == active_job_id && !lease_in_flight && retry_ready {
                         lease_in_flight = true;
                         let req_msg = WorkerToCoordMsg::RequestLease { job_id, max_items };
-                        if let Err(e) =
-                            ws.send(Message::Text(serde_json::to_string(&req_msg)?.into()))
-                        {
-                            session_err = Some(e.into());
+                        if let Err(e) = ws_send_worker(
+                            &mut ws,
+                            Message::Text(serde_json::to_string(&req_msg)?.into()),
+                        ) {
+                            session_err = Some(e);
                             break;
                         }
                     }
@@ -3426,8 +3722,8 @@ fn run_single_worker_session(
                 ComputeResultMsg::SelfPlayGames(games) => {
                     if !games.is_empty() {
                         let frame = encode_self_play_batch_frame(&games)?;
-                        if let Err(e) = ws.send(Message::Binary(frame.into())) {
-                            session_err = Some(e.into());
+                        if let Err(e) = ws_send_worker(&mut ws, Message::Binary(frame.into())) {
+                            session_err = Some(e);
                             break;
                         }
                     }
@@ -3439,8 +3735,8 @@ fn run_single_worker_session(
                 } => {
                     if !items.is_empty() {
                         let frame = encode_duplicate_batch_frame(job_id, lease_id, &items)?;
-                        if let Err(e) = ws.send(Message::Binary(frame.into())) {
-                            session_err = Some(e.into());
+                        if let Err(e) = ws_send_worker(&mut ws, Message::Binary(frame.into())) {
+                            session_err = Some(e);
                             break;
                         }
                     }
@@ -3465,8 +3761,10 @@ fn run_single_worker_session(
                 active_tables: latest_active_tables,
                 completed_games: latest_completed_games,
             };
-            if let Err(e) = ws.send(Message::Text(serde_json::to_string(&hb)?.into())) {
-                session_err = Some(e.into());
+            if let Err(e) =
+                ws_send_worker(&mut ws, Message::Text(serde_json::to_string(&hb)?.into()))
+            {
+                session_err = Some(e);
                 break;
             }
         }
@@ -3483,6 +3781,7 @@ fn run_single_worker_session(
                             try_activate_pending_job(
                                 &mut pending_job,
                                 &mut prev_epoch_retain_keys,
+                                &mut last_sp_retain_keys,
                                 &mut active_job_id,
                                 &mut lease_in_flight,
                                 &mut lease_retry_after,
@@ -3581,7 +3880,7 @@ fn run_single_worker_session(
                             if let Err(err) = insert_res {
                                 if completed.is_xor_delta {
                                     eprintln!(
-                                        "[janri-worker] XOR-delta fallback to full fetch for {}: {err:#}",
+                                        "[janri-worker] delta fallback to full fetch for {}: {err:#}",
                                         &model_key[..model_key.len().min(12)]
                                     );
                                     model_cache.write().clear_xor_bases();
@@ -3590,9 +3889,10 @@ fn run_single_worker_session(
                                         base_model_key: None,
                                         base_model_keys: Vec::new(),
                                     };
-                                    ws.send(Message::Text(
-                                        serde_json::to_string(&retry_fetch)?.into(),
-                                    ))?;
+                                    ws_send_worker(
+                                        &mut ws,
+                                        Message::Text(serde_json::to_string(&retry_fetch)?.into()),
+                                    )?;
                                     continue;
                                 }
                                 return Err(err);
@@ -3601,6 +3901,7 @@ fn run_single_worker_session(
                             try_activate_pending_job(
                                 &mut pending_job,
                                 &mut prev_epoch_retain_keys,
+                                &mut last_sp_retain_keys,
                                 &mut active_job_id,
                                 &mut lease_in_flight,
                                 &mut lease_retry_after,
@@ -3611,8 +3912,8 @@ fn run_single_worker_session(
                     }
                 }
                 Message::Ping(p) => {
-                    if let Err(e) = ws.send(Message::Pong(p)) {
-                        session_err = Some(e.into());
+                    if let Err(e) = ws_send_worker(&mut ws, Message::Pong(p)) {
+                        session_err = Some(e);
                         break;
                     }
                 }
@@ -3632,9 +3933,7 @@ fn run_single_worker_session(
         }
     }
 
-    let _ = cmd_tx.send(ComputeJobCmd::Shutdown);
     let _ = ws.close(None);
-    let _ = compute_thread.join();
 
     if let Some(e) = session_err {
         return Err(e);
@@ -3893,12 +4192,11 @@ fn run_worker_compute_loop(
                             &mut out_sp_buffer,
                         )));
                     }
+                    // Pause `sp_slots` in CPU RAM (`0` GPU VRAM cost) instead of wiping them so
+                    // in-flight South-round self-play tables resume seamlessly after `DuplicateEval`
+                    // (or filter out automatically if `Magnet` promotes and increments `generation_id`).
                     cur_sp_spec = None;
                     sp_seed_queue.clear();
-                    for s in &mut sp_slots {
-                        *s = None;
-                    }
-                    active_sp_count = 0;
 
                     dup_ws_queue.clear();
                     dup_flat_queue.clear();
@@ -4431,7 +4729,11 @@ fn run_worker_compute_loop(
         if last_status.elapsed() >= Duration::from_secs(2) {
             last_status = Instant::now();
             let _ = res_tx.send(ComputeResultMsg::Status {
-                active_tables: active_sp_count + active_dup_count,
+                active_tables: if cur_dup_spec.is_some() {
+                    active_dup_count
+                } else {
+                    active_sp_count
+                },
                 completed_games: completed_games_total,
             });
         }

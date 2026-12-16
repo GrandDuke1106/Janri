@@ -768,8 +768,8 @@ pub struct TrainV2RnadArgs {
     pub gae_lambda: f32,
     #[arg(long, default_value_t = 0.18)]
     pub clip_eps: f32,
-    /// `R-NaD` Nash regularization magnet KL coefficient aligned with deterministic `rms(w)` physical utility scale (`0.05` default).
-    #[arg(long, default_value_t = 0.05)]
+    /// `R-NaD` Nash regularization magnet KL coefficient aligned with deterministic `rms(w)` physical utility scale (`0.018` default).
+    #[arg(long, default_value_t = 0.018)]
     pub eta_rnad: f32,
     /// Adaptive policy entropy floor in nats (`0.26` default; `0.0` disables entropy guard).
     #[arg(long, default_value_t = 0.26)]
