@@ -292,6 +292,7 @@ struct TorchEngineImpl {
 
     struct RlCudaGraphState {
         bool captured = false;
+        bool capture_failed = false;
         int64_t B = 0;
         bool has_ora = false;
         bool has_v2_sp = false;
@@ -1708,16 +1709,6 @@ void janri_torch_export_params(void* handle, float* const* out_ptrs, const int64
     torch::NoGradGuard no_grad;
     auto* eng = static_cast<TorchEngineImpl*>(handle);
     c10::OptionalDeviceGuard dev_guard(eng->device);
-    if (eng->is_train) {
-        // Release the RL CUDA Graph private activation pool at the end of each epoch's minibatch
-        // loop so `DuplicateEval`, `Magnet` gates, and self-play have full GPU VRAM headroom.
-        eng->reset_rl_cuda_graph();
-#ifdef JANRI_HAS_CUDA_GRAPH
-        if (eng->device.is_cuda()) {
-            c10::cuda::CUDACachingAllocator::emptyCache();
-        }
-#endif
-    }
     for (size_t i = 0; i < eng->master_params.size(); ++i) {
         auto cpu_t = eng->master_params[i].detach().to(torch::kCPU, torch::kFloat32).contiguous();
         std::memcpy(out_ptrs[i], cpu_t.data_ptr<float>(), static_cast<size_t>(numels[i]) * sizeof(float));
@@ -2643,6 +2634,7 @@ void janri_torch_train_rl_step(
     const bool has_ev = eng->is_v2 && (events_u32_nullable != nullptr && event_lens_nullable != nullptr);
     const bool allow_rl_graph = dev.is_cuda()
         && eng->replicas.empty()
+        && !eng->rl_graph.capture_failed
         && (B >= 64)
         && (std::getenv("JANRI_DISABLE_CUDA_GRAPH") == nullptr);
 
@@ -2854,8 +2846,10 @@ void janri_torch_train_rl_step(
                 out_metrics9[7] = p_ptr[6];
                 out_metrics9[8] = p_ptr[7];
                 return;
-            } catch (const std::exception&) {
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[janri-cuda-graph] RL graph capture fallback to eager: %s\n", e.what());
                 eng->reset_rl_cuda_graph();
+                eng->rl_graph.capture_failed = true;
                 if (dev.is_cuda()) {
                     c10::cuda::CUDACachingAllocator::emptyCache();
                 }

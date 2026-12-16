@@ -196,7 +196,16 @@ fn compile_libtorch_bridge() {
             if cname == "libcudart.so" {
                 println!("cargo:rustc-link-lib=dylib=cudart");
             } else {
-                println!("cargo:rustc-link-arg=-l:{cname}");
+                #[cfg(unix)]
+                if let Ok(out_dir_str) = std::env::var("OUT_DIR") {
+                    let out_dir = std::path::PathBuf::from(out_dir_str);
+                    let sym_path = out_dir.join("libcudart.so");
+                    let _ = std::fs::remove_file(&sym_path);
+                    if std::os::unix::fs::symlink(cdir.join(cname), &sym_path).is_ok() {
+                        println!("cargo:rustc-link-search=native={}", out_dir.display());
+                        println!("cargo:rustc-link-lib=dylib=cudart");
+                    }
+                }
             }
         }
         println!("cargo:rustc-link-arg=-Wl,--as-needed");
