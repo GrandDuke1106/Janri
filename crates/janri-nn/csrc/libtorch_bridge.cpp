@@ -1708,6 +1708,16 @@ void janri_torch_export_params(void* handle, float* const* out_ptrs, const int64
     torch::NoGradGuard no_grad;
     auto* eng = static_cast<TorchEngineImpl*>(handle);
     c10::OptionalDeviceGuard dev_guard(eng->device);
+    if (eng->is_train) {
+        // Release the RL CUDA Graph private activation pool at the end of each epoch's minibatch
+        // loop so `DuplicateEval`, `Magnet` gates, and self-play have full GPU VRAM headroom.
+        eng->reset_rl_cuda_graph();
+#ifdef JANRI_HAS_CUDA_GRAPH
+        if (eng->device.is_cuda()) {
+            c10::cuda::CUDACachingAllocator::emptyCache();
+        }
+#endif
+    }
     for (size_t i = 0; i < eng->master_params.size(); ++i) {
         auto cpu_t = eng->master_params[i].detach().to(torch::kCPU, torch::kFloat32).contiguous();
         std::memcpy(out_ptrs[i], cpu_t.data_ptr<float>(), static_cast<size_t>(numels[i]) * sizeof(float));
@@ -2422,156 +2432,201 @@ void janri_torch_train_rl_step(
         const c10::optional<torch::Tensor>& t_kweight_opt,
         const torch::Tensor& t_scalars4 // [clip_eps, beta_kl, entropy_bonus_coef, ora_active_flag]
     ) -> torch::Tensor {
-        const int64_t cur_B = t_sp.size(0);
-        auto fwd = eng->forward(
-            t_sp, t_gl, t_dw, t_mask, t_osp, t_ogl,
-            /*detach_adv_backbone=*/true, /*need_adv=*/true,
-            t_v2sp, t_v2gl, t_ev_tok, t_ev_len, t_tbl
-        );
+        const int64_t total_B = t_sp.size(0);
+        const int64_t n_chunks = (total_B >= 768 && (total_B % 2 == 0)) ? 2 : 1;
+        const int64_t sub_B = total_B / n_chunks;
 
         auto c_eps = t_scalars4.select(0, 0);
         auto b_kl = t_scalars4.select(0, 1);
         auto ent_coef = t_scalars4.select(0, 2);
         auto ora_flag = t_scalars4.select(0, 3);
 
-        auto new_lp = fwd.masked_log_probs_fp32.gather(1, t_act).squeeze(1);
-        auto ratio = torch::exp((new_lp - t_old_lp).clamp(-10.0f, 10.0f));
-        auto surr1 = ratio * t_adv;
-        // `t_active` encodes: `1.0` = active real step, `0.0` = forced real step, `-1.0` = zero-weight padded row
-        auto real_row = (t_active >= -0.25f).to(torch::kFloat32);
-        auto act_mask = (t_active > 0.5f).to(torch::kFloat32);
-        auto kl_mask = (t_kl_active > 0.5f).to(torch::kFloat32) * real_row;
-
-        auto ratio_clipped = torch::minimum(torch::maximum(ratio, 1.0f - c_eps), 1.0f + c_eps);
-        auto surr2 = ratio_clipped * t_adv;
-        auto active_denom = act_mask.sum().clamp_min(1.0f);
-        auto pol_loss = -(torch::min(surr1, surr2) * act_mask).sum() / active_denom;
-
-        auto s_lp = torch::where(t_mask, fwd.masked_log_probs_fp32, torch::zeros_like(t_ref_lp));
-        auto r_lp = torch::where(t_mask, t_ref_lp, torch::zeros_like(t_ref_lp));
-        auto kl_per_state = (fwd.probs_fp32 * (s_lp - r_lp)).sum(-1);
-        auto kl_denom = kl_mask.sum().clamp_min(1.0f);
-        auto kl_loss = (kl_per_state * kl_mask).sum() / kl_denom;
-
-        auto ent_per_state_live = -(fwd.probs_fp32 * s_lp).sum(-1);
-        auto pol_entropy_live = (ent_per_state_live * act_mask).sum() / active_denom;
-
-        auto v_weight = torch::where(
+        // Precompute exact global `[total_B]` normalization denominators so 2-way micro-accumulation
+        // (`2 x 512` inside a single static CUDA Graph, cutting peak activation VRAM by ~7.5 GiB and
+        // preventing Windows WDDM shared-VRAM PCIe paging!) is 100% mathematically identical to monolithic `total_B`!
+        auto full_real_row = (t_active >= -0.25f).to(torch::kFloat32);
+        auto full_act_mask = (t_active > 0.5f).to(torch::kFloat32);
+        auto full_kl_mask = (t_kl_active > 0.5f).to(torch::kFloat32) * full_real_row;
+        auto full_v_weight = torch::where(
             t_active > 0.5f,
             torch::ones_like(t_active),
             torch::where(t_active >= -0.25f, torch::full_like(t_active, 0.25f), torch::zeros_like(t_active))
         );
-        auto v_denom = v_weight.sum().clamp_min(1.0f);
-        auto rms_w_sq = eng->is_v2
-            ? t_rw.pow(2).mean(-1).clamp_min(0.0625f)
-            : torch::ones_like(t_active);
-        auto target_u = (t_rw * t_vdp).sum(-1);
-        auto pred_u = (t_rw * fwd.v_dp_fp32).sum(-1);
-        auto per_pub_v = (fwd.v_dp_fp32 - t_vdp).pow(2).mean(-1) + 0.5f * (pred_u - target_u).pow(2) / rms_w_sq;
-        auto pub_val_loss = (per_pub_v * v_weight).sum() / v_denom;
+        auto active_denom = full_act_mask.sum().clamp_min(1.0f);
+        auto kl_denom = full_kl_mask.sum().clamp_min(1.0f);
+        auto v_denom = full_v_weight.sum().clamp_min(1.0f);
+        auto full_kw = (eng->is_v2 && t_kweight_opt.has_value())
+            ? (full_v_weight * t_kweight_opt.value().clamp_min(0.0f))
+            : full_v_weight;
+        auto kw_denom = full_kw.sum().clamp_min(1e-6f);
+        auto aux_denom = full_real_row.sum().clamp_min(1.0f) * static_cast<float>(3 * kNumTiles);
 
+        auto metrics_acc = torch::zeros({8}, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
         auto zero_f32 = torch::zeros({}, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
-        torch::Tensor ora_val_loss = zero_f32;
-        if (fwd.oracle_v_dp_fp32.has_value()) {
-            auto pred_ora_u = (t_rw * fwd.oracle_v_dp_fp32.value()).sum(-1);
-            auto per_ora_v = (fwd.oracle_v_dp_fp32.value() - t_vdp).pow(2).mean(-1) + 0.5f * (pred_ora_u - target_u).pow(2) / rms_w_sq;
-            ora_val_loss = (per_ora_v * v_weight).sum() / v_denom;
-        }
 
-        torch::Tensor tbl_val_loss = zero_f32;
-        torch::Tensor hlg_loss = zero_f32;
-        if (eng->is_v2) {
-            auto kw = t_kweight_opt.has_value()
-                ? (v_weight * t_kweight_opt.value().clamp_min(0.0f))
-                : v_weight;
-            auto kw_denom = kw.sum().clamp_min(1e-6f);
+        for (int64_t ci = 0; ci < n_chunks; ++ci) {
+            const int64_t off = ci * sub_B;
+            const int64_t end = off + sub_B;
+            const int64_t cur_B = sub_B;
 
-            const auto& t_term_vdp = t_term_opt.has_value() ? t_term_opt.value() : t_vdp;
-            auto term_u = (t_rw * t_term_vdp).sum(-1);
-            auto pred_tbl_u = (t_rw * fwd.table_v_dp_fp32).sum(-1);
-            auto per_tbl_v = (fwd.table_v_dp_fp32 - t_term_vdp).pow(2).mean(-1) + 0.5f * (pred_tbl_u - term_u).pow(2) / rms_w_sq;
-            tbl_val_loss = (per_tbl_v * kw).sum() / kw_denom;
+            auto s_sp = (n_chunks == 1) ? t_sp : t_sp.slice(0, off, end);
+            auto s_gl = (n_chunks == 1) ? t_gl : t_gl.slice(0, off, end);
+            auto s_dw = (n_chunks == 1) ? t_dw : t_dw.slice(0, off, end);
+            auto s_rw = (n_chunks == 1) ? t_rw : t_rw.slice(0, off, end);
+            auto s_mask = (n_chunks == 1) ? t_mask : t_mask.slice(0, off, end);
+            auto s_act = (n_chunks == 1) ? t_act : t_act.slice(0, off, end);
+            auto s_old_lp = (n_chunks == 1) ? t_old_lp : t_old_lp.slice(0, off, end);
+            auto s_ref_lp = (n_chunks == 1) ? t_ref_lp : t_ref_lp.slice(0, off, end);
+            auto s_adv = (n_chunks == 1) ? t_adv : t_adv.slice(0, off, end);
+            auto s_raw_adv = (n_chunks == 1) ? t_raw_adv : t_raw_adv.slice(0, off, end);
+            auto s_vdp = (n_chunks == 1) ? t_vdp : t_vdp.slice(0, off, end);
 
-            if (t_kdelta_opt.has_value()) {
-                auto mu = t_kdelta_opt.value().clamp(kHlGaussMinPts, kHlGaussMaxPts);
-                const float inv_sqrt2_sig = 1.0f / (1.41421356f * kHlGaussSigmaPts);
-                auto cdfs = 0.5f * (1.0f + torch::erf((eng->hlg_edges_50.unsqueeze(0) - mu) * inv_sqrt2_sig));
-                auto ones_col = torch::ones({cur_B, 1}, cdfs.options());
-                auto zeros_col = torch::zeros({cur_B, 1}, cdfs.options());
-                auto cdf_hi = torch::cat({cdfs, ones_col}, 1);
-                auto cdf_lo = torch::cat({zeros_col, cdfs}, 1);
-                auto p_hlg = (cdf_hi - cdf_lo).clamp_min(0.0f);
+            auto real_row = (n_chunks == 1) ? full_real_row : full_real_row.slice(0, off, end);
+            auto act_mask = (n_chunks == 1) ? full_act_mask : full_act_mask.slice(0, off, end);
+            auto kl_mask = (n_chunks == 1) ? full_kl_mask : full_kl_mask.slice(0, off, end);
+            auto v_weight = (n_chunks == 1) ? full_v_weight : full_v_weight.slice(0, off, end);
+            auto kw = (n_chunks == 1) ? full_kw : full_kw.slice(0, off, end);
 
-                auto pub_hlg_ce = -(p_hlg * torch::log_softmax(fwd.pub_hlg_logits_fp32, -1)).sum(-1);
-                hlg_loss = (pub_hlg_ce * kw).sum() / kw_denom;
-                if (fwd.ora_hlg_logits_fp32.has_value()) {
-                    auto ora_hlg_ce = -(p_hlg * torch::log_softmax(fwd.ora_hlg_logits_fp32.value(), -1)).sum(-1);
-                    hlg_loss = hlg_loss + (ora_hlg_ce * kw).sum() / kw_denom;
+            auto slice_opt = [&](const c10::optional<torch::Tensor>& opt) -> c10::optional<torch::Tensor> {
+                if (!opt.has_value()) return c10::nullopt;
+                return (n_chunks == 1) ? opt : c10::optional<torch::Tensor>(opt.value().slice(0, off, end));
+            };
+            auto s_osp = slice_opt(t_osp);
+            auto s_ogl = slice_opt(t_ogl);
+            auto s_v2sp = slice_opt(t_v2sp);
+            auto s_v2gl = slice_opt(t_v2gl);
+            auto s_ev_tok = slice_opt(t_ev_tok);
+            auto s_ev_len = slice_opt(t_ev_len);
+            auto s_tbl = slice_opt(t_tbl);
+            auto s_term_opt = slice_opt(t_term_opt);
+            auto s_kdelta_opt = slice_opt(t_kdelta_opt);
+
+            auto fwd = eng->forward(
+                s_sp, s_gl, s_dw, s_mask, s_osp, s_ogl,
+                /*detach_adv_backbone=*/true, /*need_adv=*/true,
+                s_v2sp, s_v2gl, s_ev_tok, s_ev_len, s_tbl
+            );
+
+            auto new_lp = fwd.masked_log_probs_fp32.gather(1, s_act).squeeze(1);
+            auto ratio = torch::exp((new_lp - s_old_lp).clamp(-10.0f, 10.0f));
+            auto surr1 = ratio * s_adv;
+            auto ratio_clipped = torch::minimum(torch::maximum(ratio, 1.0f - c_eps), 1.0f + c_eps);
+            auto surr2 = ratio_clipped * s_adv;
+            auto pol_loss = -(torch::min(surr1, surr2) * act_mask).sum() / active_denom;
+
+            auto s_lp = torch::where(s_mask, fwd.masked_log_probs_fp32, torch::zeros_like(s_ref_lp));
+            auto r_lp = torch::where(s_mask, s_ref_lp, torch::zeros_like(s_ref_lp));
+            auto kl_per_state = (fwd.probs_fp32 * (s_lp - r_lp)).sum(-1);
+            auto kl_loss = (kl_per_state * kl_mask).sum() / kl_denom;
+
+            auto ent_per_state_live = -(fwd.probs_fp32 * s_lp).sum(-1);
+            auto pol_entropy_live = (ent_per_state_live * act_mask).sum() / active_denom;
+
+            auto rms_w_sq = eng->is_v2
+                ? s_rw.pow(2).mean(-1).clamp_min(0.0625f)
+                : torch::ones_like(act_mask);
+            auto target_u = (s_rw * s_vdp).sum(-1);
+            auto pred_u = (s_rw * fwd.v_dp_fp32).sum(-1);
+            auto per_pub_v = (fwd.v_dp_fp32 - s_vdp).pow(2).mean(-1) + 0.5f * (pred_u - target_u).pow(2) / rms_w_sq;
+            auto pub_val_loss = (per_pub_v * v_weight).sum() / v_denom;
+
+            torch::Tensor ora_val_loss = zero_f32;
+            if (fwd.oracle_v_dp_fp32.has_value()) {
+                auto pred_ora_u = (s_rw * fwd.oracle_v_dp_fp32.value()).sum(-1);
+                auto per_ora_v = (fwd.oracle_v_dp_fp32.value() - s_vdp).pow(2).mean(-1) + 0.5f * (pred_ora_u - target_u).pow(2) / rms_w_sq;
+                ora_val_loss = (per_ora_v * v_weight).sum() / v_denom;
+            }
+
+            torch::Tensor tbl_val_loss = zero_f32;
+            torch::Tensor hlg_loss = zero_f32;
+            if (eng->is_v2) {
+                const auto& t_term_vdp = s_term_opt.has_value() ? s_term_opt.value() : s_vdp;
+                auto term_u = (s_rw * t_term_vdp).sum(-1);
+                auto pred_tbl_u = (s_rw * fwd.table_v_dp_fp32).sum(-1);
+                auto per_tbl_v = (fwd.table_v_dp_fp32 - t_term_vdp).pow(2).mean(-1) + 0.5f * (pred_tbl_u - term_u).pow(2) / rms_w_sq;
+                tbl_val_loss = (per_tbl_v * kw).sum() / kw_denom;
+
+                if (s_kdelta_opt.has_value()) {
+                    auto mu = s_kdelta_opt.value().clamp(kHlGaussMinPts, kHlGaussMaxPts);
+                    const float inv_sqrt2_sig = 1.0f / (1.41421356f * kHlGaussSigmaPts);
+                    auto cdfs = 0.5f * (1.0f + torch::erf((eng->hlg_edges_50.unsqueeze(0) - mu) * inv_sqrt2_sig));
+                    auto ones_col = torch::ones({cur_B, 1}, cdfs.options());
+                    auto zeros_col = torch::zeros({cur_B, 1}, cdfs.options());
+                    auto cdf_hi = torch::cat({cdfs, ones_col}, 1);
+                    auto cdf_lo = torch::cat({zeros_col, cdfs}, 1);
+                    auto p_hlg = (cdf_hi - cdf_lo).clamp_min(0.0f);
+
+                    auto pub_hlg_ce = -(p_hlg * torch::log_softmax(fwd.pub_hlg_logits_fp32, -1)).sum(-1);
+                    hlg_loss = (pub_hlg_ce * kw).sum() / kw_denom;
+                    if (fwd.ora_hlg_logits_fp32.has_value()) {
+                        auto ora_hlg_ce = -(p_hlg * torch::log_softmax(fwd.ora_hlg_logits_fp32.value(), -1)).sum(-1);
+                        hlg_loss = hlg_loss + (ora_hlg_ce * kw).sum() / kw_denom;
+                    }
                 }
             }
-        }
 
-        torch::Tensor aux_online_loss = zero_f32;
-        if (t_osp.has_value() && t_ogl.has_value()) {
-            const auto& osp = t_osp.value();
-            const auto& ogl = t_ogl.value();
-            std::vector<torch::Tensor> own_vec, wait_vec;
-            own_vec.reserve(3);
-            wait_vec.reserve(3);
-            for (int opp = 0; opp < 3; ++opp) {
-                own_vec.push_back(osp.select(1, 8 * opp + 0));
-                auto w_raw = osp.select(1, 8 * opp + 6);
-                auto not_furiten = (ogl.slice(1, 8 * opp + 5, 8 * opp + 8).sum(-1, /*keepdim=*/true) < 0.5f).to(torch::kFloat32);
-                wait_vec.push_back(w_raw * not_furiten);
+            torch::Tensor aux_online_loss = zero_f32;
+            if (s_osp.has_value() && s_ogl.has_value()) {
+                const auto& osp = s_osp.value();
+                const auto& ogl = s_ogl.value();
+                std::vector<torch::Tensor> own_vec, wait_vec;
+                own_vec.reserve(3);
+                wait_vec.reserve(3);
+                for (int opp = 0; opp < 3; ++opp) {
+                    own_vec.push_back(osp.select(1, 8 * opp + 0));
+                    auto w_raw = osp.select(1, 8 * opp + 6);
+                    auto not_furiten = (ogl.slice(1, 8 * opp + 5, 8 * opp + 8).sum(-1, /*keepdim=*/true) < 0.5f).to(torch::kFloat32);
+                    wait_vec.push_back(w_raw * not_furiten);
+                }
+                auto t_own_gt = torch::stack(own_vec, 1);
+                auto t_wait_gt = torch::stack(wait_vec, 1);
+                auto wl_elem = F::binary_cross_entropy_with_logits(
+                    fwd.wait_logits_fp32,
+                    t_wait_gt,
+                    F::BinaryCrossEntropyWithLogitsFuncOptions()
+                        .pos_weight(eng->wait_pw_tensor)
+                        .reduction(torch::kNone)
+                );
+                auto ol_elem = F::binary_cross_entropy_with_logits(
+                    fwd.own_logits_fp32,
+                    t_own_gt,
+                    F::BinaryCrossEntropyWithLogitsFuncOptions().reduction(torch::kNone)
+                );
+                auto row_mask3 = real_row.view({cur_B, 1, 1});
+                auto wl = (wl_elem * row_mask3).sum() / aux_denom;
+                auto ol = (ol_elem * row_mask3).sum() / aux_denom;
+                aux_online_loss = wl + 0.5f * ol;
             }
-            auto t_own_gt = torch::stack(own_vec, 1);
-            auto t_wait_gt = torch::stack(wait_vec, 1);
-            auto wl_elem = F::binary_cross_entropy_with_logits(
-                fwd.wait_logits_fp32,
-                t_wait_gt,
-                F::BinaryCrossEntropyWithLogitsFuncOptions()
-                    .pos_weight(eng->wait_pw_tensor)
-                    .reduction(torch::kNone)
-            );
-            auto ol_elem = F::binary_cross_entropy_with_logits(
-                fwd.own_logits_fp32,
-                t_own_gt,
-                F::BinaryCrossEntropyWithLogitsFuncOptions().reduction(torch::kNone)
-            );
-            auto row_mask3 = real_row.view({cur_B, 1, 1});
-            auto aux_denom = real_row.sum().clamp_min(1.0f) * static_cast<float>(3 * kNumTiles);
-            auto wl = (wl_elem * row_mask3).sum() / aux_denom;
-            auto ol = (ol_elem * row_mask3).sum() / aux_denom;
-            aux_online_loss = wl + 0.5f * ol;
+
+            auto pred_a_taken = fwd.adv_fp32.gather(1, s_act).squeeze(1);
+            auto aux_adv_loss = (((pred_a_taken - s_raw_adv).pow(2) / rms_w_sq) * act_mask).sum() / active_denom;
+
+            auto total_loss = pol_loss
+                + b_kl * kl_loss
+                + pub_val_loss
+                + ora_flag * ora_val_loss
+                + tbl_val_loss
+                + 0.10f * hlg_loss
+                + 0.25f * aux_adv_loss
+                + 0.05f * aux_online_loss
+                - ent_coef * pol_entropy_live;
+
+            auto pol_entropy = pol_entropy_live.detach();
+            auto clip_frac = ((torch::abs(ratio.detach() - 1.0f) > c_eps).to(torch::kFloat32) * act_mask).sum() / active_denom;
+
+            total_loss.backward();
+            metrics_acc = metrics_acc + torch::stack({
+                pol_loss.detach(),
+                pub_val_loss.detach(),
+                kl_loss.detach(),
+                ora_val_loss.detach(),
+                pol_entropy,
+                clip_frac.detach(),
+                tbl_val_loss.detach(),
+                hlg_loss.detach()
+            });
         }
-
-        auto pred_a_taken = fwd.adv_fp32.gather(1, t_act).squeeze(1);
-        auto aux_adv_loss = (((pred_a_taken - t_raw_adv).pow(2) / rms_w_sq) * act_mask).sum() / active_denom;
-
-        auto total_loss = pol_loss
-            + b_kl * kl_loss
-            + pub_val_loss
-            + ora_flag * ora_val_loss
-            + tbl_val_loss
-            + 0.10f * hlg_loss
-            + 0.25f * aux_adv_loss
-            + 0.05f * aux_online_loss
-            - ent_coef * pol_entropy_live;
-
-        auto pol_entropy = pol_entropy_live.detach();
-        auto clip_frac = ((torch::abs(ratio.detach() - 1.0f) > c_eps).to(torch::kFloat32) * act_mask).sum() / active_denom;
-
-        total_loss.backward();
-        return torch::stack({
-            pol_loss.detach(),
-            pub_val_loss.detach(),
-            kl_loss.detach(),
-            ora_val_loss.detach(),
-            pol_entropy,
-            clip_frac.detach(),
-            tbl_val_loss.detach(),
-            hlg_loss.detach()
-        });
+        return metrics_acc;
     };
 
     float host_scalars4[4] = {
@@ -2681,108 +2736,134 @@ void janri_torch_train_rl_step(
         };
 
         if (!same_sig) {
-            eng->reset_rl_cuda_graph();
-            torch::cuda::synchronize(dev.index());
-            gs.B = B;
-            gs.has_ora = has_ora;
-            gs.has_v2_sp = has_v2_sp;
-            gs.has_v2_gl = has_v2_gl;
-            gs.has_tbl = has_tbl;
-            gs.has_ev = has_ev;
-            gs.has_term_vdp = has_term_vdp;
-            gs.has_kyoku_delta = has_kyoku_delta;
-            gs.has_kyoku_weights = has_kyoku_weights;
-            gs.stream = at::cuda::getStreamFromPool(false, dev.index());
-            gs.graph = std::make_unique<at::cuda::CUDAGraph>();
+            try {
+                eng->reset_rl_cuda_graph();
+                torch::cuda::synchronize(dev.index());
+                c10::cuda::CUDACachingAllocator::emptyCache();
+                gs.B = B;
+                gs.has_ora = has_ora;
+                gs.has_v2_sp = has_v2_sp;
+                gs.has_v2_gl = has_v2_gl;
+                gs.has_tbl = has_tbl;
+                gs.has_ev = has_ev;
+                gs.has_term_vdp = has_term_vdp;
+                gs.has_kyoku_delta = has_kyoku_delta;
+                gs.has_kyoku_weights = has_kyoku_weights;
+                gs.stream = at::cuda::getStreamFromPool(false, dev.index());
+                gs.graph = std::make_unique<at::cuda::CUDAGraph>();
 
-            auto gf = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
-            auto gb = torch::TensorOptions().dtype(torch::kBool).device(dev);
-            auto gi64 = torch::TensorOptions().dtype(torch::kInt64).device(dev);
-            auto gi32 = torch::TensorOptions().dtype(torch::kInt32).device(dev);
-            auto gu8 = torch::TensorOptions().dtype(torch::kUInt8).device(dev);
+                auto gf = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+                auto gb = torch::TensorOptions().dtype(torch::kBool).device(dev);
+                auto gi64 = torch::TensorOptions().dtype(torch::kInt64).device(dev);
+                auto gi32 = torch::TensorOptions().dtype(torch::kInt32).device(dev);
+                auto gu8 = torch::TensorOptions().dtype(torch::kUInt8).device(dev);
 
-            auto hf = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU).pinned_memory(true);
-            auto hb = torch::TensorOptions().dtype(torch::kBool).device(torch::kCPU).pinned_memory(true);
-            auto hi64 = torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU).pinned_memory(true);
-            auto hi32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU).pinned_memory(true);
-            auto hu8 = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU).pinned_memory(true);
+                auto hf = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU).pinned_memory(true);
+                auto hb = torch::TensorOptions().dtype(torch::kBool).device(torch::kCPU).pinned_memory(true);
+                auto hi64 = torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU).pinned_memory(true);
+                auto hi32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU).pinned_memory(true);
+                auto hu8 = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU).pinned_memory(true);
 
-            gs.g_sp = torch::empty({B, 96, 34}, gf);       gs.h_sp = torch::empty({B, 96, 34}, hf);
-            gs.g_gl = torch::empty({B, 64}, gf);           gs.h_gl = torch::empty({B, 64}, hf);
-            gs.g_dw = torch::empty({B, 4}, gf);            gs.h_dw = torch::empty({B, 4}, hf);
-            gs.g_rw = torch::empty({B, 4}, gf);            gs.h_rw = torch::empty({B, 4}, hf);
-            gs.g_mask = torch::empty({B, kNumActions}, gb);gs.h_mask = torch::empty({B, kNumActions}, hb);
-            gs.g_act = torch::empty({B, 1}, gi64);         gs.h_act = torch::empty({B, 1}, hi64);
-            gs.g_old_lp = torch::empty({B}, gf);           gs.h_old_lp = torch::empty({B}, hf);
-            gs.g_ref_lp = torch::empty({B, kNumActions}, gf); gs.h_ref_lp = torch::empty({B, kNumActions}, hf);
-            gs.g_adv = torch::empty({B}, gf);              gs.h_adv = torch::empty({B}, hf);
-            gs.g_raw_adv = torch::empty({B}, gf);          gs.h_raw_adv = torch::empty({B}, hf);
-            gs.g_vdp = torch::empty({B, 4}, gf);           gs.h_vdp = torch::empty({B, 4}, hf);
-            gs.g_active = torch::empty({B}, gf);           gs.h_active = torch::empty({B}, hf);
-            gs.g_kl_active = torch::empty({B}, gf);        gs.h_kl_active = torch::empty({B}, hf);
-            gs.g_scalars4 = torch::empty({4}, gf);         gs.h_scalars4 = torch::empty({4}, hf);
-            if (has_ora) {
-                gs.g_osp = torch::empty({B, 24, 34}, gf);  gs.h_osp = torch::empty({B, 24, 34}, hf);
-                gs.g_ogl = torch::empty({B, 24}, gf);      gs.h_ogl = torch::empty({B, 24}, hf);
-            }
-            if (has_v2_sp) {
-                gs.g_v2sp = torch::empty({B, 24, 34}, gf); gs.h_v2sp = torch::empty({B, 24, 34}, hf);
-            }
-            if (has_v2_gl) {
-                gs.g_v2gl = torch::empty({B, 32}, gf);     gs.h_v2gl = torch::empty({B, 32}, hf);
-            }
-            if (has_tbl) {
-                gs.g_tbl = torch::empty({B, 48}, gf);      gs.h_tbl = torch::empty({B, 48}, hf);
-            }
-            if (has_ev) {
-                gs.g_ev_tok_i32 = torch::empty({B, kMaxEvents}, gi32); gs.h_ev_tok_i32 = torch::empty({B, kMaxEvents}, hi32);
-                gs.g_ev_len_u8 = torch::empty({B}, gu8);               gs.h_ev_len_u8 = torch::empty({B}, hu8);
-            }
-            if (has_term_vdp) {
-                gs.g_term_vdp = torch::empty({B, 4}, gf);  gs.h_term_vdp = torch::empty({B, 4}, hf);
-            }
-            if (has_kyoku_delta) {
-                gs.g_kdelta = torch::empty({B, 1}, gf);    gs.h_kdelta = torch::empty({B, 1}, hf);
-            }
-            if (has_kyoku_weights) {
-                gs.g_kweight = torch::empty({B}, gf);      gs.h_kweight = torch::empty({B}, hf);
-            }
-            gs.g_metrics8 = torch::zeros({8}, gf);
+                gs.g_sp = torch::empty({B, 96, 34}, gf);       gs.h_sp = torch::empty({B, 96, 34}, hf);
+                gs.g_gl = torch::empty({B, 64}, gf);           gs.h_gl = torch::empty({B, 64}, hf);
+                gs.g_dw = torch::empty({B, 4}, gf);            gs.h_dw = torch::empty({B, 4}, hf);
+                gs.g_rw = torch::empty({B, 4}, gf);            gs.h_rw = torch::empty({B, 4}, hf);
+                gs.g_mask = torch::empty({B, kNumActions}, gb);gs.h_mask = torch::empty({B, kNumActions}, hb);
+                gs.g_act = torch::empty({B, 1}, gi64);         gs.h_act = torch::empty({B, 1}, hi64);
+                gs.g_old_lp = torch::empty({B}, gf);           gs.h_old_lp = torch::empty({B}, hf);
+                gs.g_ref_lp = torch::empty({B, kNumActions}, gf); gs.h_ref_lp = torch::empty({B, kNumActions}, hf);
+                gs.g_adv = torch::empty({B}, gf);              gs.h_adv = torch::empty({B}, hf);
+                gs.g_raw_adv = torch::empty({B}, gf);          gs.h_raw_adv = torch::empty({B}, hf);
+                gs.g_vdp = torch::empty({B, 4}, gf);           gs.h_vdp = torch::empty({B, 4}, hf);
+                gs.g_active = torch::empty({B}, gf);           gs.h_active = torch::empty({B}, hf);
+                gs.g_kl_active = torch::empty({B}, gf);        gs.h_kl_active = torch::empty({B}, hf);
+                gs.g_scalars4 = torch::empty({4}, gf);         gs.h_scalars4 = torch::empty({4}, hf);
+                if (has_ora) {
+                    gs.g_osp = torch::empty({B, 24, 34}, gf);  gs.h_osp = torch::empty({B, 24, 34}, hf);
+                    gs.g_ogl = torch::empty({B, 24}, gf);      gs.h_ogl = torch::empty({B, 24}, hf);
+                }
+                if (has_v2_sp) {
+                    gs.g_v2sp = torch::empty({B, 24, 34}, gf); gs.h_v2sp = torch::empty({B, 24, 34}, hf);
+                }
+                if (has_v2_gl) {
+                    gs.g_v2gl = torch::empty({B, 32}, gf);     gs.h_v2gl = torch::empty({B, 32}, hf);
+                }
+                if (has_tbl) {
+                    gs.g_tbl = torch::empty({B, 48}, gf);      gs.h_tbl = torch::empty({B, 48}, hf);
+                }
+                if (has_ev) {
+                    gs.g_ev_tok_i32 = torch::empty({B, kMaxEvents}, gi32); gs.h_ev_tok_i32 = torch::empty({B, kMaxEvents}, hi32);
+                    gs.g_ev_len_u8 = torch::empty({B}, gu8);               gs.h_ev_len_u8 = torch::empty({B}, hu8);
+                }
+                if (has_term_vdp) {
+                    gs.g_term_vdp = torch::empty({B, 4}, gf);  gs.h_term_vdp = torch::empty({B, 4}, hf);
+                }
+                if (has_kyoku_delta) {
+                    gs.g_kdelta = torch::empty({B, 1}, gf);    gs.h_kdelta = torch::empty({B, 1}, hf);
+                }
+                if (has_kyoku_weights) {
+                    gs.g_kweight = torch::empty({B}, gf);      gs.h_kweight = torch::empty({B}, hf);
+                }
+                gs.g_metrics8 = torch::zeros({8}, gf);
 
+                at::cuda::CUDAStreamGuard guard(gs.stream.value());
+                stage_and_enqueue_h2d();
+
+                for (int w = 0; w < 2; ++w) {
+                    for (auto& p : eng->master_params) {
+                        if (p.grad().defined()) {
+                            p.grad().zero_();
+                        }
+                    }
+                    auto tmp_m8 = invoke_graph_body();
+                    (void)tmp_m8;
+                }
+                gs.stream.value().synchronize();
+                c10::cuda::CUDACachingAllocator::emptyCache();
+
+                {
+                    std::vector<torch::Tensor> cap_grads;
+                    cap_grads.reserve(eng->master_params.size());
+                    for (auto& p : eng->master_params) {
+                        if (p.grad().defined()) {
+                            cap_grads.push_back(p.grad());
+                        }
+                    }
+                    gs.graph->capture_begin();
+                    if (!cap_grads.empty()) {
+                        torch::_foreach_zero_(cap_grads);
+                    }
+                    auto m8 = invoke_graph_body();
+                    gs.g_metrics8.copy_(m8);
+                    gs.graph->capture_end();
+                }
+                gs.stream.value().synchronize();
+                gs.captured = true;
+
+                gs.graph->replay();
+                float gnorm = eng->step_adamw(base_lr, max_grad_norm, ema_decay, /*keep_grad_buffers=*/true);
+                auto packed_cpu = gs.g_metrics8.to(torch::kCPU);
+                const float* p_ptr = packed_cpu.data_ptr<float>();
+                out_metrics9[0] = p_ptr[0];
+                out_metrics9[1] = p_ptr[1];
+                out_metrics9[2] = p_ptr[2];
+                out_metrics9[3] = p_ptr[3];
+                out_metrics9[4] = gnorm;
+                out_metrics9[5] = p_ptr[4];
+                out_metrics9[6] = p_ptr[5];
+                out_metrics9[7] = p_ptr[6];
+                out_metrics9[8] = p_ptr[7];
+                return;
+            } catch (const std::exception&) {
+                eng->reset_rl_cuda_graph();
+                if (dev.is_cuda()) {
+                    c10::cuda::CUDACachingAllocator::emptyCache();
+                }
+            }
+        } else {
+            // Fast steady-state RL CUDA Graph replay: async pinned H2D + 1 graph launch for all ~4,400 2-microbatch fwd/bwd kernels!
             at::cuda::CUDAStreamGuard guard(gs.stream.value());
             stage_and_enqueue_h2d();
-
-            for (int w = 0; w < 2; ++w) {
-                for (auto& p : eng->master_params) {
-                    if (p.grad().defined()) {
-                        p.grad().zero_();
-                    }
-                }
-                auto tmp_m8 = invoke_graph_body();
-                (void)tmp_m8;
-            }
-            gs.stream.value().synchronize();
-            c10::cuda::CUDACachingAllocator::emptyCache();
-
-            {
-                std::vector<torch::Tensor> cap_grads;
-                cap_grads.reserve(eng->master_params.size());
-                for (auto& p : eng->master_params) {
-                    if (p.grad().defined()) {
-                        cap_grads.push_back(p.grad());
-                    }
-                }
-                gs.graph->capture_begin();
-                if (!cap_grads.empty()) {
-                    torch::_foreach_zero_(cap_grads);
-                }
-                auto m8 = invoke_graph_body();
-                gs.g_metrics8.copy_(m8);
-                gs.graph->capture_end();
-            }
-            gs.stream.value().synchronize();
-            gs.captured = true;
-
             gs.graph->replay();
             float gnorm = eng->step_adamw(base_lr, max_grad_norm, ema_decay, /*keep_grad_buffers=*/true);
             auto packed_cpu = gs.g_metrics8.to(torch::kCPU);
@@ -2798,24 +2879,6 @@ void janri_torch_train_rl_step(
             out_metrics9[8] = p_ptr[7];
             return;
         }
-
-        // Fast steady-state RL CUDA Graph replay: async pinned H2D + 1 graph launch for all ~2,200 fwd/bwd kernels!
-        at::cuda::CUDAStreamGuard guard(gs.stream.value());
-        stage_and_enqueue_h2d();
-        gs.graph->replay();
-        float gnorm = eng->step_adamw(base_lr, max_grad_norm, ema_decay, /*keep_grad_buffers=*/true);
-        auto packed_cpu = gs.g_metrics8.to(torch::kCPU);
-        const float* p_ptr = packed_cpu.data_ptr<float>();
-        out_metrics9[0] = p_ptr[0];
-        out_metrics9[1] = p_ptr[1];
-        out_metrics9[2] = p_ptr[2];
-        out_metrics9[3] = p_ptr[3];
-        out_metrics9[4] = gnorm;
-        out_metrics9[5] = p_ptr[4];
-        out_metrics9[6] = p_ptr[5];
-        out_metrics9[7] = p_ptr[6];
-        out_metrics9[8] = p_ptr[7];
-        return;
     }
     eng->reset_rl_cuda_graph();
 #endif

@@ -1548,8 +1548,8 @@ mod tests {
             );
         }
 
-        let mut padded = RlBatch::with_capacity(8, true);
-        padded.pack_v2_parallel(8, 3, true, |i| {
+        let mut padded = RlBatch::with_capacity(768, true);
+        padded.pack_v2_parallel(768, 3, true, |i| {
             let act = masks[i].first_action().unwrap().index();
             let is_active = i != 1;
             RlSampleView {
@@ -1570,7 +1570,7 @@ mod tests {
                 is_kl_active: is_active,
             }
         });
-        assert_eq!(padded.batch_size, 8);
+        assert_eq!(padded.batch_size, 768);
 
         // 1. PureCpuSmokeTrainer padded vs unpadded parity
         let cpu_a = PureCpuSmokeTrainer::new(init_w.clone());

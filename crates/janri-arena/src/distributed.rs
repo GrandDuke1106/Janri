@@ -2404,6 +2404,7 @@ pub fn run_self_play_games_distributed(
                 .collect::<Result<Vec<_>>>()?;
 
             let mut pending = Vec::with_capacity(active_local_count);
+            let mut newly_done = Vec::new();
             for (slot_idx, dec_opt) in first_pass {
                 if let Some(dec) = dec_opt {
                     pending.push(dec);
@@ -2412,7 +2413,24 @@ pub fn run_self_play_games_distributed(
                         .take()
                         .expect("finished slot occupied");
                     active_local_count -= 1;
-                    finished_local_slots.push(done_sl);
+                    newly_done.push(done_sl);
+                }
+            }
+            if !newly_done.is_empty() {
+                let mut st = coord.shared.0.lock();
+                let cur_rev_now = st.current_epoch_rev;
+                for done_sl in newly_done {
+                    if done_sl.epoch_rev == cur_rev_now {
+                        st.sp_requeued_seeds.retain(|&s| s != done_sl.game_idx);
+                    }
+                    // Deduplicate immediately before counting toward `target_games` so a requeue
+                    // race never causes the epoch loop to exit short of `target_games`!
+                    if st
+                        .sp_completed_keys
+                        .insert((done_sl.epoch_rev, done_sl.game_idx))
+                    {
+                        finished_local_slots.push(done_sl);
+                    }
                 }
             }
 
@@ -2618,25 +2636,13 @@ pub fn run_self_play_games_distributed(
                         .map(|out| (out, sl.epoch_rev, sl.generation_id, sl.game_idx, sl.opp_ids))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            {
-                let mut st = coord.shared.0.lock();
-                let cur_rev_now = st.current_epoch_rev;
-                for (out, f_rev, f_gen, f_gidx, f_ids) in finalized_local {
-                    if f_rev == cur_rev_now {
-                        st.sp_requeued_seeds.retain(|&s| s != f_gidx);
-                    }
-                    if !st.sp_completed_keys.insert((f_rev, f_gidx)) {
-                        // A remote Worker already submitted this exact `(epoch_rev, game_idx)` after a
-                        // lease requeue race — drop Master's duplicate copy so it never enters training!
-                        continue;
-                    }
-                    if completed_outcomes.len() < target_games {
-                        completed_outcomes.push((out, OutcomeAttribution::Local(f_ids)));
-                    } else if allow_rollover {
-                        local_pool
-                            .overflow_outcomes
-                            .push_back((out, f_rev, f_gen, f_gidx, f_ids));
-                    }
+            for (out, f_rev, f_gen, f_gidx, f_ids) in finalized_local {
+                if completed_outcomes.len() < target_games {
+                    completed_outcomes.push((out, OutcomeAttribution::Local(f_ids)));
+                } else if allow_rollover {
+                    local_pool
+                        .overflow_outcomes
+                        .push_back((out, f_rev, f_gen, f_gidx, f_ids));
                 }
             }
         }

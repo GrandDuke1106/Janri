@@ -99,14 +99,22 @@ fn compile_libtorch_bridge() {
         cuda_inc_candidates.push(std::path::PathBuf::from(cuda_home).join("include"));
     }
     if let Some(site_pkgs) = torch_root.parent() {
-        cuda_inc_candidates.push(site_pkgs.join("nvidia/cuda_runtime/include"));
+        for sub in ["cu13", "cu12", "cuda_runtime", "cuda_nvcc"] {
+            cuda_inc_candidates.push(site_pkgs.join("nvidia").join(sub).join("include"));
+        }
+        if let Ok(nv_entries) = std::fs::read_dir(site_pkgs.join("nvidia")) {
+            for entry in nv_entries.flatten() {
+                cuda_inc_candidates.push(entry.path().join("include"));
+            }
+        }
     }
     cuda_inc_candidates.push(std::path::PathBuf::from("/usr/local/cuda/include"));
     cuda_inc_candidates.push(std::path::PathBuf::from("/usr/include"));
 
-    let cuda_inc = cuda_inc_candidates
-        .into_iter()
-        .find(|p| p.join("cuda_runtime_api.h").exists() && p.join("crt/host_config.h").exists());
+    let cuda_inc = cuda_inc_candidates.into_iter().find(|p| {
+        p.join("cuda_runtime_api.h").exists()
+            && (p.join("crt/host_config.h").exists() || p.join("host_config.h").exists())
+    });
 
     let mut cudart_lib_candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(cuda_home) = std::env::var("CUDA_HOME").or_else(|_| std::env::var("CUDA_PATH")) {
@@ -114,20 +122,38 @@ fn compile_libtorch_bridge() {
         cudart_lib_candidates.push(std::path::PathBuf::from(cuda_home).join("lib"));
     }
     if let Some(site_pkgs) = torch_root.parent() {
-        cudart_lib_candidates.push(site_pkgs.join("nvidia/cuda_runtime/lib"));
+        for sub in ["cu13", "cu12", "cuda_runtime"] {
+            cudart_lib_candidates.push(site_pkgs.join("nvidia").join(sub).join("lib"));
+        }
+        if let Ok(nv_entries) = std::fs::read_dir(site_pkgs.join("nvidia")) {
+            for entry in nv_entries.flatten() {
+                cudart_lib_candidates.push(entry.path().join("lib"));
+            }
+        }
     }
     cudart_lib_candidates.push(lib_dir.clone());
     cudart_lib_candidates.push(std::path::PathBuf::from("/usr/local/cuda/lib64"));
     cudart_lib_candidates.push(std::path::PathBuf::from("/usr/lib/x86_64-linux-gnu"));
 
-    let cudart_lib_dir = cudart_lib_candidates
-        .into_iter()
-        .find(|p| p.join("libcudart.so").exists());
+    let cudart_resolved: Option<(std::path::PathBuf, String)> =
+        cudart_lib_candidates.into_iter().find_map(|p| {
+            if p.join("libcudart.so").exists() {
+                return Some((p, "libcudart.so".to_string()));
+            }
+            let entries = std::fs::read_dir(&p).ok()?;
+            for entry in entries.flatten() {
+                let fname = entry.file_name().to_string_lossy().into_owned();
+                if fname.starts_with("libcudart.so.") {
+                    return Some((p, fname));
+                }
+            }
+            None
+        });
 
     let has_cuda_graph = lib_dir.join("libtorch_cuda.so").exists()
         && inc_base.join("ATen/cuda/CUDAGraph.h").exists()
         && cuda_inc.is_some()
-        && cudart_lib_dir.is_some();
+        && cudart_resolved.is_some();
 
     let mut build = cc::Build::new();
     build
@@ -164,10 +190,14 @@ fn compile_libtorch_bridge() {
         println!("cargo:rustc-link-arg=-Wl,--no-as-needed");
         println!("cargo:rustc-link-lib=dylib=c10_cuda");
         println!("cargo:rustc-link-lib=dylib=torch_cuda");
-        if has_cuda_graph && let Some(ref cdir) = cudart_lib_dir {
+        if has_cuda_graph && let Some((ref cdir, ref cname)) = cudart_resolved {
             println!("cargo:rustc-link-search=native={}", cdir.display());
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", cdir.display());
-            println!("cargo:rustc-link-lib=dylib=cudart");
+            if cname == "libcudart.so" {
+                println!("cargo:rustc-link-lib=dylib=cudart");
+            } else {
+                println!("cargo:rustc-link-arg=-l:{cname}");
+            }
         }
         println!("cargo:rustc-link-arg=-Wl,--as-needed");
     }
