@@ -44,6 +44,41 @@ pub use v2_rnad::{
     verify_v1_to_v2_step0_equivalence,
 };
 
+/// Cap `glibc` per-thread `malloc` arenas (`M_ARENA_MAX = -8`) to `2` so 32-thread Rayon
+/// self-play replays and parallel tensor packers do not retain `10+ GiB` of fragmented per-thread
+/// heap arenas under WSL2 / Linux.
+pub fn configure_process_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            unsafe extern "C" {
+                fn mallopt(param: i32, value: i32) -> i32;
+            }
+            const M_ARENA_MAX: i32 = -8;
+            // SAFETY: `mallopt(M_ARENA_MAX, 2)` is a standard glibc tuning call guarded by `Once`.
+            unsafe {
+                let _ = mallopt(M_ARENA_MAX, 2);
+            }
+        });
+    }
+}
+
+/// Return freed `glibc` heap pages back to the OS kernel immediately (`malloc_trim(0)`),
+/// eliminating multi-gigabyte WSL2 swap thrashing after dropping rollout episode buffers.
+pub fn trim_process_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and only releases unused free pages.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1258,97 +1293,88 @@ mod tests {
     #[test]
     fn test_rms_w_physical_scale_alignment_and_soft_kyoku_bootstrap() {
         use crate::v2_rnad::{
-            PreparedRlSample, align_rnad_advantages_by_rms_w, compute_kyoku_step_weights,
+            StepGaeMeta, align_rnad_advantages_by_rms_w, compute_kyoku_step_weights,
         };
+
+        configure_process_allocator();
+        trim_process_heap();
 
         // 1. Deterministic `RankWeights::rms()` constants
         assert!((RankWeights::TENHOU.rms() - 3.5_f32.sqrt()).abs() < 1e-6);
         assert!((RankWeights::OPENSKILL.rms() - 1.25_f32.sqrt()).abs() < 1e-6);
         assert!((RankWeights::M_LEAGUE.rms() - 3.25_f32.sqrt()).abs() < 1e-6);
         assert!((RankWeights::MAHJONG_SOUL.rms() - 1.773_062_4).abs() < 1e-5);
+        assert!(std::mem::size_of::<StepGaeMeta>() <= 48);
 
-        let mk_sample =
-            |rw: RankWeights, kyoku_seq: u16, is_forced: bool, adv: f32| PreparedRlSample {
-                step: StepRecord {
-                    game_id: 1,
-                    seat: 0,
-                    kyoku_seq,
-                    is_micro_followup: false,
-                    is_forced,
-                    pub_obs: PublicObs::default(),
-                    ora_obs: None,
-                    rank_weights: rw,
-                    legal_mask: LegalActionMask(0b11),
-                    action: Action(0),
-                    behavior_log_prob: -0.5,
-                    ref_log_probs: [f32::NEG_INFINITY; NUM_ACTIONS],
-                    v_public_pred: [0.0; 4],
-                    v_oracle_pred: None,
-                    kyoku_net_delta: 0.0,
-                    post_kyoku_table_v_dp: None,
-                    terminal_v_dp: [0.0; 4],
-                    terminal_utility: 0.0,
-                },
-                advantage: adv,
-                raw_advantage: adv,
-                target_v_dp: [0.0; 4],
-                kyoku_step_weight: 1.0,
-            };
+        let mk_meta = |rw: RankWeights, is_forced: bool, adv: f32| StepGaeMeta {
+            ep_idx: 0,
+            step_idx: 0,
+            is_forced,
+            rms_w: rw.rms(),
+            advantage: adv,
+            raw_advantage: adv,
+            target_v_dp: [0.0; 4],
+            kyoku_step_weight: 1.0,
+        };
+        let mk_step = |rw: RankWeights, kyoku_seq: u16, is_forced: bool| StepRecord {
+            game_id: 1,
+            seat: 0,
+            kyoku_seq,
+            is_micro_followup: false,
+            is_forced,
+            pub_obs: PublicObs::default(),
+            ora_obs: None,
+            rank_weights: rw,
+            legal_mask: LegalActionMask(0b11),
+            action: Action(0),
+            behavior_log_prob: -0.5,
+            ref_log_probs: [f32::NEG_INFINITY; NUM_ACTIONS],
+            v_public_pred: [0.0; 4],
+            v_oracle_pred: None,
+            kyoku_net_delta: 0.0,
+            post_kyoku_table_v_dp: None,
+            terminal_v_dp: [0.0; 4],
+            terminal_utility: 0.0,
+        };
 
         // 2. Cross-ruleset physical unit alignment + near-equilibrium ΔQ -> 0 decay (no dynamic std amplification!)
         let mut batch_hi = vec![
-            mk_sample(
+            mk_meta(RankWeights::TENHOU, false, 0.50 * RankWeights::TENHOU.rms()),
+            mk_meta(
                 RankWeights::TENHOU,
-                0,
-                false,
-                0.50 * RankWeights::TENHOU.rms(),
-            ),
-            mk_sample(
-                RankWeights::TENHOU,
-                0,
                 false,
                 -0.50 * RankWeights::TENHOU.rms(),
             ),
-            mk_sample(
+            mk_meta(
                 RankWeights::OPENSKILL,
-                0,
                 false,
                 0.50 * RankWeights::OPENSKILL.rms(),
             ),
-            mk_sample(
+            mk_meta(
                 RankWeights::OPENSKILL,
-                0,
                 false,
                 -0.50 * RankWeights::OPENSKILL.rms(),
             ),
-            mk_sample(RankWeights::TENHOU, 0, true, 9.99),
+            mk_meta(RankWeights::TENHOU, true, 9.99),
         ];
         let mut batch_lo = vec![
-            mk_sample(
+            mk_meta(RankWeights::TENHOU, false, 0.05 * RankWeights::TENHOU.rms()),
+            mk_meta(
                 RankWeights::TENHOU,
-                0,
-                false,
-                0.05 * RankWeights::TENHOU.rms(),
-            ),
-            mk_sample(
-                RankWeights::TENHOU,
-                0,
                 false,
                 -0.05 * RankWeights::TENHOU.rms(),
             ),
-            mk_sample(
+            mk_meta(
                 RankWeights::OPENSKILL,
-                0,
                 false,
                 0.05 * RankWeights::OPENSKILL.rms(),
             ),
-            mk_sample(
+            mk_meta(
                 RankWeights::OPENSKILL,
-                0,
                 false,
                 -0.05 * RankWeights::OPENSKILL.rms(),
             ),
-            mk_sample(RankWeights::TENHOU, 0, true, 9.99),
+            mk_meta(RankWeights::TENHOU, true, 9.99),
         ];
         align_rnad_advantages_by_rms_w(&mut batch_hi);
         align_rnad_advantages_by_rms_w(&mut batch_lo);
@@ -1367,10 +1393,10 @@ mod tests {
         // 3. Equal-per-kyoku inverse step weighting (`5`-step Riichi kyoku vs `15`-step passive kyoku)
         let mut steps_ep = Vec::new();
         for _ in 0..5 {
-            steps_ep.push(mk_sample(RankWeights::TENHOU, 0, false, 0.0).step);
+            steps_ep.push(mk_step(RankWeights::TENHOU, 0, false));
         }
         for _ in 0..15 {
-            steps_ep.push(mk_sample(RankWeights::TENHOU, 1, false, 0.0).step);
+            steps_ep.push(mk_step(RankWeights::TENHOU, 1, false));
         }
         let kws = compute_kyoku_step_weights(&steps_ep);
         let sum_k0: f32 = kws[0..5].iter().sum();
@@ -1380,13 +1406,13 @@ mod tests {
 
         // 4. Soft cross-kyoku bootstrap homotopy (`mix = 0.0`, `mix = 0.70`, `mix = 1.0`)
         let rw = RankWeights::TENHOU;
-        let mut s0 = mk_sample(rw, 0, false, 0.0).step;
+        let mut s0 = mk_step(rw, 0, false);
         s0.v_public_pred = [0.10, 0.05, -0.05, -0.10];
         s0.post_kyoku_table_v_dp = Some([0.20, 0.05, -0.05, -0.20]);
         s0.terminal_v_dp = [-0.25, -0.25, -0.25, 0.75];
         s0.terminal_utility = -3.0;
 
-        let mut s1 = mk_sample(rw, 1, false, 0.0).step;
+        let mut s1 = mk_step(rw, 1, false);
         s1.v_public_pred = [-0.10, -0.05, 0.05, 0.10];
         s1.terminal_v_dp = [-0.25, -0.25, -0.25, 0.75];
         s1.terminal_utility = -3.0;

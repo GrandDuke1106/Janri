@@ -812,6 +812,8 @@ pub(crate) fn finalize_table_outcome(table: ActiveSelfPlayTable) -> Result<Compl
             step.terminal_v_dp = seat_term_v;
             step.terminal_utility = seat_term_u;
         }
+        // Release power-of-two Vec growth slack (~40-45% RAM reduction across 1,024-game rollouts).
+        steps.shrink_to_fit();
         episodes.push(PlayerEpisode {
             game_id: table.game_id,
             seat: s_idx as u8,

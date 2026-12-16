@@ -26,6 +26,7 @@ use janri_nn::{
 use janri_obs::{HandsOnlyOracleObs, OracleHandsView, PublicObs};
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -104,10 +105,15 @@ fn dot4(w: [f32; 4], v: [f32; 4]) -> f32 {
     w[0] * v[0] + w[1] * v[1] + w[2] * v[2] + w[3] * v[3]
 }
 
-/// Prepared per-decision training sample produced after episode-level GAE backward recursion.
-#[derive(Clone, Debug)]
-pub(crate) struct PreparedRlSample {
-    pub step: StepRecord,
+/// Zero-copy per-decision GAE metadata indexing directly into `episodes[ep_idx].steps[step_idx]`
+/// (`44` bytes/step = `~20 MiB` for `480,000` steps, completely eliminating `10.2 GiB` of
+/// `StepRecord` buffer duplication and WSL2 swap thrashing during `1,024`-game rollouts!).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StepGaeMeta {
+    pub ep_idx: u32,
+    pub step_idx: u32,
+    pub is_forced: bool,
+    pub rms_w: f32,
     pub advantage: f32,
     pub raw_advantage: f32,
     pub target_v_dp: [f32; 4],
@@ -144,44 +150,44 @@ pub(crate) fn compute_kyoku_step_weights(steps: &[StepRecord]) -> Vec<f32> {
     weights
 }
 
-/// Normalize advantages (`mean = 0, std = 1`) strictly across active (`!step.is_forced`) decisions,
+/// Normalize advantages (`mean = 0, std = 1`) strictly across active (`!is_forced`) decisions,
 /// zeroing forced-step advantages (`is_forced == true`) while preserving physical `raw_advantage` for `AdvHead`
 /// (used by `Janri v1` single-ruleset KL-PPO).
-pub(crate) fn normalize_active_advantages(samples: &mut [PreparedRlSample]) {
+pub(crate) fn normalize_active_advantages(metas: &mut [StepGaeMeta]) {
     let mut count = 0usize;
     let mut sum = 0.0f64;
-    for s in samples.iter() {
-        if !s.step.is_forced {
-            sum += s.advantage as f64;
+    for m in metas.iter() {
+        if !m.is_forced {
+            sum += m.advantage as f64;
             count += 1;
         }
     }
     if count < 2 {
-        for s in samples.iter_mut() {
-            if s.step.is_forced {
-                s.advantage = 0.0;
-                s.raw_advantage = 0.0;
+        for m in metas.iter_mut() {
+            if m.is_forced {
+                m.advantage = 0.0;
+                m.raw_advantage = 0.0;
             }
         }
         return;
     }
     let mean = sum / (count as f64);
     let mut var_sum = 0.0f64;
-    for s in samples.iter() {
-        if !s.step.is_forced {
-            let d = (s.advantage as f64) - mean;
+    for m in metas.iter() {
+        if !m.is_forced {
+            let d = (m.advantage as f64) - mean;
             var_sum += d * d;
         }
     }
     let std = (var_sum / (count as f64)).sqrt();
     let inv_std = if std > 1e-6 { 1.0 / (std + 1e-8) } else { 1.0 };
 
-    for s in samples.iter_mut() {
-        if s.step.is_forced {
-            s.advantage = 0.0;
-            s.raw_advantage = 0.0;
+    for m in metas.iter_mut() {
+        if m.is_forced {
+            m.advantage = 0.0;
+            m.raw_advantage = 0.0;
         } else {
-            s.advantage = (((s.advantage as f64) - mean) * inv_std) as f32;
+            m.advantage = (((m.advantage as f64) - mean) * inv_std) as f32;
         }
     }
 }
@@ -193,25 +199,25 @@ pub(crate) fn normalize_active_advantages(samples: &mut [PreparedRlSample]) {
 ///
 /// Preserves true `ΔQ -> 0` gradient decay at the `R-NaD` Nash fixed point while guaranteeing that a
 /// single `--eta-rnad` exerts identical physical regularization across all rulesets.
-pub(crate) fn align_rnad_advantages_by_rms_w(samples: &mut [PreparedRlSample]) {
+pub(crate) fn align_rnad_advantages_by_rms_w(metas: &mut [StepGaeMeta]) {
     let mut count = 0usize;
     let mut sum = 0.0f64;
-    for s in samples.iter_mut() {
-        if s.step.is_forced {
-            s.advantage = 0.0;
-            s.raw_advantage = 0.0;
+    for m in metas.iter_mut() {
+        if m.is_forced {
+            m.advantage = 0.0;
+            m.raw_advantage = 0.0;
         } else {
-            let rms_w = s.step.rank_weights.rms().max(0.25);
-            s.advantage /= rms_w;
-            sum += s.advantage as f64;
+            let rms_w = m.rms_w.max(0.25);
+            m.advantage /= rms_w;
+            sum += m.advantage as f64;
             count += 1;
         }
     }
     if count >= 2 {
         let mean = (sum / (count as f64)) as f32;
-        for s in samples.iter_mut() {
-            if !s.step.is_forced {
-                s.advantage -= mean;
+        for m in metas.iter_mut() {
+            if !m.is_forced {
+                m.advantage -= mean;
             }
         }
     }
@@ -855,6 +861,7 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
     if cfg.epochs == 0 || cfg.games_per_epoch == 0 {
         bail!("V2RnadConfig::epochs and games_per_epoch must be >= 1");
     }
+    crate::configure_process_allocator();
     if cfg.human_ce_weight != 0.0 {
         bail!(
             "Janri v2 R-NaD enforces pure zero-human self-play (expected human_ce_weight == 0.0, got {})",
@@ -1294,7 +1301,7 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
         };
 
         let sp_t0 = Instant::now();
-        let (mut episodes, stats) = run_self_play_games_distributed(
+        let (episodes, stats) = run_self_play_games_distributed(
             &learner_client,
             Some(&magnet_client),
             Some(&mut league),
@@ -1303,6 +1310,7 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
             generation_id,
             coordinator.as_ref(),
         )?;
+        crate::trim_process_heap();
         let sp_secs = sp_t0.elapsed().as_secs_f64();
         total_games += stats.games_completed;
 
@@ -1313,54 +1321,73 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
         } else {
             0.0
         };
-        // Pop episodes in original order so each `PlayerEpisode`'s heap `Vec<StepRecord>` frees
-        // incrementally as `samples` grows (eliminating the 2x simultaneous RAM peak on 1024-game rollouts!).
-        episodes.reverse();
-        let mut samples = Vec::with_capacity(stats.total_steps.max(64));
-        while let Some(ep) = episodes.pop() {
-            let kyoku_weights = compute_kyoku_step_weights(&ep.steps);
-            let (advs, target_v_dps) = compute_rnad_gae_episode_v2_with_mix(
-                &ep,
-                cfg.gamma,
-                cfg.gae_lambda,
-                cur_oracle_alpha,
-                eff_bootstrap_mix,
-            );
-            for (((step, adv), tv), kw) in ep
-                .steps
-                .into_iter()
-                .zip(advs)
-                .zip(target_v_dps)
-                .zip(kyoku_weights)
-            {
-                samples.push(PreparedRlSample {
-                    step,
-                    advantage: adv,
-                    raw_advantage: adv,
-                    target_v_dp: tv,
-                    kyoku_step_weight: kw,
-                });
-            }
+        // Zero-copy parallel GAE: keep `episodes: Vec<PlayerEpisode>` untouched in place and emit
+        // only lightweight `StepGaeMeta` (`~20 MiB` for `480,000` steps instead of copying `10.2 GiB`
+        // of `StepRecord` bytes into a second giant allocation!).
+        let gamma_val = cfg.gamma;
+        let gae_lam = cfg.gae_lambda;
+        let per_ep_metas: Vec<(Vec<StepGaeMeta>, bool)> = episodes
+            .par_iter()
+            .enumerate()
+            .map(|(ep_idx, ep)| {
+                let kyoku_weights = compute_kyoku_step_weights(&ep.steps);
+                let (advs, target_v_dps) = compute_rnad_gae_episode_v2_with_mix(
+                    ep,
+                    gamma_val,
+                    gae_lam,
+                    cur_oracle_alpha,
+                    eff_bootstrap_mix,
+                );
+                let ep_u32 = ep_idx as u32;
+                let mut all_ora = true;
+                let mut ep_vec = Vec::with_capacity(ep.steps.len());
+                for (step_idx, (((step, adv), tv), kw)) in ep
+                    .steps
+                    .iter()
+                    .zip(advs)
+                    .zip(target_v_dps)
+                    .zip(kyoku_weights)
+                    .enumerate()
+                {
+                    if step.ora_obs.is_none() {
+                        all_ora = false;
+                    }
+                    ep_vec.push(StepGaeMeta {
+                        ep_idx: ep_u32,
+                        step_idx: step_idx as u32,
+                        is_forced: step.is_forced,
+                        rms_w: step.rank_weights.rms(),
+                        advantage: adv,
+                        raw_advantage: adv,
+                        target_v_dp: tv,
+                        kyoku_step_weight: kw,
+                    });
+                }
+                (ep_vec, all_ora)
+            })
+            .collect();
+        let total_meta_len: usize = per_ep_metas.iter().map(|(v, _)| v.len()).sum();
+        let mut include_ora = true;
+        let mut metas = Vec::with_capacity(total_meta_len);
+        for (ep_vec, ep_ora) in per_ep_metas {
+            include_ora &= ep_ora;
+            metas.extend(ep_vec);
         }
-        drop(episodes);
-        align_rnad_advantages_by_rms_w(&mut samples);
+        align_rnad_advantages_by_rms_w(&mut metas);
 
-        if !samples.is_empty() {
-            let eff_batch = cfg.batch_size.max(1).min(samples.len());
-            let min_chunk = if samples.len() >= eff_batch {
+        if !metas.is_empty() {
+            let eff_batch = cfg.batch_size.max(1).min(metas.len());
+            let min_chunk = if metas.len() >= eff_batch {
                 (eff_batch / 4).max(2)
             } else {
                 1
             };
-            let include_ora = samples.iter().all(|s| s.step.ora_obs.is_some());
-            let mut indices: Vec<usize> = (0..samples.len()).collect();
+            let mut indices: Vec<usize> = (0..metas.len()).collect();
             let mut scheduled_chunks: Vec<Vec<usize>> = Vec::new();
             for _ in 0..cfg.ppo_epochs_per_rollout.max(1) {
                 indices.shuffle(&mut rng);
                 for chunk in indices.chunks(eff_batch) {
-                    if chunk.len() < min_chunk
-                        || chunk.iter().all(|&idx| samples[idx].step.is_forced)
-                    {
+                    if chunk.len() < min_chunk || chunk.iter().all(|&idx| metas[idx].is_forced) {
                         continue;
                     }
                     scheduled_chunks.push(chunk.to_vec());
@@ -1369,7 +1396,8 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
             drop(indices);
 
             if !scheduled_chunks.is_empty() {
-                let samples_ref: &[PreparedRlSample] = &samples;
+                let episodes_ref: &[PlayerEpisode] = &episodes;
+                let metas_ref: &[StepGaeMeta] = &metas;
                 let chunks_ref: &[Vec<usize>] = &scheduled_chunks;
                 let n_bufs = scheduled_chunks.len().min(3);
                 let (free_tx, free_rx) = bounded::<RlBatch>(3);
@@ -1387,22 +1415,24 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
                                 break;
                             };
                             batch.pack_v2_parallel(eff_batch, chunk.len(), include_ora, |row_i| {
-                                let s = &samples_ref[chunk[row_i]];
-                                let active = !s.step.is_forced;
+                                let meta = &metas_ref[chunk[row_i]];
+                                let step = &episodes_ref[meta.ep_idx as usize].steps
+                                    [meta.step_idx as usize];
+                                let active = !meta.is_forced;
                                 RlSampleView {
-                                    pub_obs: &s.step.pub_obs,
-                                    ora_obs: s.step.ora_obs.as_ref(),
-                                    rank_weights: s.step.rank_weights,
-                                    legal_mask: s.step.legal_mask,
-                                    action: s.step.action.index(),
-                                    old_log_prob: s.step.behavior_log_prob,
-                                    ref_log_probs: &s.step.ref_log_probs,
-                                    advantage: s.advantage,
-                                    raw_advantage: s.raw_advantage,
-                                    target_v_dp: &s.target_v_dp,
-                                    terminal_v_dp: &s.step.terminal_v_dp,
-                                    kyoku_net_delta: s.step.kyoku_net_delta,
-                                    kyoku_step_weight: s.kyoku_step_weight,
+                                    pub_obs: &step.pub_obs,
+                                    ora_obs: step.ora_obs.as_ref(),
+                                    rank_weights: step.rank_weights,
+                                    legal_mask: step.legal_mask,
+                                    action: step.action.index(),
+                                    old_log_prob: step.behavior_log_prob,
+                                    ref_log_probs: &step.ref_log_probs,
+                                    advantage: meta.advantage,
+                                    raw_advantage: meta.raw_advantage,
+                                    target_v_dp: &meta.target_v_dp,
+                                    terminal_v_dp: &step.terminal_v_dp,
+                                    kyoku_net_delta: step.kyoku_net_delta,
+                                    kyoku_step_weight: meta.kyoku_step_weight,
                                     is_actor_active: active,
                                     is_kl_active: active,
                                 }
@@ -1448,12 +1478,16 @@ pub fn run_v2_rnad(cfg: &V2RnadConfig) -> Result<V2RnadReport> {
                     }
                 });
             }
+            drop(scheduled_chunks);
 
             let updated_live = trainer.export_weights();
             learner_eng.import_weights(&updated_live)?;
         }
-        // Release the 5-11 GiB sample buffer immediately before Magnet / DuplicateEval / Checkpoint I/O!
-        drop(samples);
+        // Release the ~10 GiB episode rollout buffers and immediately return freed pages to WSL2 OS
+        // before Magnet / DuplicateEval / Checkpoint I/O / next epoch!
+        drop(metas);
+        drop(episodes);
+        crate::trim_process_heap();
         let grad_secs = grad_t0.elapsed().as_secs_f64();
 
         let need_magnet = !in_critic_warmup

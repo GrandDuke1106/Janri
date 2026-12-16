@@ -2162,16 +2162,60 @@ pub fn run_self_play_games_distributed(
         st.broadcast_active_job();
     }
 
+    // Helper closure to replay remote Worker packets on Rayon CPU without silently dropping failures:
+    // on any `Err(e)`, logs an explicit warning, removes `(epoch_rev, game_idx)` from `sp_completed_keys`,
+    // and requeues `game_idx` into `sp_requeued_seeds` when it belongs to `st.current_epoch_rev`.
+    let replay_remote_batch =
+        |pkts: Vec<(CompactSelfPlayGame, Arc<SelfPlayEpochContext>)>|
+         -> Vec<(CompletedGameOutcome, OutcomeAttribution)> {
+            if pkts.is_empty() {
+                return Vec::new();
+            }
+            let results: Vec<_> = pkts
+                .into_par_iter()
+                .map(|(pkt, ctx)| {
+                    match replay_compact_self_play_game(&pkt, ctx.league_spec.as_ref(), &ctx.sp_cfg)
+                    {
+                        Ok(out) => Ok((out, OutcomeAttribution::Remote(ctx))),
+                        Err(e) => Err((pkt.epoch_rev, pkt.game_idx, e)),
+                    }
+                })
+                .collect();
+
+            let mut ok_outcomes = Vec::with_capacity(results.len());
+            let mut failed_keys = Vec::new();
+            for res in results {
+                match res {
+                    Ok(pair) => ok_outcomes.push(pair),
+                    Err((f_rev, f_gidx, err)) => {
+                        eprintln!(
+                            "[worker-pool] WARN: replay_compact_self_play_game failed for (epoch_rev={f_rev}, game_idx={f_gidx}): {err:#}; requeuing seed"
+                        );
+                        failed_keys.push((f_rev, f_gidx));
+                    }
+                }
+            }
+            if !failed_keys.is_empty() {
+                let (lock, cvar) = &*coord.shared;
+                let mut st = lock.lock();
+                let cur_rev_now = st.current_epoch_rev;
+                let mut requeued_cur = false;
+                for (f_rev, f_gidx) in failed_keys {
+                    st.sp_completed_keys.remove(&(f_rev, f_gidx));
+                    if f_rev == cur_rev_now && !st.sp_requeued_seeds.contains(&f_gidx) {
+                        st.sp_requeued_seeds.push_back(f_gidx);
+                        requeued_cur = true;
+                    }
+                }
+                if requeued_cur {
+                    cvar.notify_all();
+                }
+            }
+            ok_outcomes
+        };
+
     if !initial_rollover_packets.is_empty() {
-        let replayed: Vec<(CompletedGameOutcome, OutcomeAttribution)> = initial_rollover_packets
-            .into_par_iter()
-            .filter_map(|(pkt, ctx)| {
-                replay_compact_self_play_game(&pkt, ctx.league_spec.as_ref(), &ctx.sp_cfg)
-                    .ok()
-                    .map(|out| (out, OutcomeAttribution::Remote(ctx)))
-            })
-            .collect();
-        completed_outcomes.extend(replayed);
+        completed_outcomes.extend(replay_remote_batch(initial_rollover_packets));
     }
 
     // 2. Hybrid Master + Remote Worker persistent rolling vectorized self-play loop:
@@ -2245,19 +2289,7 @@ pub fn run_self_play_games_distributed(
                     }
                 }
                 if !batch_pkts.is_empty() {
-                    let replayed: Vec<(CompletedGameOutcome, OutcomeAttribution)> = batch_pkts
-                        .into_par_iter()
-                        .filter_map(|(pkt, ctx)| {
-                            replay_compact_self_play_game(
-                                &pkt,
-                                ctx.league_spec.as_ref(),
-                                &ctx.sp_cfg,
-                            )
-                            .ok()
-                            .map(|out| (out, OutcomeAttribution::Remote(ctx)))
-                        })
-                        .collect();
-                    completed.extend(replayed);
+                    completed.extend(replay_remote_batch(batch_pkts));
                 }
             };
 

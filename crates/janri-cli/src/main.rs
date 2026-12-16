@@ -2575,6 +2575,7 @@ fn run_primitive_microbenchmarks(rules: RulesetConfig) {
 }
 
 fn main() -> Result<()> {
+    janri_train::configure_process_allocator();
     let cli = Cli::parse();
     let handle = std::thread::Builder::new()
         .name("janri-main".to_string())

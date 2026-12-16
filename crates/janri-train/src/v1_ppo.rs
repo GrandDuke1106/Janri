@@ -10,15 +10,15 @@ use crate::telemetry::{
     TelemetryLogger, TelemetryRecord, estimate_tenhou_phoenix_stable_dan, resolve_telemetry_dir,
 };
 use crate::v2_rnad::{
-    PreparedRlSample, cap_saved_tail_checkpoints, check_magnet_non_regression_on_ruleset,
+    StepGaeMeta, cap_saved_tail_checkpoints, check_magnet_non_regression_on_ruleset,
     compute_rnad_gae_episode, normalize_active_advantages,
 };
 use anyhow::{Result, bail};
 use crossbeam_channel::bounded;
 use janri_arena::{
-    BatchClient, BatchInferenceQueue, DuplicateConfig, OpponentLeague, RulesetMixConfig,
-    SeatAssignmentConfig, SelfPlayConfig, WorkerCoordinator, WorkerCoordinatorConfig,
-    evaluate_duplicate_4seat_distributed, run_self_play_games_distributed,
+    BatchClient, BatchInferenceQueue, DuplicateConfig, OpponentLeague, PlayerEpisode,
+    RulesetMixConfig, SeatAssignmentConfig, SelfPlayConfig, WorkerCoordinator,
+    WorkerCoordinatorConfig, evaluate_duplicate_4seat_distributed, run_self_play_games_distributed,
 };
 use janri_core::RulesetConfig;
 use janri_nn::{
@@ -27,6 +27,7 @@ use janri_nn::{
 };
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -229,6 +230,7 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
     if cfg.epochs == 0 || cfg.games_per_epoch == 0 {
         bail!("V1PpoConfig::epochs and games_per_epoch must be >= 1");
     }
+    crate::configure_process_allocator();
 
     let loaded_resume = if let Some(explicit_dir) = &cfg.resume_dir {
         let Some(ckpt) = try_load_rl_checkpoint(explicit_dir)? else {
@@ -497,7 +499,7 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
                 .wrapping_add((epoch_idx as u64).wrapping_mul(100_003)),
         };
 
-        let (mut episodes, stats) = run_self_play_games_distributed(
+        let (episodes, stats) = run_self_play_games_distributed(
             &learner_client,
             Some(&ref_anchor_client),
             Some(&mut league),
@@ -506,42 +508,61 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
             generation_id,
             coordinator.as_ref(),
         )?;
+        crate::trim_process_heap();
         total_games += stats.games_completed;
 
-        episodes.reverse();
-        let mut samples = Vec::with_capacity(stats.total_steps.max(64));
-        while let Some(ep) = episodes.pop() {
-            let (advs, target_v_dps) =
-                compute_rnad_gae_episode(&ep, cfg.gamma, cfg.gae_lambda, 0.0);
-            for ((step, adv), tv) in ep.steps.into_iter().zip(advs).zip(target_v_dps) {
-                samples.push(PreparedRlSample {
-                    step,
-                    advantage: adv,
-                    raw_advantage: adv,
-                    target_v_dp: tv,
-                    kyoku_step_weight: 1.0,
-                });
-            }
+        let gamma_val = cfg.gamma;
+        let gae_lam = cfg.gae_lambda;
+        let per_ep_metas: Vec<(Vec<StepGaeMeta>, bool)> = episodes
+            .par_iter()
+            .enumerate()
+            .map(|(ep_idx, ep)| {
+                let (advs, target_v_dps) = compute_rnad_gae_episode(ep, gamma_val, gae_lam, 0.0);
+                let ep_u32 = ep_idx as u32;
+                let mut all_ora = true;
+                let mut ep_vec = Vec::with_capacity(ep.steps.len());
+                for (step_idx, ((step, adv), tv)) in
+                    ep.steps.iter().zip(advs).zip(target_v_dps).enumerate()
+                {
+                    if step.ora_obs.is_none() {
+                        all_ora = false;
+                    }
+                    ep_vec.push(StepGaeMeta {
+                        ep_idx: ep_u32,
+                        step_idx: step_idx as u32,
+                        is_forced: step.is_forced,
+                        rms_w: step.rank_weights.rms(),
+                        advantage: adv,
+                        raw_advantage: adv,
+                        target_v_dp: tv,
+                        kyoku_step_weight: 1.0,
+                    });
+                }
+                (ep_vec, all_ora)
+            })
+            .collect();
+        let total_meta_len: usize = per_ep_metas.iter().map(|(v, _)| v.len()).sum();
+        let mut include_ora = true;
+        let mut metas = Vec::with_capacity(total_meta_len);
+        for (ep_vec, ep_ora) in per_ep_metas {
+            include_ora &= ep_ora;
+            metas.extend(ep_vec);
         }
-        drop(episodes);
-        normalize_active_advantages(&mut samples);
+        normalize_active_advantages(&mut metas);
 
-        if !samples.is_empty() {
-            let eff_batch = cfg.batch_size.max(1).min(samples.len());
-            let min_chunk = if samples.len() >= eff_batch {
+        if !metas.is_empty() {
+            let eff_batch = cfg.batch_size.max(1).min(metas.len());
+            let min_chunk = if metas.len() >= eff_batch {
                 (eff_batch / 4).max(2)
             } else {
                 1
             };
-            let include_ora = samples.iter().all(|s| s.step.ora_obs.is_some());
-            let mut indices: Vec<usize> = (0..samples.len()).collect();
+            let mut indices: Vec<usize> = (0..metas.len()).collect();
             let mut scheduled_chunks: Vec<Vec<usize>> = Vec::new();
             for _ in 0..cfg.ppo_epochs_per_rollout.max(1) {
                 indices.shuffle(&mut rng);
                 for chunk in indices.chunks(eff_batch) {
-                    if chunk.len() < min_chunk
-                        || chunk.iter().all(|&idx| samples[idx].step.is_forced)
-                    {
+                    if chunk.len() < min_chunk || chunk.iter().all(|&idx| metas[idx].is_forced) {
                         continue;
                     }
                     scheduled_chunks.push(chunk.to_vec());
@@ -550,7 +571,8 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
             drop(indices);
 
             if !scheduled_chunks.is_empty() {
-                let samples_ref: &[PreparedRlSample] = &samples;
+                let episodes_ref: &[PlayerEpisode] = &episodes;
+                let metas_ref: &[StepGaeMeta] = &metas;
                 let chunks_ref: &[Vec<usize>] = &scheduled_chunks;
                 let n_bufs = scheduled_chunks.len().min(3);
                 let (free_tx, free_rx) = bounded::<RlBatch>(3);
@@ -568,20 +590,22 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
                                 break;
                             };
                             batch.pack_v2_parallel(eff_batch, chunk.len(), include_ora, |row_i| {
-                                let s = &samples_ref[chunk[row_i]];
-                                let active = !s.step.is_forced;
+                                let meta = &metas_ref[chunk[row_i]];
+                                let step = &episodes_ref[meta.ep_idx as usize].steps
+                                    [meta.step_idx as usize];
+                                let active = !meta.is_forced;
                                 RlSampleView {
-                                    pub_obs: &s.step.pub_obs,
-                                    ora_obs: s.step.ora_obs.as_ref(),
-                                    rank_weights: s.step.rank_weights,
-                                    legal_mask: s.step.legal_mask,
-                                    action: s.step.action.index(),
-                                    old_log_prob: s.step.behavior_log_prob,
-                                    ref_log_probs: &s.step.ref_log_probs,
-                                    advantage: s.advantage,
-                                    raw_advantage: s.raw_advantage,
-                                    target_v_dp: &s.target_v_dp,
-                                    terminal_v_dp: &s.target_v_dp,
+                                    pub_obs: &step.pub_obs,
+                                    ora_obs: step.ora_obs.as_ref(),
+                                    rank_weights: step.rank_weights,
+                                    legal_mask: step.legal_mask,
+                                    action: step.action.index(),
+                                    old_log_prob: step.behavior_log_prob,
+                                    ref_log_probs: &step.ref_log_probs,
+                                    advantage: meta.advantage,
+                                    raw_advantage: meta.raw_advantage,
+                                    target_v_dp: &meta.target_v_dp,
+                                    terminal_v_dp: &meta.target_v_dp,
                                     kyoku_net_delta: 0.0,
                                     kyoku_step_weight: 1.0,
                                     is_actor_active: active,
@@ -613,11 +637,14 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
                     }
                 });
             }
+            drop(scheduled_chunks);
 
             let updated_live = trainer.export_weights();
             learner_eng.import_weights(&updated_live)?;
         }
-        drop(samples);
+        drop(metas);
+        drop(episodes);
+        crate::trim_process_heap();
 
         let need_magnet =
             cfg.magnet_update_interval > 0 && (epoch_idx + 1) % cfg.magnet_update_interval == 0;
