@@ -2227,7 +2227,7 @@ pub fn run_self_play_games_distributed(
     let max_local_slots = if !master_participates {
         0
     } else if coord.connected_workers() > 0 {
-        target_games.min(128)
+        target_games.min(256)
     } else if allow_rollover {
         MAX_CONCURRENT_SELF_PLAY_TABLES
     } else {
@@ -2318,7 +2318,7 @@ pub fn run_self_play_games_distributed(
             if still_need_for_epoch && max_local_slots > 0 {
                 let n_remote = coord.connected_workers();
                 let desired_cap = if n_remote > 0 {
-                    max_local_slots.min(128)
+                    max_local_slots.min(256)
                 } else {
                     max_local_slots
                 };
@@ -2346,8 +2346,12 @@ pub fn run_self_play_games_distributed(
                     if !empty_slot_indices.is_empty() {
                         let claimed_seeds = {
                             let mut st = coord.shared.0.lock();
-                            let cap_total = if n_remote == 0 && allow_rollover {
-                                (target_games + desired_cap + 64).min(u32::MAX as usize) as u32
+                            let cap_total = if allow_rollover {
+                                (target_games.saturating_mul(2)
+                                    + st.total_worker_envs().saturating_mul(2)
+                                    + desired_cap
+                                    + 64)
+                                    .min(u32::MAX as usize) as u32
                             } else {
                                 target_games.min(u32::MAX as usize) as u32
                             };

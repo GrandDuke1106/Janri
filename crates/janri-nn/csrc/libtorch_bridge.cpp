@@ -8,6 +8,7 @@
 #include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime_api.h>
 #endif
 #include <array>
 #include <cmath>
@@ -386,8 +387,29 @@ struct TorchEngineImpl {
 
     // Optional multi-GPU data-parallel replicas (`train-v1-sl`, `train-v1-mpo`, and sharded `forward_infer`).
     std::vector<std::unique_ptr<TorchEngineImpl>> replicas;
+    int cached_large_vram_32g = -1;
 
     TorchEngineImpl() : device(torch::kCPU), compute_dtype(torch::kFloat32) {}
+
+    bool is_large_vram_device() {
+        if (cached_large_vram_32g >= 0) {
+            return cached_large_vram_32g != 0;
+        }
+#ifdef JANRI_HAS_CUDA_GRAPH
+        if (device.is_cuda()) {
+            c10::cuda::CUDAGuard guard(device);
+            size_t free_bytes = 0;
+            size_t total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+                cached_large_vram_32g =
+                    (total_bytes >= (static_cast<size_t>(32) << 30)) ? 1 : 0;
+                return cached_large_vram_32g != 0;
+            }
+        }
+#endif
+        cached_large_vram_32g = 0;
+        return false;
+    }
 
     void broadcast_params_to_replicas() {
         if (replicas.empty()) {
@@ -2396,6 +2418,10 @@ void janri_torch_train_rl_step(
     const bool has_term_vdp = eng->is_v2 && (terminal_v_dp_nullable != nullptr);
     const bool has_kyoku_delta = eng->is_v2 && (kyoku_net_delta_nullable != nullptr);
     const bool has_kyoku_weights = eng->is_v2 && (kyoku_step_weights_nullable != nullptr);
+    // Query VRAM capacity ONCE outside `CUDAGraph::capture_begin()`: GPUs with >= 32 GiB VRAM
+    // (e.g. 96GB Blackwell G4 / 40-80GB A100) execute monolithic `1 x 1024` CUDAGraphs without
+    // 2-way parameter re-reads, while <= 24 GiB GPUs (3090 Ti / L4) retain `2 x 512` micro-chunks.
+    const bool large_vram_32g = eng->is_large_vram_device();
 
     auto run_rl_fwd_loss_bwd = [&](
         const torch::Tensor& t_sp,
@@ -2424,7 +2450,8 @@ void janri_torch_train_rl_step(
         const torch::Tensor& t_scalars4 // [clip_eps, beta_kl, entropy_bonus_coef, ora_active_flag]
     ) -> torch::Tensor {
         const int64_t total_B = t_sp.size(0);
-        const int64_t n_chunks = (total_B >= 768 && (total_B % 2 == 0)) ? 2 : 1;
+        const int64_t n_chunks =
+            (!large_vram_32g && total_B >= 768 && (total_B % 2 == 0)) ? 2 : 1;
         const int64_t sub_B = total_B / n_chunks;
 
         auto c_eps = t_scalars4.select(0, 0);
