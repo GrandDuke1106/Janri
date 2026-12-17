@@ -4,6 +4,7 @@
 /models/
 /.janri_state/
 /.janri_worker_cache*/
+/.janri_local_worker_cache*/
 *.safetensors
 *.jshard
 *.profraw

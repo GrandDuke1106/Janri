@@ -401,8 +401,10 @@ struct TorchEngineImpl {
             size_t free_bytes = 0;
             size_t total_bytes = 0;
             if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+                // Use 28 GiB threshold so 32 GB GPUs (e.g. RTX 5090 reporting ~31.4-31.8 GiB
+                // usable VRAM after driver carveout) qualify alongside 40-96 GB GPUs.
                 cached_large_vram_32g =
-                    (total_bytes >= (static_cast<size_t>(32) << 30)) ? 1 : 0;
+                    (total_bytes >= (static_cast<size_t>(28) << 30)) ? 1 : 0;
                 return cached_large_vram_32g != 0;
             }
         }
@@ -2418,9 +2420,9 @@ void janri_torch_train_rl_step(
     const bool has_term_vdp = eng->is_v2 && (terminal_v_dp_nullable != nullptr);
     const bool has_kyoku_delta = eng->is_v2 && (kyoku_net_delta_nullable != nullptr);
     const bool has_kyoku_weights = eng->is_v2 && (kyoku_step_weights_nullable != nullptr);
-    // Query VRAM capacity ONCE outside `CUDAGraph::capture_begin()`: GPUs with >= 32 GiB VRAM
-    // (e.g. 96GB Blackwell G4 / 40-80GB A100) execute monolithic `1 x 1024` CUDAGraphs without
-    // 2-way parameter re-reads, while <= 24 GiB GPUs (3090 Ti / L4) retain `2 x 512` micro-chunks.
+    // Query VRAM capacity ONCE outside `CUDAGraph::capture_begin()`: GPUs with >= 28 GiB usable VRAM
+    // (e.g. 32GB RTX 5090 / 96GB Blackwell G4 / 40-80GB A100) execute monolithic `1 x 1024` CUDAGraphs
+    // without 2-way parameter re-reads, while <= 24 GiB GPUs (3090 Ti / L4) retain `2 x 512` micro-chunks.
     const bool large_vram_32g = eng->is_large_vram_device();
 
     auto run_rl_fwd_loss_bwd = [&](
