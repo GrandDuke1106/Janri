@@ -16,7 +16,16 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#ifndef _WIN32
+#ifdef _WIN32
+extern "C" {
+__declspec(dllimport) void* __stdcall LoadLibraryA(const char* lpLibFileName);
+__declspec(dllimport) void* __stdcall LoadLibraryExA(
+    const char* lpLibFileName,
+    void* hFile,
+    unsigned long dwFlags
+);
+}
+#else
 #include <dlfcn.h>
 #endif
 #include <memory>
@@ -53,7 +62,23 @@ void ensure_cuda_backend_loaded() {
     if (is_cuda_env_disabled()) {
         return;
     }
-#ifndef _WIN32
+#ifdef _WIN32
+    std::call_once(g_torch_cuda_dlopen_once, []() {
+        constexpr unsigned long kLoadWithAlteredSearchPath = 0x00000008UL;
+        if (LoadLibraryA("c10_cuda.dll") == nullptr) {
+#ifdef JANRI_TORCH_LIB_DIR
+            const std::string c10_path = std::string(JANRI_TORCH_LIB_DIR) + "/c10_cuda.dll";
+            LoadLibraryExA(c10_path.c_str(), nullptr, kLoadWithAlteredSearchPath);
+#endif
+        }
+        if (LoadLibraryA("torch_cuda.dll") == nullptr) {
+#ifdef JANRI_TORCH_LIB_DIR
+            const std::string tc_path = std::string(JANRI_TORCH_LIB_DIR) + "/torch_cuda.dll";
+            LoadLibraryExA(tc_path.c_str(), nullptr, kLoadWithAlteredSearchPath);
+#endif
+        }
+    });
+#else
     std::call_once(g_torch_cuda_dlopen_once, []() {
 #ifdef JANRI_TORCH_LIB_DIR
         const std::string base(JANRI_TORCH_LIB_DIR);
