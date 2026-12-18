@@ -5,9 +5,17 @@ pub mod rollout;
 pub mod sampler;
 pub mod trigger;
 
-pub use rollout::{CandidateEval, PosteriorSearchEngine, SearchConfig, SearchResult};
-pub use sampler::{BeliefSamplerConfig, SampledWorld, sample_consistent_worlds};
-pub use trigger::{SearchTriggerConfig, TriggerReason, should_trigger_search};
+pub use rollout::{
+    CandidateEval, PosteriorSearchEngine, SearchConfig, SearchResult, V2CandidateEval,
+    V2SearchResult,
+};
+pub use sampler::{
+    BeliefSamplerConfig, SampledWorld, sample_consistent_worlds,
+    sample_consistent_worlds_from_posteriors, sample_consistent_worlds_v2,
+};
+pub use trigger::{
+    SearchTriggerConfig, TriggerReason, should_trigger_search, should_trigger_v2_search,
+};
 
 #[cfg(test)]
 mod tests {
@@ -30,6 +38,11 @@ mod tests {
     use smallvec::smallvec;
 
     fn make_smoke_engine(seed: u64) -> InferenceEngine {
+        let weights = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V1), seed);
+        InferenceEngine::new_pure_cpu(weights)
+    }
+
+    fn make_v2_smoke_engine(seed: u64) -> InferenceEngine {
         let weights = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), seed);
         InferenceEngine::new_pure_cpu(weights)
     }
@@ -894,5 +907,217 @@ mod tests {
             }
         }
         assert!(verified_decisions >= 8);
+    }
+
+    #[test]
+    fn test_v2_ring_probe_search_non_cheating_parent_invariance_and_minogashi() {
+        use janri_core::{NUM_V2_ACTIONS, V2Action, V2LegalMask, V2TileFamily};
+        use janri_nn::V2_DEFAULT_EVAL_ALPHA;
+        use janri_obs::V2EntityObs;
+
+        let engine = make_v2_smoke_engine(20261218);
+        let rules = RulesetConfig::tenhou_hanchan();
+
+        // 1. Pre-warm a parent V2RingHistory with 2 historical frames, then verify:
+        //    (a) `search_v2_with_ring` commits exactly 1 frame (+1 step) to `parent_ring` without
+        //        corrupting `parent_ring`'s historical KV slots from speculative `V2RingProbe` branches;
+        //    (b) `search_v2_with_ring` produces 100% BIT-IDENTICAL outputs across worlds with different
+        //        hidden opponent hands / walls / furiten flags;
+        //    (c) All-Last Minogashi rejects a locked-4th-place 1,000-pt Ron (`-3.0`) in favor of `PASS`,
+        //        and clinches 1st place (`+2.0`) when 1,000-pt Ron overtakes the leader!
+        let build_all_last_claim = |scores: [i32; 4], hidden_wall_seed: u64| -> KyokuState {
+            let mut p1 = PlayerState {
+                hand: HandCounts::from_tenhou_str("23678p34566s").unwrap(),
+                has_discarded: true,
+                ..Default::default()
+            };
+            p1.melds.push(MeldInfo {
+                kind: MeldKind::Chi,
+                base_tile: Tile34(1), // 234m
+                aka_count: 0,
+                from_who: Some(0),
+                called_tile: Some(Tile34(1)),
+                called_is_aka: false,
+            });
+            let mut p0 = PlayerState {
+                unknown_tiles: 13,
+                has_discarded: true,
+                any_discard_called: true,
+                ..Default::default()
+            };
+            p0.discards
+                .push(mk_discard(Tile34(1), false, true, false, 0));
+            let mut p2 = PlayerState {
+                unknown_tiles: 13,
+                has_discarded: true,
+                ..Default::default()
+            };
+            p2.discards
+                .push(mk_discard(Tile34(12), false, false, false, 1)); // 4p discarded by Seat 2
+            let p3 = PlayerState {
+                unknown_tiles: 13,
+                ..Default::default()
+            };
+
+            let mut ks = KyokuState::new_from_stream(
+                rules,
+                1,
+                3,
+                0,
+                0,
+                3,
+                scores,
+                Tile34::E,
+                [p0, p1, p2, p3],
+            );
+            ks.any_call_or_kan = true;
+            ks.live_remaining = 68;
+            ks.global_turn_counter = 2;
+            ks.phase = DecisionPhase::Claim {
+                discarder: 2,
+                tile: Tile34(12), // 4p
+                is_aka: false,
+                is_kakan: false,
+                is_ankan: false,
+            };
+            ks.attach_search_wall(Wall::from_seed(hidden_wall_seed, 77));
+            ks
+        };
+
+        let ks_4th_a = build_all_last_claim([36_000, 17_000, 23_000, 24_000], 111);
+        let ks_4th_b = build_all_last_claim([36_000, 17_000, 23_000, 24_000], 999_999);
+        let mask_v2 = ks_4th_a.legal_v2_actions(1);
+        let ron_4p = V2Action::from_tile_family(Tile34(12), V2TileFamily::Ron);
+        assert!(mask_v2.contains(ron_4p));
+        assert!(mask_v2.contains(V2Action::PASS));
+
+        let prep_ring = || -> janri_nn::V2RingHistory {
+            let mut r = engine.v2_new_ring();
+            let pre_obs = V2EntityObs::encode(
+                &ks_4th_a,
+                1,
+                RankWeights::TENHOU,
+                V2_DEFAULT_EVAL_ALPHA,
+                false,
+            );
+            let _ = engine.v2_forward_with_ring(
+                &mut r,
+                &pre_obs,
+                None,
+                V2LegalMask::NOOP_ONLY,
+                RankWeights::TENHOU,
+                true,
+            );
+            assert_eq!(r.total_steps(), 1);
+            r
+        };
+
+        let cfg = SearchConfig {
+            horizon_decisions: 5,
+            top_k_candidates: 3,
+            sampler: BeliefSamplerConfig {
+                num_worlds: 8,
+                gibbs_sweeps: 1,
+                prior_temperature: 1.0,
+                riichi_resample_tries: 6,
+            },
+            seed: 2026_1218,
+            ..Default::default()
+        };
+
+        let mut ring_a = prep_ring();
+        let mut ring_b = prep_ring();
+        let mut ring_ref = prep_ring();
+
+        let res_a = PosteriorSearchEngine::search_v2_with_ring(
+            &engine,
+            &mut ring_a,
+            &ks_4th_a,
+            1,
+            mask_v2,
+            false,
+            RankWeights::TENHOU,
+            V2_DEFAULT_EVAL_ALPHA,
+            &cfg,
+        );
+        let res_b = PosteriorSearchEngine::search_v2_with_ring(
+            &engine,
+            &mut ring_b,
+            &ks_4th_b,
+            1,
+            mask_v2,
+            false,
+            RankWeights::TENHOU,
+            V2_DEFAULT_EVAL_ALPHA,
+            &cfg,
+        );
+
+        assert_eq!(ring_a.total_steps(), 2);
+        assert_eq!(res_a.trigger_reason, Some(TriggerReason::MinogashiCheck));
+        assert_eq!(res_a.num_worlds_evaluated, 8);
+        assert_eq!(res_a.chosen_action, V2Action::PASS);
+        assert_eq!(res_a.chosen_action, res_b.chosen_action);
+        for i in 0..NUM_V2_ACTIONS {
+            assert_eq!(
+                res_a.base_output.policy_logits[i].to_bits(),
+                res_b.base_output.policy_logits[i].to_bits()
+            );
+        }
+
+        // Verify `ring_a` after 8x2 speculative `V2RingProbe` branches matches `ring_ref` with 0 probes!
+        let root_obs = V2EntityObs::encode(
+            &ks_4th_a,
+            1,
+            RankWeights::TENHOU,
+            V2_DEFAULT_EVAL_ALPHA,
+            false,
+        );
+        let _ = engine.v2_forward_with_ring(
+            &mut ring_ref,
+            &root_obs,
+            None,
+            mask_v2,
+            RankWeights::TENHOU,
+            true,
+        );
+        let next_after_a = engine.v2_forward_with_ring(
+            &mut ring_a,
+            &root_obs,
+            None,
+            mask_v2,
+            RankWeights::TENHOU,
+            false,
+        );
+        let next_after_ref = engine.v2_forward_with_ring(
+            &mut ring_ref,
+            &root_obs,
+            None,
+            mask_v2,
+            RankWeights::TENHOU,
+            false,
+        );
+        for i in 0..NUM_V2_ACTIONS {
+            assert_eq!(
+                next_after_a.policy_logits[i].to_bits(),
+                next_after_ref.policy_logits[i].to_bits(),
+                "V2RingProbe rollout mutated parent_ring at action {i}"
+            );
+        }
+
+        // Contrast: 1,000-pt Ron clinching 1st place (`+2.0` utility) MUST select `ron_4p`!
+        let ks_clinch = build_all_last_claim([30_500, 29_800, 20_000, 19_700], 222);
+        let mut ring_clinch = prep_ring();
+        let res_clinch = PosteriorSearchEngine::search_v2_with_ring(
+            &engine,
+            &mut ring_clinch,
+            &ks_clinch,
+            1,
+            ks_clinch.legal_v2_actions(1),
+            false,
+            RankWeights::TENHOU,
+            V2_DEFAULT_EVAL_ALPHA,
+            &cfg,
+        );
+        assert_eq!(res_clinch.chosen_action, ron_4p);
     }
 }

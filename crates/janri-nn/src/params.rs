@@ -1,13 +1,11 @@
 //! Canonical flat-parameter registry (`ParamStore`) shared identically by `PureCpuEngine`,
 //! `TorchEngine` (C++20 `libtorch`), `.safetensors` serialization, EMA, and Greedy Model Soup.
 
-use crate::config::{ModelConfig, ModelGeneration};
-use crate::graph_bias::{NUM_EVENT_CROSS_RELATIONS, NUM_EVENT_SELF_RELATIONS, NUM_GRAPH_RELATIONS};
+use crate::config::{ModelConfig, ModelGeneration, V2_ENDING_CLASSES};
+use crate::graph_bias::{NUM_GRAPH_RELATIONS, NUM_V2_KEY_ROLES, NUM_V2_SPATIAL_RELATIONS};
 use anyhow::{Result, bail};
-use janri_obs::{
-    HL_GAUSS_BINS, NUM_PUBLIC_EVENT_KINDS, TABLE_OBS_DIM, V2_EXTRA_GLOBAL_DIM,
-    V2_EXTRA_SPATIAL_CHANNELS,
-};
+use janri_core::{V2_GLOBAL_ACTIONS, V2_TILE_FAMILIES};
+use janri_obs::{ORACLE_SPATIAL_CHANNELS, TABLE_OBS_DIM, V2_CELL_VOCAB, V2_CONT_DIM};
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use std::collections::BTreeMap;
@@ -74,7 +72,7 @@ pub struct JanriWeights {
     name_to_idx: BTreeMap<String, usize>,
 }
 
-/// Optimizer parameter group classification for LLRD (`0.88^d`), `v2` side-branch wakeup, and selective weight decay.
+/// Optimizer parameter group classification for LLRD (`0.88^d`), Actor freezing, and selective weight decay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParamGroupKind {
     /// InputStem (`depth_from_top = num_layers + 1`).
@@ -83,20 +81,33 @@ pub enum ParamGroupKind {
     BackboneBlock { layer_idx: usize },
     /// Final backbone norm & `MultiQueryPool(1024D)` (`depth_from_top = 0`).
     Pool,
-    /// PolicyHead (`discard`, `kan_select`, `aka`, `special`).
+    /// PolicyHead (`policy.*` on `v1`, `ftt.readout.*` on `v2`).
     PolicyHead,
-    /// Newly initialized `Janri v2` side-branches (`v2.extra_stem`, `v2.event_enc`, `v2.cond`, `v2.act_eq`)
-    /// receiving decoupled higher learning rate (`3.5x` `lr_top_backbone`, exempted from `0.88^13` LLRD suppression).
-    V2SideBranch,
-    /// Critic / Auxiliary heads (`ValueHead`, `AdvHead`, `AuxHiddenHead`, `v2.table_value`, `v2.hl_gauss`, `v2.oracle_critic`).
+    /// Critic / Auxiliary heads (`ValueHead`, `AdvHead`, `AuxHiddenHead`, `ftt.pub_value`, `ftt.aux`, `ftt.table_value`, `ftt.q_oracle`).
     CriticOrAuxHead,
 }
 
+/// Specification for a parameter updated by the `Muon` orthogonalized momentum optimizer
+/// (**strictly restricted** to internal 2D matrices inside FTT backbone blocks!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuonParamKind {
+    /// Single 2D matrix `[d_out, d_in]` orthogonalized as a whole (`output`, `up`, `down`).
+    SingleMatrix,
+    /// Fused `QKV` projection `[q_dim + k_dim + v_dim, d_in]` whose `Q`, `K`, and `V` slices
+    /// MUST be orthogonalized independently via 5-step Newton-Schulz!
+    QkvChunks {
+        q_rows: usize,
+        k_rows: usize,
+        v_rows: usize,
+    },
+}
+
 impl JanriWeights {
-    /// Initialize a fresh `Janri v1` or `Janri v2` parameter set deterministically from `seed`.
-    /// Note: For `ModelGeneration::V2`, all `v2.*` residual outputs and `AdaRMSNorm` projections are
-    /// **strictly zero-initialized**, guaranteeing zero-loss equivalence to `v1` at step 0!
+    /// Initialize a fresh `Janri v1` or `Janri v2` (`FTT`) parameter set deterministically from `seed`.
     pub fn init(config: ModelConfig, seed: u64) -> Self {
+        if config.generation == ModelGeneration::V2 {
+            return Self::init_ftt_v2(config, seed);
+        }
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let mut tensors = Vec::with_capacity(320);
 
@@ -389,267 +400,304 @@ impl JanriWeights {
         ));
         tensors.push(ParamTensor::zeros("aux.fc2.bias", vec![6]));
 
-        // ---- 5. Janri v2 Zero-Init Extensions ----
-        if config.generation == ModelGeneration::V2 {
-            Self::append_v2_extensions(&config, &mut tensors, &mut rng);
-        }
-
         Self::from_tensors(config, tensors).expect("canonical init tensors are unique")
     }
 
-    fn append_v2_extensions(
-        config: &ModelConfig,
-        tensors: &mut Vec<ParamTensor>,
-        rng: &mut ChaCha8Rng,
-    ) {
+    /// Initialize full-blooded `Janri v2`: `$S_3$`-equivariant `L`-layer 6-sublayer Field-Time Transformer (`FTT`),
+    /// `684` atomic action readout, detached `AuxHidden` & `pub_value`, scoreboard `TableValueHead`,
+    /// and optional strippable 2-layer `$S_3$`-equivariant Dueling `Q_oracle`.
+    fn init_ftt_v2(mut config: ModelConfig, seed: u64) -> Self {
+        config.generation = ModelGeneration::V2;
+        config.is_ftt_v2 = true;
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut tensors = Vec::with_capacity(240);
+
         let d = config.d_model;
-        let h = config.num_heads;
-        let hd = config.head_dim();
-        let p_dim = config.pool_dim;
+        let h_s = config.num_heads;
+        let hd_s = config.head_dim();
+        let s_dim = h_s * hd_s;
+        let ffn = config.ffn_dim;
+        let t_hd = config.temporal_head_dim();
+        let t_q = config.temporal_q_dim();
+        let t_kv = config.temporal_kv_dim();
         let cd = config.cond_dim;
-        let mid_eq = (d / 2).max(32);
-        let mid_sp = (p_dim / 4).max(64);
-        let ed = config.event_dim;
-        let eh = config.num_event_heads;
-        let ehd = config.event_head_dim();
-        let effn = config.event_ffn_dim;
-        let ls = config.layer_scale_init;
+        let mid_d = (d / 2).max(32);
 
-        // 5a. Zero-Init AdaRMSNorm Δw Conditioning (`[Δw(4), ||Δw||_1(1)] = 5D -> cond_dim`)
-        tensors.push(ParamTensor::xavier("v2.cond.fc1.weight", vec![cd, 5], rng));
-        // Zero bias + zero output weights => exact 0 modulation at step 0 AND whenever Δw == 0!
+        // ---- 1. $S_3$-Equivariant Entity Stem & AdaRMSNorm(Δw) Conditioning ----
+        tensors.push(ParamTensor::xavier(
+            "ftt.embed.cell",
+            vec![V2_CELL_VOCAB, d],
+            &mut rng,
+        ));
+        tensors.push(ParamTensor::xavier(
+            "ftt.embed.key",
+            vec![NUM_V2_KEY_ROLES, d],
+            &mut rng,
+        ));
+        tensors.push(ParamTensor::xavier(
+            "ftt.embed.cont_tile.weight",
+            vec![d, V2_CONT_DIM],
+            &mut rng,
+        ));
+        tensors.push(ParamTensor::zeros("ftt.embed.cont_tile.bias", vec![d]));
+        tensors.push(ParamTensor::xavier(
+            "ftt.embed.cont_seat.weight",
+            vec![d, V2_CONT_DIM],
+            &mut rng,
+        ));
+        tensors.push(ParamTensor::zeros("ftt.embed.cont_seat.bias", vec![d]));
+        tensors.push(ParamTensor::xavier(
+            "ftt.embed.cont_reg.weight",
+            vec![d, V2_CONT_DIM],
+            &mut rng,
+        ));
+        tensors.push(ParamTensor::zeros("ftt.embed.cont_reg.bias", vec![d]));
+        tensors.push(ParamTensor::ones("ftt.embed.in_norm.weight", vec![d]));
+
+        // Multi-ruleset Δw conditioning (`[Δw(4), ||Δw||_1(1)] = 5D -> cond_dim`)
+        tensors.push(ParamTensor::xavier(
+            "ftt.cond.fc1.weight",
+            vec![cd, 5],
+            &mut rng,
+        ));
+
+        // ---- 2. L Symmetric 6-Sublayer FTT Blocks ----
         for l in 0..config.num_layers {
-            // 3 norms per block (conv_norm, attn_norm, ffn_norm): each `[gamma(d), beta(d)] = 2*d`
+            let pfx = format!("ftt.blocks.{l}");
+            // Zero-init AdaRMSNorm(Δw) modulation for all 6 sublayers (`6 * 2 * D = 12 * D`)
             tensors.push(ParamTensor::zeros(
-                format!("v2.cond.blocks.{l}.gamma_beta.weight"),
-                vec![6 * d, cd],
+                format!("{pfx}.cond_gb.weight"),
+                vec![12 * d, cd],
+            ));
+
+            // 2a. pre_spatial MHA (`8 x 64`, QK-RMSNorm + 70-bucket $S_3$-invariant 39x39 rel_bias)
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.pre_spatial.norm.weight"),
+                vec![d],
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.pre_spatial.qkv.weight"),
+                vec![3 * s_dim, d],
+                &mut rng,
+            ));
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.pre_spatial.q_norm.weight"),
+                vec![hd_s],
+            ));
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.pre_spatial.k_norm.weight"),
+                vec![hd_s],
+            ));
+            tensors.push(ParamTensor::zeros(
+                format!("{pfx}.pre_spatial.rel_bias"),
+                vec![h_s, NUM_V2_SPATIAL_RELATIONS],
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.pre_spatial.output.weight"),
+                vec![d, s_dim],
+                &mut rng,
+            ));
+
+            // 2b. pre_ffn (`ReLU^2`)
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.pre_ffn.norm.weight"),
+                vec![d],
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.pre_ffn.up.weight"),
+                vec![ffn, d],
+                &mut rng,
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.pre_ffn.down.weight"),
+                vec![d, ffn],
+                &mut rng,
+            ));
+
+            // 2c. temporal GQA (`Q = 6 x 64, KV = 2 x 64`, QK-RMSNorm + RoPE, W = 128)
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.temporal.norm.weight"),
+                vec![d],
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.temporal.qkv.weight"),
+                vec![t_q + 2 * t_kv, d],
+                &mut rng,
+            ));
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.temporal.q_norm.weight"),
+                vec![t_hd],
+            ));
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.temporal.k_norm.weight"),
+                vec![t_hd],
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.temporal.output.weight"),
+                vec![d, t_q],
+                &mut rng,
+            ));
+
+            // 2d. mid_ffn (`ReLU^2`)
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.mid_ffn.norm.weight"),
+                vec![d],
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.mid_ffn.up.weight"),
+                vec![ffn, d],
+                &mut rng,
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.mid_ffn.down.weight"),
+                vec![d, ffn],
+                &mut rng,
+            ));
+
+            // 2e. post_spatial MHA (`8 x 64`, QK-RMSNorm + 70-bucket $S_3$-invariant 39x39 rel_bias)
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.post_spatial.norm.weight"),
+                vec![d],
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.post_spatial.qkv.weight"),
+                vec![3 * s_dim, d],
+                &mut rng,
+            ));
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.post_spatial.q_norm.weight"),
+                vec![hd_s],
+            ));
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.post_spatial.k_norm.weight"),
+                vec![hd_s],
+            ));
+            tensors.push(ParamTensor::zeros(
+                format!("{pfx}.post_spatial.rel_bias"),
+                vec![h_s, NUM_V2_SPATIAL_RELATIONS],
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.post_spatial.output.weight"),
+                vec![d, s_dim],
+                &mut rng,
+            ));
+
+            // 2f. post_ffn (`ReLU^2`)
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.post_ffn.norm.weight"),
+                vec![d],
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.post_ffn.up.weight"),
+                vec![ffn, d],
+                &mut rng,
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.post_ffn.down.weight"),
+                vec![d, ffn],
+                &mut rng,
             ));
         }
-        tensors.push(ParamTensor::zeros(
-            "v2.cond.final_and_pool.weight",
-            vec![2 * d + 2 * p_dim, cd],
-        ));
-        tensors.push(ParamTensor::zeros(
-            "v2.cond.value_residual.weight",
-            vec![4, cd],
-        ));
 
-        // 5b. Full Action-Space (`0..=45`) Equivariant Residual Scorer for `37..=45`
-        tensors.push(ParamTensor::xavier(
-            "v2.act_eq.chi_fc1.weight",
-            vec![mid_eq, 3 * d],
-            rng,
-        ));
-        tensors.push(ParamTensor::zeros("v2.act_eq.chi_fc1.bias", vec![mid_eq]));
+        // ---- 3. Final Output Norm & $S_3$-Equivariant 684-Action Actor Readout (AdamW group) ----
+        tensors.push(ParamTensor::ones("ftt.output_norm.weight", vec![d]));
         tensors.push(ParamTensor::zeros(
-            "v2.act_eq.chi_fc2.weight",
-            vec![1, mid_eq],
-        ));
-        tensors.push(ParamTensor::zeros("v2.act_eq.chi_fc2.bias", vec![1]));
-
-        tensors.push(ParamTensor::xavier(
-            "v2.act_eq.other_fc1.weight",
-            vec![mid_eq, 2 * d],
-            rng,
-        ));
-        tensors.push(ParamTensor::zeros("v2.act_eq.other_fc1.bias", vec![mid_eq]));
-        tensors.push(ParamTensor::zeros(
-            "v2.act_eq.other_fc2.weight",
-            vec![6, mid_eq],
-        ));
-        tensors.push(ParamTensor::zeros("v2.act_eq.other_fc2.bias", vec![6]));
-
-        // 5c. Zero-Init Extended Tactical Stem `V2ExtraStem` (`[24, 34]` spatial + `[32]` global + `12D` opponent profile)
-        tensors.push(ParamTensor::xavier(
-            "v2.extra_stem.tile_fc1.weight",
-            vec![mid_eq, V2_EXTRA_SPATIAL_CHANNELS],
-            rng,
-        ));
-        tensors.push(ParamTensor::zeros(
-            "v2.extra_stem.tile_fc1.bias",
-            vec![mid_eq],
-        ));
-        tensors.push(ParamTensor::zeros(
-            "v2.extra_stem.tile_fc2.weight",
-            vec![d, mid_eq],
+            "ftt.output_cond_gb.weight",
+            vec![2 * d, cd],
         ));
         tensors.push(ParamTensor::xavier(
-            "v2.extra_stem.glob_fc1.weight",
-            vec![mid_eq, V2_EXTRA_GLOBAL_DIM],
-            rng,
+            "ftt.readout.tile.weight",
+            vec![V2_TILE_FAMILIES, d],
+            &mut rng,
         ));
         tensors.push(ParamTensor::zeros(
-            "v2.extra_stem.glob_fc1.bias",
-            vec![mid_eq],
+            "ftt.readout.tile.bias",
+            vec![V2_TILE_FAMILIES],
+        ));
+        tensors.push(ParamTensor::xavier(
+            "ftt.readout.global.weight",
+            vec![V2_GLOBAL_ACTIONS, d],
+            &mut rng,
         ));
         tensors.push(ParamTensor::zeros(
-            "v2.extra_stem.glob_fc2.weight",
-            vec![d, mid_eq],
+            "ftt.readout.global.bias",
+            vec![V2_GLOBAL_ACTIONS],
         ));
 
-        // 5d. `128`-Step Causal Public Event Stream Encoder (`d_event = 192`, 2 layers) + Zero-Init Gated Cross-Attention
+        // ---- 4. Detached (`stop_gradient`) Public Value & AuxHidden Heads (AdamW group) ----
         tensors.push(ParamTensor::xavier(
-            "v2.event_enc.actor_kind_emb",
-            vec![4 * NUM_PUBLIC_EVENT_KINDS, ed],
-            rng,
+            "ftt.pub_value.fc1.weight",
+            vec![mid_d, 2 * d + cd],
+            &mut rng,
         ));
+        tensors.push(ParamTensor::zeros("ftt.pub_value.fc1.bias", vec![mid_d]));
+        tensors.push(ParamTensor::zeros(
+            "ftt.pub_value.fc2.weight",
+            vec![4, mid_d],
+        ));
+        tensors.push(ParamTensor::zeros("ftt.pub_value.fc2.bias", vec![4]));
+
         tensors.push(ParamTensor::xavier(
-            "v2.event_enc.role_emb",
-            vec![16, ed],
-            rng,
+            "ftt.aux.tile_fc1.weight",
+            vec![mid_d, 2 * d],
+            &mut rng,
         ));
+        tensors.push(ParamTensor::zeros("ftt.aux.tile_fc1.bias", vec![mid_d]));
         tensors.push(ParamTensor::xavier(
-            "v2.event_enc.aka_turn_emb",
-            vec![32, ed],
-            rng,
+            "ftt.aux.tile_fc2.weight",
+            vec![9, mid_d],
+            &mut rng,
         ));
-        tensors.push(ParamTensor::ones("v2.event_enc.in_norm.weight", vec![ed]));
+        tensors.push(ParamTensor::zeros("ftt.aux.tile_fc2.bias", vec![9]));
 
-        for el in 0..config.num_event_layers {
-            let pfx = format!("v2.event_enc.layers.{el}");
-            tensors.push(ParamTensor::ones(
-                format!("{pfx}.attn_norm.weight"),
-                vec![ed],
-            ));
-            tensors.push(ParamTensor::xavier(
-                format!("{pfx}.q_proj.weight"),
-                vec![ed, ed],
-                rng,
-            ));
-            tensors.push(ParamTensor::xavier(
-                format!("{pfx}.k_proj.weight"),
-                vec![ed, ed],
-                rng,
-            ));
-            tensors.push(ParamTensor::xavier(
-                format!("{pfx}.v_proj.weight"),
-                vec![ed, ed],
-                rng,
-            ));
-            tensors.push(ParamTensor::xavier(
-                format!("{pfx}.o_proj.weight"),
-                vec![ed, ed],
-                rng,
-            ));
-            tensors.push(ParamTensor::ones(format!("{pfx}.q_norm.weight"), vec![ehd]));
-            tensors.push(ParamTensor::ones(format!("{pfx}.k_norm.weight"), vec![ehd]));
-            tensors.push(ParamTensor::zeros(
-                format!("{pfx}.rel_bias"),
-                vec![eh, NUM_EVENT_SELF_RELATIONS],
-            ));
-            tensors.push(ParamTensor::zeros(
-                format!("{pfx}.same_actor_bias"),
-                vec![eh],
-            ));
-            tensors.push(ParamTensor::constant(
-                format!("{pfx}.ls_attn"),
-                vec![ed],
-                ls,
-            ));
+        tensors.push(ParamTensor::xavier(
+            "ftt.aux.ending_fc1.weight",
+            vec![mid_d, 2 * d],
+            &mut rng,
+        ));
+        tensors.push(ParamTensor::zeros("ftt.aux.ending_fc1.bias", vec![mid_d]));
+        tensors.push(ParamTensor::xavier(
+            "ftt.aux.ending_fc2.weight",
+            vec![V2_ENDING_CLASSES, mid_d],
+            &mut rng,
+        ));
+        tensors.push(ParamTensor::zeros(
+            "ftt.aux.ending_fc2.bias",
+            vec![V2_ENDING_CLASSES],
+        ));
 
-            tensors.push(ParamTensor::ones(
-                format!("{pfx}.ffn_norm.weight"),
-                vec![ed],
-            ));
-            tensors.push(ParamTensor::xavier(
-                format!("{pfx}.w_gate.weight"),
-                vec![effn, ed],
-                rng,
-            ));
-            tensors.push(ParamTensor::xavier(
-                format!("{pfx}.w_up.weight"),
-                vec![effn, ed],
-                rng,
-            ));
-            tensors.push(ParamTensor::xavier(
-                format!("{pfx}.w_down.weight"),
-                vec![ed, effn],
-                rng,
-            ));
-            tensors.push(ParamTensor::constant(format!("{pfx}.ls_ffn"), vec![ed], ls));
-        }
-
+        // ---- 5. Scoreboard Potential `TableValueHead` (AdamW group) ----
+        tensors.push(ParamTensor::xavier(
+            "ftt.table_value.fc1.weight",
+            vec![mid_d, TABLE_OBS_DIM + cd],
+            &mut rng,
+        ));
+        tensors.push(ParamTensor::zeros("ftt.table_value.fc1.bias", vec![mid_d]));
         tensors.push(ParamTensor::ones(
-            "v2.event_enc.final_norm.weight",
-            vec![ed],
-        ));
-        tensors.push(ParamTensor::ones(
-            "v2.event_enc.cross_q_norm_in.weight",
-            vec![d],
+            "ftt.table_value.norm1.weight",
+            vec![mid_d],
         ));
         tensors.push(ParamTensor::xavier(
-            "v2.event_enc.cross_q_proj.weight",
-            vec![d, d],
-            rng,
+            "ftt.table_value.fc2.weight",
+            vec![mid_d, mid_d],
+            &mut rng,
         ));
-        tensors.push(ParamTensor::xavier(
-            "v2.event_enc.cross_k_proj.weight",
-            vec![d, ed],
-            rng,
-        ));
-        tensors.push(ParamTensor::xavier(
-            "v2.event_enc.cross_v_proj.weight",
-            vec![d, ed],
-            rng,
-        ));
-        tensors.push(ParamTensor::ones("v2.event_enc.cross_qn.weight", vec![hd]));
-        tensors.push(ParamTensor::ones("v2.event_enc.cross_kn.weight", vec![hd]));
+        tensors.push(ParamTensor::zeros("ftt.table_value.fc2.bias", vec![mid_d]));
         tensors.push(ParamTensor::zeros(
-            "v2.event_enc.cross_rel_bias",
-            vec![h, NUM_EVENT_CROSS_RELATIONS],
+            "ftt.table_value.fc3.weight",
+            vec![4, mid_d],
         ));
-        // Zero-initialized cross-attention output projection guarantees exact step-0 identity with `v1`!
-        tensors.push(ParamTensor::zeros(
-            "v2.event_enc.cross_out.weight",
-            vec![d, d],
-        ));
+        tensors.push(ParamTensor::zeros("ftt.table_value.fc3.bias", vec![4]));
 
-        // 5e. Hand-Free Scoreboard Potential `TableValueHead` (`V_table(table_obs[48], e_cond) -> table_v_dp[4]`)
-        tensors.push(ParamTensor::xavier(
-            "v2.table_value.fc1.weight",
-            vec![mid_eq, TABLE_OBS_DIM + cd],
-            rng,
-        ));
-        tensors.push(ParamTensor::zeros("v2.table_value.fc1.bias", vec![mid_eq]));
-        tensors.push(ParamTensor::ones(
-            "v2.table_value.norm1.weight",
-            vec![mid_eq],
-        ));
-        tensors.push(ParamTensor::xavier(
-            "v2.table_value.fc2.weight",
-            vec![mid_eq, mid_eq],
-            rng,
-        ));
-        tensors.push(ParamTensor::zeros("v2.table_value.fc2.bias", vec![mid_eq]));
-        tensors.push(ParamTensor::zeros(
-            "v2.table_value.fc3.weight",
-            vec![4, mid_eq],
-        ));
-        tensors.push(ParamTensor::zeros("v2.table_value.fc3.bias", vec![4]));
-
-        // 5f. `HL-Gauss` 51-Bin Single-Kyoku Net Point Delta Categorical Auxiliary Head (`[-32000, +32000]`)
-        tensors.push(ParamTensor::xavier(
-            "v2.hl_gauss.fc1.weight",
-            vec![mid_sp, p_dim],
-            rng,
-        ));
-        tensors.push(ParamTensor::zeros("v2.hl_gauss.fc1.bias", vec![mid_sp]));
-        tensors.push(ParamTensor::zeros(
-            "v2.hl_gauss.fc2.weight",
-            vec![HL_GAUSS_BINS, mid_sp],
-        ));
-        tensors.push(ParamTensor::zeros(
-            "v2.hl_gauss.fc2.bias",
-            vec![HL_GAUSS_BINS],
-        ));
-
-        // 5g. Independent Wall-Free Residual Oracle Critic (`HandsOnlyOracleObs` -> `v_dp_oracle[4]` + `ora_hl_gauss[51]`)
+        // ---- 6. Strippable Non-Spoiler 2-Layer $S_3$-Equivariant Dueling `Q_oracle` (AdamW group) ----
         if config.has_oracle_critic {
-            Self::append_v2_oracle_critic(config, tensors, rng);
+            Self::append_ftt_q_oracle(&config, &mut tensors, &mut rng);
         }
+
+        Self::from_tensors(config, tensors).expect("canonical FTT v2 init tensors are unique")
     }
 
-    fn append_v2_oracle_critic(
+    fn append_ftt_q_oracle(
         config: &ModelConfig,
         tensors: &mut Vec<ParamTensor>,
         rng: &mut ChaCha8Rng,
@@ -657,65 +705,100 @@ impl JanriWeights {
         let d = config.d_model;
         let cd = config.cond_dim;
         let od = config.oracle_dim;
+        let oh = config.oracle_heads;
+        let ohd = config.oracle_head_dim();
+        let offn = config.oracle_ffn_dim;
+
         tensors.push(ParamTensor::xavier(
-            "v2.oracle_critic.tile_proj.weight",
-            vec![od, config.c_ora()],
+            "ftt.q_oracle.in_tile.weight",
+            vec![od, d + ORACLE_SPATIAL_CHANNELS],
             rng,
         ));
-        tensors.push(ParamTensor::zeros(
-            "v2.oracle_critic.tile_proj.bias",
-            vec![od],
-        ));
+        tensors.push(ParamTensor::zeros("ftt.q_oracle.in_tile.bias", vec![od]));
         tensors.push(ParamTensor::xavier(
-            "v2.oracle_critic.glob_proj.weight",
-            vec![od, config.d_ora()],
+            "ftt.q_oracle.in_seat.weight",
+            vec![od, d + 8],
             rng,
         ));
-        tensors.push(ParamTensor::zeros(
-            "v2.oracle_critic.glob_proj.bias",
-            vec![od],
-        ));
-        // Fuse detached public token representation `[35, d]` with oracle `[35, od]` + `cond_dim`
+        tensors.push(ParamTensor::zeros("ftt.q_oracle.in_seat.bias", vec![od]));
         tensors.push(ParamTensor::xavier(
-            "v2.oracle_critic.fuse_fc1.weight",
-            vec![od, d + od],
+            "ftt.q_oracle.in_reg.weight",
+            vec![od, d + cd],
             rng,
         ));
-        tensors.push(ParamTensor::zeros(
-            "v2.oracle_critic.fuse_fc1.bias",
-            vec![od],
-        ));
-        tensors.push(ParamTensor::ones(
-            "v2.oracle_critic.fuse_norm.weight",
-            vec![od],
-        ));
-        // Lightweight pooling across 35 fused tokens + global + cond -> zero-init residual `v_dp_oracle`
+        tensors.push(ParamTensor::zeros("ftt.q_oracle.in_reg.bias", vec![od]));
+
+        for ol in 0..config.oracle_layers {
+            let pfx = format!("ftt.q_oracle.blocks.{ol}");
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.spatial.norm.weight"),
+                vec![od],
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.spatial.qkv.weight"),
+                vec![3 * od, od],
+                rng,
+            ));
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.spatial.q_norm.weight"),
+                vec![ohd],
+            ));
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.spatial.k_norm.weight"),
+                vec![ohd],
+            ));
+            tensors.push(ParamTensor::zeros(
+                format!("{pfx}.spatial.rel_bias"),
+                vec![oh, NUM_V2_SPATIAL_RELATIONS],
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.spatial.output.weight"),
+                vec![od, od],
+                rng,
+            ));
+
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.ffn.norm.weight"),
+                vec![od],
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.ffn.up.weight"),
+                vec![offn, od],
+                rng,
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.ffn.down.weight"),
+                vec![od, offn],
+                rng,
+            ));
+        }
+
+        tensors.push(ParamTensor::ones("ftt.q_oracle.out_norm.weight", vec![od]));
         tensors.push(ParamTensor::xavier(
-            "v2.oracle_critic.head_fc1.weight",
-            vec![od, 2 * od + cd],
+            "ftt.q_oracle.v_fc1.weight",
+            vec![od, 2 * od],
             rng,
         ));
+        tensors.push(ParamTensor::zeros("ftt.q_oracle.v_fc1.bias", vec![od]));
+        tensors.push(ParamTensor::zeros("ftt.q_oracle.v_fc2.weight", vec![4, od]));
+        tensors.push(ParamTensor::zeros("ftt.q_oracle.v_fc2.bias", vec![4]));
+
+        // Zero-init raw advantage readouts (`A_raw == 0` at step 0 => exact GAE equivalence!)
         tensors.push(ParamTensor::zeros(
-            "v2.oracle_critic.head_fc1.bias",
-            vec![od],
-        ));
-        // Zero-initialized output projection so step-0 `V_oracle == V_public` with zero cold-start shock!
-        tensors.push(ParamTensor::zeros(
-            "v2.oracle_critic.head_fc2.weight",
-            vec![4, od],
-        ));
-        tensors.push(ParamTensor::zeros(
-            "v2.oracle_critic.head_fc2.bias",
-            vec![4],
-        ));
-        // Oracle-side `HL-Gauss` 51-bin single-kyoku net point delta head (stripped automatically on deployment!)
-        tensors.push(ParamTensor::zeros(
-            "v2.oracle_critic.hlg_fc2.weight",
-            vec![HL_GAUSS_BINS, od],
+            "ftt.q_oracle.a_tile.weight",
+            vec![V2_TILE_FAMILIES * 4, od],
         ));
         tensors.push(ParamTensor::zeros(
-            "v2.oracle_critic.hlg_fc2.bias",
-            vec![HL_GAUSS_BINS],
+            "ftt.q_oracle.a_tile.bias",
+            vec![V2_TILE_FAMILIES * 4],
+        ));
+        tensors.push(ParamTensor::zeros(
+            "ftt.q_oracle.a_global.weight",
+            vec![V2_GLOBAL_ACTIONS * 4, od],
+        ));
+        tensors.push(ParamTensor::zeros(
+            "ftt.q_oracle.a_global.bias",
+            vec![V2_GLOBAL_ACTIONS * 4],
         ));
     }
 
@@ -733,37 +816,23 @@ impl JanriWeights {
         })
     }
 
-    /// Upgrade a trained `Janri v1` weight set into a `Janri v2` weight set with **zero-loss warm-start**!
-    pub fn upgrade_v1_to_v2(v1: &Self, seed: u64, with_oracle_critic: bool) -> Result<Self> {
-        if v1.config.generation != ModelGeneration::V1 {
-            bail!("source weights are already {:?}", v1.config.generation);
-        }
-        let mut v2_cfg = v1.config.clone();
-        v2_cfg.generation = ModelGeneration::V2;
-        v2_cfg.has_oracle_critic = with_oracle_critic;
-
-        let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let mut tensors = v1.tensors.clone();
-        Self::append_v2_extensions(&v2_cfg, &mut tensors, &mut rng);
-        Self::from_tensors(v2_cfg, tensors)
-    }
-
-    /// Return a cloned weight set with `v2.oracle_critic.*` stripped for zero-overhead deployment export.
+    /// Return a cloned weight set with training-only Oracle Critic (`ftt.q_oracle.*`)
+    /// stripped for zero-overhead deployment export.
     pub fn strip_oracle_critic(&self) -> Self {
         let mut cfg = self.config.clone();
         cfg.has_oracle_critic = false;
         let tensors: Vec<ParamTensor> = self
             .tensors
             .iter()
-            .filter(|t| !t.name.starts_with("v2.oracle_critic."))
+            .filter(|t| !t.name.starts_with("ftt.q_oracle."))
             .cloned()
             .collect();
         Self::from_tensors(cfg, tensors).expect("filtered unique tensors")
     }
 
-    /// Ensure a `Janri v2` checkpoint carries its zero-initialized residual `v2.oracle_critic.*` head
-    /// (allowing seamless training resumption even from a deployment-stripped `v2` `.safetensors` file).
-    /// Returns `true` if the `OracleCritic` head was newly attached.
+    /// Ensure a `Janri v2` FTT checkpoint carries its training-only `ftt.q_oracle.*` head
+    /// (allowing seamless training resumption even from a deployment-stripped `.safetensors` file).
+    /// Returns `true` if the `Q_oracle` head was newly attached.
     pub fn ensure_oracle_critic(&mut self, seed: u64) -> bool {
         if self.config.generation != ModelGeneration::V2 || self.config.has_oracle_critic {
             return false;
@@ -771,11 +840,52 @@ impl JanriWeights {
         self.config.has_oracle_critic = true;
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let base_idx = self.tensors.len();
-        Self::append_v2_oracle_critic(&self.config, &mut self.tensors, &mut rng);
+        Self::append_ftt_q_oracle(&self.config, &mut self.tensors, &mut rng);
         for (offset, pt) in self.tensors[base_idx..].iter().enumerate() {
             self.name_to_idx.insert(pt.name.clone(), base_idx + offset);
         }
         true
+    }
+
+    /// Identify whether a parameter belongs to the `Muon` group (strictly internal 2D FTT block matrices)
+    /// or `AdamW` (`None`: all embeddings, 1D norms/biases, conditioning projections, and ALL output/critic/aux heads).
+    pub fn muon_param_kind(name: &str, config: &ModelConfig) -> Option<MuonParamKind> {
+        if config.generation != ModelGeneration::V2 {
+            return None;
+        }
+        let rest = name.strip_prefix("ftt.blocks.")?;
+        let (_, sub) = rest.split_once('.')?;
+        if sub == "pre_spatial.qkv.weight" || sub == "post_spatial.qkv.weight" {
+            let s_dim = config.num_heads * config.head_dim();
+            Some(MuonParamKind::QkvChunks {
+                q_rows: s_dim,
+                k_rows: s_dim,
+                v_rows: s_dim,
+            })
+        } else if sub == "temporal.qkv.weight" {
+            let t_q = config.temporal_q_dim();
+            let t_kv = config.temporal_kv_dim();
+            Some(MuonParamKind::QkvChunks {
+                q_rows: t_q,
+                k_rows: t_kv,
+                v_rows: t_kv,
+            })
+        } else if matches!(
+            sub,
+            "pre_spatial.output.weight"
+                | "post_spatial.output.weight"
+                | "temporal.output.weight"
+                | "pre_ffn.up.weight"
+                | "pre_ffn.down.weight"
+                | "mid_ffn.up.weight"
+                | "mid_ffn.down.weight"
+                | "post_ffn.up.weight"
+                | "post_ffn.down.weight"
+        ) {
+            Some(MuonParamKind::SingleMatrix)
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -858,45 +968,45 @@ impl JanriWeights {
         Ok(out)
     }
 
-    /// Classify a parameter tensor for LLRD (`0.88^d`), `v2` side-branch `3.5x` wakeup, and selective 2D weight decay.
+    /// Classify a parameter tensor for LLRD (`0.88^d`), Actor freezing, and selective 2D weight decay.
     pub fn classify_param(name: &str, shape: &[usize]) -> (ParamGroupKind, bool) {
-        let is_zero_init_gate = (name.starts_with("v2.cond.") && name != "v2.cond.fc1.weight")
-            || name == "v2.extra_stem.tile_fc2.weight"
-            || name == "v2.extra_stem.glob_fc2.weight"
-            || name == "v2.event_enc.cross_out.weight"
-            || name == "v2.act_eq.chi_fc2.weight"
-            || name == "v2.act_eq.other_fc2.weight";
+        let is_zero_init_gate = name.ends_with("cond_gb.weight");
         let is_2d_matrix = shape.len() >= 2
             && !name.contains("norm")
             && !name.ends_with("rel_bias")
             && !name.ends_with("_emb")
+            && name != "ftt.embed.cell"
+            && name != "ftt.embed.key"
             && !name.ends_with("queries")
             && !is_zero_init_gate;
 
-        let kind = if name.starts_with("stem.") {
+        let kind = if name.starts_with("stem.")
+            || name.starts_with("ftt.embed.")
+            || name.starts_with("ftt.cond.")
+        {
             ParamGroupKind::Stem
-        } else if let Some(rest) = name.strip_prefix("blocks.") {
+        } else if let Some(rest) = name
+            .strip_prefix("blocks.")
+            .or_else(|| name.strip_prefix("ftt.blocks."))
+        {
             let layer_idx = rest
                 .split('.')
                 .next()
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(0);
             ParamGroupKind::BackboneBlock { layer_idx }
-        } else if name.starts_with("final_norm.") || name.starts_with("pool.") {
+        } else if name.starts_with("final_norm.")
+            || name.starts_with("pool.")
+            || name.starts_with("ftt.output_")
+        {
             ParamGroupKind::Pool
-        } else if name == "v2.cond.value_residual.weight"
-            || name.starts_with("v2.table_value.")
-            || name.starts_with("v2.hl_gauss.")
-            || name.starts_with("v2.oracle_critic.")
+        } else if name.starts_with("ftt.pub_value.")
+            || name.starts_with("ftt.aux.")
+            || name.starts_with("ftt.table_value.")
+            || name.starts_with("ftt.q_oracle.")
         {
             ParamGroupKind::CriticOrAuxHead
-        } else if name.starts_with("v2.extra_stem.")
-            || name.starts_with("v2.event_enc.")
-            || name.starts_with("v2.act_eq.")
-            || name.starts_with("v2.cond.")
-        {
-            ParamGroupKind::V2SideBranch
-        } else if name.starts_with("policy.") {
+        } else if name.starts_with("policy.") || name.starts_with("ftt.readout.") {
             ParamGroupKind::PolicyHead
         } else {
             ParamGroupKind::CriticOrAuxHead

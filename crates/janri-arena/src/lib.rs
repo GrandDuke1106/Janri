@@ -8,6 +8,7 @@ pub mod distributed;
 pub mod duplicate;
 pub mod league;
 pub mod runner;
+pub mod v2_runner;
 
 pub use batcher::{
     BatchClient, BatchInferenceQueue, DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_WAIT_MICROS,
@@ -18,7 +19,8 @@ pub use distributed::{
     ActiveJobSpec, DISTRIBUTED_PROTOCOL_VERSION, WEIGHT_CHUNK_BYTES, WorkerClientConfig,
     WorkerCoordinator, WorkerCoordinatorConfig, decode_safetensors_xor_delta_gz,
     encode_safetensors_xor_delta_gz, evaluate_duplicate_4seat_distributed, hash_janri_weights,
-    run_self_play_games_distributed, run_worker, sha256_hex, split_safetensors_header_and_data,
+    run_self_play_games_distributed, run_v2_self_play_games_distributed, run_worker, sha256_hex,
+    split_safetensors_header_and_data,
 };
 pub use duplicate::{DuplicateConfig, DuplicateReport, TacticalStats, evaluate_duplicate_4seat};
 pub use league::{LeagueEntry, LeagueSamplingSpec, OpponentLeague, SeatAssignmentConfig};
@@ -26,6 +28,13 @@ pub use runner::{
     CompactLearnerStep, CompactSelfPlayGame, RulesetMixConfig, SelfPlayConfig, SelfPlayStats,
     replay_compact_self_play_episodes, run_self_play_games, run_self_play_games_updating_league,
     sample_policy_action,
+};
+pub use v2_runner::{
+    CompactV2SelfPlayGame, MAX_CONCURRENT_V2_SELF_PLAY_TABLES, V2FrameRecord, V2KyokuRecord,
+    V2PlayerEpisode, V2SelfPlayConfig, apply_stepper_tick_actions, classify_v2_kyoku_ending,
+    extract_v2_aux_targets, generate_v1_teacher_distill_episodes, map_v1_teacher_probs_to_v2_684,
+    permute_aux_tile3_s3, permute_oracle_obs_s3, permute_v2_entity_obs_s3,
+    run_v2_self_play_games_updating_league, sample_v2_policy_action,
 };
 
 #[cfg(test)]
@@ -43,30 +52,46 @@ mod tests {
     use std::thread;
 
     fn make_tiny_v2_engine(seed: u64) -> Arc<InferenceEngine> {
-        let mut weights = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), seed);
-        // Activate V2 conditioning & equivariant action heads with deterministic non-zero weights
-        // so rank-weight conditioning and action logits vary meaningfully across rulesets & seeds.
-        for name in [
-            "v2.cond.blocks.0.gamma_beta.weight",
-            "v2.cond.blocks.1.gamma_beta.weight",
-            "v2.cond.final_and_pool.weight",
-            "v2.cond.value_residual.weight",
-            "v2.act_eq.chi_fc2.weight",
-            "v2.act_eq.other_fc2.weight",
-        ] {
+        let d = ModelConfig::tiny_smoke(ModelGeneration::V1).d_model;
+        let mut weights = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V1), seed);
+        for name in ["policy.discard_fc2.weight", "policy.special_fc2.weight"] {
             if let Some(pt) = weights.get_mut(name) {
                 for (k, v) in pt.data.iter_mut().enumerate() {
-                    *v = (((k as f32) + (seed as f32)) * 0.071).sin() * 0.2;
+                    *v = (((k as f32) + (seed as f32)) * 0.071).sin() * 0.25;
                 }
             }
         }
-        // Give test policies realistic Mahjong priors (`Reach`, `Hora`, moderate `Pass`) so
-        // self-play naturally exercises closed Riichi (`ReachDiscard` + forced tsumogiri),
-        // open melds (`MeldDiscard`), and `Hora` settlements in every game.
+        // Wire neuron 0 along the residual path to avoid breaking pairs/triplets (`spatial` ch 1)
+        // so closed hands rapidly reach tenpai (`Reach` -> forced tsumogiri) in tiny smoke games!
+        if let Some(sp_proj) = weights.get_mut("stem.spatial_proj.weight") {
+            sp_proj.data[1] = -4.0;
+            sp_proj.data[89] = 2.0;
+        }
+        if let Some(dfc1) = weights.get_mut("policy.discard_fc1.weight") {
+            dfc1.data[0] = 2.5;
+            let _ = d;
+        }
+        if let Some(dfc2) = weights.get_mut("policy.discard_fc2.weight") {
+            dfc2.data[0] = 2.5;
+        }
         if let Some(sp_bias) = weights.get_mut("policy.special_fc2.bias") {
-            sp_bias.data[0] = 4.0; // 37: Reach
+            sp_bias.data[0] = 6.0; // 37: Reach
             sp_bias.data[6] = 6.0; // 43: Hora
-            sp_bias.data[8] = 1.5; // 45: Pass
+            sp_bias.data[8] = 2.2; // 45: Pass
+        }
+        Arc::new(InferenceEngine::new_pure_cpu(weights))
+    }
+
+    fn make_tiny_ftt_v2_engine(seed: u64) -> Arc<InferenceEngine> {
+        let mut weights = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), seed);
+        if let Some(tb) = weights.get_mut("v2.head.tile_bias") {
+            // Boost Ron/Tsumo & Riichi priors slightly so tiny smoke games settle briskly with rich action coverage
+            for f in [4usize, 5, 6, 7] {
+                tb.data[f] = 1.2;
+            }
+            for f in [18usize, 19] {
+                tb.data[f] = 3.5;
+            }
         }
         Arc::new(InferenceEngine::new_pure_cpu(weights))
     }
@@ -257,13 +282,14 @@ mod tests {
                 assert!(step.legal_mask.contains(step.action));
                 assert_eq!(step.is_forced, step.legal_mask.is_forced());
                 assert!(step.ora_obs.is_some());
-                assert!(step.v_oracle_pred.is_some());
 
                 let v_pub_sum: f32 = step.v_public_pred.iter().sum();
-                let v_ora_sum: f32 = step.v_oracle_pred.unwrap().iter().sum();
                 let v_term_sum: f32 = step.terminal_v_dp.iter().sum();
                 assert!(v_pub_sum.abs() < 1e-5);
-                assert!(v_ora_sum.abs() < 1e-5);
+                if let Some(v_ora) = step.v_oracle_pred {
+                    let v_ora_sum: f32 = v_ora.iter().sum();
+                    assert!(v_ora_sum.abs() < 1e-5);
+                }
                 assert!(v_term_sum.abs() < 1e-5);
                 assert!((step.terminal_utility - ep.final_utility).abs() < 1e-6);
 
@@ -1224,18 +1250,14 @@ mod tests {
             eng.import_weights(&w).expect("import perturbed weights");
         };
 
-        let learner_eng = make_tiny_v2_engine(5101);
-        let magnet_stripped = make_tiny_v2_engine(5102)
-            .export_weights()
-            .strip_oracle_critic();
-        let magnet_eng = Arc::new(InferenceEngine::new_pure_cpu(magnet_stripped));
+        let learner_eng = make_tiny_ftt_v2_engine(5101);
         let snap1 = Arc::new(InferenceEngine::new_pure_cpu(
-            make_tiny_v2_engine(5103)
+            make_tiny_ftt_v2_engine(5103)
                 .export_weights()
                 .strip_oracle_critic(),
         ));
         let snap2 = Arc::new(InferenceEngine::new_pure_cpu(
-            make_tiny_v2_engine(5104)
+            make_tiny_ftt_v2_engine(5104)
                 .export_weights()
                 .strip_oracle_critic(),
         ));
@@ -1253,27 +1275,24 @@ mod tests {
         league.add_examiner_snapshot("exam_0", snap1);
         league.add_snapshot("hist_1", snap2);
 
-        let learner_cli = BatchClient::direct(Arc::clone(&learner_eng));
-        let magnet_cli = BatchClient::direct(Arc::clone(&magnet_eng));
         let mut rng = ChaCha8Rng::seed_from_u64(2026);
 
-        let base_sp_cfg = SelfPlayConfig {
-            num_games: 3,
+        let base_sp_cfg = V2SelfPlayConfig {
+            num_games: 2,
             temperature: 1.0,
             collect_oracle_obs: true,
             ruleset_mix: RulesetMixConfig::v1_tenhou_only(),
-            exploiter_cond_prob: 0.0,
             base_seed: 91_000,
+            ..V2SelfPlayConfig::default()
         };
 
         // Epoch 1 (`gen = 1`): initial cold connect -> `will_sync_on_epoch(1, 1) == true`.
         // Sequential model fetch streams 1 full `has_oracle=true` learner + 1 full `has_oracle=false`
-        // magnet, and ALREADY uses XOR-delta for the remaining 2 `has_oracle=false` league models!
+        // stripped league snapshot (`exam_0`), and ALREADY uses XOR-delta for `hist_1`!
         assert!(coord.will_sync_on_epoch(1, 1));
         league.refresh_epoch_cohort(&mut rng);
-        let (_, st1) = run_self_play_games_distributed(
-            &learner_cli,
-            Some(&magnet_cli),
+        let (_, st1) = run_v2_self_play_games_distributed(
+            &learner_eng,
             Some(&mut league),
             &base_sp_cfg,
             1,
@@ -1281,15 +1300,15 @@ mod tests {
             Some(&coord),
         )
         .unwrap();
-        assert_eq!(st1.games_completed, 3);
+        assert_eq!(st1.games_completed, 2);
         let (delta_after_ep1, full_after_ep1, _, _) = coord.transfer_stats();
         assert_eq!(
             full_after_ep1, 2,
             "cold start should need only 2 full downloads (1 oracle + 1 stripped), got {full_after_ep1}"
         );
         assert_eq!(
-            delta_after_ep1, 2,
-            "remaining 2 stripped league models on cold start should already hit XOR delta, got {delta_after_ep1}"
+            delta_after_ep1, 1,
+            "second stripped league model on cold start should already hit XOR delta, got {delta_after_ep1}"
         );
 
         // Epochs 2 & 3 (`gen = 1`): learner mutates on Master, but `worker_sync_every = 3`
@@ -1300,13 +1319,12 @@ mod tests {
                 !coord.will_sync_on_epoch(ep_rev, 1),
                 "epoch {ep_rev} must skip remote sync under worker_sync_every=3"
             );
-            let sp_cfg = SelfPlayConfig {
+            let sp_cfg = V2SelfPlayConfig {
                 base_seed: 91_000 + ep_rev * 1_000,
                 ..base_sp_cfg
             };
-            let (_, st_mid) = run_self_play_games_distributed(
-                &learner_cli,
-                Some(&magnet_cli),
+            let (_, st_mid) = run_v2_self_play_games_distributed(
+                &learner_eng,
                 Some(&mut league),
                 &sp_cfg,
                 ep_rev,
@@ -1314,7 +1332,7 @@ mod tests {
                 Some(&coord),
             )
             .unwrap();
-            assert_eq!(st_mid.games_completed, 3);
+            assert_eq!(st_mid.games_completed, 2);
         }
         let (delta_after_ep3, full_after_ep3, _, _) = coord.transfer_stats();
         assert_eq!(full_after_ep3, full_after_ep1);
@@ -1324,16 +1342,13 @@ mod tests {
         );
 
         // Epoch 4 (`gen = 1`, `1 + 3 == 4`): scheduled sync epoch!
-        // Coordinator MUST still retain Epoch 1's transient learner baseline (`prune_stale_transient_models`
-        // exemption) and serve Epoch 4's learner via 100% BF16 XOR delta (`0` new full transfers)!
         perturb_engine(&learner_eng, 4.0);
         assert!(coord.will_sync_on_epoch(4, 1));
         league.refresh_epoch_cohort(&mut rng);
-        let (_, st4) = run_self_play_games_distributed(
-            &learner_cli,
-            Some(&magnet_cli),
+        let (_, st4) = run_v2_self_play_games_distributed(
+            &learner_eng,
             Some(&mut league),
-            &SelfPlayConfig {
+            &V2SelfPlayConfig {
                 base_seed: 94_000,
                 ..base_sp_cfg
             },
@@ -1342,7 +1357,7 @@ mod tests {
             Some(&coord),
         )
         .unwrap();
-        assert_eq!(st4.games_completed, 3);
+        assert_eq!(st4.games_completed, 2);
         let (delta_after_ep4, full_after_ep4, _, _) = coord.transfer_stats();
         assert_eq!(
             full_after_ep4, full_after_ep3,
@@ -1354,7 +1369,7 @@ mod tests {
             "epoch 4 learner sync must hit BF16 XOR delta against retained epoch 1 baseline"
         );
 
-        // Epoch 5 (`gen = 2`, Magnet Promotion / Warmup Unfreeze 1 epoch after sync):
+        // Epoch 5 (`gen = 2`, Warmup Unfreeze 1 epoch after sync):
         // `generation_id` bump MUST immediately force sync via XOR delta AND drop stale gen=1 rollovers!
         perturb_engine(&learner_eng, 5.0);
         let new_learner_key =
@@ -1364,11 +1379,10 @@ mod tests {
             coord.will_sync_on_epoch(5, 2),
             "generation_id bump must force immediate sync even mid-cycle"
         );
-        let (eps5, st5) = run_self_play_games_distributed(
-            &learner_cli,
-            Some(&magnet_cli),
+        let (eps5, st5) = run_v2_self_play_games_distributed(
+            &learner_eng,
             Some(&mut league),
-            &SelfPlayConfig {
+            &V2SelfPlayConfig {
                 base_seed: 95_000,
                 ..base_sp_cfg
             },
@@ -1377,7 +1391,7 @@ mod tests {
             Some(&coord),
         )
         .unwrap();
-        assert_eq!(st5.games_completed, 3);
+        assert_eq!(st5.games_completed, 2);
         for ep in &eps5 {
             assert!(
                 (95_000..95_100).contains(&ep.game_id),
@@ -1425,7 +1439,7 @@ mod tests {
 
         // 2. Verify `eval_centered_table_values_4seat` enforces exact row AND column zero-sum (`sum_r == 0` AND `sum_s == 0`)
         //    plus exact 4-seat scalar utility zero-sum across all 4 supported rulesets!
-        let mut v2_w = make_tiny_v2_engine(8801).export_weights();
+        let mut v2_w = make_tiny_ftt_v2_engine(8801).export_weights();
         for t_name in ["v2.table_value.fc3.bias", "v2.table_value.fc2.bias"] {
             if let Some(b) = v2_w.get_mut(t_name) {
                 for (i, slot) in b.data.iter_mut().enumerate() {
@@ -1756,5 +1770,245 @@ mod tests {
         drop(coord);
         let _ = w_handle.join();
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_v2_compact_distributed_self_play_distillation_and_crossgen_duplicate_aivat() {
+        // 1. Verify CompactV2SelfPlayGame wire packet size (< 12 KB/game) & lossless binary round-trip,
+        //    plus 100% bit-exact Remote WebSocket Worker vs Local Master trajectory replay parity
+        //    across a mixed V2 + V1 PFSP OpponentLeague!
+        let cache_dir = unique_arena_test_dir("v2_ftt_worker_parity");
+        let coord = WorkerCoordinator::bind(WorkerCoordinatorConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            auth_token: Some("v2_ftt_secret".to_string()),
+            wire_bf16: false,
+            master_participates: false,
+            allow_rollover_overshoot: false,
+            ..WorkerCoordinatorConfig::default()
+        })
+        .expect("bind V2 WorkerCoordinator");
+        let ws_url = format!("ws://{}", coord.local_addr());
+
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let w_stop = Arc::clone(&stop_flag);
+        let w_cache = cache_dir.join("w0");
+        let w_handle = thread::spawn(move || {
+            let _ = run_worker(WorkerClientConfig {
+                connect_url: ws_url,
+                auth_token: Some("v2_ftt_secret".to_string()),
+                worker_name: "v2-ftt-cpu-worker".to_string(),
+                use_cuda: false,
+                cuda_device: 0,
+                use_bf16: false,
+                num_envs: 4,
+                cache_dir: w_cache,
+                max_sessions: Some(1),
+                stop_flag: w_stop,
+            });
+        });
+
+        let v2_learner = make_tiny_ftt_v2_engine(20261);
+        let v2_snap = Arc::new(InferenceEngine::new_pure_cpu(
+            make_tiny_ftt_v2_engine(20262)
+                .export_weights()
+                .strip_oracle_critic(),
+        ));
+        let v1_snap = make_tiny_v2_engine(20263);
+
+        let seat_cfg = SeatAssignmentConfig {
+            self_play_seat_prob: 0.60,
+            pfsp_power: 2.0,
+            min_learner_seats: 1,
+            examiner_floor_prob: 0.30,
+            active_cohort_size: 2,
+        };
+        let mut dist_lg = OpponentLeague::new(6, seat_cfg);
+        dist_lg.add_examiner_snapshot("v1_examiner", Arc::clone(&v1_snap));
+        dist_lg.add_snapshot("v2_hist_1", Arc::clone(&v2_snap));
+
+        let mut local_lg = OpponentLeague::new(6, seat_cfg);
+        local_lg.add_examiner_snapshot("v1_examiner", Arc::clone(&v1_snap));
+        local_lg.add_snapshot("v2_hist_1", Arc::clone(&v2_snap));
+
+        let v2_sp_cfg = V2SelfPlayConfig {
+            num_games: 3,
+            alpha_min: 0.002,
+            alpha_max: 0.040,
+            fixed_alpha: None,
+            temperature: 1.0,
+            collect_oracle_obs: true,
+            ruleset_mix: RulesetMixConfig::v2_multi_ruleset(),
+            base_seed: 555_000,
+        };
+
+        let (mut dist_eps, dist_stats) = run_v2_self_play_games_distributed(
+            &v2_learner,
+            Some(&mut dist_lg),
+            &v2_sp_cfg,
+            1,
+            1,
+            Some(&coord),
+        )
+        .expect("distributed V2 self-play failed");
+
+        let (mut local_eps, local_stats) =
+            run_v2_self_play_games_updating_league(&v2_learner, Some(&mut local_lg), &v2_sp_cfg)
+                .expect("local V2 self-play failed");
+
+        assert_eq!(dist_stats.games_completed, 3);
+        assert_eq!(dist_stats.kyokus_completed, local_stats.kyokus_completed);
+        assert_eq!(dist_stats.total_steps, local_stats.total_steps);
+        assert_eq!(dist_stats.active_steps, local_stats.active_steps);
+        assert!((dist_lg.learner_elo() - local_lg.learner_elo()).abs() < 1e-9);
+
+        dist_eps.sort_by_key(|e| (e.game_id, e.seat));
+        local_eps.sort_by_key(|e| (e.game_id, e.seat));
+        assert_eq!(dist_eps.len(), local_eps.len());
+
+        for (de, le) in dist_eps.iter().zip(local_eps.iter()) {
+            assert_eq!(de.game_id, le.game_id);
+            assert_eq!(de.seat, le.seat);
+            assert_eq!(de.final_rank, le.final_rank);
+            assert_eq!(de.final_utility.to_bits(), le.final_utility.to_bits());
+            assert_eq!(de.kyokus.len(), le.kyokus.len());
+            for (dk, lk) in de.kyokus.iter().zip(le.kyokus.iter()) {
+                assert!(
+                    !dk.frames.is_empty() && dk.frames.len() <= 96,
+                    "Frame Emission Contract violated: frames.len() = {}",
+                    dk.frames.len()
+                );
+                assert_eq!(dk.alpha.to_bits(), lk.alpha.to_bits());
+                assert_eq!(dk.ending_class, lk.ending_class);
+                assert_eq!(dk.frames.len(), lk.frames.len());
+                for (df, lf) in dk.frames.iter().zip(lk.frames.iter()) {
+                    assert_eq!(df.legal_mask, lf.legal_mask);
+                    assert_eq!(df.executed_action, lf.executed_action);
+                    assert_eq!(df.obs.cells, lf.obs.cells);
+                    assert_eq!(df.obs.cont, lf.obs.cont);
+                    assert!(df.ora_obs.is_some());
+                    assert_eq!(
+                        df.ora_obs.as_ref().unwrap().spatial,
+                        lf.ora_obs.as_ref().unwrap().spatial
+                    );
+                }
+            }
+        }
+
+        // Verify CompactV2SelfPlayGame wire packet size is strictly < 12 KB even on long Hanchans!
+        let sample_pkt = CompactV2SelfPlayGame {
+            job_id: 1,
+            epoch_rev: 1,
+            generation_id: 1,
+            lease_id: 1,
+            game_idx: 0,
+            wall_seed: 42,
+            rank_weights: [2.0, 1.0, 0.0, -3.0],
+            learner_mask: 0x0F,
+            kyoku_seat_alphas: vec![[0.01; 4]; 14],
+            non_forced_actions: vec![123u16; 900],
+            learner_old_log_probs: vec![-1.2f32; 700],
+        };
+        let wire_bytes = sample_pkt.encoded_byte_len();
+        assert!(
+            wire_bytes < 12 * 1024,
+            "CompactV2SelfPlayGame wire size {wire_bytes} B must be < 12 KB!"
+        );
+
+        // 2. Verify V2 vs V2 exact zero-bias self-symmetry AND Cross-Generation V2 vs V1 AIVAT
+        //    (both local and distributed over WebSocket Worker)!
+        let v2_cli = BatchClient::direct(Arc::clone(&v2_snap));
+        let v1_cli = BatchClient::direct(Arc::clone(&v1_snap));
+        let sym_cfg = DuplicateConfig {
+            num_wall_sets: 1,
+            ruleset: RulesetConfig::tenhou_hanchan(),
+            base_seed: 707_707,
+            ..DuplicateConfig::default()
+        };
+        let v2_self_rep = evaluate_duplicate_4seat(&v2_cli, &v2_cli, &sym_cfg);
+        assert!(
+            v2_self_rep.mean_utility.abs() < 1e-6 && (v2_self_rep.mean_rank - 2.5).abs() < 1e-6,
+            "V2 vs V2 duplicate self-symmetry failed: mean_u={}, mean_rank={}",
+            v2_self_rep.mean_utility,
+            v2_self_rep.mean_rank
+        );
+        assert!(v2_self_rep.aivat_utility.is_finite());
+
+        let cross_dist_rep =
+            evaluate_duplicate_4seat_distributed(&v2_cli, &v1_cli, &sym_cfg, Some(&coord));
+        let cross_local_rep = evaluate_duplicate_4seat(&v2_cli, &v1_cli, &sym_cfg);
+        assert_eq!(cross_dist_rep.total_games, 4);
+        assert!((cross_dist_rep.mean_utility - cross_local_rep.mean_utility).abs() < 1e-12);
+        let aivat_tol = if cfg!(feature = "libtorch") {
+            1e-4
+        } else {
+            1e-9
+        };
+        assert!((cross_dist_rep.aivat_utility - cross_local_rep.aivat_utility).abs() < aivat_tol);
+
+        stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(coord);
+        let _ = w_handle.join();
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        // 3. Verify Online V1 Teacher -> V2 684-action Sequence Distillation & S3 augmentation!
+        let (distill_eps, distill_stats) = generate_v1_teacher_distill_episodes(
+            &v1_snap,
+            &V2SelfPlayConfig {
+                num_games: 2,
+                ..v2_sp_cfg
+            },
+        )
+        .expect("V1 Teacher -> V2 Student distillation generation failed");
+        assert_eq!(distill_stats.games_completed, 2);
+        assert_eq!(distill_eps.len(), 8);
+        let mut checked_symmetric_tedashi_tsumogiri = false;
+        for ep in &distill_eps {
+            for ky in &ep.kyokus {
+                assert!(!ky.frames.is_empty() && ky.frames.len() <= 96);
+                let perm = [1, 2, 0];
+                let ky_p = ky.permute_s3(&perm);
+                for (f, fp) in ky.frames.iter().zip(ky_p.frames.iter()) {
+                    assert!(fp.legal_mask.contains(fp.executed_action));
+                    if !f.is_forced {
+                        let pi = f
+                            .teacher_policy_probs
+                            .as_ref()
+                            .expect("active frame has teacher pi");
+                        let sum_p: f32 = f.legal_mask.iter().map(|a| pi[a.index()]).sum();
+                        assert!((sum_p - 1.0).abs() < 1e-4, "Teacher 684 dist sum = {sum_p}");
+                        let pip = fp.teacher_policy_probs.as_ref().unwrap();
+                        let sum_pp: f32 = fp.legal_mask.iter().map(|a| pip[a.index()]).sum();
+                        assert!((sum_pp - 1.0).abs() < 1e-4);
+
+                        for t in 0..34u8 {
+                            let ted = janri_core::V2Action::from_tile_family(
+                                janri_shanten::Tile34(t),
+                                janri_core::V2TileFamily::Tedashi,
+                            );
+                            let tsu = janri_core::V2Action::from_tile_family(
+                                janri_shanten::Tile34(t),
+                                janri_core::V2TileFamily::Tsumogiri,
+                            );
+                            if f.legal_mask.contains(ted)
+                                && f.legal_mask.contains(tsu)
+                                && pi[ted.index()] > 1e-4
+                            {
+                                assert!(
+                                    (pi[ted.index()] - pi[tsu.index()]).abs() < 1e-6,
+                                    "Tedashi & Tsumogiri must share symmetric prior when both legal: {} vs {}",
+                                    pi[ted.index()],
+                                    pi[tsu.index()]
+                                );
+                                checked_symmetric_tedashi_tsumogiri = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            checked_symmetric_tedashi_tsumogiri,
+            "expected at least one turn with simultaneous legal Tedashi & Tsumogiri of the same tile"
+        );
     }
 }

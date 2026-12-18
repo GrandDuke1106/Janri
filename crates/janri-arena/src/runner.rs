@@ -36,14 +36,14 @@ pub struct RulesetMixConfig {
 }
 
 impl RulesetMixConfig {
-    /// `Janri v2` multi-ruleset curriculum (`30%` Tenhou, `25%` OpenSkill, `15%` Mahjong Soul, `20%` M-League, `10%` Dirichlet zero-sum).
+    /// `Janri v2` multi-ruleset curriculum (`30%` Tenhou, `25%` OpenSkill, `25%` Mahjong Soul, `10%` M-League, `10%` Dirichlet zero-sum).
     pub const fn v2_multi_ruleset() -> Self {
         Self {
             tenhou_prob: 0.30,
             tonpu_prob: 0.0,
             openskill_prob: 0.25,
-            majsoul_prob: 0.15,
-            m_league_prob: 0.20,
+            majsoul_prob: 0.25,
+            m_league_prob: 0.10,
             dirichlet_prob: 0.10,
         }
     }

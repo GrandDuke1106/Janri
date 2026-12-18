@@ -1,27 +1,27 @@
 # 安装与运行环境配置
 
-`Janri` 将规则引擎、特征编码器、神经网络推理与命令行客户端高度整合于单一可执行程序 `janri` 中。得益于双后端架构设计，你可以根据使用场景在 **零外部依赖的纯 Rust 部署模式 (`pure-cpu`)** 与 **高吞吐 C++20 `libtorch` GPU/CPU 模式 (`libtorch`)** 之间自由选择。
+`Janri` 将麻将状态机、观测特征编码器、神经网络推理与命令行工具打包在单一可执行程序 `janri` 中。根据运行环境是否有独立显卡，可以选择无外部动态库依赖的纯 Rust 模式（`pure-cpu`）或链接 C++20 `libtorch` 的 GPU/CPU 模式（`libtorch`）。
 
 ---
 
 ## 1. 硬件与操作系统要求
 
-| 运行模式 | 推荐适用场景 | CPU / 内存需求 | GPU / 外部动态库需求 |
+| 运行模式 | 适用场景 | CPU / 内存参考 | GPU / 外部动态库要求 |
 | :--- | :--- | :--- | :--- |
-| **`pure-cpu` 模式** | `riichi.dev` 24/7 在线排位守护进程、本地 `mjai` 单桌对局、日常牌谱复盘 (`janri review`)、云原生无服务器容器 | 任意支持 x86_64 (推荐 AVX2) 或 ARM64 (Apple Silicon / Graviton) 的双核以上 CPU；内存 `>= 256 MB` | **零外部动态库依赖**（无需安装 CUDA 或 `libtorch`） |
-| **`libtorch` (CPU) 模式** | 多线程批量牌谱复盘、无独立显卡工作站上的中等规模复式评测 | 8 核以上现代 CPU；内存 `>= 4 GB` | 需链接 C++20 `libtorch` (CPU 版) |
-| **`libtorch` (CUDA) 模式** | 4 座对称复式牌山大规模评测 (`janri eval-duplicate`)、`Janri v1` 监督/MPO/KL-PPO 训练与 `Janri v2` `R-NaD` 自博弈训练 | 8~32 核 CPU（驱动 `Rayon` 并行麻将环境）；内存 `>= 32 GB` | NVIDIA Ampere / Ada / Hopper 架构 GPU（原生支持 `BF16`，如 RTX 3090 Ti / RTX 4090 / A100，显存 `>= 16 GB`） |
+| **`pure-cpu` 模式** | `riichi.dev` 在线排位守护进程、本地 `mjai` 单桌对局、单局牌谱复盘（`janri review`）、无显卡容器部署 | 支持 x86_64（建议 AVX2）或 ARM64（Apple Silicon / Graviton）的双核及以上 CPU；内存 `>= 512 MB` | 无外部动态库依赖（无需安装 CUDA 或 `libtorch`） |
+| **`libtorch` (CPU) 模式** | 多线程批量牌谱复盘、无显卡机器上的中等规模复式评测 | 8 核及以上 CPU；内存 `>= 4 GB` | 需链接 C++20 `libtorch`（CPU 版） |
+| **`libtorch` (CUDA) 模式** | 4 座对称复式评测（`janri eval-duplicate`）、`Janri v1` 监督/MPO/KL-PPO 训练、`Janri v2` 在线序列蒸馏与 `Soft-VRPO + Muon` 训练 | 8~32 核 CPU（驱动 `Rayon` 并行状态机）；内存 `>= 32 GB` | 支持 `BF16` 的 NVIDIA Ampere / Ada / Blackwell / Hopper GPU（如 RTX 3090 Ti / RTX 4090 / RTX 5090 / A100，建议显存 `>= 24 GB`） |
 
 支持的操作系统：
-- **Linux**：Ubuntu 22.04 / 24.04 LTS、Debian 12+、Arch Linux、Rocky Linux 9+（主力开发、训练与生产守护平台）。
-- **macOS**：macOS 13+（Apple Silicon M1/M2/M3/M4 原生支持 `pure-cpu` 极速推理）。
-- **Windows**：强烈建议在 **WSL2 (Ubuntu 24.04)** 中运行以获得最佳文件系统与 `rustls` 网络吞吐；亦支持原生 MSVC `pure-cpu` 编译。
+- **Linux**：Ubuntu 22.04 / 24.04 LTS、Debian 12+、Arch Linux、Rocky Linux 9+。
+- **macOS**：macOS 13+（Apple Silicon 原生支持 `pure-cpu` 编译与推理）。
+- **Windows**：建议在 WSL2（Ubuntu 24.04）下编译和运行；纯推理也可使用 MSVC 编译 `pure-cpu` 模式。
 
 ---
 
 ## 2. 安装 Rust 工具链 (Edition 2024)
 
-`Janri` 全量 Workspace 使用 **Rust 2024 Edition** 构建，要求 `rustc >= 1.85.0`：
+Workspace 采用 **Rust 2024 Edition**，要求 `rustc >= 1.85.0`：
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
@@ -30,84 +30,75 @@ rustup update stable
 rustc --version
 ```
 
-校验 `Cargo.toml` Workspace 依赖安全性与许可证合规性（项目内置 `deny.toml`，严格仅使用 MIT / Apache-2.0 / BSD 兼容生态组件）：
+如需在本地检查依赖许可证或重新构建本文档站点，可按需安装 `cargo-deny` 与 `mdbook`：
 
 ```bash
-# 可选：安装 cargo-deny 与 mdbook（用于本地构建技术文档）
 cargo install --locked cargo-deny mdbook
 ```
 
 ---
 
-## 3. 快速编译与安装 `janri`
+## 3. 编译 `janri`
 
-克隆代码仓库后，对于 90% 的在线对局、复盘与牌谱验证需求，推荐直接编译 **`pure-cpu` 发行版二进制**：
+对于在线对局、牌谱复盘与牌谱校验场景，直接编译 `pure-cpu` 二进制即可：
 
 ```bash
 cd /path/to/Janri
 
-# 启用本机 SIMD 指令集优化（如 AVX2 / FMA / NEON）编译零依赖单二进制
 RUSTFLAGS="-C target-cpu=native" \
   cargo build --release -p janri-cli --no-default-features --features pure-cpu
 
-# 验证编译产物
 ./target/release/janri --version
 ```
 
-编译完成后，可将 `./target/release/janri` 直接拷贝至 `/usr/local/bin/janri` 或任意精简容器镜像（如 `debian:bookworm-slim` 甚至静态 `alpine`）中独立运行。
-
-> **提示**：如果你需要构建带 CUDA `BF16` 加速的 `libtorch` 后端以执行自博弈训练或大规模复式评测，请参阅本章第五节 **[从源码编译：pure-cpu 与 libtorch 双后端](./build-from-source.md)**。
+编译产物 `./target/release/janri` 不依赖 `libtorch` 动态库，可直接复制到目标主机或轻量容器镜像中运行。如需启用 CUDA `BF16` 训练与批量评测，请参见 **[从源码编译：pure-cpu 与 libtorch 双后端](./build-from-source.md)**。
 
 ---
 
 ## 4. 模型权重目录规范 (`.safetensors`)
 
-`Janri` 统一采用标准内存映射 **[SafeTensors (`.safetensors`)](https://github.com/huggingface/safetensors)** 格式存储与加载模型参数，具备零反序列化代码执行风险与快速加载特性。同一份 `.safetensors` 权重文件可被 `pure-cpu` 后端与 `libtorch` 后端无缝共享加载。
+`Janri` 使用标准 **[SafeTensors (`.safetensors`)](https://github.com/huggingface/safetensors)** 格式存取权重，并在文件头的 `__metadata__` 字段写入架构代际（`v1` 或 `v2`）与结构参数。同一份 `.safetensors` 文件可同时被 `pure-cpu` 与 `libtorch` 后端加载，`janri` 各子命令会根据元数据自动选择对应的推理路径。
 
-建议在工作区建立如下权重目录结构：
+建议在工作区使用如下目录结构：
 
 ```text
 Janri/
 └── models/
-    ├── janri_v1_offline.safetensors   # [v1 权重 · 已发布] v1 离线监督 + MPO 基座模型 (Tenhou 2,1,0,-3)
-    ├── janri_v1_ppo.safetensors       # [v1 权重 · 已发布] v1 在线 KL-PPO 强化模型 (当前立即可用)
-    ├── janri_v2_rnad.safetensors      # [v2 权重 · 训练中] v2 多规则 R-NaD 主干单检查点
-    └── janri_v2_soup.safetensors      # [v2 权重 · 旗舰] v2 EMA(0.9999) Greedy Model Soup 旗舰推荐权重
+    ├── janri_v1_offline.safetensors   # [v1 · 已发布] 离线监督 + MPO 基座权重 (21.71M, Tenhou)
+    ├── janri_v1_ppo.safetensors       # [v1 · 已发布] 在线 KL-PPO 强化权重 (21.71M, Tenhou)
+    ├── janri_v2_ftt.safetensors       # [v2 · 训练中] FTT + Soft-VRPO 单检查点权重 (48.15M)
+    └── janri_v2_soup.safetensors      # [v2 · 训练中] 尾段 EMA(0.9999) Greedy Model Soup 权重 (48.15M)
 ```
 
-> **软件版本与模型代际说明**：`janri` 代码与二进制文件采用标准语义化版本号（如 `v1.0.0`，同一二进制同时兼容 `v1` 与 `v2` 权重），模型权重则按架构代际直接称为 **`v1`** 与 **`v2`**。当前已发布 **`v1` 权重**（**`janri_v1_ppo.safetensors`** 与 **`janri_v1_offline.safetensors`**）；在 **`v2` 权重**（`janri_v2_soup.safetensors`）长程训练完成并发布前，所有 `bot`、`riichi-dev` 与 `review` 命令均可直接传入 `--weights models/janri_v1_ppo.safetensors`（或设置环境变量 `JANRI_WEIGHTS=models/janri_v1_ppo.safetensors`）立即运行。
+> **代际使用说明**：在 `v2` 长程自博弈训练完成并正式发布权重前，所有推理命令（`bot`、`riichi-dev`、`review`、`eval-duplicate`）均可直接指定 `--weights models/janri_v1_ppo.safetensors`（或设置环境变量 `JANRI_WEIGHTS=models/janri_v1_ppo.safetensors`）运行。
 
-### 权重文件校验与双头 Critic 自动剥离机制
-在 `Janri v2` 训练阶段，检查点（`25,291,706` 参数）内部同时包含公开特征价值头 $V_{\text{public}}$ 与仅训练期使用的非剧透残差上帝视角价值头 $V_{\text{oracle}}$（`v2.oracle_critic.*`，共 `155,575` 参数）。当导出发布级推理权重（如 `janri_v2_soup.safetensors`，默认无损 `FP32` **`100.5 MB (95.9 MiB)`** / `--save-bf16` **`50.3 MB (47.9 MiB)`**）时，导出器自动物理剥离 `v2.oracle_critic.*` 分支参数（参数量精简 **`0.62%`** 至 **`25,136,131`**）：
-1. 消除推理期冗余参数加载开销；
-2. 从物理层面确保线上部署二进制仅消费 100% 合法公开观测 `PublicObs`（`[96, 34] + [64]` 及 `v2` 公开事件流与记分牌特征）。
+### 训练期 `Q_oracle` 参数自动剥离
+在 `Janri v2` 训练阶段，完整检查点（`50,042,949` 参数，`230` 个张量）包含仅训练期使用的 2 层防牌山剧透 Dueling 动作价值头 `ftt.q_oracle.*`（`1,888,404` 参数，占 `3.77%`）。当训练收官导出部署权重或运行 `janri soup` 时，默认自动剥离 `ftt.q_oracle.*` 分支，输出 `48,154,545` 参数（`197` 个张量，`FP32` 约 `183.7 MiB`、`BF16` 约 `91.8 MiB`）的纯公开推理权重。
 
 ---
 
-## 5. 常用环境变量速查
+## 5. 常用环境变量
 
-`janri` 编译与运行时支持以下标准环境变量：
-
-| 环境变量 | 默认值 | 作用说明 |
+| 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `JANRI_WEIGHTS` | `models/janri_v2_soup.safetensors` | 为 `janri bot`、`janri riichi-dev` 与 `janri review` 提供默认 `.safetensors` 模型权重路径（命令行显式传入 `--weights` 时优先使用命令行参数） |
-| `LIBTORCH` | 无 | 仅 `--features libtorch` 编译与链接时需要，指向 C++20 `libtorch` 根目录（运行期配合 `LD_LIBRARY_PATH=$LIBTORCH/lib`） |
-| `RIICHI_DEV_TOKEN` | 无（`riichi-dev` 必填） | 连接 `riichi.dev` 沙盒校验与正式排位 WebSocket 所需的 Bearer JWT 令牌（避免在进程命令行参数中暴露密钥） |
-| `JANRI_WORKER_TOKEN` | 无（跨网集群强烈建议配置） | 热插拔分布式多 GPU 协调端口（`--worker-listen`）与工作节点（`janri worker`）之间的共享鉴权密钥 |
-| `RAYON_NUM_THREADS` | 系统逻辑核心数 | 控制 `verify-logs`、`make-shards`、`eval-duplicate` 及自博弈环境池的 CPU 并行工作线程数 |
-| `CUDA_VISIBLE_DEVICES` | 系统可见 GPU | 指定 `--cuda` 训练/评测使用的 GPU 设备索引；设为空字符串 `""` 时强制纯 CPU 运行 |
+| `JANRI_WEIGHTS` | `models/janri_v2_soup.safetensors` | `bot`、`riichi-dev`、`review` 的默认模型路径（命令行传入 `--weights` 时优先使用命令行参数） |
+| `LIBTORCH` | 无 | 启用 `--features libtorch` 编译时指向 C++ `libtorch` 根目录 |
+| `RIICHI_DEV_TOKEN` | 无 | 连接 `riichi.dev` WebSocket 所需的 Bearer JWT 令牌 |
+| `JANRI_WORKER_TOKEN` | 无 | 分布式采样协调端（`--worker-listen`）与 `janri worker` 之间的共享鉴权令牌 |
+| `RAYON_NUM_THREADS` | 系统逻辑核心数 | 控制状态机批处理、牌谱校验与主节点轨迹重放的 CPU 并行线程数 |
+| `CUDA_VISIBLE_DEVICES` | 系统可见 GPU | 控制可见 GPU 设备；设为空字符串 `""` 时回退至 CPU 执行 |
 
 ---
 
-## 6. 冒烟自检 (Smoke Verification)
+## 6. 冒烟自检
 
-安装并准备好模型权重后，可通过一条标准 `mjai` 握手指令验证推理管线与向听查表器是否正常初始化（省略 `--tcp-listen` 时默认即为 `stdio` 模式，`janri-shanten` 五进制查表首次初始化耗时约 `~55 ms`）：
+准备好模型权重后，可通过一条标准 `mjai` 握手消息检查二进制与向听查表初始化是否正常：
 
 ```bash
 printf '{"type":"hello","protocol":"mjsonp","protocol_version":3}\n' | \
   ./target/release/janri bot \
-    --weights models/janri_v2_soup.safetensors \
+    --weights models/janri_v1_ppo.safetensors \
     --ruleset tenhou-hanchan
 ```
 
-当终端立即返回标准 `mjai` 响应行（例如 `{"type":"join","name":"Janri","room":"default"}` 或 `{"type":"none"}`）且进程零报错退出时，即表明你的 `Janri` 运行环境已就绪。
+终端返回标准 `mjai` JSON 响应行且进程正常退出，即表示运行环境配置完成。

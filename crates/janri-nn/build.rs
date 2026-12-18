@@ -111,9 +111,23 @@ fn compile_libtorch_bridge() {
     cuda_inc_candidates.push(std::path::PathBuf::from("/usr/local/cuda/include"));
     cuda_inc_candidates.push(std::path::PathBuf::from("/usr/include"));
 
-    let cuda_inc = cuda_inc_candidates.into_iter().find(|p| {
-        p.join("cuda_runtime_api.h").exists()
-            && (p.join("crt/host_config.h").exists() || p.join("host_config.h").exists())
+    let cuda_inc = cuda_inc_candidates
+        .iter()
+        .find(|p| p.join("cuda_runtime_api.h").exists() && p.join("crt/host_config.h").exists())
+        .cloned();
+    let cuda_crt_inc = cuda_inc_candidates
+        .iter()
+        .find(|p| p.join("crt/host_config.h").exists())
+        .cloned();
+    let cuda_rt_inc = cuda_inc.or_else(|| {
+        if cuda_crt_inc.is_some() {
+            cuda_inc_candidates
+                .iter()
+                .find(|p| p.join("cuda_runtime_api.h").exists())
+                .cloned()
+        } else {
+            None
+        }
     });
 
     let mut cudart_lib_candidates: Vec<std::path::PathBuf> = Vec::new();
@@ -152,7 +166,8 @@ fn compile_libtorch_bridge() {
 
     let has_cuda_graph = lib_dir.join("libtorch_cuda.so").exists()
         && inc_base.join("ATen/cuda/CUDAGraph.h").exists()
-        && cuda_inc.is_some()
+        && cuda_rt_inc.is_some()
+        && cuda_crt_inc.is_some()
         && cudart_resolved.is_some();
 
     let mut build = cc::Build::new();
@@ -163,8 +178,13 @@ fn compile_libtorch_bridge() {
         .include(&inc_api)
         .define("JANRI_TORCH_LIB_DIR", lib_dir_define.as_str());
     if has_cuda_graph {
-        if let Some(ref cinc) = cuda_inc {
+        if let Some(ref cinc) = cuda_rt_inc {
             build.include(cinc);
+        }
+        if let Some(ref crt_inc) = cuda_crt_inc
+            && Some(crt_inc) != cuda_rt_inc.as_ref()
+        {
+            build.include(crt_inc);
         }
         build.define("JANRI_HAS_CUDA_GRAPH", "1");
     }

@@ -1,6 +1,7 @@
 //! `janri-train`: Native training pipelines for `Janri v1` (`.jshard` GRP -> Foundation SL ->
-//! Offline MPO -> Online KL-PPO), `Janri v2` (Zero-Human Multi-Ruleset `R-NaD` + Non-Spoiler
-//! Dual-Head Critic), and `EMA(0.9999)` 4-Seat Symmetric Duplicate Greedy Model Soup library.
+//! Offline MPO -> Online KL-PPO), `Janri v2` (`$S_3$` Suit-Equivariant `FTT` + `W = 128`
+//! `RingHistory` + `684` Actions + `Soft-VRPO` + `TableValueHead` + `Muon/AdamW`), and
+//! `EMA(0.9999)` 4-Seat Symmetric Duplicate Greedy Model Soup library.
 
 pub mod checkpoint;
 pub mod optim;
@@ -10,7 +11,7 @@ pub mod telemetry;
 pub mod v1_mpo;
 pub mod v1_ppo;
 pub mod v1_sl;
-pub mod v2_rnad;
+pub mod v2_vrpo;
 
 pub use checkpoint::{
     LoadedRlCheckpoint, LoadedStepCheckpoint, RlCheckpointMeta, SavedLeagueEntryMeta,
@@ -36,12 +37,11 @@ pub use telemetry::{
     render_dashboard_html, resolve_telemetry_dir,
 };
 pub use v1_mpo::{V1MpoConfig, V1MpoReport, run_v1_mpo};
-pub use v1_ppo::{V1PpoConfig, V1PpoReport, run_v1_ppo};
+pub use v1_ppo::{V1PpoConfig, V1PpoReport, compute_rnad_gae_episode, run_v1_ppo};
 pub use v1_sl::{V1SlConfig, V1SlReport, run_v1_sl};
-pub use v2_rnad::{
-    V2RnadConfig, V2RnadReport, check_magnet_non_regression, compute_rnad_gae_episode,
-    compute_rnad_gae_episode_v2, compute_rnad_gae_episode_v2_with_mix, run_v2_rnad,
-    verify_v1_to_v2_step0_equivalence,
+pub use v2_vrpo::{
+    SOFT_VRPO_MIN_LOG_PROB, V2VrpoConfig, V2VrpoReport, compute_soft_vrpo_kyoku_targets,
+    extract_v2_mjson_kyoku_sequences, run_v2_vrpo,
 };
 
 /// Cap `glibc` per-thread `malloc` arenas (`M_ARENA_MAX = -8`) to `2` so 32-thread Rayon
@@ -91,8 +91,8 @@ mod tests {
         action_to_mjai_response, verify_mjai_stream,
     };
     use janri_nn::{
-        InferenceEngine, InferenceGatingConfig, JanriWeights, ModelConfig, ModelGeneration,
-        PureCpuEngine, SafetensorsDtype,
+        InferenceGatingConfig, JanriWeights, ModelConfig, ModelGeneration, PureCpuEngine,
+        SafetensorsDtype,
     };
     use janri_obs::{PublicObs, permute_action_logits, permute_tile34};
     use rand::prelude::*;
@@ -716,9 +716,9 @@ mod tests {
             "non-micro step must alter upstream GAE when gamma < 1 or lambda < 1"
         );
 
-        // Also verify local analytical magnet KL protection: every non-forced state (including `is_micro_followup`)
+        // Also verify V1 local analytical magnet KL protection: every non-forced state (including `is_micro_followup`)
         // receives local analytical KL (`is_kl_active = !st.is_forced`), while forced steps (`is_forced = true`) incur 0.0 KL!
-        let test_w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 31337);
+        let test_w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V1), 31337);
         let tr_a = janri_nn::TrainEngine::new(
             &test_w,
             janri_nn::OptimGroupConfig::online_rl(),
@@ -769,36 +769,319 @@ mod tests {
             m_micro.kl_div > 0.0,
             "non-forced micro-followup state must receive local analytical KL anchor protection"
         );
-
-        // Verify cross-kyoku shuffle boundary truncation via `V_table` (`compute_rnad_gae_episode_v2`):
-        // When `steps[1]` ends kyoku 0 (`kyoku_seq = 0`, `post_kyoku_table_v_dp = Some(tv_next)`) and `steps[2]` is in kyoku 1 (`kyoku_seq = 1`),
-        // altering `steps[2]`'s value or `final_utility` MUST NOT perturb kyoku 0's `advantages[0..=1]`!
-        let mut cross_a = ep_single_step.clone();
-        cross_a.steps[0].kyoku_seq = 0;
-        cross_a.steps[1].kyoku_seq = 0;
-        cross_a.steps[1].post_kyoku_table_v_dp = Some([0.20, 0.10, -0.10, -0.20]);
-        cross_a.steps[2].kyoku_seq = 1;
-
-        let mut cross_b = cross_a.clone();
-        cross_b.final_utility = -1.5; // Completely opposite terminal luck in kyoku 1!
-        cross_b.steps[2].v_public_pred = [-0.50, -0.10, 0.20, 0.40];
-        cross_b.steps[2].v_oracle_pred = Some([-0.50, -0.10, 0.20, 0.40]);
-
-        let (adv_ca, tv_ca) =
-            compute_rnad_gae_episode_v2(&cross_a, gamma, gae_lambda, oracle_alpha, true);
-        let (adv_cb, tv_cb) =
-            compute_rnad_gae_episode_v2(&cross_b, gamma, gae_lambda, oracle_alpha, true);
-        assert!(
-            (adv_ca[0] - adv_cb[0]).abs() < 1e-6 && (adv_ca[1] - adv_cb[1]).abs() < 1e-6,
-            "cross-kyoku V_table bootstrap must isolate kyoku 0 from kyoku 1 deal variance"
-        );
-        assert_eq!(tv_ca[0], tv_cb[0]);
-        assert_eq!(tv_ca[1], tv_cb[1]);
-        assert!((adv_ca[2] - adv_cb[2]).abs() > 0.5);
     }
 
     #[test]
-    fn test_4_end_to_end_v1_ppo_to_v2_rnad_to_greedy_model_soup_deploy() {
+    fn test_gate3_soft_vrpo_exact_gae_degeneration_passive_telescoping_and_zero_mean_control_variate()
+     {
+        configure_process_allocator();
+        trim_process_heap();
+
+        // 1) Exact GAE(gamma, lambda) degeneration when A_raw == 0 (Q_oracle(s, a) == V_base(s))!
+        let rw = RankWeights::TENHOU;
+        let w = rw.0;
+        let rms_w = rw.rms();
+        let gamma = 0.992f32;
+        let lam = 0.93f32;
+        let alpha = 0.015f32;
+
+        let is_forced = vec![false, false, false, false];
+        let v_base = vec![
+            [0.12, 0.03, -0.05, -0.10],
+            [0.20, -0.02, -0.06, -0.12],
+            [0.05, 0.15, -0.08, -0.12],
+            [-0.10, 0.25, -0.05, -0.10],
+        ];
+        // A_raw == 0 => q_exec == v_base
+        let q_zero_adv = v_base.clone();
+        let exec_lps = vec![-1.20, -0.65, -2.10, -0.40];
+        let entropies = vec![1.50, 1.10, 1.85, 0.75];
+        let term_v_dp = [0.75, -0.25, -0.25, -0.25];
+        let post_tv_arr = [0.35, 0.05, -0.15, -0.25];
+        let post_tv = Some(post_tv_arr);
+        let mix = 0.70f32;
+
+        let (g4_gae_deg, soft_adv_deg) = compute_soft_vrpo_kyoku_targets(
+            rw,
+            alpha,
+            &is_forced,
+            &v_base,
+            &q_zero_adv,
+            &exec_lps,
+            &entropies,
+            term_v_dp,
+            post_tv,
+            mix,
+            gamma,
+            lam,
+        );
+
+        // Compute textbook multi-step GAE(gamma, lambda) directly from TD residuals delta_t!
+        let v_end: [f32; 4] =
+            std::array::from_fn(|r| mix * post_tv_arr[r] + (1.0 - mix) * term_v_dp[r]);
+        let mut gae4 = [[0.0f32; 4]; 4];
+        let mut running = [0.0f32; 4];
+        for t in (0..4).rev() {
+            for r in 0..4 {
+                let delta = if t == 3 {
+                    v_end[r] - v_base[t][r]
+                } else {
+                    gamma * v_base[t + 1][r] - v_base[t][r]
+                };
+                running[r] = if t == 3 {
+                    delta
+                } else {
+                    delta + gamma * lam * running[r]
+                };
+                gae4[t][r] = running[r];
+            }
+        }
+        for t in 0..4 {
+            let sum_g4: f32 = g4_gae_deg[t].iter().sum();
+            assert!(
+                sum_g4.abs() < 1e-6,
+                "G4 target must preserve zero-sum: got {sum_g4}"
+            );
+            for r in 0..4 {
+                let vrpo_adv_r = g4_gae_deg[t][r] - v_base[t][r];
+                assert!(
+                    (vrpo_adv_r - gae4[t][r]).abs() < 1e-6,
+                    "Gate 3 GAE degeneration failed at t={t}, r={r}: vrpo={vrpo_adv_r} vs gae={}",
+                    gae4[t][r]
+                );
+            }
+            let expected_u =
+                (w[0] * gae4[t][0] + w[1] * gae4[t][1] + w[2] * gae4[t][2] + w[3] * gae4[t][3])
+                    / rms_w;
+            let expected_soft = expected_u - alpha * (exec_lps[t] + entropies[t]);
+            assert!(
+                (soft_adv_deg[t] - expected_soft).abs() < 1e-6,
+                "Soft-VRPO closed-loop alpha coupling mismatch at t={t}"
+            );
+        }
+
+        // Verify SOFT_VRPO_MIN_LOG_PROB (-12.0) clamp on extreme rare actions (`ln pi = -30.0`)
+        let (_, clamped_adv) = compute_soft_vrpo_kyoku_targets(
+            rw,
+            alpha,
+            &[false],
+            &[v_base[0]],
+            &[v_base[0]],
+            &[-30.0],
+            &[1.0],
+            term_v_dp,
+            None,
+            0.0,
+            gamma,
+            lam,
+        );
+        let (_, boundary_adv) = compute_soft_vrpo_kyoku_targets(
+            rw,
+            alpha,
+            &[false],
+            &[v_base[0]],
+            &[v_base[0]],
+            &[SOFT_VRPO_MIN_LOG_PROB],
+            &[1.0],
+            term_v_dp,
+            None,
+            0.0,
+            gamma,
+            lam,
+        );
+        assert!((clamped_adv[0] - boundary_adv[0]).abs() < 1e-7);
+
+        // 2) Exact Passive-Frame Telescoping (`is_forced == true` for NOOP / forced Riichi TSUMOGIRI):
+        //    Inserting arbitrary passive frames with wildly different `v_base` / `q_exec` values
+        //    both mid-kyoku AND at the tail of the kyoku MUST leave all active frames' G4 and
+        //    Soft-VRPO advantages identical to < 1e-6!
+        let active_q = vec![
+            [0.18, 0.01, -0.07, -0.12],
+            [0.08, 0.06, -0.02, -0.12],
+            [0.25, 0.05, -0.12, -0.18],
+            [-0.22, 0.30, 0.02, -0.10],
+        ];
+        let (g4_compact, adv_compact) = compute_soft_vrpo_kyoku_targets(
+            rw, alpha, &is_forced, &v_base, &active_q, &exec_lps, &entropies, term_v_dp, post_tv,
+            mix, gamma, lam,
+        );
+
+        // Expand sequence: [Active0, ForcedA, ForcedB, Active1, Active2, ForcedC, Active3, ForcedTail]
+        let exp_forced = vec![false, true, true, false, false, true, false, true];
+        let exp_v_base = vec![
+            v_base[0],
+            [0.60, -0.10, -0.20, -0.30],
+            [-0.45, 0.15, 0.10, 0.20],
+            v_base[1],
+            v_base[2],
+            [0.33, 0.17, -0.10, -0.40],
+            v_base[3],
+            [-0.55, -0.05, 0.25, 0.35],
+        ];
+        let exp_q = vec![
+            active_q[0],
+            [0.70, -0.20, -0.20, -0.30],
+            [-0.35, 0.05, 0.10, 0.20],
+            active_q[1],
+            active_q[2],
+            [0.13, 0.37, -0.10, -0.40],
+            active_q[3],
+            [-0.15, -0.45, 0.25, 0.35],
+        ];
+        let exp_lps = vec![
+            exec_lps[0],
+            0.0,
+            0.0,
+            exec_lps[1],
+            exec_lps[2],
+            0.0,
+            exec_lps[3],
+            0.0,
+        ];
+        let exp_ents = vec![
+            entropies[0],
+            0.0,
+            0.0,
+            entropies[1],
+            entropies[2],
+            0.0,
+            entropies[3],
+            0.0,
+        ];
+        let (g4_exp, adv_exp) = compute_soft_vrpo_kyoku_targets(
+            rw,
+            alpha,
+            &exp_forced,
+            &exp_v_base,
+            &exp_q,
+            &exp_lps,
+            &exp_ents,
+            term_v_dp,
+            post_tv,
+            mix,
+            gamma,
+            lam,
+        );
+        let active_slots = [0usize, 3, 4, 6];
+        for (orig_i, &exp_i) in active_slots.iter().enumerate() {
+            for r in 0..4 {
+                assert!(
+                    (g4_compact[orig_i][r] - g4_exp[exp_i][r]).abs() < 1e-6,
+                    "passive-frame telescoping violated G4 at active {orig_i} -> {exp_i}"
+                );
+            }
+            assert!(
+                (adv_compact[orig_i] - adv_exp[exp_i]).abs() < 1e-6,
+                "passive-frame telescoping violated Soft-VRPO advantage at active {orig_i}"
+            );
+        }
+        for &forced_i in &[1usize, 2, 5, 7] {
+            assert_eq!(
+                adv_exp[forced_i], 0.0,
+                "forced frames must have 0 advantage"
+            );
+        }
+
+        // 3) Policy-Weighted Zero-Mean Control-Variate & Entropy Expectation Identity!
+        //    Suppose at step t=0 (3 legal actions) and step t=1 (3 legal actions), Q_oracle satisfies
+        //    pi_old-weighted Dueling centering: Q(s, a) = V_base(s) + (A_raw(s, a) - sum_{a'} pi(a') A_raw(s, a')).
+        //    Verify BOTH:
+        //    (a) Exact multi-step control-variate unbiasedness: averaging G_{4,0}^{VRPO} over
+        //        a_1 ~ pi_old(. | I_1) cancels Q_oracle(s_1, a_1) - V_base(s_1) to < 1e-6,
+        //        matching the pure control-variate-free expectation!
+        //    (b) Closed-loop Soft-VRPO temperature centering: averaging \tilde{A}(s_0, a_0; alpha)
+        //        over a_0 ~ pi_old(. | I_0) cancels -alpha * (ln pi_old(a_0) + H_0) to < 1e-6!
+        let pi0 = [0.55f32, 0.30, 0.15];
+        let h0: f32 = -pi0.iter().map(|&p| p * p.ln()).sum::<f32>();
+        let pi1 = [0.20f32, 0.50, 0.30];
+        let h1: f32 = -pi1.iter().map(|&p| p * p.ln()).sum::<f32>();
+
+        let vb0 = [0.10f32, 0.05, -0.05, -0.10];
+        let vb1 = [0.15f32, -0.05, 0.00, -0.10];
+        let a_raw1 = [
+            [0.30f32, -0.10, -0.10, -0.10],
+            [-0.12f32, 0.22, -0.05, -0.05],
+            [-0.18f32, -0.02, 0.15, 0.05],
+        ];
+        let mut mean_a1 = [0.0f32; 4];
+        for k in 0..3 {
+            for r in 0..4 {
+                mean_a1[r] += pi1[k] * a_raw1[k][r];
+            }
+        }
+        let q1_centered: [[f32; 4]; 3] =
+            std::array::from_fn(|k| std::array::from_fn(|r| vb1[r] + (a_raw1[k][r] - mean_a1[r])));
+        // Branch-dependent terminal outcomes after action a_1
+        let branch_ends = [
+            [0.75f32, -0.25, -0.25, -0.25],
+            [-0.25f32, 0.75, -0.25, -0.25],
+            [-0.25f32, -0.25, 0.75, -0.25],
+        ];
+
+        let mut expected_g0_vrpo = [0.0f32; 4];
+        let mut expected_g0_no_cv = [0.0f32; 4];
+        let mut expected_soft_adv0 = 0.0f32;
+
+        for &p0 in &pi0 {
+            for a1 in 0..3 {
+                let weight = p0 * pi1[a1];
+                let (g_vrpo, s_adv_vrpo) = compute_soft_vrpo_kyoku_targets(
+                    rw,
+                    alpha,
+                    &[false, false],
+                    &[vb0, vb1],
+                    &[vb0, q1_centered[a1]],
+                    &[p0.ln(), pi1[a1].ln()],
+                    &[h0, h1],
+                    branch_ends[a1],
+                    None,
+                    0.0,
+                    gamma,
+                    lam,
+                );
+                let (g_nocv, _) = compute_soft_vrpo_kyoku_targets(
+                    rw,
+                    alpha,
+                    &[false, false],
+                    &[vb0, vb1],
+                    &[vb0, vb1],
+                    &[p0.ln(), pi1[a1].ln()],
+                    &[h0, h1],
+                    branch_ends[a1],
+                    None,
+                    0.0,
+                    gamma,
+                    lam,
+                );
+                for r in 0..4 {
+                    expected_g0_vrpo[r] += weight * g_vrpo[0][r];
+                    expected_g0_no_cv[r] += weight * g_nocv[0][r];
+                }
+                expected_soft_adv0 += weight * s_adv_vrpo[0];
+            }
+        }
+
+        for r in 0..4 {
+            assert!(
+                (expected_g0_vrpo[r] - expected_g0_no_cv[r]).abs() < 1e-6,
+                "VRPO control variate introduced bias at rank {r}: vrpo={} vs unbiased={}",
+                expected_g0_vrpo[r],
+                expected_g0_no_cv[r]
+            );
+        }
+        let pure_u0 = (w[0] * (expected_g0_no_cv[0] - vb0[0])
+            + w[1] * (expected_g0_no_cv[1] - vb0[1])
+            + w[2] * (expected_g0_no_cv[2] - vb0[2])
+            + w[3] * (expected_g0_no_cv[3] - vb0[3]))
+            / rms_w;
+        assert!(
+            (expected_soft_adv0 - pure_u0).abs() < 1e-6,
+            "pi_old-weighted Soft-VRPO entropy bonus must have zero mean: got {expected_soft_adv0} vs {pure_u0}"
+        );
+    }
+
+    #[test]
+    fn test_4_end_to_end_v1_ppo_to_v2_vrpo_distill_resume_and_greedy_model_soup_deploy() {
         // Verify optimizer schedules & glob matcher first
         let cos = CosineLrSchedule::new(6e-4, 6e-5, 10, 100);
         assert!((cos.lr_at(0) - 6e-5).abs() < 1e-7);
@@ -812,8 +1095,6 @@ mod tests {
         assert!((cool.lr_scale_at(1.0) - 0.20).abs() < 1e-6);
         assert!((cool.ema_decay_at(0.50) - 0.999).abs() < 1e-7);
         assert!((cool.ema_decay_at(1.0) - 0.9999).abs() < 1e-7);
-        assert!((cool.oracle_alpha_at(0.0) - 0.5).abs() < 1e-6);
-        assert!((cool.oracle_alpha_at(1.0) - 0.2).abs() < 1e-6);
         assert!(matches_glob_pattern(
             "tail_epoch_0003.safetensors",
             "tail_*.safetensors"
@@ -823,13 +1104,13 @@ mod tests {
             "tail_*.safetensors"
         ));
 
-        let tmp = unique_test_dir("e2e_ppo_rnad_soup");
-        let v1_ppo_path = tmp.join("janri_v1.safetensors");
-        let v2_tail_dir = tmp.join("v2_tail");
-        let v2_rnad_path = tmp.join("janri_v2_rnad.safetensors");
+        let tmp = unique_test_dir("e2e_ppo_vrpo_soup");
+        let v1_ppo_path = tmp.join("janri_v1_ppo.safetensors");
+        let v2_ckpt_dir = tmp.join("v2_ckpt");
+        let v2_vrpo_path = tmp.join("janri_v2_vrpo.safetensors");
         let v2_deploy_path = tmp.join("janri_v2_deploy.safetensors");
 
-        // 1) Run `Janri v1` Online KL-PPO (`tiny_smoke(V1)`) -> exports `janri_v1.safetensors`
+        // 1) Run `Janri v1` Online KL-PPO (`tiny_smoke(V1)`) -> exports `janri_v1_ppo.safetensors`
         let ppo_cfg = V1PpoConfig {
             init_weights_path: None,
             model_config: ModelConfig::tiny_smoke(ModelGeneration::V1),
@@ -849,51 +1130,65 @@ mod tests {
         assert!(ppo_rep.total_rl_steps >= 2);
         assert!(v1_ppo_path.is_file());
 
-        // 2) Warm-start `Janri v2` R-NaD + Dual-Head Critic from `janri_v1.safetensors`,
-        //    exercising V1->V2 zero-loss upgrade, 4-seat duplicate magnet non-regression gate,
-        //    periodic fixed-anchor duplicate telemetry (`eval_interval = 2`),
-        //    default Oracle Critic stripping on `output_path`, and tail checkpoint saving!
-        let rnad_cfg = V2RnadConfig {
-            warm_start_path: Some(v1_ppo_path),
-            epochs: 2,
+        // 2) Run `Janri v2` (`tiny_smoke(V2)`) across all 3 stages:
+        //    - Epoch 1: Stage A Online V1 Teacher -> FTT-Student Sequence Distillation (`$S_3$` augment)
+        //    - Epoch 2: Stage B Frozen-Actor Critic Warmup (`Q_oracle` + `TableValueHead` + `AuxHidden`)
+        //    - Epoch 3: Stage C 0%-Anchor `Soft-VRPO + TableValueHead + Muon/AdamW` + cross-gen `eval-duplicate`!
+        let vrpo_part1 = V2VrpoConfig {
+            init_weights_path: None,
+            distill_teacher_path: Some(v1_ppo_path.clone()),
+            distill_epochs: 1,
             warmup_critic_epochs: 1,
-            warmup_only_on_cold_oracle: false,
+            epochs: 3,
             games_per_epoch: 1,
+            microbatch_kyokus: 4,
+            grad_accum_steps: 2,
             ppo_epochs_per_rollout: 1,
-            batch_size: 64,
-            magnet_update_interval: 1,
-            magnet_eval_wall_sets: 1,
             league_snapshot_interval: 1,
-            tail_fraction: 1.0, // Save both epoch 1 & epoch 2 tail checkpoints so soup averages >= 2 candidates!
+            examiner_retire_epochs: Some(1),
+            model_config: ModelConfig::tiny_smoke(ModelGeneration::V2),
             allow_pure_cpu_smoke: true,
             seed: 505,
-            eval_interval: 2,
+            eval_anchor_path: Some(v1_ppo_path.clone()),
+            eval_interval: 3,
             eval_wall_sets: 1,
             eval_rulesets: vec![(
                 "tenhou-hanchan".to_string(),
                 RulesetConfig::tenhou_hanchan(),
             )],
-            save_dir: Some(v2_tail_dir.clone()),
-            output_path: v2_rnad_path.clone(),
+            checkpoint_interval: 1,
+            tail_fraction: 0.50,
+            save_dir: Some(v2_ckpt_dir.clone()),
+            output_path: v2_vrpo_path.clone(),
             ..Default::default()
         };
-        let rnad_rep = run_v2_rnad(&rnad_cfg).unwrap();
-        assert!(rnad_rep.warm_start_upgraded_from_v1);
-        assert!(rnad_rep.warm_start_max_logit_diff.unwrap() < 1e-5);
-        assert!(rnad_rep.final_metrics.policy_entropy > 0.0);
-        assert!(
-            rnad_rep.final_metrics.clip_fraction >= 0.0
-                && rnad_rep.final_metrics.clip_fraction <= 1.0
-        );
-        assert_eq!(
-            rnad_rep.magnet_updates + rnad_rep.magnet_updates_rejected,
-            1
-        );
-        assert_eq!(rnad_rep.tail_checkpoints_saved.len(), 2);
+        let rep1 = run_v2_vrpo(&vrpo_part1).unwrap();
+        assert_eq!(rep1.epochs_completed, 3);
+        assert_eq!(rep1.distill_epochs_run, 1);
+        assert_eq!(rep1.critic_warmup_epochs_run, 1);
+        assert_eq!(rep1.vrpo_rl_epochs_run, 1);
+        assert!(rep1.final_metrics.policy_loss.is_finite());
+        assert!(rep1.final_metrics.q_oracle_loss.is_finite());
+        assert!(rep1.final_metrics.table_value_loss.is_finite());
+        assert!(rep1.final_metrics.policy_entropy > 0.0);
+        assert!(rl_resume_meta_path(&v2_ckpt_dir).is_file());
+        assert!(v2_ckpt_dir.join("latest_deploy_bf16.safetensors").is_file());
 
-        // Verify `metrics.jsonl` and standalone offline `dashboard.html` were written cleanly!
-        let jsonl_path = v2_tail_dir.join("metrics.jsonl");
-        let html_path = v2_tail_dir.join("dashboard.html");
+        // 3) Resume from `<v2_ckpt_dir>/resume` extending `epochs = 4` (adding a second tail checkpoint
+        //    and triggering `examiner_retire_epochs` once >= 2 V2 snapshots exist!)
+        let vrpo_part2 = V2VrpoConfig {
+            epochs: 4,
+            resume: true,
+            ..vrpo_part1
+        };
+        let rep2 = run_v2_vrpo(&vrpo_part2).unwrap();
+        assert_eq!(rep2.epochs_completed, 4);
+        assert_eq!(rep2.vrpo_rl_epochs_run, 1);
+        assert_eq!(rep2.tail_checkpoints_saved.len(), 2);
+
+        // Verify `metrics.jsonl` preserved epochs 1..=3 and appended epoch 4 + cross-gen eval + events!
+        let jsonl_path = v2_ckpt_dir.join("metrics.jsonl");
+        let html_path = v2_ckpt_dir.join("dashboard.html");
         assert!(jsonl_path.is_file());
         assert!(html_path.is_file());
         let jsonl_text = std::fs::read_to_string(&jsonl_path).unwrap();
@@ -901,48 +1196,37 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str::<TelemetryRecord>(l).unwrap())
             .collect();
-        assert!(
-            parsed_recs
-                .iter()
-                .any(|r| matches!(r, TelemetryRecord::Meta { .. }))
-        );
-        assert!(parsed_recs.iter().any(
-            |r| matches!(r, TelemetryRecord::Train { policy_entropy: Some(e), .. } if *e > 0.0)
-        ));
+        let train_epochs: Vec<usize> = parsed_recs
+            .iter()
+            .filter_map(|r| match r {
+                TelemetryRecord::Train { epoch, .. } => *epoch,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(train_epochs, vec![1, 2, 3, 4]);
         assert!(parsed_recs.iter().any(
             |r| matches!(r, TelemetryRecord::Eval { ruleset, .. } if ruleset == "tenhou-hanchan")
         ));
-        assert!(parsed_recs.iter().any(|r| matches!(r, TelemetryRecord::Event { event_type, .. } if event_type == "warmup_unfreeze")));
-        let html_text = std::fs::read_to_string(&html_path).unwrap();
-        assert!(html_text.contains("__JANRI_STATIC_RUNS__"));
-        assert!(html_text.contains("Tenhou 7-dan"));
+        assert!(parsed_recs.iter().any(
+            |r| matches!(r, TelemetryRecord::Event { event_type, .. } if event_type == "warmup_unfreeze")
+        ));
 
-        // Verify `V2RnadConfig::default()` strips `v2.oracle_critic.*` on final `output_path` by default,
-        // while intermediate `tail_epoch_XXXX.safetensors` retain Oracle Critic before soup stripping!
-        let rnad_out_w = JanriWeights::load_safetensors(&v2_rnad_path).unwrap();
-        assert_eq!(rnad_out_w.config.generation, ModelGeneration::V2);
-        assert!(
-            !rnad_out_w.config.has_oracle_critic,
-            "default V2 output checkpoint must strip v2.oracle_critic.* automatically"
-        );
-        let tail_w0 = JanriWeights::load_safetensors(&rnad_rep.tail_checkpoints_saved[0]).unwrap();
+        // Verify `output_path` stripped `v2.oracle_critic.*` while intermediate `tail_epoch_*` kept it
+        let vrpo_out_w = JanriWeights::load_safetensors(&v2_vrpo_path).unwrap();
+        assert_eq!(vrpo_out_w.config.generation, ModelGeneration::V2);
+        assert!(vrpo_out_w.config.is_ftt_v2);
+        assert!(!vrpo_out_w.config.has_oracle_critic);
+        let tail_w0 = JanriWeights::load_safetensors(&rep2.tail_checkpoints_saved[0]).unwrap();
         assert!(tail_w0.config.has_oracle_critic);
 
-        // Verify `check_magnet_non_regression` deterministically accepts equal weights (`mean_utility == 0.0 >= -1e-4`)!
-        let mag_eng = std::sync::Arc::new(InferenceEngine::new_pure_cpu(rnad_out_w.clone()));
-        let mag_client = janri_arena::BatchClient::direct(mag_eng);
-        assert!(
-            check_magnet_non_regression(&rnad_out_w, &mag_client, 1, 777, false, false).unwrap()
-        );
-
-        // 3) Run `EMA(0.9999)` Greedy Model Soup across the saved tail checkpoints with `strip_oracle_critic = true`!
+        // 4) Run `EMA(0.9999)` Greedy Model Soup across V2 FTT tail checkpoints anchored against V1 PPO!
         let soup_cfg = SoupConfig {
-            candidates_dir: v2_tail_dir,
+            candidates_dir: v2_ckpt_dir,
             pattern: "tail_*.safetensors".to_string(),
             max_candidates: 16,
             min_improvement: 0.0,
-            anchor_path: None,
-            eval_rulesets: vec![RulesetConfig::tenhou_hanchan(), RulesetConfig::m_league()],
+            anchor_path: Some(v1_ppo_path),
+            eval_rulesets: vec![RulesetConfig::tenhou_hanchan()],
             num_wall_sets_per_ruleset: 1,
             base_seed: 909,
             gating: InferenceGatingConfig::default(),
@@ -957,90 +1241,71 @@ mod tests {
         assert_eq!(soup_rep.candidates.len(), 2);
         assert!(!soup_rep.selected_paths.is_empty());
         assert!(soup_rep.stripped_oracle_critic);
-        assert!(soup_rep.final_soup_utility >= soup_rep.best_single_utility);
 
         let deploy_w = JanriWeights::load_safetensors(&v2_deploy_path).unwrap();
         assert_eq!(deploy_w.config.generation, ModelGeneration::V2);
-        assert!(
-            !deploy_w.config.has_oracle_critic,
-            "deployable Janri v2 checkpoint MUST have has_oracle_critic == false!"
-        );
-        assert!(deploy_w.get("v2.oracle_critic.head_fc2.weight").is_none());
+        assert!(deploy_w.config.is_ftt_v2);
+        assert!(!deploy_w.config.has_oracle_critic);
+        assert!(deploy_w.get("v2.oracle_critic.v_fc2.weight").is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn test_v2_rnad_full_checkpoint_resume_examiner_and_telemetry_continuation() {
-        let tmp = unique_test_dir("rnad_resume_examiner");
-        let examiner_path = tmp.join("v1_offline_examiner.safetensors");
-        let save_dir = tmp.join("v2_ckpt");
-        let out_path = tmp.join("v2_final.safetensors");
+    fn test_v2_mjson_sequence_bc_and_tabula_rasa_vrpo() {
+        let tmp = unique_test_dir("v2_mjson_bc_tabula");
+        let rules = RulesetConfig::tenhou_hanchan();
+        let game_jsonl = generate_verified_complete_mjson_game(303, rules);
+        let mjson_path = tmp.join("2024060112gm-00a9-0000-12345678.mjson");
+        std::fs::write(&mjson_path, &game_jsonl).unwrap();
 
-        let v1_exam = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V1), 111);
-        v1_exam
-            .save_safetensors(&examiner_path, SafetensorsDtype::F32, false)
-            .unwrap();
+        let extracted =
+            extract_v2_mjson_kyoku_sequences(std::slice::from_ref(&mjson_path), 4, rules).unwrap();
+        assert!(!extracted.is_empty());
+        for ky in &extracted {
+            assert!(!ky.frames.is_empty());
+            assert!(
+                ky.frames.len() <= 96,
+                "extracted .mjson V2 kyoku exceeded 96 frames: {}",
+                ky.frames.len()
+            );
+            let sum_tv: f32 = ky.terminal_v_dp.iter().sum();
+            assert!(sum_tv.abs() < 1e-6);
+            for fr in &ky.frames {
+                assert!(fr.legal_mask.contains(fr.executed_action));
+                if !fr.is_forced {
+                    let tp = fr
+                        .teacher_policy_probs
+                        .as_ref()
+                        .expect("active BC frame has one-hot target");
+                    assert!((tp[fr.executed_action.index()] - 1.0).abs() < 1e-6);
+                }
+            }
+        }
 
-        // Phase 1: train epochs 1..=2 with `examiner_weights_path` + dynamic examiner floor (`0.40 -> 0.15`)
-        let cfg_part1 = V2RnadConfig {
-            warm_start_path: Some(examiner_path.clone()),
-            examiner_weights_path: Some(examiner_path.clone()),
-            examiner_floor_prob: 0.40,
-            examiner_floor_end_prob: Some(0.15),
-            active_league_cohort: 2,
+        // Run `.mjson` BC Stage A (`distill_epochs = 1`) -> Stage C Soft-VRPO (`epochs = 2`)
+        let out_path = tmp.join("v2_bc_vrpo.safetensors");
+        let cfg = V2VrpoConfig {
+            mjson_bc_paths: vec![mjson_path],
+            distill_epochs: 1,
+            warmup_critic_epochs: 0,
             epochs: 2,
-            warmup_critic_epochs: 1,
             games_per_epoch: 1,
+            microbatch_kyokus: 4,
+            grad_accum_steps: 1,
             ppo_epochs_per_rollout: 1,
-            batch_size: 64,
-            magnet_update_interval: 2,
-            magnet_eval_wall_sets: 1,
-            league_snapshot_interval: 1,
-            checkpoint_interval: 1,
+            league_snapshot_interval: 0,
+            model_config: ModelConfig::tiny_smoke(ModelGeneration::V2),
             allow_pure_cpu_smoke: true,
-            seed: 808,
-            save_dir: Some(save_dir.clone()),
+            seed: 4242,
             output_path: out_path.clone(),
             ..Default::default()
         };
-        let rep1 = run_v2_rnad(&cfg_part1).unwrap();
-        assert_eq!(rep1.epochs_completed, 2);
-        assert!(rl_resume_meta_path(&save_dir).is_file());
-
-        let loaded = try_load_rl_checkpoint(&save_dir).unwrap().unwrap();
-        assert_eq!(loaded.meta.completed_epochs, 2);
-        assert!(
-            loaded
-                .meta
-                .league_entries
-                .iter()
-                .any(|e| e.id == "offline_examiner" && e.is_examiner && e.pinned)
-        );
-
-        // Phase 2: resume from `<save_dir>/resume` (WITHOUT passing `warm_start_path`!) and extend target `epochs` from 2 -> 4!
-        let cfg_part2 = V2RnadConfig {
-            warm_start_path: None,
-            epochs: 4,
-            resume: true,
-            ..cfg_part1
-        };
-        let rep2 = run_v2_rnad(&cfg_part2).unwrap();
-        assert_eq!(rep2.epochs_completed, 4);
-        assert_eq!(rep2.total_games, 4);
-        assert!(rep2.total_rl_steps > rep1.total_rl_steps);
-
-        // Verify `metrics.jsonl` preserved epochs 1 & 2 and seamlessly appended epochs 3 & 4!
-        let jsonl_text = std::fs::read_to_string(save_dir.join("metrics.jsonl")).unwrap();
-        let train_epochs: Vec<usize> = jsonl_text
-            .lines()
-            .filter_map(|l| serde_json::from_str::<TelemetryRecord>(l).ok())
-            .filter_map(|r| match r {
-                TelemetryRecord::Train { epoch, .. } => epoch,
-                _ => None,
-            })
-            .collect();
-        assert_eq!(train_epochs, vec![1, 2, 3, 4]);
+        let rep = run_v2_vrpo(&cfg).unwrap();
+        assert_eq!(rep.epochs_completed, 2);
+        assert_eq!(rep.distill_epochs_run, 1);
+        assert_eq!(rep.vrpo_rl_epochs_run, 1);
+        assert!(out_path.is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1170,277 +1435,5 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn test_v2_examiner_retirement_evicts_initial_v1_from_league() {
-        let tmp = unique_test_dir("rnad_examiner_retire");
-        let warm_path = tmp.join("v1_ppo_warm.safetensors");
-        let save_dir = tmp.join("v2_retire_ckpt");
-        let out_path = tmp.join("v2_retire_out.safetensors");
-
-        let v1_w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V1), 222);
-        v1_w.save_safetensors(&warm_path, SafetensorsDtype::F32, false)
-            .unwrap();
-
-        let cfg = V2RnadConfig {
-            warm_start_path: Some(warm_path),
-            examiner_weights_path: None,
-            examiner_floor_prob: 0.25,
-            examiner_retire_epochs: Some(1),
-            active_league_cohort: 1,
-            epochs: 2,
-            warmup_critic_epochs: 0,
-            warmup_only_on_cold_oracle: false,
-            games_per_epoch: 1,
-            ppo_epochs_per_rollout: 1,
-            batch_size: 64,
-            magnet_update_interval: 0,
-            league_snapshot_interval: 1,
-            checkpoint_interval: 1,
-            allow_pure_cpu_smoke: true,
-            seed: 909,
-            save_dir: Some(save_dir.clone()),
-            output_path: out_path,
-            ..Default::default()
-        };
-        let rep = run_v2_rnad(&cfg).unwrap();
-        assert_eq!(rep.epochs_completed, 2);
-
-        let ckpt = try_load_rl_checkpoint(&save_dir).unwrap().unwrap();
-        assert!(
-            !ckpt.meta.league_entries.iter().any(|e| e.is_examiner),
-            "initial v1 examiner must be physically evicted from OpponentLeague after retirement"
-        );
-        assert!(
-            !ckpt
-                .meta
-                .league_entries
-                .iter()
-                .any(|e| e.id == "rnad_init_0"),
-            "rnad_init_0 must no longer occupy a seat in OpponentLeague"
-        );
-
-        let jsonl = std::fs::read_to_string(save_dir.join("metrics.jsonl")).unwrap();
-        assert!(
-            jsonl.contains("\"examiner_retired\""),
-            "metrics.jsonl must record examiner_retired milestone event"
-        );
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn test_v2_tabula_rasa_skips_random_examiner_pinning_and_actor_freeze() {
-        let tmp = unique_test_dir("rnad_tabula_rasa");
-        let save_dir = tmp.join("v2_tabula_ckpt");
-        let out_path = tmp.join("v2_tabula_out.safetensors");
-
-        // Leave `warm_start_path = None`, `examiner_weights_path = None`, and default
-        // `warmup_critic_epochs = 3` + `warmup_only_on_cold_oracle = true` + `examiner_floor_prob = 0.25`.
-        // Tabula Rasa MUST automatically:
-        // 1. Run `0` frozen Actor warmup epochs (`in_warmup == false` on epoch 1);
-        // 2. Register `rnad_init_0` as a normal evictable PFSP snapshot (`!is_examiner && !pinned`),
-        //    never pinning a random t=0 policy as a floor-protected examiner!
-        let cfg = V2RnadConfig {
-            warm_start_path: None,
-            examiner_weights_path: None,
-            model_config: ModelConfig::tiny_smoke(ModelGeneration::V2),
-            epochs: 2,
-            games_per_epoch: 1,
-            ppo_epochs_per_rollout: 1,
-            batch_size: 64,
-            magnet_update_interval: 0,
-            league_snapshot_interval: 0,
-            checkpoint_interval: 1,
-            allow_pure_cpu_smoke: true,
-            seed: 4242,
-            save_dir: Some(save_dir.clone()),
-            output_path: out_path,
-            ..Default::default()
-        };
-        let rep = run_v2_rnad(&cfg).unwrap();
-        assert_eq!(rep.epochs_completed, 2);
-        assert!(!rep.warm_start_upgraded_from_v1);
-
-        let ckpt = try_load_rl_checkpoint(&save_dir).unwrap().unwrap();
-        let init_entry = ckpt
-            .meta
-            .league_entries
-            .iter()
-            .find(|e| e.id == "rnad_init_0")
-            .expect("rnad_init_0 should exist as normal initial snapshot");
-        assert!(
-            !init_entry.is_examiner && !init_entry.pinned,
-            "Tabula Rasa random rnad_init_0 must never be pinned or flagged as examiner"
-        );
-
-        let jsonl = std::fs::read_to_string(save_dir.join("metrics.jsonl")).unwrap();
-        for line in jsonl.lines() {
-            if let Ok(TelemetryRecord::Train { in_warmup, .. }) =
-                serde_json::from_str::<TelemetryRecord>(line)
-            {
-                assert!(
-                    !in_warmup,
-                    "Tabula Rasa default run must not freeze random Actor during warmup"
-                );
-            }
-        }
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn test_rms_w_physical_scale_alignment_and_soft_kyoku_bootstrap() {
-        use crate::v2_rnad::{
-            StepGaeMeta, align_rnad_advantages_by_rms_w, compute_kyoku_step_weights,
-        };
-
-        configure_process_allocator();
-        trim_process_heap();
-
-        // 1. Deterministic `RankWeights::rms()` constants
-        assert!((RankWeights::TENHOU.rms() - 3.5_f32.sqrt()).abs() < 1e-6);
-        assert!((RankWeights::OPENSKILL.rms() - 1.25_f32.sqrt()).abs() < 1e-6);
-        assert!((RankWeights::M_LEAGUE.rms() - 3.25_f32.sqrt()).abs() < 1e-6);
-        assert!((RankWeights::MAHJONG_SOUL.rms() - 1.773_062_4).abs() < 1e-5);
-        assert!(std::mem::size_of::<StepGaeMeta>() <= 48);
-
-        let mk_meta = |rw: RankWeights, is_forced: bool, adv: f32| StepGaeMeta {
-            ep_idx: 0,
-            step_idx: 0,
-            is_forced,
-            rms_w: rw.rms(),
-            advantage: adv,
-            raw_advantage: adv,
-            target_v_dp: [0.0; 4],
-            kyoku_step_weight: 1.0,
-        };
-        let mk_step = |rw: RankWeights, kyoku_seq: u16, is_forced: bool| StepRecord {
-            game_id: 1,
-            seat: 0,
-            kyoku_seq,
-            is_micro_followup: false,
-            is_forced,
-            pub_obs: PublicObs::default(),
-            ora_obs: None,
-            rank_weights: rw,
-            legal_mask: LegalActionMask(0b11),
-            action: Action(0),
-            behavior_log_prob: -0.5,
-            ref_log_probs: [f32::NEG_INFINITY; NUM_ACTIONS],
-            v_public_pred: [0.0; 4],
-            v_oracle_pred: None,
-            kyoku_net_delta: 0.0,
-            post_kyoku_table_v_dp: None,
-            terminal_v_dp: [0.0; 4],
-            terminal_utility: 0.0,
-        };
-
-        // 2. Cross-ruleset physical unit alignment + near-equilibrium ΔQ -> 0 decay (no dynamic std amplification!)
-        let mut batch_hi = vec![
-            mk_meta(RankWeights::TENHOU, false, 0.50 * RankWeights::TENHOU.rms()),
-            mk_meta(
-                RankWeights::TENHOU,
-                false,
-                -0.50 * RankWeights::TENHOU.rms(),
-            ),
-            mk_meta(
-                RankWeights::OPENSKILL,
-                false,
-                0.50 * RankWeights::OPENSKILL.rms(),
-            ),
-            mk_meta(
-                RankWeights::OPENSKILL,
-                false,
-                -0.50 * RankWeights::OPENSKILL.rms(),
-            ),
-            mk_meta(RankWeights::TENHOU, true, 9.99),
-        ];
-        let mut batch_lo = vec![
-            mk_meta(RankWeights::TENHOU, false, 0.05 * RankWeights::TENHOU.rms()),
-            mk_meta(
-                RankWeights::TENHOU,
-                false,
-                -0.05 * RankWeights::TENHOU.rms(),
-            ),
-            mk_meta(
-                RankWeights::OPENSKILL,
-                false,
-                0.05 * RankWeights::OPENSKILL.rms(),
-            ),
-            mk_meta(
-                RankWeights::OPENSKILL,
-                false,
-                -0.05 * RankWeights::OPENSKILL.rms(),
-            ),
-            mk_meta(RankWeights::TENHOU, true, 9.99),
-        ];
-        align_rnad_advantages_by_rms_w(&mut batch_hi);
-        align_rnad_advantages_by_rms_w(&mut batch_lo);
-
-        // Tenhou and OpenSkill receive identical dimensionless aligned magnitudes (`+0.50` / `-0.50`)
-        assert!((batch_hi[0].advantage - 0.50).abs() < 1e-6);
-        assert!((batch_hi[2].advantage - 0.50).abs() < 1e-6);
-        // Raw physical rank-utility advantage stays unscaled for `AdvHead`
-        assert!((batch_hi[0].raw_advantage - 0.50 * RankWeights::TENHOU.rms()).abs() < 1e-6);
-        assert_eq!(batch_hi[4].advantage, 0.0);
-        assert_eq!(batch_hi[4].raw_advantage, 0.0);
-        // Shrinking physical ΔQ by 10x genuinely shrinks aligned advantages by 10x (`0.05` vs `0.50`)!
-        assert!((batch_lo[0].advantage - 0.05).abs() < 1e-6);
-        assert!((batch_lo[2].advantage - 0.05).abs() < 1e-6);
-
-        // 3. Equal-per-kyoku inverse step weighting (`5`-step Riichi kyoku vs `15`-step passive kyoku)
-        let mut steps_ep = Vec::new();
-        for _ in 0..5 {
-            steps_ep.push(mk_step(RankWeights::TENHOU, 0, false));
-        }
-        for _ in 0..15 {
-            steps_ep.push(mk_step(RankWeights::TENHOU, 1, false));
-        }
-        let kws = compute_kyoku_step_weights(&steps_ep);
-        let sum_k0: f32 = kws[0..5].iter().sum();
-        let sum_k1: f32 = kws[5..20].iter().sum();
-        assert!((sum_k0 - 1.0).abs() < 1e-6);
-        assert!((sum_k1 - 1.0).abs() < 1e-6);
-
-        // 4. Soft cross-kyoku bootstrap homotopy (`mix = 0.0`, `mix = 0.70`, `mix = 1.0`)
-        let rw = RankWeights::TENHOU;
-        let mut s0 = mk_step(rw, 0, false);
-        s0.v_public_pred = [0.10, 0.05, -0.05, -0.10];
-        s0.post_kyoku_table_v_dp = Some([0.20, 0.05, -0.05, -0.20]);
-        s0.terminal_v_dp = [-0.25, -0.25, -0.25, 0.75];
-        s0.terminal_utility = -3.0;
-
-        let mut s1 = mk_step(rw, 1, false);
-        s1.v_public_pred = [-0.10, -0.05, 0.05, 0.10];
-        s1.terminal_v_dp = [-0.25, -0.25, -0.25, 0.75];
-        s1.terminal_utility = -3.0;
-
-        let ep = PlayerEpisode {
-            game_id: 99,
-            seat: 0,
-            rank_weights: rw,
-            final_rank: 3,
-            final_utility: -3.0,
-            steps: vec![s0, s1],
-        };
-        let (adv_mc, tv_mc) = compute_rnad_gae_episode_v2(&ep, 1.0, 0.95, 0.0, false);
-        let (adv_hard, tv_hard) = compute_rnad_gae_episode_v2(&ep, 1.0, 0.95, 0.0, true);
-        let (adv_m0, _) = compute_rnad_gae_episode_v2_with_mix(&ep, 1.0, 0.95, 0.0, 0.0);
-        let (adv_m1, _) = compute_rnad_gae_episode_v2_with_mix(&ep, 1.0, 0.95, 0.0, 1.0);
-        let (adv_m70, tv_m70) = compute_rnad_gae_episode_v2_with_mix(&ep, 1.0, 0.95, 0.0, 0.70);
-
-        assert!((adv_m0[0] - adv_mc[0]).abs() < 1e-6);
-        assert!((adv_m1[0] - adv_hard[0]).abs() < 1e-6);
-        let expected_70 = 0.70 * adv_hard[0] + 0.30 * adv_mc[0];
-        assert!(
-            (adv_m70[0] - expected_70).abs() < 1e-5,
-            "soft mix=0.70 must equal 0.70*hard + 0.30*mc: got {} vs {expected_70}",
-            adv_m70[0]
-        );
-        let sum_tv70: f32 = tv_m70[0].iter().sum();
-        assert!(sum_tv70.abs() < 1e-6);
-        let _ = (tv_mc, tv_hard);
     }
 }

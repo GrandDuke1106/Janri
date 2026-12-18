@@ -28,7 +28,8 @@ use crate::duplicate::{
     AIVAT_FLUSH_THRESHOLD_TABLES, ActiveDuplicateTable, DuplicateConfig, DuplicateReport,
     MAX_CONCURRENT_DUPLICATE_GAMES, PendingDupDecision, SingleDuplicateGameResult,
     advance_duplicate_table_to_neural, aggregate_duplicate_outcomes, finalize_duplicate_table,
-    forward_dup_chunked, init_duplicate_table, play_duplicate_game, score_aivat_quad_outputs,
+    forward_dup_chunked, init_duplicate_table, play_duplicate_game,
+    play_duplicate_v2_or_crossgen_indices, score_aivat_quad_outputs,
 };
 use crate::league::{LeagueSamplingSpec, OpponentLeague};
 use crate::runner::{
@@ -38,6 +39,12 @@ use crate::runner::{
     eval_centered_table_values_4seat, finalize_table_outcome, forward_engine_chunked,
     init_self_play_table, init_self_play_table_from_spec, replay_compact_self_play_game,
     sample_policy_action,
+};
+use crate::v2_runner::{
+    ActiveV2RolloutSlot, CompactV2SelfPlayGame, CompletedV2GameOutcome,
+    MAX_CONCURRENT_V2_SELF_PLAY_TABLES, V2MultiEngineRingPool, V2PlayerEpisode, V2SelfPlayConfig,
+    aggregate_v2_self_play_outcomes, replay_compact_v2_self_play_game,
+    run_v2_self_play_games_updating_league, step_active_v2_rollout_slots,
 };
 use anyhow::{Context, Result, bail};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
@@ -78,6 +85,7 @@ const WORKER_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 const BIN_TAG_WEIGHT_CHUNK: u8 = 0x01;
 const BIN_TAG_SELF_PLAY_BATCH: u8 = 0x02;
 const BIN_TAG_DUPLICATE_BATCH: u8 = 0x03;
+const BIN_TAG_V2_SELF_PLAY_BATCH: u8 = 0x04;
 
 const WEIGHT_FLAG_CACHE_ON_DISK: u8 = 0x01;
 const WEIGHT_FLAG_XOR_DELTA: u8 = 0x02;
@@ -287,6 +295,16 @@ pub enum ActiveJobSpec {
         sp_cfg: SelfPlayConfig,
         learner_key: String,
         ref_anchor_key: Option<String>,
+        league_spec: Option<LeagueSamplingSpec>,
+    },
+    V2SelfPlay {
+        job_id: u64,
+        epoch_rev: u64,
+        generation_id: u64,
+        #[serde(default = "default_one_u64")]
+        max_epoch_lag: u64,
+        v2_sp_cfg: V2SelfPlayConfig,
+        learner_key: String,
         league_spec: Option<LeagueSamplingSpec>,
     },
     DuplicateEval {
@@ -669,6 +687,36 @@ fn decode_self_play_batch_frame(frame: &[u8]) -> Result<Vec<CompactSelfPlayGame>
     Ok(out)
 }
 
+fn encode_v2_self_play_batch_frame(games: &[CompactV2SelfPlayGame]) -> Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(games.len() * 2048 + 8);
+    raw.write_u32::<LittleEndian>(games.len() as u32)?;
+    for g in games {
+        g.write_binary(&mut raw)?;
+    }
+    let gz = gzip_compress_fast(&raw)?;
+    let mut frame = Vec::with_capacity(1 + gz.len());
+    frame.push(BIN_TAG_V2_SELF_PLAY_BATCH);
+    frame.extend_from_slice(&gz);
+    Ok(frame)
+}
+
+fn decode_v2_self_play_batch_frame(frame: &[u8]) -> Result<Vec<CompactV2SelfPlayGame>> {
+    if frame.first().copied() != Some(BIN_TAG_V2_SELF_PLAY_BATCH) {
+        bail!("invalid BIN_TAG_V2_SELF_PLAY_BATCH header");
+    }
+    let raw = gzip_decompress(&frame[1..])?;
+    let mut cur = Cursor::new(raw.as_slice());
+    let count = cur.read_u32::<LittleEndian>()? as usize;
+    if count > 65_536 {
+        bail!("v2 self-play batch count {count} exceeds sanity bound");
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(CompactV2SelfPlayGame::read_binary(&mut cur)?);
+    }
+    Ok(out)
+}
+
 fn encode_duplicate_batch_frame(
     job_id: u64,
     lease_id: u64,
@@ -837,6 +885,15 @@ struct SelfPlayEpochContext {
     league_spec: Option<LeagueSamplingSpec>,
 }
 
+#[derive(Clone)]
+struct V2SelfPlayEpochContext {
+    epoch_rev: u64,
+    generation_id: u64,
+    v2_sp_cfg: V2SelfPlayConfig,
+    league_spec: Option<LeagueSamplingSpec>,
+    opp_is_v2: Vec<bool>,
+}
+
 struct SpLeaseRecord {
     worker_id: u64,
     owner_instance_id: u64,
@@ -897,6 +954,8 @@ struct CoordSharedState {
     revoked_lease_set: HashSet<u64>,
     sp_contexts: HashMap<u64, Arc<SelfPlayEpochContext>>,
     sp_inbox: VecDeque<CompactSelfPlayGame>,
+    v2_sp_contexts: HashMap<u64, Arc<V2SelfPlayEpochContext>>,
+    v2_sp_inbox: VecDeque<CompactV2SelfPlayGame>,
     sp_completed_keys: HashSet<(u64, u32)>,
 
     // Duplicate evaluation job state
@@ -944,6 +1003,8 @@ impl CoordSharedState {
             revoked_lease_set: HashSet::new(),
             sp_contexts: HashMap::new(),
             sp_inbox: VecDeque::new(),
+            v2_sp_contexts: HashMap::new(),
+            v2_sp_inbox: VecDeque::new(),
             sp_completed_keys: HashSet::new(),
             dup_job_id: 0,
             dup_total_wall_sets: 0,
@@ -1042,7 +1103,9 @@ impl CoordSharedState {
         let mut sp_requeued = 0usize;
         let cur_rev = self.current_epoch_rev;
         let cur_job_id = match &self.active_job {
-            ActiveJobSpec::SelfPlay { job_id, .. } => Some(*job_id),
+            ActiveJobSpec::SelfPlay { job_id, .. } | ActiveJobSpec::V2SelfPlay { job_id, .. } => {
+                Some(*job_id)
+            }
             _ => None,
         };
         let mut expired_lids = Vec::new();
@@ -1135,7 +1198,9 @@ impl CoordSharedState {
         let mut sp_held_grace = 0usize;
         let cur_rev = self.current_epoch_rev;
         let cur_job_id = match &self.active_job {
-            ActiveJobSpec::SelfPlay { job_id, .. } => Some(*job_id),
+            ActiveJobSpec::SelfPlay { job_id, .. } | ActiveJobSpec::V2SelfPlay { job_id, .. } => {
+                Some(*job_id)
+            }
             _ => None,
         };
         if hold_sp_in_grace {
@@ -1211,6 +1276,22 @@ struct LocalMasterSpPool {
     overflow_outcomes: VecDeque<LocalFinalizedSpOutcome>,
 }
 
+struct LocalMasterV2SpPool {
+    ring_pool: V2MultiEngineRingPool,
+    slots: Vec<Option<ActiveV2RolloutSlot>>,
+    overflow_packets: VecDeque<CompactV2SelfPlayGame>,
+}
+
+impl Default for LocalMasterV2SpPool {
+    fn default() -> Self {
+        Self {
+            ring_pool: V2MultiEngineRingPool::new(),
+            slots: Vec::new(),
+            overflow_packets: VecDeque::new(),
+        }
+    }
+}
+
 enum OutcomeAttribution {
     Remote(Arc<SelfPlayEpochContext>),
     Local([Option<String>; 4]),
@@ -1222,6 +1303,7 @@ pub struct WorkerCoordinator {
     local_addr: SocketAddr,
     shared: Arc<(Mutex<CoordSharedState>, Condvar)>,
     local_sp_pool: Mutex<LocalMasterSpPool>,
+    local_v2_sp_pool: Mutex<LocalMasterV2SpPool>,
     connected_count: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
@@ -1309,6 +1391,7 @@ impl WorkerCoordinator {
             local_addr,
             shared,
             local_sp_pool: Mutex::new(LocalMasterSpPool::default()),
+            local_v2_sp_pool: Mutex::new(LocalMasterV2SpPool::default()),
             connected_count,
             shutdown,
             accept_thread: Some(accept_thread),
@@ -1845,6 +1928,56 @@ fn handle_worker_control_msg(
                             game_indices: seeds,
                         })
                     }
+                    ActiveJobSpec::V2SelfPlay {
+                        job_id: active_jid,
+                        epoch_rev,
+                        generation_id,
+                        ..
+                    } if *active_jid == job_id => {
+                        let ep_rev = *epoch_rev;
+                        let gen_id = *generation_id;
+                        let owner_inst = st.workers.get(&worker_id).map_or(0, |w| w.instance_id);
+                        let inbox_cap_limit = st.sp_target_games.saturating_mul(3) / 2;
+                        let seeds = if allow_rollover_overshoot
+                            && st.v2_sp_inbox.len() >= inbox_cap_limit.max(st.sp_target_games)
+                        {
+                            Vec::new()
+                        } else {
+                            let cap_total = if allow_rollover_overshoot {
+                                (st.sp_target_games.saturating_mul(2)
+                                    + st.total_worker_envs().saturating_mul(2))
+                                .min(u32::MAX as usize) as u32
+                            } else {
+                                st.sp_target_games.min(u32::MAX as usize) as u32
+                            };
+                            st.claim_sp_seeds_locked(req_n, cap_total)
+                        };
+                        let lease_id = if seeds.is_empty() {
+                            0
+                        } else {
+                            let lid = st.next_lease_id;
+                            st.next_lease_id += 1;
+                            st.sp_leases.insert(
+                                lid,
+                                SpLeaseRecord {
+                                    worker_id,
+                                    owner_instance_id: owner_inst,
+                                    job_id,
+                                    epoch_rev: ep_rev,
+                                    remaining_seeds: seeds.clone(),
+                                    disconnected_at: None,
+                                },
+                            );
+                            lid
+                        };
+                        Some(CoordToWorkerMsg::LeaseGrantSelfPlay {
+                            job_id,
+                            epoch_rev: ep_rev,
+                            generation_id: gen_id,
+                            lease_id,
+                            game_indices: seeds,
+                        })
+                    }
                     ActiveJobSpec::DuplicateEval {
                         job_id: active_jid, ..
                     } if *active_jid == job_id => {
@@ -1930,6 +2063,39 @@ fn handle_worker_binary_frame(
             }
             Ok(())
         }
+        BIN_TAG_V2_SELF_PLAY_BATCH => {
+            let games = decode_v2_self_play_batch_frame(bin)?;
+            let (lock, cvar) = &**shared;
+            let mut st = lock.lock();
+            let cur_gen = st.current_generation_id;
+            let cur_rev = st.current_epoch_rev;
+            let max_lag = st.max_sp_epoch_lag;
+            let mut accepted_any = false;
+            for g in games {
+                if let Some(lease) = st.sp_leases.get_mut(&g.lease_id) {
+                    lease.remaining_seeds.retain(|&s| s != g.game_idx);
+                    if lease.remaining_seeds.is_empty() {
+                        st.sp_leases.remove(&g.lease_id);
+                    }
+                }
+                if g.epoch_rev == cur_rev {
+                    st.sp_requeued_seeds.retain(|&s| s != g.game_idx);
+                }
+                if g.generation_id == cur_gen
+                    && g.epoch_rev <= cur_rev
+                    && g.epoch_rev.saturating_add(max_lag) >= cur_rev
+                    && st.v2_sp_contexts.contains_key(&g.epoch_rev)
+                    && st.sp_completed_keys.insert((g.epoch_rev, g.game_idx))
+                {
+                    st.v2_sp_inbox.push_back(g);
+                    accepted_any = true;
+                }
+            }
+            if accepted_any {
+                cvar.notify_all();
+            }
+            Ok(())
+        }
         BIN_TAG_DUPLICATE_BATCH => {
             let (job_id, lease_id, items) = decode_duplicate_batch_frame(bin)?;
             let (lock, cvar) = &**shared;
@@ -1994,7 +2160,7 @@ pub fn run_self_play_games_distributed(
     let learner_eng = learner.engine();
     let anchor_eng = ref_anchor.map(|c| c.engine());
     let sync_every = coord.cfg.worker_sync_every.max(1) as u64;
-    let max_lag = (sync_every + 2).max(4);
+    let max_lag = sync_every.max(1);
 
     let mut completed_outcomes: Vec<(CompletedGameOutcome, OutcomeAttribution)> =
         Vec::with_capacity(target_games + 16);
@@ -2723,6 +2889,485 @@ pub fn run_self_play_games_distributed(
     Ok(aggregate_self_play_outcomes(raw_outcomes))
 }
 
+/// Run `cfg.num_games` `Janri v2` (`684`-action stateful `RingHistory` FTT) self-play games across
+/// Master + any connected hot-plug WebSocket Workers.
+///
+/// Remote Workers transmit ONLY ultra-compact `< 2 KB/game` [`CompactV2SelfPlayGame`] replay packets
+/// (zero expanded observation tensors), which Master's multi-core Rayon CPU deterministically
+/// reconstructs into full whole-kyoku [`V2KyokuRecord`] sequences!
+pub fn run_v2_self_play_games_distributed(
+    learner_eng: &Arc<InferenceEngine>,
+    mut league: Option<&mut OpponentLeague>,
+    cfg: &V2SelfPlayConfig,
+    epoch_rev: u64,
+    generation_id: u64,
+    coordinator: Option<&WorkerCoordinator>,
+) -> Result<(Vec<V2PlayerEpisode>, SelfPlayStats)> {
+    let Some(coord) = coordinator else {
+        return run_v2_self_play_games_updating_league(learner_eng, league, cfg);
+    };
+
+    let target_games = cfg.num_games;
+    if target_games == 0 {
+        return Ok((Vec::new(), SelfPlayStats::default()));
+    }
+
+    let sync_every = coord.cfg.worker_sync_every.max(1) as u64;
+    let max_lag = sync_every.max(1);
+    let master_participates = coord.cfg.master_participates;
+    let allow_rollover = coord.cfg.allow_rollover_overshoot;
+
+    let mut ready_packets: Vec<(CompactV2SelfPlayGame, Arc<V2SelfPlayEpochContext>)> =
+        Vec::with_capacity(target_games + 16);
+
+    // 1. Register V2 learner & active PFSP league models, publish `ActiveJobSpec::V2SelfPlay`,
+    //    and drain valid `lag <= max_lag` rollover packets from Master overflow + remote `v2_sp_inbox`!
+    let cur_ctx: Arc<V2SelfPlayEpochContext>;
+    {
+        let mut local_pool = coord.local_v2_sp_pool.lock();
+        let (lock, _) = &*coord.shared;
+        let mut st = lock.lock();
+
+        let job_id = st.next_job_id;
+        st.next_job_id += 1;
+        st.max_sp_epoch_lag = max_lag;
+        st.current_epoch_rev = epoch_rev;
+        if st.current_generation_id != generation_id {
+            st.revoked_lease_ids.clear();
+            st.revoked_lease_set.clear();
+        }
+        st.current_generation_id = generation_id;
+        st.sp_target_games = target_games;
+        st.sp_next_game_idx = 0;
+        st.sp_requeued_seeds.clear();
+        st.sp_leases.clear();
+
+        let need_learner_sync = match &st.published_learner_key {
+            Some(existing_key) if st.models.contains_key(existing_key) => {
+                st.published_learner_gen_id != generation_id
+                    || epoch_rev >= st.published_learner_sync_rev.saturating_add(sync_every)
+            }
+            _ => true,
+        };
+        let learner_key = if need_learner_sync {
+            let learner_w = learner_eng.export_weights();
+            let fresh_key = st.register_model(learner_w, /*cache_on_disk=*/ false, epoch_rev);
+            if st.published_learner_key.as_deref() != Some(fresh_key.as_str()) {
+                st.published_learner_prev_key = st.published_learner_key.take();
+            }
+            st.published_learner_key = Some(fresh_key.clone());
+            st.published_learner_sync_rev = epoch_rev;
+            st.published_learner_gen_id = generation_id;
+            fresh_key
+        } else {
+            let k = st
+                .published_learner_key
+                .clone()
+                .expect("verified published_learner_key present");
+            if let Some(blob) = st.models.get(&k) {
+                blob.touch(epoch_rev);
+            }
+            k
+        };
+
+        let min_valid_rev = epoch_rev.saturating_sub(max_lag);
+        st.v2_sp_contexts
+            .retain(|&rev, ctx| rev >= min_valid_rev && ctx.generation_id == generation_id);
+        st.sp_completed_keys
+            .retain(|&(rev, _)| rev >= min_valid_rev);
+        st.prune_stale_transient_models(min_valid_rev);
+
+        let mut opp_is_v2 = Vec::new();
+        let league_spec = league.as_deref().and_then(|lg| {
+            if lg.is_empty() {
+                return None;
+            }
+            let probs = lg.sampling_probabilities();
+            let mut entry_models = Vec::with_capacity(lg.len());
+            opp_is_v2.reserve(lg.len());
+            for (idx, entry) in lg.entries().iter().enumerate() {
+                opp_is_v2.push(entry.client.engine().generation() == ModelGeneration::V2);
+                let memo_key = (entry.id.clone(), entry.snapshot_seq);
+                let active_prob = probs.get(idx).copied().unwrap_or(0.0);
+                let hash = if let Some(existing) = st.league_hash_memo.get(&memo_key).cloned()
+                    && let Some(blob) = st.models.get(&existing)
+                {
+                    blob.cache_on_disk.store(true, Ordering::Relaxed);
+                    blob.touch(epoch_rev);
+                    existing
+                } else if active_prob > 0.0 {
+                    let w = entry.client.engine().export_weights();
+                    let h = st.register_model(w, /*cache_on_disk=*/ true, epoch_rev);
+                    st.league_hash_memo.insert(memo_key, h.clone());
+                    h
+                } else {
+                    format!("inactive_{}_{}", entry.id, entry.snapshot_seq)
+                };
+                entry_models.push((entry.id.clone(), hash));
+            }
+            Some(LeagueSamplingSpec {
+                min_learner_seats: lg.config().min_learner_seats,
+                self_play_seat_prob: lg.config().self_play_seat_prob,
+                entry_models,
+                sampling_probs: probs,
+            })
+        });
+
+        cur_ctx = Arc::new(V2SelfPlayEpochContext {
+            epoch_rev,
+            generation_id,
+            v2_sp_cfg: *cfg,
+            league_spec: league_spec.clone(),
+            opp_is_v2,
+        });
+        st.v2_sp_contexts.insert(epoch_rev, Arc::clone(&cur_ctx));
+
+        // Drain valid Master-side overflow packets first
+        let mut kept_local = VecDeque::new();
+        while let Some(pkt) = local_pool.overflow_packets.pop_front() {
+            if master_participates
+                && allow_rollover
+                && pkt.generation_id == generation_id
+                && pkt.epoch_rev <= epoch_rev
+                && pkt.epoch_rev.saturating_add(max_lag) >= epoch_rev
+                && let Some(ctx) = st.v2_sp_contexts.get(&pkt.epoch_rev).cloned()
+            {
+                if ready_packets.len() < target_games {
+                    ready_packets.push((pkt, ctx));
+                } else {
+                    kept_local.push_back(pkt);
+                }
+            }
+        }
+        local_pool.overflow_packets = kept_local;
+
+        // Drain valid remote Worker rollover packets up to remaining `target_games`
+        let mut kept_remote = VecDeque::new();
+        while let Some(pkt) = st.v2_sp_inbox.pop_front() {
+            if pkt.generation_id == generation_id
+                && pkt.epoch_rev <= epoch_rev
+                && pkt.epoch_rev.saturating_add(max_lag) >= epoch_rev
+                && let Some(ctx) = st.v2_sp_contexts.get(&pkt.epoch_rev).cloned()
+            {
+                if ready_packets.len() < target_games {
+                    ready_packets.push((pkt, ctx));
+                } else {
+                    kept_remote.push_back(pkt);
+                }
+            }
+        }
+        st.v2_sp_inbox = kept_remote;
+
+        st.active_job = ActiveJobSpec::V2SelfPlay {
+            job_id,
+            epoch_rev,
+            generation_id,
+            max_epoch_lag: max_lag,
+            v2_sp_cfg: *cfg,
+            learner_key,
+            league_spec,
+        };
+        st.broadcast_active_job();
+    }
+
+    let replay_v2_batch =
+        |pkts: Vec<(CompactV2SelfPlayGame, Arc<V2SelfPlayEpochContext>)>|
+         -> Vec<(CompletedV2GameOutcome, Arc<V2SelfPlayEpochContext>)> {
+            if pkts.is_empty() {
+                return Vec::new();
+            }
+            let results: Vec<_> = pkts
+                .into_par_iter()
+                .map(|(pkt, ctx)| {
+                    match replay_compact_v2_self_play_game(
+                        &pkt,
+                        ctx.league_spec.as_ref(),
+                        Some(&ctx.opp_is_v2),
+                        &ctx.v2_sp_cfg,
+                    ) {
+                        Ok(out) => Ok((out, ctx)),
+                        Err(e) => Err((pkt.epoch_rev, pkt.game_idx, e)),
+                    }
+                })
+                .collect();
+
+            let mut ok_outcomes = Vec::with_capacity(results.len());
+            let mut failed_keys = Vec::new();
+            for res in results {
+                match res {
+                    Ok(pair) => ok_outcomes.push(pair),
+                    Err((f_rev, f_gidx, err)) => {
+                        eprintln!(
+                            "[worker-pool] WARN: replay_compact_v2_self_play_game failed for (epoch_rev={f_rev}, game_idx={f_gidx}): {err:#}; requeuing seed"
+                        );
+                        failed_keys.push((f_rev, f_gidx));
+                    }
+                }
+            }
+            if !failed_keys.is_empty() {
+                let (lock, cvar) = &*coord.shared;
+                let mut st = lock.lock();
+                let cur_rev_now = st.current_epoch_rev;
+                let mut requeued_cur = false;
+                for (f_rev, f_gidx) in failed_keys {
+                    st.sp_completed_keys.remove(&(f_rev, f_gidx));
+                    if f_rev == cur_rev_now && !st.sp_requeued_seeds.contains(&f_gidx) {
+                        st.sp_requeued_seeds.push_back(f_gidx);
+                        requeued_cur = true;
+                    }
+                }
+                if requeued_cur {
+                    cvar.notify_all();
+                }
+            }
+            ok_outcomes
+        };
+
+    let mut completed_outcomes: Vec<(CompletedV2GameOutcome, Arc<V2SelfPlayEpochContext>)> =
+        Vec::with_capacity(target_games + 16);
+    if !ready_packets.is_empty() {
+        completed_outcomes.extend(replay_v2_batch(ready_packets));
+    }
+
+    // 2. Hybrid Master + Remote Worker rolling V2 `RingHistory` self-play loop
+    let max_local_slots = if !master_participates {
+        0
+    } else if coord.connected_workers() > 0 {
+        target_games.min(16).min(MAX_CONCURRENT_V2_SELF_PLAY_TABLES)
+    } else if allow_rollover {
+        MAX_CONCURRENT_V2_SELF_PLAY_TABLES
+    } else {
+        target_games.min(MAX_CONCURRENT_V2_SELF_PLAY_TABLES)
+    };
+
+    let opp_engines_local: Vec<Arc<InferenceEngine>> = league
+        .as_deref()
+        .map(|lg| {
+            lg.entries()
+                .iter()
+                .map(|e| Arc::clone(e.client.engine()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut active_master_ptrs: Vec<usize> = vec![Arc::as_ptr(learner_eng) as usize];
+    if let Some(ref spec) = cur_ctx.league_spec {
+        for (e_opt, &p) in opp_engines_local.iter().zip(spec.sampling_probs.iter()) {
+            if p > 0.0 {
+                active_master_ptrs.push(Arc::as_ptr(e_opt) as usize);
+            }
+        }
+    }
+
+    {
+        let mut local_pool = coord.local_v2_sp_pool.lock();
+        local_pool.ring_pool.set_active_engines(&active_master_ptrs);
+        {
+            let st = coord.shared.0.lock();
+            let mut to_release = Vec::new();
+            for slot_opt in &mut local_pool.slots {
+                let keep = slot_opt.as_ref().is_some_and(|sl| {
+                    master_participates
+                        && allow_rollover
+                        && sl.generation_id == generation_id
+                        && sl.epoch_rev <= epoch_rev
+                        && sl.epoch_rev.saturating_add(max_lag) >= epoch_rev
+                        && !st.sp_completed_keys.contains(&(sl.epoch_rev, sl.game_idx))
+                });
+                if !keep && let Some(evicted) = slot_opt.take() {
+                    to_release.push(evicted);
+                }
+            }
+            drop(st);
+            for evicted in to_release {
+                let _ = evicted.release_rings_and_into_compact(&mut local_pool.ring_pool);
+            }
+        }
+        if max_local_slots == 0 {
+            let drained: Vec<_> = local_pool.slots.drain(..).flatten().collect();
+            for sl in drained {
+                let _ = sl.release_rings_and_into_compact(&mut local_pool.ring_pool);
+            }
+        } else if local_pool.slots.len() < max_local_slots {
+            local_pool.slots.resize_with(max_local_slots, || None);
+        }
+
+        let mut active_local_count = local_pool.slots.iter().filter(|s| s.is_some()).count();
+        let mut leftover_drain_steps = 0usize;
+        const MAX_LEFTOVER_DRAIN_STEPS: usize = 64;
+
+        let drain_remote_into =
+            |completed: &mut Vec<(CompletedV2GameOutcome, Arc<V2SelfPlayEpochContext>)>| {
+                let mut batch_pkts: Vec<(CompactV2SelfPlayGame, Arc<V2SelfPlayEpochContext>)> =
+                    Vec::new();
+                {
+                    let mut st = coord.shared.0.lock();
+                    while completed.len() + batch_pkts.len() < target_games {
+                        let Some(pkt) = st.v2_sp_inbox.pop_front() else {
+                            break;
+                        };
+                        if pkt.generation_id == generation_id
+                            && pkt.epoch_rev <= epoch_rev
+                            && pkt.epoch_rev.saturating_add(max_lag) >= epoch_rev
+                            && let Some(ctx) = st.v2_sp_contexts.get(&pkt.epoch_rev).cloned()
+                        {
+                            batch_pkts.push((pkt, ctx));
+                        }
+                    }
+                }
+                if !batch_pkts.is_empty() {
+                    completed.extend(replay_v2_batch(batch_pkts));
+                }
+            };
+
+        loop {
+            if completed_outcomes.len() < target_games {
+                drain_remote_into(&mut completed_outcomes);
+            }
+            let still_need_for_epoch = completed_outcomes.len() < target_games;
+            if !still_need_for_epoch {
+                if !allow_rollover
+                    || active_local_count == 0
+                    || leftover_drain_steps >= MAX_LEFTOVER_DRAIN_STEPS
+                {
+                    break;
+                }
+                leftover_drain_steps += 1;
+            }
+
+            if still_need_for_epoch && max_local_slots > 0 {
+                let n_remote = coord.connected_workers();
+                let desired_cap = max_local_slots;
+                if local_pool.slots.len() < desired_cap {
+                    local_pool.slots.resize_with(desired_cap, || None);
+                }
+                let deficit =
+                    target_games.saturating_sub(completed_outcomes.len() + active_local_count);
+                let can_spawn = if n_remote > 0 || !allow_rollover {
+                    deficit.min(desired_cap.saturating_sub(active_local_count))
+                } else {
+                    desired_cap.saturating_sub(active_local_count)
+                };
+
+                if can_spawn > 0 {
+                    let mut empty_slot_indices = Vec::with_capacity(can_spawn);
+                    for (s_idx, s_opt) in local_pool.slots.iter().take(desired_cap).enumerate() {
+                        if s_opt.is_none() {
+                            empty_slot_indices.push(s_idx);
+                            if empty_slot_indices.len() == can_spawn {
+                                break;
+                            }
+                        }
+                    }
+                    if !empty_slot_indices.is_empty() {
+                        let claimed_seeds = {
+                            let mut st = coord.shared.0.lock();
+                            let cap_total = if allow_rollover {
+                                (target_games.saturating_mul(2)
+                                    + st.total_worker_envs().saturating_mul(2)
+                                    + desired_cap
+                                    + 32)
+                                    .min(u32::MAX as usize) as u32
+                            } else {
+                                target_games.min(u32::MAX as usize) as u32
+                            };
+                            st.claim_sp_seeds_locked(empty_slot_indices.len(), cap_total)
+                        };
+                        for (slot_idx, g_idx) in empty_slot_indices.into_iter().zip(claimed_seeds) {
+                            let sl = ActiveV2RolloutSlot::new(
+                                0,
+                                epoch_rev,
+                                generation_id,
+                                0,
+                                g_idx,
+                                cfg,
+                                learner_eng,
+                                |idx| opp_engines_local.get(idx).cloned(),
+                                |rng| match cur_ctx.league_spec.as_ref() {
+                                    Some(spec) => spec.sample_table_opponents(rng),
+                                    None => ([None; 4], [true; 4]),
+                                },
+                                &mut local_pool.ring_pool,
+                            );
+                            local_pool.slots[slot_idx] = Some(sl);
+                            active_local_count += 1;
+                        }
+                    }
+                }
+            }
+
+            if active_local_count == 0 {
+                if !still_need_for_epoch {
+                    break;
+                }
+                let (lock, cvar) = &*coord.shared;
+                let mut st = lock.lock();
+                if st.v2_sp_inbox.is_empty() {
+                    cvar.wait_for(&mut st, Duration::from_millis(20));
+                }
+                continue;
+            }
+
+            let done_slots = step_active_v2_rollout_slots(&mut local_pool.slots)?;
+            if !done_slots.is_empty() {
+                let mut to_replay_now: Vec<(CompactV2SelfPlayGame, Arc<V2SelfPlayEpochContext>)> =
+                    Vec::new();
+                for done_sl in done_slots {
+                    active_local_count -= 1;
+                    let pkt = done_sl.release_rings_and_into_compact(&mut local_pool.ring_pool);
+                    let (accepted, ctx_opt) = {
+                        let mut st = coord.shared.0.lock();
+                        if pkt.epoch_rev == st.current_epoch_rev {
+                            st.sp_requeued_seeds.retain(|&s| s != pkt.game_idx);
+                        }
+                        let ins = st.sp_completed_keys.insert((pkt.epoch_rev, pkt.game_idx));
+                        let ctx = st.v2_sp_contexts.get(&pkt.epoch_rev).cloned();
+                        (ins, ctx)
+                    };
+                    if accepted && let Some(ctx) = ctx_opt {
+                        if completed_outcomes.len() + to_replay_now.len() < target_games {
+                            to_replay_now.push((pkt, ctx));
+                        } else if allow_rollover {
+                            local_pool.overflow_packets.push_back(pkt);
+                        }
+                    }
+                }
+                if !to_replay_now.is_empty() {
+                    completed_outcomes.extend(replay_v2_batch(to_replay_now));
+                }
+            }
+        }
+    }
+
+    completed_outcomes.truncate(target_games);
+    completed_outcomes.sort_by_key(|(o, _)| o.episodes.first().map_or(u64::MAX, |e| e.game_id));
+
+    if let Some(lg) = league.as_mut() {
+        for (out, ctx) in &completed_outcomes {
+            if ctx.epoch_rev != epoch_rev {
+                let mut opp_ids: [Option<&str>; 4] = [None; 4];
+                if let Some(ref spec) = ctx.league_spec {
+                    for (s, opp_slot) in opp_ids.iter_mut().enumerate() {
+                        if !out.is_learner[s]
+                            && let Some(idx) = out.opp_indices[s]
+                            && let Some((id_str, _)) = spec.entry_models.get(idx)
+                        {
+                            *opp_slot = Some(id_str.as_str());
+                        }
+                    }
+                }
+                lg.record_game_outcome_by_ids(&opp_ids, &out.is_learner, out.final_ranks);
+            } else {
+                lg.record_game_outcome(&out.opp_indices, &out.is_learner, out.final_ranks);
+            }
+        }
+    }
+
+    let raw_outcomes: Vec<CompletedV2GameOutcome> =
+        completed_outcomes.into_iter().map(|(o, _)| o).collect();
+    Ok(aggregate_v2_self_play_outcomes(raw_outcomes))
+}
+
 // ============================================================================
 // Coordinator-Backed Distributed 4-Seat Symmetric Duplicate Evaluation
 // ============================================================================
@@ -2842,9 +3487,82 @@ pub fn evaluate_duplicate_4seat_distributed(
         .challenger_search
         .as_ref()
         .is_some_and(|s| s.sampler.num_worlds > 0);
+    let any_v2_dup = cand_eng.generation() == ModelGeneration::V2
+        || base_eng.generation() == ModelGeneration::V2;
     let master_participates = coord.cfg.master_participates;
 
-    if use_search {
+    if any_v2_dup && !use_search {
+        // Stateful `RingHistory` V2 / Cross-Generation (`V2 vs V2`, `V2 vs V1`, `V1 vs V2`) vectorized path
+        loop {
+            let (done_cnt, batch_ws) = {
+                let mut st = coord.shared.0.lock();
+                if st.dup_completed_count >= n {
+                    break;
+                }
+                let claim_n = if master_participates {
+                    if st.workers.is_empty() { 16 } else { 4 }
+                } else {
+                    0
+                };
+                let mut claimed = st.claim_dup_wall_sets_locked(claim_n);
+                if claimed.is_empty() && master_participates && st.dup_completed_count < n {
+                    for rec in st.dup_leases.values() {
+                        if rec.leased_at.elapsed() >= Duration::from_secs(5) {
+                            for &ws in &rec.remaining_wall_sets {
+                                if st.dup_completed[ws as usize].is_none() && claimed.len() < 4 {
+                                    claimed.push(ws);
+                                }
+                            }
+                        }
+                    }
+                }
+                (st.dup_completed_count, claimed)
+            };
+            if done_cnt >= n {
+                break;
+            }
+            if batch_ws.is_empty() {
+                let (lock, cvar) = &*coord.shared;
+                let mut st = lock.lock();
+                if st.dup_completed_count < n {
+                    cvar.wait_for(&mut st, Duration::from_millis(25));
+                }
+                continue;
+            }
+            let mut flat_indices = Vec::with_capacity(batch_ws.len() * 4);
+            for &ws_idx in &batch_ws {
+                let base_f = (ws_idx as usize) * 4;
+                for s in 0..4 {
+                    flat_indices.push(base_f + s);
+                }
+            }
+            let flat_results =
+                play_duplicate_v2_or_crossgen_indices(&flat_indices, cand_eng, base_eng, cfg);
+            let mut by_ws: HashMap<u32, [Option<SingleDuplicateGameResult>; 4]> = HashMap::new();
+            for (f_idx, res) in flat_results {
+                let ws_idx = (f_idx / 4) as u32;
+                let seat = f_idx % 4;
+                by_ws.entry(ws_idx).or_insert_with(|| [None; 4])[seat] = Some(res);
+            }
+            let mut st = coord.shared.0.lock();
+            if st.dup_job_id == job_id {
+                for (ws_idx, arr) in by_ws {
+                    if arr.iter().all(Option::is_some) {
+                        let idx = ws_idx as usize;
+                        if idx < st.dup_completed.len() && st.dup_completed[idx].is_none() {
+                            st.dup_completed[idx] = Some([
+                                arr[0].unwrap(),
+                                arr[1].unwrap(),
+                                arr[2].unwrap(),
+                                arr[3].unwrap(),
+                            ]);
+                            st.dup_completed_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    } else if use_search {
         // Selective posterior search path: claim small batches of wall sets and evaluate via `play_duplicate_game`
         loop {
             let (done_cnt, batch_ws) = {
@@ -3452,9 +4170,14 @@ impl WorkerModelCache {
     /// Prune transient (`!cache_on_disk`) models not referenced by `retain_keys`, and cap total in-VRAM
     /// cached models so Worker VRAM remains strictly bounded (`< 2.5 GiB`) across multi-thousand-epoch runs.
     fn retain_active_and_cap_ram(&mut self, retain_keys: &HashSet<String>) {
+        for (k, (eng, _)) in &self.engines {
+            if !retain_keys.contains(k) {
+                eng.v2_pool_clear();
+            }
+        }
         self.engines
             .retain(|k, (_, disk_cached)| *disk_cached || retain_keys.contains(k));
-        while self.engines.len() > 16 {
+        while self.engines.len() > 6 {
             let Some(evict_key) = self
                 .engines
                 .keys()
@@ -3463,7 +4186,9 @@ impl WorkerModelCache {
             else {
                 break;
             };
-            self.engines.remove(&evict_key);
+            if let Some((ev_eng, _)) = self.engines.remove(&evict_key) {
+                ev_eng.v2_pool_clear();
+            }
         }
     }
 
@@ -3510,6 +4235,18 @@ struct ReadySelfPlaySpec {
 }
 
 #[derive(Clone)]
+struct ReadyV2SelfPlaySpec {
+    job_id: u64,
+    epoch_rev: u64,
+    generation_id: u64,
+    max_epoch_lag: u64,
+    v2_sp_cfg: V2SelfPlayConfig,
+    learner_eng: Arc<InferenceEngine>,
+    league_spec: Option<LeagueSamplingSpec>,
+    opp_engines: Vec<Option<Arc<InferenceEngine>>>,
+}
+
+#[derive(Clone)]
 struct ReadyDuplicateSpec {
     job_id: u64,
     dup_cfg: DuplicateConfig,
@@ -3520,6 +4257,7 @@ struct ReadyDuplicateSpec {
 enum ComputeJobCmd {
     Idle,
     ActivateSelfPlay(ReadySelfPlaySpec),
+    ActivateV2SelfPlay(ReadyV2SelfPlaySpec),
     ActivateDuplicate(ReadyDuplicateSpec),
     GrantSelfPlay {
         job_id: u64,
@@ -3543,6 +4281,7 @@ enum ComputeResultMsg {
         max_items: usize,
     },
     SelfPlayGames(Vec<CompactSelfPlayGame>),
+    V2SelfPlayGames(Vec<CompactV2SelfPlayGame>),
     DuplicateWallSets {
         job_id: u64,
         lease_id: u64,
@@ -3619,6 +4358,20 @@ fn required_model_keys_for_job(job: &ActiveJobSpec) -> Vec<String> {
             {
                 keys.push(rk.clone());
             }
+            if let Some(spec) = league_spec {
+                for ((_, hk), &prob) in spec.entry_models.iter().zip(spec.sampling_probs.iter()) {
+                    if prob > 0.0 && !keys.contains(hk) {
+                        keys.push(hk.clone());
+                    }
+                }
+            }
+        }
+        ActiveJobSpec::V2SelfPlay {
+            learner_key,
+            league_spec,
+            ..
+        } => {
+            keys.push(learner_key.clone());
             if let Some(spec) = league_spec {
                 for ((_, hk), &prob) in spec.entry_models.iter().zip(spec.sampling_probs.iter()) {
                     if prob > 0.0 && !keys.contains(hk) {
@@ -3869,7 +4622,10 @@ fn run_single_worker_session(
         for k in &req_keys {
             keep_set.insert(k.clone());
         }
-        if matches!(job_owned, ActiveJobSpec::SelfPlay { .. }) {
+        if matches!(
+            job_owned,
+            ActiveJobSpec::SelfPlay { .. } | ActiveJobSpec::V2SelfPlay { .. }
+        ) {
             *last_sp_retain = req_keys.clone();
         }
         *prev_retain = req_keys;
@@ -3932,6 +4688,49 @@ fn run_single_worker_session(
                     opp_engines,
                 }));
             }
+            ActiveJobSpec::V2SelfPlay {
+                job_id,
+                epoch_rev,
+                generation_id,
+                max_epoch_lag,
+                v2_sp_cfg,
+                learner_key,
+                league_spec,
+            } => {
+                let mut cache = model_cache.write();
+                let learner_eng = cache
+                    .get_or_try_load_disk(&learner_key)
+                    .expect("verified V2 learner_key loaded");
+                let mut opp_engines = Vec::new();
+                if let Some(ref spec) = league_spec {
+                    opp_engines.reserve(spec.entry_models.len());
+                    for ((_, hk), &prob) in spec.entry_models.iter().zip(spec.sampling_probs.iter())
+                    {
+                        if prob > 0.0 {
+                            cache.promote_immutable_to_disk(hk);
+                            opp_engines.push(cache.get_or_try_load_disk(hk));
+                        } else {
+                            opp_engines.push(None);
+                        }
+                    }
+                }
+                cache.retain_active_and_cap_ram(&keep_set);
+                drop(cache);
+
+                *active_job_id = job_id;
+                *lease_in_flight = false;
+                *lease_retry_after = None;
+                let _ = cmd_tx.send(ComputeJobCmd::ActivateV2SelfPlay(ReadyV2SelfPlaySpec {
+                    job_id,
+                    epoch_rev,
+                    generation_id,
+                    max_epoch_lag: max_epoch_lag.max(1),
+                    v2_sp_cfg,
+                    learner_eng,
+                    league_spec,
+                    opp_engines,
+                }));
+            }
             ActiveJobSpec::DuplicateEval {
                 job_id,
                 dup_cfg,
@@ -3988,6 +4787,15 @@ fn run_single_worker_session(
                 ComputeResultMsg::SelfPlayGames(games) => {
                     if !games.is_empty() {
                         let frame = encode_self_play_batch_frame(&games)?;
+                        if let Err(e) = ws_send_worker(&mut ws, Message::Binary(frame.into())) {
+                            session_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                ComputeResultMsg::V2SelfPlayGames(games) => {
+                    if !games.is_empty() {
+                        let frame = encode_v2_self_play_batch_frame(&games)?;
                         if let Err(e) = ws_send_worker(&mut ws, Message::Binary(frame.into())) {
                             session_err = Some(e);
                             break;
@@ -4376,13 +5184,22 @@ fn run_worker_compute_loop(
     stop_flag: Arc<AtomicBool>,
 ) {
     let max_slots = num_envs.clamp(1, 1024);
+    let max_v2_slots = num_envs.clamp(1, MAX_CONCURRENT_V2_SELF_PLAY_TABLES);
     let mut cur_sp_spec: Option<ReadySelfPlaySpec> = None;
+    let mut cur_v2_sp_spec: Option<ReadyV2SelfPlaySpec> = None;
     let mut cur_dup_spec: Option<ReadyDuplicateSpec> = None;
 
     let mut sp_seed_queue: VecDeque<(u64 /*lease_id*/, u32 /*game_idx*/)> = VecDeque::new();
     let mut sp_slots: Vec<Option<WorkerSpTableSlot>> = (0..max_slots).map(|_| None).collect();
     let mut active_sp_count = 0usize;
     let mut out_sp_buffer: Vec<CompactSelfPlayGame> = Vec::with_capacity(16);
+
+    let mut v2_ring_pool = V2MultiEngineRingPool::new();
+    let mut v2_sp_seed_queue: VecDeque<(u64 /*lease_id*/, u32 /*game_idx*/)> = VecDeque::new();
+    let mut v2_sp_slots: Vec<Option<ActiveV2RolloutSlot>> =
+        (0..max_v2_slots).map(|_| None).collect();
+    let mut active_v2_sp_count = 0usize;
+    let mut out_v2_sp_buffer: Vec<CompactV2SelfPlayGame> = Vec::with_capacity(16);
 
     let mut dup_ws_queue: VecDeque<(u64 /*lease_id*/, u32 /*ws_idx*/)> = VecDeque::new();
     let mut dup_flat_queue: VecDeque<(
@@ -4410,8 +5227,17 @@ fn run_worker_compute_loop(
                 }
                 ComputeJobCmd::Idle => {
                     cur_sp_spec = None;
+                    cur_v2_sp_spec = None;
                     cur_dup_spec = None;
                     sp_seed_queue.clear();
+                    v2_sp_seed_queue.clear();
+                    for slot_opt in &mut v2_sp_slots {
+                        if let Some(ev) = slot_opt.take() {
+                            let _ = ev.release_rings_and_into_compact(&mut v2_ring_pool);
+                            active_v2_sp_count -= 1;
+                        }
+                    }
+                    v2_ring_pool.set_active_engines(&[]);
                     dup_ws_queue.clear();
                     dup_flat_queue.clear();
                     dup_partials.clear();
@@ -4427,6 +5253,20 @@ fn run_worker_compute_loop(
                             &mut out_sp_buffer,
                         )));
                     }
+                    if !out_v2_sp_buffer.is_empty() {
+                        let _ = res_tx.send(ComputeResultMsg::V2SelfPlayGames(std::mem::take(
+                            &mut out_v2_sp_buffer,
+                        )));
+                    }
+                    cur_v2_sp_spec = None;
+                    v2_sp_seed_queue.clear();
+                    for slot_opt in &mut v2_sp_slots {
+                        if let Some(ev) = slot_opt.take() {
+                            let _ = ev.release_rings_and_into_compact(&mut v2_ring_pool);
+                            active_v2_sp_count -= 1;
+                        }
+                    }
+                    v2_ring_pool.set_active_engines(&[]);
                     cur_dup_spec = None;
                     dup_ws_queue.clear();
                     dup_flat_queue.clear();
@@ -4451,17 +5291,77 @@ fn run_worker_compute_loop(
                     }
                     cur_sp_spec = Some(new_spec);
                 }
+                ComputeJobCmd::ActivateV2SelfPlay(new_v2_spec) => {
+                    if !out_sp_buffer.is_empty() {
+                        let _ = res_tx.send(ComputeResultMsg::SelfPlayGames(std::mem::take(
+                            &mut out_sp_buffer,
+                        )));
+                    }
+                    if !out_v2_sp_buffer.is_empty() {
+                        let _ = res_tx.send(ComputeResultMsg::V2SelfPlayGames(std::mem::take(
+                            &mut out_v2_sp_buffer,
+                        )));
+                    }
+                    cur_sp_spec = None;
+                    sp_seed_queue.clear();
+                    for s in &mut sp_slots {
+                        *s = None;
+                    }
+                    active_sp_count = 0;
+
+                    cur_dup_spec = None;
+                    dup_ws_queue.clear();
+                    dup_flat_queue.clear();
+                    dup_partials.clear();
+                    for s in &mut dup_slots {
+                        *s = None;
+                    }
+                    active_dup_count = 0;
+
+                    v2_sp_seed_queue.clear();
+                    let allowed_lag = new_v2_spec.max_epoch_lag.max(1);
+                    for slot_opt in &mut v2_sp_slots {
+                        let keep = slot_opt.as_ref().is_some_and(|sl| {
+                            sl.generation_id == new_v2_spec.generation_id
+                                && sl.epoch_rev <= new_v2_spec.epoch_rev
+                                && sl.epoch_rev.saturating_add(allowed_lag) >= new_v2_spec.epoch_rev
+                        });
+                        if !keep && let Some(ev) = slot_opt.take() {
+                            let _ = ev.release_rings_and_into_compact(&mut v2_ring_pool);
+                            active_v2_sp_count -= 1;
+                        }
+                    }
+                    let mut active_ptrs: Vec<usize> =
+                        vec![Arc::as_ptr(&new_v2_spec.learner_eng) as usize];
+                    for oe in new_v2_spec.opp_engines.iter().flatten() {
+                        active_ptrs.push(Arc::as_ptr(oe) as usize);
+                    }
+                    v2_ring_pool.set_active_engines(&active_ptrs);
+                    cur_v2_sp_spec = Some(new_v2_spec);
+                }
                 ComputeJobCmd::ActivateDuplicate(new_dup) => {
                     if !out_sp_buffer.is_empty() {
                         let _ = res_tx.send(ComputeResultMsg::SelfPlayGames(std::mem::take(
                             &mut out_sp_buffer,
                         )));
                     }
-                    // Pause `sp_slots` in CPU RAM (`0` GPU VRAM cost) instead of wiping them so
-                    // in-flight South-round self-play tables resume seamlessly after `DuplicateEval`
-                    // (or filter out automatically if `Magnet` promotes and increments `generation_id`).
+                    if !out_v2_sp_buffer.is_empty() {
+                        let _ = res_tx.send(ComputeResultMsg::V2SelfPlayGames(std::mem::take(
+                            &mut out_v2_sp_buffer,
+                        )));
+                    }
+                    // Pause `sp_slots`; release `v2_sp_slots` KV-caches so `DuplicateEval` has full VRAM headroom
                     cur_sp_spec = None;
+                    cur_v2_sp_spec = None;
                     sp_seed_queue.clear();
+                    v2_sp_seed_queue.clear();
+                    for slot_opt in &mut v2_sp_slots {
+                        if let Some(ev) = slot_opt.take() {
+                            let _ = ev.release_rings_and_into_compact(&mut v2_ring_pool);
+                            active_v2_sp_count -= 1;
+                        }
+                    }
+                    v2_ring_pool.set_active_engines(&[]);
 
                     dup_ws_queue.clear();
                     dup_flat_queue.clear();
@@ -4487,6 +5387,14 @@ fn run_worker_compute_loop(
                         for g_idx in seeds {
                             sp_seed_queue.push_back((lease_id, g_idx));
                         }
+                    } else if cur_v2_sp_spec.as_ref().is_some_and(|sp| {
+                        sp.job_id == job_id
+                            && sp.epoch_rev == epoch_rev
+                            && sp.generation_id == generation_id
+                    }) {
+                        for g_idx in seeds {
+                            v2_sp_seed_queue.push_back((lease_id, g_idx));
+                        }
                     }
                 }
                 ComputeJobCmd::GrantDuplicate {
@@ -4507,6 +5415,7 @@ fn run_worker_compute_loop(
                     if !revoked.is_empty() {
                         let rev_set: HashSet<u64> = revoked.into_iter().collect();
                         sp_seed_queue.retain(|(lid, _)| !rev_set.contains(lid));
+                        v2_sp_seed_queue.retain(|(lid, _)| !rev_set.contains(lid));
                         for slot_opt in &mut sp_slots {
                             if slot_opt
                                 .as_ref()
@@ -4514,6 +5423,16 @@ fn run_worker_compute_loop(
                                 && slot_opt.take().is_some()
                             {
                                 active_sp_count -= 1;
+                            }
+                        }
+                        for slot_opt in &mut v2_sp_slots {
+                            if slot_opt
+                                .as_ref()
+                                .is_some_and(|sl| rev_set.contains(&sl.lease_id))
+                                && let Some(ev) = slot_opt.take()
+                            {
+                                let _ = ev.release_rings_and_into_compact(&mut v2_ring_pool);
+                                active_v2_sp_count -= 1;
                             }
                         }
                     }
@@ -4758,6 +5677,81 @@ fn run_worker_compute_loop(
                 thread::sleep(Duration::from_millis(5));
             }
         }
+        // 2b. Drive V2 Stateful `RingHistory` Self-Play mode if active
+        else if let Some(ref v2_spec) = cur_v2_sp_spec {
+            let batch_req = max_v2_slots.clamp(1, 32);
+            let low_watermark = (max_v2_slots / 2).clamp(1, 32);
+            if v2_sp_seed_queue.len() < low_watermark {
+                let _ = res_tx.send(ComputeResultMsg::NeedMoreLeases {
+                    job_id: v2_spec.job_id,
+                    max_items: batch_req,
+                });
+            }
+
+            if !v2_sp_seed_queue.is_empty() && active_v2_sp_count < max_v2_slots {
+                for slot_opt in &mut v2_sp_slots {
+                    if slot_opt.is_none() {
+                        let Some((lid, g_idx)) = v2_sp_seed_queue.pop_front() else {
+                            break;
+                        };
+                        *slot_opt = Some(ActiveV2RolloutSlot::new(
+                            v2_spec.job_id,
+                            v2_spec.epoch_rev,
+                            v2_spec.generation_id,
+                            lid,
+                            g_idx,
+                            &v2_spec.v2_sp_cfg,
+                            &v2_spec.learner_eng,
+                            |e_idx| v2_spec.opp_engines.get(e_idx).and_then(|o| o.clone()),
+                            |rng| match v2_spec.league_spec.as_ref() {
+                                Some(spec) => spec.sample_table_opponents(rng),
+                                None => ([None; 4], [true; 4]),
+                            },
+                            &mut v2_ring_pool,
+                        ));
+                        active_v2_sp_count += 1;
+                    }
+                }
+            }
+
+            if active_v2_sp_count > 0 {
+                match step_active_v2_rollout_slots(&mut v2_sp_slots) {
+                    Ok(done_slots) => {
+                        if !done_slots.is_empty() {
+                            completed_games_total += done_slots.len() as u64;
+                            for done in done_slots {
+                                active_v2_sp_count -= 1;
+                                out_v2_sp_buffer
+                                    .push(done.release_rings_and_into_compact(&mut v2_ring_pool));
+                            }
+                        }
+                        if !out_v2_sp_buffer.is_empty()
+                            && (out_v2_sp_buffer.len() >= 4
+                                || active_v2_sp_count == 0
+                                || last_flush.elapsed() >= Duration::from_millis(120))
+                        {
+                            last_flush = Instant::now();
+                            let _ = res_tx.send(ComputeResultMsg::V2SelfPlayGames(std::mem::take(
+                                &mut out_v2_sp_buffer,
+                            )));
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[janri-worker] ERROR in step_active_v2_rollout_slots: {err:#}; resetting V2 slots"
+                        );
+                        for slot_opt in &mut v2_sp_slots {
+                            if let Some(ev) = slot_opt.take() {
+                                let _ = ev.release_rings_and_into_compact(&mut v2_ring_pool);
+                            }
+                        }
+                        active_v2_sp_count = 0;
+                    }
+                }
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         // 3. Drive Duplicate Evaluation mode if active
         else if let Some(ref dspec) = cur_dup_spec {
             let use_search = dspec
@@ -4765,7 +5759,76 @@ fn run_worker_compute_loop(
                 .challenger_search
                 .as_ref()
                 .is_some_and(|s| s.sampler.num_worlds > 0);
-            if use_search {
+            let any_v2_dup = dspec.challenger_eng.generation() == ModelGeneration::V2
+                || dspec.anchor_eng.generation() == ModelGeneration::V2;
+            if any_v2_dup && !use_search {
+                let batch_ws_cap = (max_v2_slots / 4).clamp(1, 16);
+                if dup_ws_queue.len() < batch_ws_cap {
+                    let _ = res_tx.send(ComputeResultMsg::NeedMoreLeases {
+                        job_id: dspec.job_id,
+                        max_items: batch_ws_cap.max(4),
+                    });
+                }
+                if !dup_ws_queue.is_empty() {
+                    let mut batch_ws = Vec::with_capacity(batch_ws_cap);
+                    while batch_ws.len() < batch_ws_cap {
+                        if let Some(pair) = dup_ws_queue.pop_front() {
+                            batch_ws.push(pair);
+                        } else {
+                            break;
+                        }
+                    }
+                    let mut flat_indices = Vec::with_capacity(batch_ws.len() * 4);
+                    let mut lid_by_ws: HashMap<u32, u64> = HashMap::with_capacity(batch_ws.len());
+                    for &(lid, ws_idx) in &batch_ws {
+                        lid_by_ws.insert(ws_idx, lid);
+                        let base_f = (ws_idx as usize) * 4;
+                        for s in 0..4 {
+                            flat_indices.push(base_f + s);
+                        }
+                    }
+                    let flat_res = play_duplicate_v2_or_crossgen_indices(
+                        &flat_indices,
+                        &dspec.challenger_eng,
+                        &dspec.anchor_eng,
+                        &dspec.dup_cfg,
+                    );
+                    let mut quads_by_ws: HashMap<u32, [Option<SingleDuplicateGameResult>; 4]> =
+                        HashMap::new();
+                    for (f_idx, res) in flat_res {
+                        let ws_idx = (f_idx / 4) as u32;
+                        let seat = f_idx % 4;
+                        quads_by_ws.entry(ws_idx).or_insert_with(|| [None; 4])[seat] = Some(res);
+                    }
+                    let mut by_lease: HashMap<u64, Vec<(u32, [SingleDuplicateGameResult; 4])>> =
+                        HashMap::new();
+                    for (ws_idx, arr) in quads_by_ws {
+                        if arr.iter().all(Option::is_some)
+                            && let Some(&lid) = lid_by_ws.get(&ws_idx)
+                        {
+                            completed_games_total += 4;
+                            by_lease.entry(lid).or_default().push((
+                                ws_idx,
+                                [
+                                    arr[0].unwrap(),
+                                    arr[1].unwrap(),
+                                    arr[2].unwrap(),
+                                    arr[3].unwrap(),
+                                ],
+                            ));
+                        }
+                    }
+                    for (lid, items) in by_lease {
+                        let _ = res_tx.send(ComputeResultMsg::DuplicateWallSets {
+                            job_id: dspec.job_id,
+                            lease_id: lid,
+                            items,
+                        });
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            } else if use_search {
                 if dup_ws_queue.len() < 4 {
                     let _ = res_tx.send(ComputeResultMsg::NeedMoreLeases {
                         job_id: dspec.job_id,
@@ -5011,6 +6074,8 @@ fn run_worker_compute_loop(
             let _ = res_tx.send(ComputeResultMsg::Status {
                 active_tables: if cur_dup_spec.is_some() {
                     active_dup_count
+                } else if cur_v2_sp_spec.is_some() {
+                    active_v2_sp_count
                 } else {
                     active_sp_count
                 },

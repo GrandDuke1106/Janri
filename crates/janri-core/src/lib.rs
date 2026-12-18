@@ -8,6 +8,7 @@ pub mod mjai;
 pub mod replay;
 pub mod ruleset;
 pub mod state;
+pub mod v2_action;
 pub mod wall;
 
 pub use action::{Action, DecisionPhase, LegalActionMask, NUM_ACTIONS};
@@ -22,6 +23,12 @@ pub use ruleset::{MultiRonPolicy, RankWeights, RulesetConfig, TieBreakPolicy};
 pub use state::{
     DiscardRecord, DrawReason, GameState, KyokuOutcome, KyokuState, MAX_PUBLIC_EVENTS,
     NUM_PUBLIC_EVENT_KINDS, PlayerState, PublicAtomicEvent, PublicEventKind, SeatGameHistory,
+};
+pub use v2_action::{
+    NUM_V2_ACTIONS, V2_GLOBAL_ACTIONS, V2_TILE_ACTIONS, V2_TILE_FAMILIES, V2_TILE_KEYS, V2Action,
+    V2DecodedAction, V2LegalMask, V2MjaiFrameDisposition, V2TableStepper, V2TileFamily,
+    classify_v2_mjai_frame_emission, permute_v2_action_array, v2_action_to_mjai_response,
+    v2_meld_capped_waits_mask,
 };
 pub use wall::Wall;
 

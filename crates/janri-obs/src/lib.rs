@@ -5,6 +5,7 @@ pub mod oracle_obs;
 pub mod public_obs;
 pub mod spec;
 pub mod symmetry;
+pub mod v2_obs;
 
 pub use oracle_obs::{
     AuxHiddenTargets, HandsOnlyOracleObs, OpponentHandRef, OracleHandsView, encode_oracle_obs_into,
@@ -22,6 +23,13 @@ pub use spec::{
 pub use symmetry::{
     permute_action_logits, permute_packed_event, permute_public_obs, permute_spatial_tensor,
     permute_tile34,
+};
+pub use v2_obs::{
+    REVERSAL_BASE_POINTS, V2_ABSENT_CELL, V2_CELL_VOCAB, V2_CONT_DIM, V2_MAX_SLOTS,
+    V2_NUM_ENTITIES, V2_REG_ENTITY, V2_REG_OFFSETS, V2_REG_SLOT_SIZES, V2_REG_SLOTS,
+    V2_SEAT_ENTITIES, V2_SEAT_OFFSETS, V2_SEAT_SLOT_SIZES, V2_SEAT_SLOTS, V2_TILE_ENTITIES,
+    V2_TILE_OFFSETS, V2_TILE_SLOT_SIZES, V2_TILE_SLOTS, V2EntityObs, compute_reversal_classes,
+    encode_v2_entity_obs_into, permute_v2_entity_obs,
 };
 
 #[cfg(test)]

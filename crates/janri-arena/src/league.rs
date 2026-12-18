@@ -64,7 +64,18 @@ pub struct SeatAssignmentConfig {
 }
 
 impl SeatAssignmentConfig {
-    /// Default `Janri v2` R-NaD self-play / PFSP balance (`75%` learner seat probability, `25%` examiner floor, `4` active cohort).
+    /// Default `Janri v2` Soft-VRPO self-play / PFSP balance (`80%` learner seat probability, `~20%` PFSP historical snapshots, `4` active cohort).
+    pub const fn v2_vrpo() -> Self {
+        Self {
+            self_play_seat_prob: 0.80,
+            pfsp_power: 2.0,
+            min_learner_seats: 1,
+            examiner_floor_prob: 0.20,
+            active_cohort_size: 4,
+        }
+    }
+
+    /// Legacy `Janri v2` R-NaD self-play / PFSP balance (`75%` learner seat probability, `25%` examiner floor, `4` active cohort).
     pub const fn v2_rnad() -> Self {
         Self {
             self_play_seat_prob: 0.75,
@@ -451,6 +462,26 @@ impl OpponentLeague {
         }
 
         probs
+    }
+
+    /// Build a serializable [`LeagueSamplingSpec`] from the current league state using `hash_fn`
+    /// to resolve each entry's model key.
+    pub fn build_sampling_spec(
+        &self,
+        mut hash_fn: impl FnMut(&LeagueEntry) -> String,
+    ) -> LeagueSamplingSpec {
+        let sampling_probs = self.sampling_probabilities();
+        let entry_models = self
+            .entries
+            .iter()
+            .map(|e| (e.id.clone(), hash_fn(e)))
+            .collect();
+        LeagueSamplingSpec {
+            min_learner_seats: self.cfg.min_learner_seats,
+            self_play_seat_prob: self.cfg.self_play_seat_prob,
+            entry_models,
+            sampling_probs,
+        }
     }
 
     /// Refresh the active non-pinned PFSP cohort for the upcoming sync cycle:

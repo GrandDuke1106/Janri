@@ -6,16 +6,21 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
+use janri_core::mjai::parse_known_tile;
 use janri_core::{
     Action, DecisionPhase, KyokuState, LegalActionMask, MjaiEvent, RankWeights, RulesetConfig,
-    action_to_mjai_response,
+    V2Action, V2DecodedAction, V2LegalMask, V2MjaiFrameDisposition, V2TileFamily,
+    action_to_mjai_response, classify_v2_mjai_frame_emission, v2_action_to_mjai_response,
 };
-use janri_nn::{InferenceEngine, InferenceGatingConfig, InferenceOutput};
-use janri_obs::PublicObs;
+use janri_nn::{
+    InferenceEngine, InferenceGatingConfig, InferenceOutput, ModelGeneration,
+    V2_DEFAULT_EVAL_ALPHA, V2InferenceOutput, V2RingHistory,
+};
+use janri_obs::{PublicObs, V2EntityObs};
 use janri_search::{BeliefSamplerConfig, PosteriorSearchEngine, SearchConfig, SearchTriggerConfig};
 use janri_shanten::Tile34;
 use serde_json::{Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -150,6 +155,14 @@ pub struct LiveMjaiSession {
     /// Tracks whether Hero just emitted `MjaiEvent::Reach` and is awaiting either the server's
     /// echoed `reach` event or a direct follow-up discard prompt (`none` or empty-events `request_action`).
     pending_hero_reach_echo: Cell<bool>,
+    /// Stateful `W = 128` temporal KV ring buffer allocated lazily when driving a `ModelGeneration::V2` FTT engine.
+    v2_ring: RefCell<Option<V2RingHistory>>,
+    /// Queued `(obs, mask)` frames emitted since the previous `decide_response` call under the V2 Frame Emission Contract.
+    v2_pending_frames: RefCell<Vec<(V2EntityObs, V2LegalMask)>>,
+    /// Cached follow-up `MjaiEvent::Dahai` chosen by a V2 atomic `Riichi*` (`4..=7`) action so step 2 replies in 0 extra frames.
+    v2_pending_riichi_dahai: RefCell<Option<MjaiEvent>>,
+    /// Most recent root [`V2InferenceOutput`] evaluated on the active prompt (used by `riichi.dev` zero-forfeit fallback).
+    v2_last_output: RefCell<Option<Box<V2InferenceOutput>>>,
 }
 
 impl LiveMjaiSession {
@@ -172,7 +185,20 @@ impl LiveMjaiSession {
             player_names: Vec::new(),
             responded_current_prompt: Cell::new(false),
             pending_hero_reach_echo: Cell::new(false),
+            v2_ring: RefCell::new(None),
+            v2_pending_frames: RefCell::new(Vec::with_capacity(16)),
+            v2_pending_riichi_dahai: RefCell::new(None),
+            v2_last_output: RefCell::new(None),
         }
+    }
+
+    fn reset_v2_kyoku_state(&self) {
+        if let Some(ref mut r) = *self.v2_ring.borrow_mut() {
+            r.reset();
+        }
+        self.v2_pending_frames.borrow_mut().clear();
+        *self.v2_pending_riichi_dahai.borrow_mut() = None;
+        *self.v2_last_output.borrow_mut() = None;
     }
 
     /// Reset table state at `start_game`.
@@ -200,6 +226,7 @@ impl LiveMjaiSession {
         self.kyoku = None;
         self.responded_current_prompt.set(false);
         self.pending_hero_reach_echo.set(false);
+        self.reset_v2_kyoku_state();
         Ok(())
     }
 
@@ -263,6 +290,7 @@ impl LiveMjaiSession {
                 self.kyoku = Some(ks);
                 self.responded_current_prompt.set(false);
                 self.pending_hero_reach_echo.set(false);
+                self.reset_v2_kyoku_state();
             }
             MjaiEvent::Reach { actor } => {
                 if *actor == self.hero_seat {
@@ -282,11 +310,13 @@ impl LiveMjaiSession {
             | MjaiEvent::Ankan { .. }
             | MjaiEvent::Kakan { .. } => {
                 self.pending_hero_reach_echo.set(false);
+                *self.v2_pending_riichi_dahai.borrow_mut() = None;
                 if let Some(ks) = self.kyoku.as_mut() {
                     ks.apply_live_mjai_event(ev)?;
                     self.tracked_scores = ks.scores;
                 }
                 self.responded_current_prompt.set(false);
+                self.capture_v2_emitted_frame_if_needed(ev);
             }
             MjaiEvent::ReachAccepted { scores, deltas, .. }
             | MjaiEvent::Hora { scores, deltas, .. }
@@ -316,6 +346,7 @@ impl LiveMjaiSession {
             MjaiEvent::Dora { .. } | MjaiEvent::EndKyoku => {
                 if matches!(ev, MjaiEvent::EndKyoku) {
                     self.pending_hero_reach_echo.set(false);
+                    self.reset_v2_kyoku_state();
                 }
                 if let Some(ks) = self.kyoku.as_mut() {
                     ks.apply_live_mjai_event(ev)?;
@@ -334,9 +365,122 @@ impl LiveMjaiSession {
                 self.kyoku = None;
                 self.responded_current_prompt.set(false);
                 self.pending_hero_reach_echo.set(false);
+                self.reset_v2_kyoku_state();
             }
         }
         Ok(())
+    }
+
+    /// Capture a `K = 39` [`V2EntityObs`] frame whenever `ev` satisfies `classify_v2_mjai_frame_emission`
+    /// (`<= 96` frames per kyoku, matching `V2TableStepper` bit-for-bit).
+    fn capture_v2_emitted_frame_if_needed(&mut self, ev: &MjaiEvent) {
+        if self.hero_seat >= 4 {
+            return;
+        }
+        if classify_v2_mjai_frame_emission(self.hero_seat, ev) != V2MjaiFrameDisposition::EmitFrame
+        {
+            return;
+        }
+        let Some(ks) = self.kyoku.as_mut() else {
+            return;
+        };
+        if ks.players[self.hero_seat as usize].unknown_tiles > 0 {
+            return;
+        }
+
+        let awaiting_dmk =
+            matches!(ev, MjaiEvent::Daiminkan { actor, .. } if *actor != self.hero_seat);
+        if awaiting_dmk {
+            let obs = V2EntityObs::encode(
+                ks,
+                self.hero_seat,
+                self.rank_weights,
+                V2_DEFAULT_EVAL_ALPHA,
+                true,
+            );
+            self.v2_pending_frames
+                .borrow_mut()
+                .push((obs, V2LegalMask::NOOP_ONLY));
+            return;
+        }
+
+        // If `ks.phase` already auto-resolved an unclaimable opponent discard/kan (e.g. when all 4 hands are known),
+        // temporarily restore the transient `DecisionPhase::Claim` window so `V2EntityObs` matches `V2TableStepper` identically.
+        let saved_phase = ks.phase;
+        let restored_claim = match ev {
+            MjaiEvent::Dahai { actor, pai, .. }
+                if *actor != self.hero_seat
+                    && !matches!(saved_phase, DecisionPhase::Claim { .. }) =>
+            {
+                parse_known_tile(pai)
+                    .ok()
+                    .map(|(tile, is_aka)| DecisionPhase::Claim {
+                        discarder: *actor,
+                        tile,
+                        is_aka,
+                        is_kakan: false,
+                        is_ankan: false,
+                    })
+            }
+            MjaiEvent::Ankan { actor, consumed }
+                if *actor != self.hero_seat
+                    && !matches!(saved_phase, DecisionPhase::Claim { .. }) =>
+            {
+                parse_known_tile(&consumed[0])
+                    .ok()
+                    .map(|(tile, _)| DecisionPhase::Claim {
+                        discarder: *actor,
+                        tile,
+                        is_aka: false,
+                        is_kakan: false,
+                        is_ankan: true,
+                    })
+            }
+            MjaiEvent::Kakan { actor, pai, .. }
+                if *actor != self.hero_seat
+                    && !matches!(saved_phase, DecisionPhase::Claim { .. }) =>
+            {
+                parse_known_tile(pai)
+                    .ok()
+                    .map(|(tile, is_aka)| DecisionPhase::Claim {
+                        discarder: *actor,
+                        tile,
+                        is_aka,
+                        is_kakan: true,
+                        is_ankan: false,
+                    })
+            }
+            _ => None,
+        };
+
+        if let Some(claim_ph) = restored_claim {
+            ks.phase = claim_ph;
+        }
+        let mask = match ev {
+            MjaiEvent::Chi { actor, .. } | MjaiEvent::Pon { actor, .. }
+                if *actor != self.hero_seat =>
+            {
+                V2LegalMask::NOOP_ONLY
+            }
+            _ if restored_claim.is_some() => V2LegalMask::NOOP_ONLY,
+            _ => {
+                let m = ks.legal_v2_actions(self.hero_seat);
+                if m.is_empty() {
+                    V2LegalMask::NOOP_ONLY
+                } else {
+                    m
+                }
+            }
+        };
+        let obs = V2EntityObs::encode(
+            ks,
+            self.hero_seat,
+            self.rank_weights,
+            V2_DEFAULT_EVAL_ALPHA,
+            false,
+        );
+        ks.phase = saved_phase;
+        self.v2_pending_frames.borrow_mut().push((obs, mask));
     }
 
     /// True iff `hero_seat` currently holds an actionable turn or open claim window.
@@ -372,6 +516,11 @@ impl LiveMjaiSession {
         &self,
         engine: &InferenceEngine,
     ) -> Result<(MjaiEvent, Option<InferenceOutput>)> {
+        if engine.generation() == ModelGeneration::V2 {
+            let ev = self.decide_v2_response(engine)?;
+            return Ok((ev, None));
+        }
+
         let Some(ks) = &self.kyoku else {
             return Ok((MjaiEvent::None, None));
         };
@@ -428,6 +577,9 @@ impl LiveMjaiSession {
         engine: &InferenceEngine,
         mask: LegalActionMask,
     ) -> Option<InferenceOutput> {
+        if engine.generation() != ModelGeneration::V1 {
+            return None;
+        }
         let ks = self.kyoku.as_ref()?;
         if self.hero_seat >= 4 || mask.is_empty() {
             return None;
@@ -443,6 +595,9 @@ impl LiveMjaiSession {
         engine: &InferenceEngine,
         mask: LegalActionMask,
     ) -> Option<InferenceOutput> {
+        if engine.generation() != ModelGeneration::V1 {
+            return None;
+        }
         let mut ks2 = self.kyoku.as_ref()?.clone();
         if self.hero_seat >= 4 || mask.is_empty() {
             return None;
@@ -452,6 +607,155 @@ impl LiveMjaiSession {
         };
         let pub_obs = PublicObs::encode(&ks2, self.hero_seat);
         Some(engine.forward_single(&pub_obs, None, mask, self.rank_weights, self.gating))
+    }
+
+    /// Return the most recent V2 root [`V2InferenceOutput`] or run a non-mutating [`V2RingHistory::probe`]
+    /// over `custom_mask` (used by `riichi.dev` zero-forfeit `possible_actions` fallback).
+    pub fn evaluate_v2_custom_mask(
+        &self,
+        engine: &InferenceEngine,
+        custom_mask: V2LegalMask,
+    ) -> Option<Box<V2InferenceOutput>> {
+        if engine.generation() != ModelGeneration::V2
+            || self.hero_seat >= 4
+            || custom_mask.is_empty()
+        {
+            return None;
+        }
+        let ks = self.kyoku.as_ref()?;
+        let mut ring_borrow = self.v2_ring.borrow_mut();
+        let ring = ring_borrow.get_or_insert_with(|| engine.v2_new_ring());
+        let mut probe = ring.probe();
+        let obs = V2EntityObs::encode(
+            ks,
+            self.hero_seat,
+            self.rank_weights,
+            V2_DEFAULT_EVAL_ALPHA,
+            false,
+        );
+        let out = engine.v2_probe_with_ring(&mut probe, &obs, None, custom_mask, self.rank_weights);
+        Some(Box::new(out))
+    }
+
+    /// Store a follow-up Riichi declaration discard when `riichi.dev` fallback picks `"reach"` on a V2 engine.
+    pub fn set_v2_pending_riichi_dahai(&self, dahai: MjaiEvent) {
+        *self.v2_pending_riichi_dahai.borrow_mut() = Some(dahai);
+        self.pending_hero_reach_echo.set(true);
+    }
+
+    fn decide_v2_response(&self, engine: &InferenceEngine) -> Result<MjaiEvent> {
+        let Some(ks) = &self.kyoku else {
+            self.v2_pending_frames.borrow_mut().clear();
+            return Ok(MjaiEvent::None);
+        };
+
+        // Step 2 of an atomic V2 `Riichi*` action: reply immediately with the pre-selected `Dahai`
+        // without advancing `V2RingHistory` a second time!
+        if !self.responded_current_prompt.get()
+            && ks.phase
+                == (DecisionPhase::ReachDiscard {
+                    actor: self.hero_seat,
+                })
+            && let Some(dahai_ev) = self.v2_pending_riichi_dahai.borrow_mut().take()
+        {
+            self.responded_current_prompt.set(true);
+            return Ok(dahai_ev);
+        }
+
+        let pending = std::mem::take(&mut *self.v2_pending_frames.borrow_mut());
+        let actionable = self.is_hero_actionable(ks);
+
+        let mut ring_guard = self.v2_ring.borrow_mut();
+        let ring = ring_guard.get_or_insert_with(|| engine.v2_new_ring());
+
+        if !actionable {
+            // Advance `V2RingHistory` across all passive / non-actionable frames (`NOOP`).
+            for (f_obs, f_mask) in &pending {
+                let _ = engine.v2_forward_with_ring(
+                    ring,
+                    f_obs,
+                    None,
+                    *f_mask,
+                    self.rank_weights,
+                    true,
+                );
+            }
+            return Ok(MjaiEvent::None);
+        }
+
+        // Flush any strictly-preceding passive frames before Hero's active decision frame!
+        let prior_count = pending.len().saturating_sub(1);
+        for (f_obs, f_mask) in pending.iter().take(prior_count) {
+            let _ =
+                engine.v2_forward_with_ring(ring, f_obs, None, *f_mask, self.rank_weights, true);
+        }
+
+        let legal = ks.legal_v2_actions(self.hero_seat);
+        if legal.is_empty() || legal == V2LegalMask::NOOP_ONLY {
+            if let Some((last_obs, last_mask)) = pending.last() {
+                let _ = engine.v2_forward_with_ring(
+                    ring,
+                    last_obs,
+                    None,
+                    *last_mask,
+                    self.rank_weights,
+                    true,
+                );
+            }
+            return Ok(MjaiEvent::None);
+        }
+
+        self.responded_current_prompt.set(true);
+
+        let (chosen, base_out) = if let Some(ref scfg) = self.search_cfg {
+            let res = PosteriorSearchEngine::search_v2_with_ring(
+                engine,
+                ring,
+                ks,
+                self.hero_seat,
+                legal,
+                false,
+                self.rank_weights,
+                V2_DEFAULT_EVAL_ALPHA,
+                scfg,
+            );
+            (res.chosen_action, res.base_output)
+        } else {
+            let root_obs = pending.last().map(|(o, _)| *o).unwrap_or_else(|| {
+                V2EntityObs::encode(
+                    ks,
+                    self.hero_seat,
+                    self.rank_weights,
+                    V2_DEFAULT_EVAL_ALPHA,
+                    false,
+                )
+            });
+            let out =
+                engine.v2_forward_with_ring(ring, &root_obs, None, legal, self.rank_weights, true);
+            let act = select_v2_greedy_with_gating(ks, self.hero_seat, legal, &out, self.gating);
+            (act, Box::new(out))
+        };
+
+        *self.v2_last_output.borrow_mut() = Some(base_out);
+
+        if let Some(V2DecodedAction::Tile { family, .. }) = chosen.decode()
+            && matches!(
+                family,
+                V2TileFamily::RiichiTedashi
+                    | V2TileFamily::RiichiTedashiRed
+                    | V2TileFamily::RiichiTsumogiri
+                    | V2TileFamily::RiichiTsumogiriRed
+            )
+        {
+            let followup_dahai = v2_action_to_mjai_response(ks, self.hero_seat, chosen, false);
+            *self.v2_pending_riichi_dahai.borrow_mut() = Some(followup_dahai);
+            self.pending_hero_reach_echo.set(true);
+            return Ok(MjaiEvent::Reach {
+                actor: self.hero_seat,
+            });
+        }
+
+        Ok(v2_action_to_mjai_response(ks, self.hero_seat, chosen, true))
     }
 
     fn select_action_on_state(
@@ -477,6 +781,85 @@ impl LiveMjaiSession {
             (act, out)
         }
     }
+}
+
+fn select_v2_greedy_with_gating(
+    ks: &KyokuState,
+    hero_seat: u8,
+    legal: V2LegalMask,
+    out: &V2InferenceOutput,
+    gating: InferenceGatingConfig,
+) -> V2Action {
+    if gating.deal_in_risk_penalty <= 0.0 && !gating.enable_all_last_minogashi_gate {
+        return out.greedy_action(legal);
+    }
+    let is_all_last = ks.round_wind >= ks.rules.base_rounds.saturating_sub(1) && ks.kyoku_idx == 3;
+    let is_fourth = (0..4usize)
+        .filter(|&s| s != hero_seat as usize && ks.scores[s] >= ks.scores[hero_seat as usize])
+        .count()
+        == 3;
+
+    let mut best_act = legal.first_action().unwrap_or(V2Action::NOOP);
+    let mut best_score = f32::NEG_INFINITY;
+    for act in legal.iter() {
+        let mut score = out.masked_log_probs[act.index()];
+        if let Some(V2DecodedAction::Tile { tile, family }) = act.decode() {
+            if matches!(
+                family,
+                V2TileFamily::Tedashi
+                    | V2TileFamily::TedashiRed
+                    | V2TileFamily::Tsumogiri
+                    | V2TileFamily::TsumogiriRed
+                    | V2TileFamily::RiichiTedashi
+                    | V2TileFamily::RiichiTedashiRed
+                    | V2TileFamily::RiichiTsumogiri
+                    | V2TileFamily::RiichiTsumogiriRed
+            ) && gating.deal_in_risk_penalty > 0.0
+            {
+                let mut p_safe = 1.0f32;
+                for opp_d in &out.opp_danger_probs {
+                    p_safe *= 1.0 - opp_d[tile.index()].clamp(0.0, 1.0);
+                }
+                let risk = (1.0 - p_safe).clamp(0.0, 1.0);
+                score -= gating.deal_in_risk_penalty * risk;
+            } else if family == V2TileFamily::Ron
+                && gating.enable_all_last_minogashi_gate
+                && is_all_last
+                && is_fourth
+                && legal.contains(V2Action::PASS)
+            {
+                // All-Last 4th-place Minogashi safety gate: check if Ron locks 4th place!
+                let mut sim = ks.clone();
+                if sim.apply_action(hero_seat, Action::HORA)
+                    && let Some(janri_core::KyokuOutcome::Hora { ref wins, .. }) = sim.outcome
+                {
+                    let mut post_scores = ks.scores;
+                    for &(_, _, _, deltas) in wins {
+                        for s in 0..4 {
+                            post_scores[s] += deltas[s];
+                        }
+                    }
+                    let still_fourth = (0..4usize)
+                        .filter(|&s| {
+                            s != hero_seat as usize
+                                && (post_scores[s] > post_scores[hero_seat as usize]
+                                    || (post_scores[s] == post_scores[hero_seat as usize]
+                                        && s < hero_seat as usize))
+                        })
+                        .count()
+                        == 3;
+                    if still_fourth {
+                        score -= 100.0;
+                    }
+                }
+            }
+        }
+        if score > best_score {
+            best_score = score;
+            best_act = act;
+        }
+    }
+    best_act
 }
 
 /// Process a single newline-delimited `mjai` / `mjsonp` JSON line and serialize the single-line JSON response.

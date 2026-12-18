@@ -1,5 +1,5 @@
-// Decode build-time Base64-protected LaTeX spans (.janri-math) for 100% lossless MathJax v3 rendering,
-// and render crisp, theme-aware, zoomable Mermaid diagrams without squashing wide flowcharts.
+// Decode build-time Base64-protected LaTeX spans (.janri-math) for lossless MathJax v3 rendering,
+// and render proportional, theme-aware, zoomable Mermaid diagrams (with optional inline math pass).
 window.MathJax = {
   tex: {
     inlineMath: [['\\(', '\\)'], ['$', '$']],
@@ -33,21 +33,22 @@ function getMermaidConfig(dark) {
       useMaxWidth: false,
       htmlLabels: true,
       curve: "basis",
-      nodeSpacing: 34,
-      rankSpacing: 42,
-      padding: 14
+      nodeSpacing: 32,
+      rankSpacing: 38,
+      padding: 12,
+      wrappingWidth: 230
     },
     sequence: {
       useMaxWidth: false,
       wrap: true,
-      width: 210,
-      messageMargin: 32
+      width: 200,
+      messageMargin: 28
     },
     state: {
       useMaxWidth: false
     },
     themeVariables: {
-      fontSize: "14px",
+      fontSize: "13.5px",
       fontFamily: "system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Noto Sans CJK SC', sans-serif"
     }
   };
@@ -56,13 +57,52 @@ function getMermaidConfig(dark) {
 function fitMermaidSvg(svg, cardWidth) {
   if (!svg) return;
   const vb = svg.viewBox && svg.viewBox.baseVal;
-  if (vb && vb.width > 0) {
-    // Allow gentle fit up to container width on desktop, but never shrink below 78% of natural SVG width
-    // so text never becomes tiny/unreadable (horizontal scroll + click-to-zoom handles ultra-wide views).
-    const avail = Math.max(320, (cardWidth || 920) - 36);
-    const minReadableWidth = Math.round(vb.width * 0.78);
-    const targetWidth = vb.width <= avail ? vb.width : Math.max(avail, minReadableWidth);
-    svg.style.width = targetWidth + "px";
+  if (!vb || vb.width <= 0 || vb.height <= 0) return;
+
+  // Strip Mermaid's fixed height / inline max-width so SVG scales strictly by viewBox aspect ratio.
+  svg.removeAttribute("height");
+  svg.style.maxWidth = "none";
+  svg.style.height = "auto";
+
+  const availW = Math.max(320, (cardWidth || 900) - 36);
+  const maxComfortH = 540;
+  const aspect = vb.width / vb.height;
+
+  let targetW = Math.min(vb.width, availW);
+  if (targetW / aspect > maxComfortH) {
+    targetW = Math.max(
+      Math.round(maxComfortH * aspect),
+      Math.min(availW, Math.round(vb.width * 0.65))
+    );
+  }
+  const minReadableW = Math.round(vb.width * 0.72);
+  if (vb.width > availW && targetW < minReadableW) {
+    targetW = Math.max(availW, minReadableW);
+  }
+  svg.style.width = Math.round(targetW) + "px";
+}
+
+function refitAllMermaidCards() {
+  document.querySelectorAll(".mermaid-card .mermaid").forEach(function (el) {
+    const card = el.closest(".mermaid-card");
+    fitMermaidSvg(el.querySelector("svg"), card ? card.clientWidth : 900);
+  });
+}
+
+async function typesetMermaidMathIfReady(nodes) {
+  if (!nodes || nodes.length === 0) return;
+  const mathNodes = nodes.filter(function (el) {
+    const t = el.textContent || "";
+    return t.indexOf("$") !== -1 || t.indexOf("\\(") !== -1 || t.indexOf("\\[") !== -1;
+  });
+  if (mathNodes.length === 0) return;
+  if (window.MathJax && window.MathJax.typesetPromise) {
+    try {
+      if (window.MathJax.startup && window.MathJax.startup.promise) {
+        await window.MathJax.startup.promise;
+      }
+      await window.MathJax.typesetPromise(mathNodes);
+    } catch (_) {}
   }
 }
 
@@ -78,10 +118,8 @@ async function renderAllMermaid() {
     el.textContent = src;
   }
   await window.mermaid.run({ nodes: nodes });
-  nodes.forEach(function (el) {
-    const card = el.closest(".mermaid-card");
-    fitMermaidSvg(el.querySelector("svg"), card ? card.clientWidth : 920);
-  });
+  await typesetMermaidMathIfReady(nodes);
+  refitAllMermaidCards();
 }
 
 function openMermaidLightbox(svgEl) {
@@ -91,9 +129,12 @@ function openMermaidLightbox(svgEl) {
   const inner = document.createElement("div");
   inner.className = "mermaid-lightbox-inner";
   const clone = svgEl.cloneNode(true);
+  clone.removeAttribute("height");
+  clone.style.height = "auto";
+  clone.style.maxWidth = "none";
   const vb = svgEl.viewBox && svgEl.viewBox.baseVal;
   if (vb && vb.width > 0) {
-    clone.style.width = Math.round(vb.width * 1.08) + "px";
+    clone.style.width = Math.round(vb.width * 1.06) + "px";
   } else {
     clone.style.width = "auto";
   }
@@ -111,7 +152,7 @@ function openMermaidLightbox(svgEl) {
   document.body.appendChild(overlay);
 }
 
-document.addEventListener("DOMContentLoaded", function () {
+function initJanriDocsPage() {
   // 1. Hydrate all build-time Base64-protected LaTeX spans before MathJax initializes.
   document.querySelectorAll(".janri-math").forEach(function (el) {
     const b64 = el.getAttribute("data-tex-b64");
@@ -122,7 +163,7 @@ document.addEventListener("DOMContentLoaded", function () {
       : ("\\(" + tex + "\\)");
   });
 
-  // 2. Transform fenced ```mermaid``` blocks into crisp, theme-aware, zoomable diagram cards.
+  // 2. Transform fenced ```mermaid``` blocks into proportional, zoomable diagram cards.
   const mermaidBlocks = document.querySelectorAll("pre code.language-mermaid");
   if (mermaidBlocks.length > 0) {
     mermaidBlocks.forEach(function (codeEl) {
@@ -151,6 +192,7 @@ document.addEventListener("DOMContentLoaded", function () {
     mermaidScript.src = "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js";
     mermaidScript.onload = function () {
       renderAllMermaid();
+      window.addEventListener("resize", refitAllMermaidCards);
       document.querySelectorAll("#mdbook-theme-list button, #theme-list button").forEach(function (btn) {
         btn.addEventListener("click", function () {
           setTimeout(renderAllMermaid, 60);
@@ -169,6 +211,16 @@ document.addEventListener("DOMContentLoaded", function () {
     mathjaxScript.id = "MathJax-script";
     mathjaxScript.async = true;
     mathjaxScript.src = "https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js";
+    mathjaxScript.onload = function () {
+      const cards = Array.from(document.querySelectorAll(".mermaid-card .mermaid"));
+      typesetMermaidMathIfReady(cards);
+    };
     document.head.appendChild(mathjaxScript);
   }
-});
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", initJanriDocsPage);
+} else {
+  initJanriDocsPage();
+}

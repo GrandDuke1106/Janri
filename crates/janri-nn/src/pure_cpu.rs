@@ -4,34 +4,26 @@
 //! while maintaining `< 1e-5` numerical equivalence with the C++20 `libtorch` backend on identical `.safetensors`.
 
 use crate::config::{InferenceGatingConfig, InferenceOutput, ModelConfig, ModelGeneration};
-use crate::graph_bias::{
-    EVENT_CROSS_REL_MATRIX, EVENT_SELF_REL_MATRIX, GRAPH_REL_MATRIX, NUM_EVENT_CROSS_RELATIONS,
-    NUM_EVENT_SELF_RELATIONS, NUM_GRAPH_RELATIONS, hl_gauss_bin_center, tile_role_index,
-};
+use crate::ftt_v2::V2RingHistory;
+use crate::graph_bias::{GRAPH_REL_MATRIX, NUM_GRAPH_RELATIONS, tile_role_index};
 use crate::params::JanriWeights;
-use janri_core::{
-    Action, LegalActionMask, MAX_PUBLIC_EVENTS, NUM_ACTIONS, NUM_PUBLIC_EVENT_KINDS, RankWeights,
-};
-use janri_obs::{
-    HL_GAUSS_BINS, HandsOnlyOracleObs, NUM_SEQ_TOKENS, NUM_TILE_TOKENS, PUBLIC_SPATIAL_FLOATS,
-    PublicObs, TABLE_OBS_DIM, V2_EXTRA_SPATIAL_CHANNELS,
-};
-use janri_shanten::Tile34;
+use janri_core::{Action, LegalActionMask, NUM_ACTIONS, RankWeights};
+use janri_obs::{HandsOnlyOracleObs, NUM_SEQ_TOKENS, NUM_TILE_TOKENS, PublicObs, TABLE_OBS_DIM};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
 #[inline(always)]
-fn silu(x: f32) -> f32 {
+pub(crate) fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
 #[inline(always)]
-fn sigmoid(x: f32) -> f32 {
+pub(crate) fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
 #[inline(always)]
-fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     let n = a.len();
     let chunks = n / 8;
@@ -64,7 +56,7 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[inline]
-fn linear_into(weight: &[f32], bias: Option<&[f32]>, input: &[f32], out: &mut [f32]) {
+pub(crate) fn linear_into(weight: &[f32], bias: Option<&[f32]>, input: &[f32], out: &mut [f32]) {
     let in_dim = input.len();
     debug_assert_eq!(weight.len(), out.len() * in_dim);
     for (o_idx, dst) in out.iter_mut().enumerate() {
@@ -77,7 +69,7 @@ fn linear_into(weight: &[f32], bias: Option<&[f32]>, input: &[f32], out: &mut [f
 /// Cache-blocked sequence GEMM `out_seq[T, out_dim] = input_seq[T, in_dim] @ weight[out_dim, in_dim]^T + bias`:
 /// streams `weight` once while keeping `input_seq` (`~45 KB` for `[35, 320]`) hot in L1D cache.
 #[inline]
-fn linear_seq_into(
+pub(crate) fn linear_seq_into(
     weight: &[f32],
     bias: Option<&[f32]>,
     input_seq: &[f32],
@@ -100,7 +92,7 @@ fn linear_seq_into(
 }
 
 #[inline]
-fn rmsnorm_into(
+pub(crate) fn rmsnorm_into(
     x: &[f32],
     weight: &[f32],
     gamma_add: Option<&[f32]>,
@@ -129,7 +121,7 @@ fn rmsnorm_into(
 }
 
 #[inline]
-fn softmax_inplace(scores: &mut [f32]) {
+pub(crate) fn softmax_inplace(scores: &mut [f32]) {
     let mut max_v = f32::NEG_INFINITY;
     for &s in scores.iter() {
         if s > max_v {
@@ -153,6 +145,7 @@ fn softmax_inplace(scores: &mut [f32]) {
 pub struct PureCpuEngine {
     pub weights: JanriWeights,
     idx_map: HashMap<String, usize>,
+    pub(crate) v2_ring_pool: Vec<V2RingHistory>,
 }
 
 impl PureCpuEngine {
@@ -163,11 +156,15 @@ impl PureCpuEngine {
             .enumerate()
             .map(|(i, t)| (t.name.clone(), i))
             .collect();
-        Self { weights, idx_map }
+        Self {
+            weights,
+            idx_map,
+            v2_ring_pool: Vec::new(),
+        }
     }
 
     #[inline]
-    fn p(&self, name: &str) -> &[f32] {
+    pub(crate) fn p(&self, name: &str) -> &[f32] {
         let idx = self.idx_map[name];
         &self.weights.tensors[idx].data
     }
@@ -178,478 +175,20 @@ impl PureCpuEngine {
     }
 
     /// Fast scoreboard-only batch evaluation of `TableValueHead` (`V_table(table_obs, Δw)` -> `table_v_dp[4]`),
-    /// avoiding any 12-layer backbone pass at kyoku boundaries (`[0.0; 4]` on `v1`).
+    /// avoiding any backbone pass at kyoku boundaries (`[0.0; 4]` on `v1`).
     pub fn forward_table_values(
         &self,
         table_obs_batch: &[[f32; TABLE_OBS_DIM]],
         rank_weights: &[RankWeights],
     ) -> Vec<[f32; 4]> {
         debug_assert_eq!(table_obs_batch.len(), rank_weights.len());
-        let cfg = &self.weights.config;
-        if cfg.generation != ModelGeneration::V2 {
-            return vec![[0.0f32; 4]; table_obs_batch.len()];
+        if self.weights.config.generation == ModelGeneration::V2 {
+            return self.v2_forward_table_values(table_obs_batch, rank_weights);
         }
-        let cd = cfg.cond_dim;
-        table_obs_batch
-            .iter()
-            .zip(rank_weights.iter())
-            .map(|(tbl, rw)| {
-                let mut e_cond = vec![0.0f32; cd];
-                let dw = rw.delta_from_tenhou();
-                let l1 = dw[0].abs() + dw[1].abs() + dw[2].abs() + dw[3].abs();
-                let in5 = [dw[0], dw[1], dw[2], dw[3], l1];
-                linear_into(self.p("v2.cond.fc1.weight"), None, &in5, &mut e_cond);
-                for v in &mut e_cond {
-                    *v = silu(*v);
-                }
-                self.eval_table_value_single(tbl, &e_cond)
-            })
-            .collect()
+        vec![[0.0f32; 4]; table_obs_batch.len()]
     }
 
-    fn eval_table_value_single(
-        &self,
-        table_obs: &[f32; TABLE_OBS_DIM],
-        e_cond: &[f32],
-    ) -> [f32; 4] {
-        let cfg = &self.weights.config;
-        let mid_eq = (cfg.d_model / 2).max(32);
-        let cd = cfg.cond_dim;
-        let mut tbl_in = vec![0.0f32; TABLE_OBS_DIM + cd];
-        tbl_in[0..TABLE_OBS_DIM].copy_from_slice(table_obs);
-        tbl_in[TABLE_OBS_DIM..TABLE_OBS_DIM + cd].copy_from_slice(e_cond);
-
-        let mut h1_raw = vec![0.0f32; mid_eq];
-        let mut h1 = vec![0.0f32; mid_eq];
-        let mut h2 = vec![0.0f32; mid_eq];
-        linear_into(
-            self.p("v2.table_value.fc1.weight"),
-            Some(self.p("v2.table_value.fc1.bias")),
-            &tbl_in,
-            &mut h1_raw,
-        );
-        rmsnorm_into(
-            &h1_raw,
-            self.p("v2.table_value.norm1.weight"),
-            None,
-            None,
-            cfg.rms_eps,
-            &mut h1,
-        );
-        for v in &mut h1 {
-            *v = silu(*v);
-        }
-        linear_into(
-            self.p("v2.table_value.fc2.weight"),
-            Some(self.p("v2.table_value.fc2.bias")),
-            &h1,
-            &mut h2,
-        );
-        for v in &mut h2 {
-            *v = silu(*v);
-        }
-        let mut raw4 = [0.0f32; 4];
-        linear_into(
-            self.p("v2.table_value.fc3.weight"),
-            Some(self.p("v2.table_value.fc3.bias")),
-            &h2,
-            &mut raw4,
-        );
-        let m = 0.25 * (raw4[0] + raw4[1] + raw4[2] + raw4[3]);
-        [raw4[0] - m, raw4[1] - m, raw4[2] - m, raw4[3] - m]
-    }
-
-    #[allow(clippy::needless_range_loop)]
-    fn apply_v2_extra_stem_and_event_history(&self, pub_obs: &PublicObs, seq: &mut [f32]) {
-        let cfg = &self.weights.config;
-        let d = cfg.d_model;
-        let h = cfg.num_heads;
-        let hd = cfg.head_dim();
-        let eps = cfg.rms_eps;
-        let mid_eq = (d / 2).max(32);
-
-        // 1a. Zero-Init `V2ExtraStem` (`[24, 34]` spatial + `[32]` global)
-        let ex_tw1 = self.p("v2.extra_stem.tile_fc1.weight");
-        let ex_tb1 = self.p("v2.extra_stem.tile_fc1.bias");
-        let ex_tw2 = self.p("v2.extra_stem.tile_fc2.weight");
-        let mut col24 = [0.0f32; V2_EXTRA_SPATIAL_CHANNELS];
-        let mut ex_mid = vec![0.0f32; mid_eq];
-        let mut ex_out = vec![0.0f32; d];
-
-        for t in 0..NUM_TILE_TOKENS {
-            for ch in 0..V2_EXTRA_SPATIAL_CHANNELS {
-                col24[ch] = pub_obs.v2_spatial[ch * NUM_TILE_TOKENS + t];
-            }
-            linear_into(ex_tw1, Some(ex_tb1), &col24, &mut ex_mid);
-            for v in &mut ex_mid {
-                *v = silu(*v);
-            }
-            linear_into(ex_tw2, None, &ex_mid, &mut ex_out);
-            let dst = &mut seq[t * d..(t + 1) * d];
-            for c in 0..d {
-                dst[c] += ex_out[c];
-            }
-        }
-
-        linear_into(
-            self.p("v2.extra_stem.glob_fc1.weight"),
-            Some(self.p("v2.extra_stem.glob_fc1.bias")),
-            &pub_obs.v2_global,
-            &mut ex_mid,
-        );
-        for v in &mut ex_mid {
-            *v = silu(*v);
-        }
-        linear_into(
-            self.p("v2.extra_stem.glob_fc2.weight"),
-            None,
-            &ex_mid,
-            &mut ex_out,
-        );
-        for c in 0..d {
-            seq[34 * d + c] += ex_out[c];
-        }
-
-        // 1b. `128`-Step Causal `EventHistory` Encoder + Zero-Init Gated Cross-Attention (`35 <- L`)
-        let ev_len = (pub_obs.event_len as usize).min(MAX_PUBLIC_EVENTS);
-        if ev_len == 0 {
-            return;
-        }
-
-        let ed = cfg.event_dim;
-        let eh = cfg.num_event_heads;
-        let ehd = cfg.event_head_dim();
-        let effn = cfg.event_ffn_dim;
-
-        let ak_emb = self.p("v2.event_enc.actor_kind_emb");
-        let r_emb = self.p("v2.event_enc.role_emb");
-        let at_emb = self.p("v2.event_enc.aka_turn_emb");
-        let in_nw = self.p("v2.event_enc.in_norm.weight");
-
-        let mut ev_actors = [0u8; MAX_PUBLIC_EVENTS];
-        let mut ev_tiles = [0usize; MAX_PUBLIC_EVENTS];
-        let mut ev_seq = vec![0.0f32; ev_len * ed];
-        let mut raw_e = vec![0.0f32; ed];
-
-        for i in 0..ev_len {
-            let tok = pub_obs.events[i];
-            let rel_actor = (tok & 0x3) as usize;
-            let kind_id = (((tok >> 2) & 0xF) as usize).min(NUM_PUBLIC_EVENT_KINDS - 1);
-            let tile_idx = (((tok >> 6) & 0x3F) as usize).min(NUM_TILE_TOKENS - 1);
-            let is_aka = ((tok >> 12) & 0x1) as usize;
-            let turn_bucket = (((tok >> 13) & 0x7F) as usize / 2).min(15);
-
-            ev_actors[i] = rel_actor as u8;
-            ev_tiles[i] = tile_idx;
-
-            let ak_idx = rel_actor * NUM_PUBLIC_EVENT_KINDS + kind_id;
-            let role_idx = tile_role_index(tile_idx);
-            let at_idx = is_aka * 16 + turn_bucket;
-
-            let ak_s = &ak_emb[ak_idx * ed..(ak_idx + 1) * ed];
-            let r_s = &r_emb[role_idx * ed..(role_idx + 1) * ed];
-            let at_s = &at_emb[at_idx * ed..(at_idx + 1) * ed];
-            for c in 0..ed {
-                raw_e[c] = ak_s[c] + r_s[c] + at_s[c];
-            }
-            rmsnorm_into(
-                &raw_e,
-                in_nw,
-                None,
-                None,
-                eps,
-                &mut ev_seq[i * ed..(i + 1) * ed],
-            );
-        }
-
-        let mut u_ev = vec![0.0f32; ev_len * ed];
-        let mut q_ev = vec![0.0f32; ev_len * ed];
-        let mut k_ev = vec![0.0f32; ev_len * ed];
-        let mut v_ev = vec![0.0f32; ev_len * ed];
-        let mut ctx_ev = vec![0.0f32; ev_len * ed];
-        let mut proj_ev = vec![0.0f32; ev_len * ed];
-        let mut fg_ev = vec![0.0f32; ev_len * effn];
-        let mut fu_ev = vec![0.0f32; ev_len * effn];
-        let mut tmp_ehd = vec![0.0f32; ehd];
-        let mut scores_ev = [0.0f32; MAX_PUBLIC_EVENTS];
-        let ev_scale = 1.0 / (ehd as f32).sqrt();
-
-        for el in 0..cfg.num_event_layers {
-            let pfx = format!("v2.event_enc.layers.{el}");
-            let an_w = self.p(&format!("{pfx}.attn_norm.weight"));
-            for i in 0..ev_len {
-                rmsnorm_into(
-                    &ev_seq[i * ed..(i + 1) * ed],
-                    an_w,
-                    None,
-                    None,
-                    eps,
-                    &mut u_ev[i * ed..(i + 1) * ed],
-                );
-            }
-            linear_seq_into(
-                self.p(&format!("{pfx}.q_proj.weight")),
-                None,
-                &u_ev,
-                ev_len,
-                ed,
-                ed,
-                &mut q_ev,
-            );
-            linear_seq_into(
-                self.p(&format!("{pfx}.k_proj.weight")),
-                None,
-                &u_ev,
-                ev_len,
-                ed,
-                ed,
-                &mut k_ev,
-            );
-            linear_seq_into(
-                self.p(&format!("{pfx}.v_proj.weight")),
-                None,
-                &u_ev,
-                ev_len,
-                ed,
-                ed,
-                &mut v_ev,
-            );
-
-            let qn_w = self.p(&format!("{pfx}.q_norm.weight"));
-            let kn_w = self.p(&format!("{pfx}.k_norm.weight"));
-            for i in 0..ev_len {
-                for head in 0..eh {
-                    let hs = i * ed + head * ehd;
-                    tmp_ehd.copy_from_slice(&q_ev[hs..hs + ehd]);
-                    rmsnorm_into(&tmp_ehd, qn_w, None, None, eps, &mut q_ev[hs..hs + ehd]);
-                    tmp_ehd.copy_from_slice(&k_ev[hs..hs + ehd]);
-                    rmsnorm_into(&tmp_ehd, kn_w, None, None, eps, &mut k_ev[hs..hs + ehd]);
-                }
-            }
-
-            ctx_ev.fill(0.0);
-            let rb = self.p(&format!("{pfx}.rel_bias"));
-            let sab = self.p(&format!("{pfx}.same_actor_bias"));
-            for head in 0..eh {
-                let rb_h =
-                    &rb[head * NUM_EVENT_SELF_RELATIONS..(head + 1) * NUM_EVENT_SELF_RELATIONS];
-                let sa_h = sab[head];
-                for i in 0..ev_len {
-                    let qi = &q_ev[i * ed + head * ehd..i * ed + (head + 1) * ehd];
-                    let ti = ev_tiles[i];
-                    let ai = ev_actors[i];
-                    // Strictly causal (`j in 0..=i`)
-                    for j in 0..=i {
-                        let kj = &k_ev[j * ed + head * ehd..j * ed + (head + 1) * ehd];
-                        let mut dot = 0.0f32;
-                        for c in 0..ehd {
-                            dot += qi[c] * kj[c];
-                        }
-                        let rel_id = EVENT_SELF_REL_MATRIX[ti][ev_tiles[j]] as usize;
-                        let actor_b = if ai == ev_actors[j] { sa_h } else { 0.0 };
-                        scores_ev[j] = dot * ev_scale + rb_h[rel_id] + actor_b;
-                    }
-                    softmax_inplace(&mut scores_ev[..=i]);
-                    let out_hi = &mut ctx_ev[i * ed + head * ehd..i * ed + (head + 1) * ehd];
-                    for j in 0..=i {
-                        let w = scores_ev[j];
-                        let vj = &v_ev[j * ed + head * ehd..j * ed + (head + 1) * ehd];
-                        for c in 0..ehd {
-                            out_hi[c] += w * vj[c];
-                        }
-                    }
-                }
-            }
-
-            linear_seq_into(
-                self.p(&format!("{pfx}.o_proj.weight")),
-                None,
-                &ctx_ev,
-                ev_len,
-                ed,
-                ed,
-                &mut proj_ev,
-            );
-            let ls_a = self.p(&format!("{pfx}.ls_attn"));
-            for i in 0..ev_len {
-                let dst = &mut ev_seq[i * ed..(i + 1) * ed];
-                let src = &proj_ev[i * ed..(i + 1) * ed];
-                for c in 0..ed {
-                    dst[c] += ls_a[c] * src[c];
-                }
-            }
-
-            let fn_w = self.p(&format!("{pfx}.ffn_norm.weight"));
-            for i in 0..ev_len {
-                rmsnorm_into(
-                    &ev_seq[i * ed..(i + 1) * ed],
-                    fn_w,
-                    None,
-                    None,
-                    eps,
-                    &mut u_ev[i * ed..(i + 1) * ed],
-                );
-            }
-            linear_seq_into(
-                self.p(&format!("{pfx}.w_gate.weight")),
-                None,
-                &u_ev,
-                ev_len,
-                ed,
-                effn,
-                &mut fg_ev,
-            );
-            linear_seq_into(
-                self.p(&format!("{pfx}.w_up.weight")),
-                None,
-                &u_ev,
-                ev_len,
-                ed,
-                effn,
-                &mut fu_ev,
-            );
-            for idx in 0..(ev_len * effn) {
-                fg_ev[idx] = silu(fg_ev[idx]) * fu_ev[idx];
-            }
-            linear_seq_into(
-                self.p(&format!("{pfx}.w_down.weight")),
-                None,
-                &fg_ev,
-                ev_len,
-                effn,
-                ed,
-                &mut proj_ev,
-            );
-            let ls_f = self.p(&format!("{pfx}.ls_ffn"));
-            for i in 0..ev_len {
-                let dst = &mut ev_seq[i * ed..(i + 1) * ed];
-                let src = &proj_ev[i * ed..(i + 1) * ed];
-                for c in 0..ed {
-                    dst[c] += ls_f[c] * src[c];
-                }
-            }
-        }
-
-        // Cross-Attention: `35` Tile/Global Tokens query `ev_len` Event Tokens
-        let ev_fn_w = self.p("v2.event_enc.final_norm.weight");
-        for i in 0..ev_len {
-            rmsnorm_into(
-                &ev_seq[i * ed..(i + 1) * ed],
-                ev_fn_w,
-                None,
-                None,
-                eps,
-                &mut u_ev[i * ed..(i + 1) * ed],
-            );
-        }
-
-        let mut q_in_seq = vec![0.0f32; NUM_SEQ_TOKENS * d];
-        let cqn_in_w = self.p("v2.event_enc.cross_q_norm_in.weight");
-        for t in 0..NUM_SEQ_TOKENS {
-            rmsnorm_into(
-                &seq[t * d..(t + 1) * d],
-                cqn_in_w,
-                None,
-                None,
-                eps,
-                &mut q_in_seq[t * d..(t + 1) * d],
-            );
-        }
-
-        let mut qc = vec![0.0f32; NUM_SEQ_TOKENS * d];
-        let mut kc = vec![0.0f32; ev_len * d];
-        let mut vc = vec![0.0f32; ev_len * d];
-        linear_seq_into(
-            self.p("v2.event_enc.cross_q_proj.weight"),
-            None,
-            &q_in_seq,
-            NUM_SEQ_TOKENS,
-            d,
-            d,
-            &mut qc,
-        );
-        linear_seq_into(
-            self.p("v2.event_enc.cross_k_proj.weight"),
-            None,
-            &u_ev,
-            ev_len,
-            ed,
-            d,
-            &mut kc,
-        );
-        linear_seq_into(
-            self.p("v2.event_enc.cross_v_proj.weight"),
-            None,
-            &u_ev,
-            ev_len,
-            ed,
-            d,
-            &mut vc,
-        );
-
-        let mut tmp_hd = vec![0.0f32; hd];
-        let cqn_w = self.p("v2.event_enc.cross_qn.weight");
-        let ckn_w = self.p("v2.event_enc.cross_kn.weight");
-        for t in 0..NUM_SEQ_TOKENS {
-            for head in 0..h {
-                let hs = t * d + head * hd;
-                tmp_hd.copy_from_slice(&qc[hs..hs + hd]);
-                rmsnorm_into(&tmp_hd, cqn_w, None, None, eps, &mut qc[hs..hs + hd]);
-            }
-        }
-        for j in 0..ev_len {
-            for head in 0..h {
-                let hs = j * d + head * hd;
-                tmp_hd.copy_from_slice(&kc[hs..hs + hd]);
-                rmsnorm_into(&tmp_hd, ckn_w, None, None, eps, &mut kc[hs..hs + hd]);
-            }
-        }
-
-        let mut cross_ctx = vec![0.0f32; NUM_SEQ_TOKENS * d];
-        let crb = self.p("v2.event_enc.cross_rel_bias");
-        let c_scale = 1.0 / (hd as f32).sqrt();
-        for head in 0..h {
-            let crb_h =
-                &crb[head * NUM_EVENT_CROSS_RELATIONS..(head + 1) * NUM_EVENT_CROSS_RELATIONS];
-            for q_tok in 0..NUM_SEQ_TOKENS {
-                let qq = &qc[q_tok * d + head * hd..q_tok * d + (head + 1) * hd];
-                for j in 0..ev_len {
-                    let kj = &kc[j * d + head * hd..j * d + (head + 1) * hd];
-                    let mut dot = 0.0f32;
-                    for c in 0..hd {
-                        dot += qq[c] * kj[c];
-                    }
-                    let rel_id = EVENT_CROSS_REL_MATRIX[q_tok][ev_tiles[j]] as usize;
-                    scores_ev[j] = dot * c_scale + crb_h[rel_id];
-                }
-                softmax_inplace(&mut scores_ev[..ev_len]);
-                let out_hq = &mut cross_ctx[q_tok * d + head * hd..q_tok * d + (head + 1) * hd];
-                for j in 0..ev_len {
-                    let w = scores_ev[j];
-                    let vj = &vc[j * d + head * hd..j * d + (head + 1) * hd];
-                    for c in 0..hd {
-                        out_hq[c] += w * vj[c];
-                    }
-                }
-            }
-        }
-
-        let mut cross_proj = vec![0.0f32; NUM_SEQ_TOKENS * d];
-        linear_seq_into(
-            self.p("v2.event_enc.cross_out.weight"),
-            None,
-            &cross_ctx,
-            NUM_SEQ_TOKENS,
-            d,
-            d,
-            &mut cross_proj,
-        );
-        for idx in 0..(NUM_SEQ_TOKENS * d) {
-            seq[idx] += cross_proj[idx];
-        }
-    }
-
-    /// Parallel batch inference over `batch` observations using Rayon worker pool.
+    /// Parallel batch inference over `batch` `Janri v1` observations using Rayon worker pool.
     pub fn forward_batch(
         &self,
         pub_obs: &[PublicObs],
@@ -669,16 +208,21 @@ impl PureCpuEngine {
             .collect()
     }
 
-    /// Single-decision forward pass (`Janri v1` or `Janri v2`).
+    /// Single-decision forward pass (`Janri v1` 46-action stateless interface).
     #[allow(clippy::needless_range_loop)]
     pub fn forward_single(
         &self,
         pub_obs: &PublicObs,
-        ora_obs: Option<&HandsOnlyOracleObs>,
+        _ora_obs: Option<&HandsOnlyOracleObs>,
         legal_mask: LegalActionMask,
         rank_weights: RankWeights,
         gating: InferenceGatingConfig,
     ) -> InferenceOutput {
+        assert_eq!(
+            self.weights.config.generation,
+            ModelGeneration::V1,
+            "PureCpuEngine::forward_single(PublicObs) is for Janri v1; use v2_forward_with_ring for Janri v2 FTT"
+        );
         let cfg = &self.weights.config;
         let d = cfg.d_model;
         let h = cfg.num_heads;
@@ -688,20 +232,6 @@ impl PureCpuEngine {
         let pv = cfg.pool_value_dim;
         let p_dim = cfg.pool_dim;
         let eps = cfg.rms_eps;
-        let is_v2 = cfg.generation == ModelGeneration::V2;
-
-        // ---- 0. Optional v2 Conditioning Embedding `e_cond` ----
-        let cd = cfg.cond_dim;
-        let mut e_cond = vec![0.0f32; cd];
-        if is_v2 {
-            let dw = rank_weights.delta_from_tenhou();
-            let l1 = dw[0].abs() + dw[1].abs() + dw[2].abs() + dw[3].abs();
-            let in5 = [dw[0], dw[1], dw[2], dw[3], l1];
-            linear_into(self.p("v2.cond.fc1.weight"), None, &in5, &mut e_cond);
-            for v in &mut e_cond {
-                *v = silu(*v);
-            }
-        }
 
         // ---- 1. InputStem (`[96, 34]` + `[64]` -> `[35, d]`) ----
         let mut seq = vec![0.0f32; NUM_SEQ_TOKENS * d];
@@ -762,10 +292,6 @@ impl PureCpuEngine {
             &mut seq[34 * d..35 * d],
         );
 
-        if is_v2 {
-            self.apply_v2_extra_stem_and_event_history(pub_obs, &mut seq);
-        }
-
         // Scratch buffers reused across all 12 blocks
         let mut u_seq = vec![0.0f32; NUM_SEQ_TOKENS * d];
         let mut conv_out = vec![0.0f32; 34 * d];
@@ -777,28 +303,17 @@ impl PureCpuEngine {
         let mut proj_seq = vec![0.0f32; NUM_SEQ_TOKENS * d];
         let mut ffn_gate_seq = vec![0.0f32; NUM_SEQ_TOKENS * ffn];
         let mut ffn_up_seq = vec![0.0f32; NUM_SEQ_TOKENS * ffn];
-        let mut gb_block = vec![0.0f32; 6 * d];
 
         // ---- 2. 12 Hybrid Backbone Blocks ----
         for l in 0..cfg.num_layers {
-            if is_v2 {
-                let gb_w = self.p(&format!("v2.cond.blocks.{l}.gamma_beta.weight"));
-                linear_into(gb_w, None, &e_cond, &mut gb_block);
-            }
-
             // == Sublayer A: SuitCleanConv(k=5) + HonorMixer + GlobalGate ==
             let conv_norm_w = self.p(&format!("blocks.{l}.conv_norm.weight"));
             for t in 0..NUM_SEQ_TOKENS {
-                let (ga, ba) = if is_v2 {
-                    (Some(&gb_block[0..d]), Some(&gb_block[d..2 * d]))
-                } else {
-                    (None, None)
-                };
                 rmsnorm_into(
                     &seq[t * d..(t + 1) * d],
                     conv_norm_w,
-                    ga,
-                    ba,
+                    None,
+                    None,
                     eps,
                     &mut u_seq[t * d..(t + 1) * d],
                 );
@@ -877,16 +392,11 @@ impl PureCpuEngine {
             // == Sublayer B: 35x35 QK-RMSNorm Tile-Graph Attention ==
             let attn_norm_w = self.p(&format!("blocks.{l}.attn_norm.weight"));
             for t in 0..NUM_SEQ_TOKENS {
-                let (ga, ba) = if is_v2 {
-                    (Some(&gb_block[2 * d..3 * d]), Some(&gb_block[3 * d..4 * d]))
-                } else {
-                    (None, None)
-                };
                 rmsnorm_into(
                     &seq[t * d..(t + 1) * d],
                     attn_norm_w,
-                    ga,
-                    ba,
+                    None,
+                    None,
                     eps,
                     &mut u_seq[t * d..(t + 1) * d],
                 );
@@ -961,13 +471,8 @@ impl PureCpuEngine {
             let ls_ffn = self.p(&format!("blocks.{l}.ls_ffn"));
 
             for t in 0..NUM_SEQ_TOKENS {
-                let (ga, ba) = if is_v2 {
-                    (Some(&gb_block[4 * d..5 * d]), Some(&gb_block[5 * d..6 * d]))
-                } else {
-                    (None, None)
-                };
                 let ut = &mut u_seq[t * d..(t + 1) * d];
-                rmsnorm_into(&seq[t * d..(t + 1) * d], ffn_norm_w, ga, ba, eps, ut);
+                rmsnorm_into(&seq[t * d..(t + 1) * d], ffn_norm_w, None, None, eps, ut);
             }
             linear_seq_into(wg, None, &u_seq, NUM_SEQ_TOKENS, d, ffn, &mut ffn_gate_seq);
             linear_seq_into(wu, None, &u_seq, NUM_SEQ_TOKENS, d, ffn, &mut ffn_up_seq);
@@ -993,28 +498,14 @@ impl PureCpuEngine {
         }
 
         // ---- 3. Final Norm & MultiQueryPool (1024D) ----
-        let mut gb_fp = vec![0.0f32; 2 * d + 2 * p_dim];
-        if is_v2 {
-            linear_into(
-                self.p("v2.cond.final_and_pool.weight"),
-                None,
-                &e_cond,
-                &mut gb_fp,
-            );
-        }
         let final_norm_w = self.p("final_norm.weight");
         let mut h_final = vec![0.0f32; NUM_SEQ_TOKENS * d];
         for t in 0..NUM_SEQ_TOKENS {
-            let (ga, ba) = if is_v2 {
-                (Some(&gb_fp[0..d]), Some(&gb_fp[d..2 * d]))
-            } else {
-                (None, None)
-            };
             rmsnorm_into(
                 &seq[t * d..(t + 1) * d],
                 final_norm_w,
-                ga,
-                ba,
+                None,
+                None,
                 eps,
                 &mut h_final[t * d..(t + 1) * d],
             );
@@ -1061,19 +552,11 @@ impl PureCpuEngine {
             &mut p_raw,
         );
         let mut h_pool = vec![0.0f32; p_dim];
-        let (ga_p, ba_p) = if is_v2 {
-            (
-                Some(&gb_fp[2 * d..2 * d + p_dim]),
-                Some(&gb_fp[2 * d + p_dim..2 * d + 2 * p_dim]),
-            )
-        } else {
-            (None, None)
-        };
         rmsnorm_into(
             &p_raw,
             self.p("pool.out_norm.weight"),
-            ga_p,
-            ba_p,
+            None,
+            None,
             eps,
             &mut h_pool,
         );
@@ -1170,76 +653,6 @@ impl PureCpuEngine {
             &mut policy_logits[37..46],
         );
 
-        // v2 Full Action-Space (`0..=45`) Equivariant Residual Branch
-        if is_v2 {
-            let tok_target = pool_masked_tokens(&h_final, &pub_obs.spatial, 90, d);
-            let tok_chi_low = pool_masked_tokens(&h_final, &pub_obs.spatial, 91, d);
-            let tok_chi_mid = pool_masked_tokens(&h_final, &pub_obs.spatial, 92, d);
-            let tok_chi_high = pool_masked_tokens(&h_final, &pub_obs.spatial, 93, d);
-            let tok_kan = pool_masked_tokens(&h_final, &pub_obs.spatial, 94, d);
-            let tok_reach = pool_masked_tokens(&h_final, &pub_obs.spatial, 95, d);
-
-            let mut tok_yaochuu = vec![0.0f32; d];
-            for &yi in &Tile34::YAOCHUU_INDICES {
-                let t = yi as usize;
-                for c in 0..d {
-                    tok_yaochuu[c] += h_final[t * d + c] / 13.0;
-                }
-            }
-
-            let chi_w1 = self.p("v2.act_eq.chi_fc1.weight");
-            let chi_b1 = self.p("v2.act_eq.chi_fc1.bias");
-            let chi_w2 = self.p("v2.act_eq.chi_fc2.weight");
-            let chi_b2 = self.p("v2.act_eq.chi_fc2.bias");
-            let mut triple_3d = vec![0.0f32; 3 * d];
-            let mut eq_mid = vec![0.0f32; mid_p];
-
-            for (act_id, partner_tok) in [
-                (38usize, &tok_chi_low),
-                (39usize, &tok_chi_mid),
-                (40usize, &tok_chi_high),
-            ] {
-                triple_3d[0..d].copy_from_slice(&tok_target);
-                triple_3d[d..2 * d].copy_from_slice(partner_tok);
-                triple_3d[2 * d..3 * d].copy_from_slice(&h_ctx);
-                linear_into(chi_w1, Some(chi_b1), &triple_3d, &mut eq_mid);
-                for v in &mut eq_mid {
-                    *v = silu(*v);
-                }
-                linear_into(chi_w2, Some(chi_b2), &eq_mid, &mut out_1);
-                policy_logits[act_id] += out_1[0];
-            }
-
-            let oth_w1 = self.p("v2.act_eq.other_fc1.weight");
-            let oth_b1 = self.p("v2.act_eq.other_fc1.bias");
-            let oth_w2 = self.p("v2.act_eq.other_fc2.weight");
-            let oth_b2 = self.p("v2.act_eq.other_fc2.bias");
-            for (slot, (act_id, assoc_tok)) in [
-                (37usize, &tok_reach),
-                (41usize, &tok_target),
-                (42usize, &tok_kan),
-                (43usize, &tok_target),
-                (44usize, &tok_yaochuu),
-                (45usize, &tok_target),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                pair_2d[0..d].copy_from_slice(assoc_tok);
-                pair_2d[d..2 * d].copy_from_slice(&h_ctx);
-                linear_into(oth_w1, Some(oth_b1), &pair_2d, &mut eq_mid);
-                for v in &mut eq_mid {
-                    *v = silu(*v);
-                }
-                let row = &oth_w2[slot * mid_p..(slot + 1) * mid_p];
-                let mut acc = oth_b2[slot];
-                for c in 0..mid_p {
-                    acc += row[c] * eq_mid[c];
-                }
-                policy_logits[act_id] += acc;
-            }
-        }
-
         // 4b. Zero-Sum Mean-Centered ValueHead (`v_dp[4] = raw - mean(raw)`)
         linear_into(
             self.p("value.fc1.weight"),
@@ -1257,18 +670,6 @@ impl PureCpuEngine {
             &sp_mid,
             &mut v_raw,
         );
-        if is_v2 {
-            let mut v_res = [0.0f32; 4];
-            linear_into(
-                self.p("v2.cond.value_residual.weight"),
-                None,
-                &e_cond,
-                &mut v_res,
-            );
-            for r in 0..4 {
-                v_raw[r] += v_res[r];
-            }
-        }
         let v_mean = 0.25 * (v_raw[0] + v_raw[1] + v_raw[2] + v_raw[3]);
         let v_dp = [
             v_raw[0] - v_mean,
@@ -1397,46 +798,6 @@ impl PureCpuEngine {
             probs = pr;
         }
 
-        // 5. Optional v2 `TableValueHead`, `HL-Gauss` 51-bin point delta EV, and Residual Oracle Critic
-        let (table_v_dp, table_expected_utility, kyoku_delta_ev) = if is_v2 {
-            let tv = self.eval_table_value_single(&pub_obs.table_obs, &e_cond);
-            let tu = rank_weights.0[0] * tv[0]
-                + rank_weights.0[1] * tv[1]
-                + rank_weights.0[2] * tv[2]
-                + rank_weights.0[3] * tv[3];
-
-            linear_into(
-                self.p("v2.hl_gauss.fc1.weight"),
-                Some(self.p("v2.hl_gauss.fc1.bias")),
-                &h_pool,
-                &mut sp_mid,
-            );
-            for v in &mut sp_mid {
-                *v = silu(*v);
-            }
-            let mut hlg_logits = [0.0f32; HL_GAUSS_BINS];
-            linear_into(
-                self.p("v2.hl_gauss.fc2.weight"),
-                Some(self.p("v2.hl_gauss.fc2.bias")),
-                &sp_mid,
-                &mut hlg_logits,
-            );
-            softmax_inplace(&mut hlg_logits);
-            let mut ev_pts = 0.0f32;
-            for (k, &pk) in hlg_logits.iter().enumerate() {
-                ev_pts += pk * hl_gauss_bin_center(k);
-            }
-            (tv, tu, ev_pts)
-        } else {
-            ([0.0f32; 4], 0.0f32, 0.0f32)
-        };
-
-        let oracle_v_dp = if is_v2 && cfg.has_oracle_critic {
-            ora_obs.map(|ora| self.forward_oracle_critic(ora, &h_final, &e_cond, &v_dp))
-        } else {
-            None
-        };
-
         InferenceOutput {
             policy_logits,
             masked_log_probs,
@@ -1446,135 +807,12 @@ impl PureCpuEngine {
             advantages,
             opp_wait_probs,
             opp_owns_probs,
-            table_v_dp,
-            table_expected_utility,
-            kyoku_delta_ev,
-            oracle_v_dp,
+            table_v_dp: [0.0f32; 4],
+            table_expected_utility: 0.0f32,
+            kyoku_delta_ev: 0.0f32,
+            oracle_v_dp: None,
         }
     }
-
-    #[allow(clippy::needless_range_loop)]
-    fn forward_oracle_critic(
-        &self,
-        ora: &HandsOnlyOracleObs,
-        h_final: &[f32],
-        e_cond: &[f32],
-        v_dp_public: &[f32; 4],
-    ) -> [f32; 4] {
-        let cfg = &self.weights.config;
-        let d = cfg.d_model;
-        let od = cfg.oracle_dim;
-        let cd = cfg.cond_dim;
-
-        let tp_w = self.p("v2.oracle_critic.tile_proj.weight");
-        let tp_b = self.p("v2.oracle_critic.tile_proj.bias");
-        let gp_w = self.p("v2.oracle_critic.glob_proj.weight");
-        let gp_b = self.p("v2.oracle_critic.glob_proj.bias");
-        let fuse_w = self.p("v2.oracle_critic.fuse_fc1.weight");
-        let fuse_b = self.p("v2.oracle_critic.fuse_fc1.bias");
-        let fuse_nw = self.p("v2.oracle_critic.fuse_norm.weight");
-
-        let mut o_tok = vec![0.0f32; od];
-        let mut fuse_in = vec![0.0f32; d + od];
-        let mut fuse_raw = vec![0.0f32; od];
-        let mut fuse_normed = vec![0.0f32; od];
-        let mut mean_tiles = vec![0.0f32; od];
-        let mut col_ora = [0.0f32; 24];
-
-        for t in 0..34usize {
-            for ch in 0..cfg.c_ora() {
-                col_ora[ch] = ora.spatial[ch * NUM_TILE_TOKENS + t];
-            }
-            linear_into(tp_w, Some(tp_b), &col_ora[..cfg.c_ora()], &mut o_tok);
-            fuse_in[0..d].copy_from_slice(&h_final[t * d..(t + 1) * d]);
-            fuse_in[d..d + od].copy_from_slice(&o_tok);
-            linear_into(fuse_w, Some(fuse_b), &fuse_in, &mut fuse_raw);
-            rmsnorm_into(
-                &fuse_raw,
-                fuse_nw,
-                None,
-                None,
-                cfg.rms_eps,
-                &mut fuse_normed,
-            );
-            for c in 0..od {
-                mean_tiles[c] += silu(fuse_normed[c]) / 34.0;
-            }
-        }
-
-        linear_into(gp_w, Some(gp_b), &ora.global, &mut o_tok);
-        fuse_in[0..d].copy_from_slice(&h_final[34 * d..35 * d]);
-        fuse_in[d..d + od].copy_from_slice(&o_tok);
-        linear_into(fuse_w, Some(fuse_b), &fuse_in, &mut fuse_raw);
-        rmsnorm_into(
-            &fuse_raw,
-            fuse_nw,
-            None,
-            None,
-            cfg.rms_eps,
-            &mut fuse_normed,
-        );
-        for v in &mut fuse_normed {
-            *v = silu(*v);
-        }
-
-        let mut head_in = vec![0.0f32; 2 * od + cd];
-        head_in[0..od].copy_from_slice(&mean_tiles);
-        head_in[od..2 * od].copy_from_slice(&fuse_normed);
-        head_in[2 * od..2 * od + cd].copy_from_slice(e_cond);
-
-        let mut h1 = vec![0.0f32; od];
-        linear_into(
-            self.p("v2.oracle_critic.head_fc1.weight"),
-            Some(self.p("v2.oracle_critic.head_fc1.bias")),
-            &head_in,
-            &mut h1,
-        );
-        for v in &mut h1 {
-            *v = silu(*v);
-        }
-        let mut raw4 = [0.0f32; 4];
-        linear_into(
-            self.p("v2.oracle_critic.head_fc2.weight"),
-            Some(self.p("v2.oracle_critic.head_fc2.bias")),
-            &h1,
-            &mut raw4,
-        );
-        let m = 0.25 * (raw4[0] + raw4[1] + raw4[2] + raw4[3]);
-        [
-            v_dp_public[0] + (raw4[0] - m),
-            v_dp_public[1] + (raw4[1] - m),
-            v_dp_public[2] + (raw4[2] - m),
-            v_dp_public[3] + (raw4[3] - m),
-        ]
-    }
-}
-
-fn pool_masked_tokens(
-    h_final: &[f32],
-    pub_spatial: &[f32; PUBLIC_SPATIAL_FLOATS],
-    ch_idx: usize,
-    d: usize,
-) -> Vec<f32> {
-    let mut out = vec![0.0f32; d];
-    let mut cnt = 0.0f32;
-    let base = ch_idx * NUM_TILE_TOKENS;
-    for t in 0..NUM_TILE_TOKENS {
-        let m = pub_spatial[base + t];
-        if m > 0.5 {
-            cnt += 1.0;
-            let src = &h_final[t * d..(t + 1) * d];
-            for c in 0..d {
-                out[c] += src[c];
-            }
-        }
-    }
-    if cnt > 0.0 {
-        for v in &mut out {
-            *v /= cnt;
-        }
-    }
-    out
 }
 
 /// Numerically stable `FP32` `SafeLogSoftmax` over a 46-bit `LegalActionMask`.

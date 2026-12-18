@@ -1,7 +1,7 @@
 //! Native `.safetensors` serialization & deserialization (`FP32` and `BF16` storage formats)
 //! with embedded `OBS_SPEC_VERSION` and `ModelConfig` metadata validation.
 
-use crate::config::ModelConfig;
+use crate::config::{ModelConfig, ModelGeneration};
 use crate::params::JanriWeights;
 use anyhow::{Context, Result, bail};
 use half::bf16;
@@ -126,6 +126,11 @@ impl JanriWeights {
             .context("missing 'model_config' in .safetensors metadata")?;
         let config: ModelConfig =
             serde_json::from_str(cfg_str).context("invalid 'model_config' JSON in .safetensors")?;
+        if config.generation == ModelGeneration::V2 && !config.is_ftt_v2 {
+            bail!(
+                "pre-FTT legacy v2 checkpoint format is retired; load `janri_v1_ppo.safetensors` (`v1`) or a `Janri v2` FTT checkpoint"
+            );
+        }
 
         let st = SafeTensors::deserialize(bytes).context("invalid safetensors payload")?;
 

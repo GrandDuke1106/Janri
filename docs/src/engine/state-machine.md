@@ -1,112 +1,107 @@
-# 状态机、46 维动作空间与双步微状态
+# 状态机：`v1` 46 维微状态与 `v2` 684 维原子动作层
 
-`crates/janri-core` 是 `Janri` 的纯内存无堆碎片规则状态机。它在完全不依赖动态多态或外部脚本的前提下，统一承载了实时自博弈采样（`GameState` 驱动随机牌山 `Wall`）、在线流式协议同步（`KyokuState::new_from_stream` 驱动 `mjai` 未知牌流）以及 100,000 局真实牌谱逐步合规审计。
+`crates/janri-core` 是 `Janri` 的纯内存多规则麻将状态机。在不破坏已发布 `Janri v1` 任何接口与测试的前提下，`janri-core` 在同一套底层规则与结算实现之上同时提供两套动作与步进视图：
+- **`Janri v1` 接口（`action.rs`）**：`46` 维紧凑动作空间（`0..=45`），通过回合内二步微状态处理立直宣言切牌、吃碰后切牌与多候选杠牌选择；
+- **`Janri v2` 接口（`v2_action.rs`）**：`684` 维全原子单步动作空间（`34 牌 × 20 动作族 + 4 全局`）与确定性**帧发射契约（Frame Emission Contract）**，支持同代 `v2` 或跨代 `v1 × v2` 同桌步进（`V2TableStepper`）。
 
 ---
 
-## 1. 决策阶段有限状态机 (`DecisionPhase`)
+## 1. 共享底层阶段状态机 (`DecisionPhase`)
 
-立直麻将的一个完整小局（`KyokuState`）并非简单的轮流单步马尔可夫过程：摸牌后的立直宣言与多候选开杠包含**回合内二步微决策（Intra-Turn Micro-States）**，而舍牌或加杠/暗杠后的他家响应则构成**多玩家并发优先级裁决（Multi-Claimant Priority Arbitration）**。
+麻将单小局（`KyokuState`）内的任意时刻由六种互斥的 `DecisionPhase` 描述：
 
-`janri-core` 将小局内的任意瞬间精确建模为**六种互斥决策阶段 `DecisionPhase`**（涵盖标准自摸回合、三类回合内后续微状态、统一的多人并发响应/抢杠窗口以及小局终态）：
-
-1. **`SelfTurn { actor }`**：发牌首巡、常规摸牌（`tsumo`）或开杠摸入岭上牌（`rinshan`）后的自摸主决策阶段（可切牌 `0..=36`、宣布立直 `37`、暗杠/加杠 `42`、自摸和牌 `43` 或九种九牌流局 `44`）；
-2. **`ReachDiscard { actor }`**：在 `SelfTurn` 选择 `37: Reach` 后进入的立直宣言切牌微状态（仅允许打出维持 `0` 向听的牌 `0..=36`）；
-3. **`MeldDiscard { actor }`**：在 `Claim` 完成吃（`38..=40`）或碰（`41`）后进入的无摸牌副露切牌微状态（由 `KyokuState::kuikae_forbidden: u64` 维护 34-bit 食替禁切位掩码，屏蔽现物与筋食替禁手牌，仅允许打出非禁切手牌 `0..=36`）；
-4. **`KanSelect { actor }`**：在 `SelfTurn` 手握 $\ge 2$ 种可暗杠/加杠候选并选择 `42: Kan` 后进入的杠牌选择微状态（置 `at_kan_select = 1.0` 路由至独立 `kan_select_head`，在 `0..=33` 中选定具体开杠牌种）；
-5. **`Claim { discarder, tile, is_aka, is_kakan, is_ankan }`（统一舍牌响应与抢杠窗口）**：当 `is_kakan == false && is_ankan == false` 时为常规舍牌响应窗口（其余具备合法荣和 `43`、碰 `41`、大明杠 `42` 或下家吃 `38..=40` 资格的玩家并发提交响应或 `45: Pass`）；当 `is_kakan == true` 或 `is_ankan == true` 时为加杠枪杠或国士无双抢暗杠窗口（具备枪杠资格的玩家选择 `43: Hora` 或 `45: Pass`）；
-6. **`Finished`（小局终态）**：和牌（`Hora`）或流局（`Ryukyoku`）结算完毕，等待推进下一小局或终局结算。
+1. **`SelfTurn { actor }`**：发牌首巡、常规自摸（`tsumo`）或岭上摸牌（`rinshan`）后的自摸主阶段；
+2. **`ReachDiscard { actor }`**：`v1` 模式下选择 `37: Reach` 后进入的立直宣言切牌微状态（`v2` 原子立直一步跨过该中间态直接落入 `Claim`）；
+3. **`MeldDiscard { actor }`**：完成吃或碰副露后的无摸牌切牌阶段，由 `kuikae_forbidden: u64` 屏蔽现物与筋食替禁手牌；
+4. **`KanSelect { actor }`**：`v1` 模式下当手牌存在 $\ge 2$ 种可暗杠/加杠牌且选择 `42: Kan` 时进入的杠选微状态（`v2` 的 `Kan` 动作直接绑定具体牌种，一步完成开杠）；
+5. **`Claim { discarder, tile, is_aka, is_kakan, is_ankan }`**：舍牌并发响应（荣和 > 碰/大明杠 > 下家吃）或加杠/国士暗杠抢杠窗口；
+6. **`Finished`**：和牌（`Hora`）或流局（`Ryukyoku`）结算完毕的小局终态。
 
 ```mermaid
-flowchart TD
-    START(["发牌结束 / 摸牌 (tsumo)"]) --> ST["SelfTurn { actor }
-自摸主决策阶段"]
+flowchart LR
+    START(["发牌 / 摸牌"]) --> ST["SelfTurn
+        自摸主阶段"]
+    ST -- "自摸 / 九种流局" --> FIN(["Finished
+        小局终态"])
+    ST -- "普通切牌 / v2 原子立直" --> CL["Claim
+        并发鸣牌 / 荣和 / 抢杠窗口"]
+    ST -- "v1: 37 Reach" --> RD["ReachDiscard
+        立直宣言微步"] --> CL
+    ST -- "v1: 多选 42 Kan" --> KS["KanSelect
+        杠选微步"] --> CL
+    ST -- "单选杠 / v2 原子 Kan" --> CL
 
-    ST -- "43: 自摸 / 44: 九种流局" --> FIN(["Finished 小局终态"])
-    ST -- "0..=36: 普通/赤五切牌" --> CL["Claim
-并发舍牌响应 / 抢杠窗口"]
-    ST -- "37: Reach 立直宣言" --> RD["ReachDiscard { actor }
-立直宣言切牌微步"]
-    ST -- "42: Kan (单候选直接开杠)" --> CL
-    ST -- "42: Kan (多候选杠牌)" --> KS["KanSelect { actor }
-独立杠选微步 (at_kan_select=1)"]
-
-    RD -- "0..=36: 打出听牌宣言牌" --> CL
-    KS -- "0..=33: 选定杠牌" --> CL
-
-    CL -- "最高优先级: 荣和 / 枪杠 (43)" --> FIN
-    CL -- "次优先级: 碰 (41) / 吃 (38..=40)" --> MD["MeldDiscard { actor }
-副露食替约束切牌微步"]
-    MD -- "0..=36: 打出非食替合法牌" --> CL
-    CL -- "明杠/加杠/暗杠 -> 摸岭上牌" --> ST
-    CL -- "全员 Pass (45) -> 下家摸牌 / 荒牌流局" --> ST
+    CL -- "荣和 / 抢杠" --> FIN
+    CL -- "碰 / 吃" --> MD["MeldDiscard
+        食替约束切牌"] --> CL
+    CL -- "开杠摸岭上 / 全员放弃摸下张" --> ST
 ```
 
-### `is_micro_followup()` 状态不变量
-在六种 `DecisionPhase` 中，全部三类回合内后续微状态——**`ReachDiscard { actor }`**、**`MeldDiscard { actor }`** 与 **`KanSelect { actor }`**——返回 `phase.is_micro_followup() == true`：
-- 它们与其前驱触发步（`Reach`、`Chi/Pon`、`Kan`）共享同一个物理巡目；
-- 在强化学习训练（特别是 `Janri v2` 的 `R-NaD` 轨迹回溯）中，跨步纯胜负 GAE 在跨越 `is_micro_followup() == true` 及强制步时强制置 $\gamma_t = 1.0, \lambda_t = 1.0$ 且**跨步 `r_reg` 反向累加恒为零**（防止前一步 `Chi/Pon/Reach/Kan` 承受双重 KL 惩罚），同时在所有非强制状态（`is_kl_active = !is_forced`）上保留局部解析磁铁 $D_{\text{KL}}(\pi_\theta(\cdot \mid s) \parallel \pi_{\text{reg}}(\cdot \mid s))$，确保 `ReachDiscard`、`MeldDiscard` 与 `KanSelect` 始终稳固锚定于磁铁策略。
-
 ---
 
-## 2. 规范 46 维动作空间 (`0..=45`) 完整契约
+## 2. `Janri v1`：46 维动作空间 (`0..=45`)
 
-`janri-core::action::Action` 将所有可能的玩家操作编码为紧凑的 `u8` 索引 `0..=45`（合法性掩码为单寄存器位集 `LegalActionMask(u64)`，位操作均为 $O(1)$ 指令）：
+`janri-core::action::Action` 将操作编码为 `u8` 索引 `0..=45`，合法动作集表示为 `LegalActionMask(u64)`：
 
-| 动作索引 | 标识符常量 | 适用阶段 (`DecisionPhase`) | 精确语义与消费规则 |
+| 动作索引 | 常量名 | 适用阶段 | 语义说明 |
 | :---: | :--- | :--- | :--- |
-| **`0..=8`** | `1m .. 9m` | `SelfTurn` / `MeldDiscard` / `ReachDiscard` / `KanSelect` | 常态为打出**非赤**万子 `1m..9m`（其中 `4` 严格指代**普通黑五万**）；在 `KanSelect` 阶段指代对万子 `1m..9m` 执行暗杠/加杠 |
-| **`9..=17`** | `1p .. 9p` | `SelfTurn` / `MeldDiscard` / `ReachDiscard` / `KanSelect` | 常态为打出**非赤**筒子 `1p..9p`（其中 `13` 严格指代**普通黑五筒**）；在 `KanSelect` 阶段指代对筒子 `1p..9p` 执行暗杠/加杠 |
-| **`18..=26`** | `1s .. 9s` | `SelfTurn` / `MeldDiscard` / `ReachDiscard` / `KanSelect` | 常态为打出**非赤**索子 `1s..9s`（其中 `22` 严格指代**普通黑五索**）；在 `KanSelect` 阶段指代对索子 `1s..9s` 执行暗杠/加杠 |
-| **`27..=33`** | `E, S, W, N, P, F, C` | `SelfTurn` / `MeldDiscard` / `ReachDiscard` / `KanSelect` | 常态为打出字牌（东南西北白发中）；在 `KanSelect` 阶段指代对该字牌执行暗杠/加杠 |
-| **`34`** | `DISCARD_AKA_5M` | `SelfTurn` / `MeldDiscard` / `ReachDiscard` | 打出**赤五万 (`5mr`)**（`KanSelect` 下恒为 `false`） |
-| **`35`** | `DISCARD_AKA_5P` | `SelfTurn` / `MeldDiscard` / `ReachDiscard` | 打出**赤五筒 (`5pr`)**（`KanSelect` 下恒为 `false`） |
-| **`36`** | `DISCARD_AKA_5S` | `SelfTurn` / `MeldDiscard` / `ReachDiscard` | 打出**赤五索 (`5sr`)**（`KanSelect` 下恒为 `false`） |
-| **`37`** | `REACH` | `SelfTurn` | 宣布立直（需门前清、1000 点以上、牌山剩余 `>= 4` 张且存在切牌后向听数为 `0` 的选择），下一步进入 `ReachDiscard` |
-| **`38`** | `CHI_LOW` | `Claim`（仅下家） | **低位吃**：被鸣之牌 `t` 作为顺子 `[t, t+1, t+2]` 中**最小（Lowest）**的一张，消耗手牌中的 `[t+1, t+2]`，下一步进入 `MeldDiscard` |
-| **`39`** | `CHI_MID` | `Claim`（仅下家） | **嵌张吃**：被鸣之牌 `t` 作为顺子 `[t-1, t, t+1]` 中**中间（Middle）**的一张，消耗手牌中的 `[t-1, t+1]`，下一步进入 `MeldDiscard` |
-| **`40`** | `CHI_HIGH` | `Claim`（仅下家） | **高位吃**：被鸣之牌 `t` 作为顺子 `[t-2, t-1, t]` 中**最大（Highest）**的一张，消耗手牌中的 `[t-2, t-1]`，下一步进入 `MeldDiscard` |
-| **`41`** | `PON` | `Claim` | 碰牌：消耗手牌中两张同种牌组成明刻（优先保留手牌赤宝牌，协议回放时对齐 `consumed`），下一步进入 `MeldDiscard` |
-| **`42`** | `KAN` | `Claim` / `SelfTurn` | 在 `Claim` 阶段为**大明杠 (`Daiminkan`)**；在 `SelfTurn` 阶段为**暗杠/加杠触发器**：当可杠候选数 $\lvert K_{\text{cand}}\rvert = 1$ 时单步直接完成开杠，当 $\lvert K_{\text{cand}}\rvert \ge 2$ 时进入 `KanSelect` 微状态 |
-| **`43`** | `HORA` | `SelfTurn` / `Claim` | 和牌：`SelfTurn` 下为**自摸 (Tsumo)**，`Claim` 常态下为**荣和 (Ron)**，`Claim { is_kakan / is_ankan }` 窗口下为**枪杠 (Chankan)**（必须满足 `0` 向听、有役且在荣和/枪杠时无任何振听） |
-| **`44`** | `RYUKYOKU` | `SelfTurn` | **九种九牌 (Kyushu Kyuhai)** 途中流局宣言（仅限第一巡无人鸣牌前、手牌含 `>= 9` 种不同幺九字牌且规则启用 `abortive_draws = true`） |
-| **`45`** | `PASS` | `Claim` | 放弃当前鸣牌或荣和机会（若放弃了可荣和的牌，立即触发同巡振听 `temp_furiten = true`，若已立直则触发永久立直振听 `riichi_furiten = true`） |
+| **`0..=33`** | `1m..9m, 1p..9p, 1s..9s, E..C` | `SelfTurn` / `MeldDiscard` / `ReachDiscard` / `KanSelect` | 常规阶段为打出对应**非红五**牌；`KanSelect` 阶段为选定该牌种执行暗杠或加杠 |
+| **`34..=36`** | `DISCARD_AKA_5M / 5P / 5S` | `SelfTurn` / `MeldDiscard` / `ReachDiscard` | 打出红五万（`5mr`）、红五筒（`5pr`）、红五索（`5sr`） |
+| **`37`** | `REACH` | `SelfTurn` | 宣布立直（门前清、分数 `>= 1000`、剩余牌山 `>= 4` 且存在听牌切法），下一步进入 `ReachDiscard` |
+| **`38..=40`** | `CHI_LOW / CHI_MID / CHI_HIGH` | `Claim`（仅下家） | 低位吃 `[t, t+1, t+2]`、嵌张吃 `[t-1, t, t+1]`、高位吃 `[t-2, t-1, t]`，下一步进入 `MeldDiscard` |
+| **`41`** | `PON` | `Claim` | 碰牌组成明刻，下一步进入 `MeldDiscard` |
+| **`42`** | `KAN` | `Claim` / `SelfTurn` | `Claim` 下为大明杠；`SelfTurn` 下若仅 1 种可杠牌则直接开杠，若 $\ge 2$ 种则进入 `KanSelect` |
+| **`43`** | `HORA` | `SelfTurn` / `Claim` | 自摸、荣和或抢杠和牌（需满足 `0` 向听、有役，荣和/抢杠需无振听） |
+| **`44`** | `RYUKYOKU` | `SelfTurn` | 第一巡无人鸣牌前的九种九牌途中流局 |
+| **`45`** | `PASS` | `Claim` | 放弃当前鸣牌或荣和（放弃可荣和牌会触发同巡振听或立直永久振听） |
 
 ---
 
-## 3. 关键合法性掩码不变量 (Critical Masking Invariants)
+## 3. `Janri v2`：684 维全原子单步动作层与帧发射契约 (`v2_action.rs`)
 
-在 100,000 局真实天凤牌谱审计中，以下四项极易在普通麻将实现中出错的边界规则均被 `janri-core` 严格锁定：
+在 `Janri v2` 中，为显式区分手切（`Tedashi`，包括摸到同种牌后主动打出手牌旧牌的空切迷彩）与摸切（`Tsumogiri`）、消除二步立直/选杠中间微状态，并精确控制副露是否消耗暗手红五，动作空间扩展为 **`684 = 34 × 20 + 4`**：
+- 前 `680` 维按 `action_id = tile_idx * 20 + family_id` 编排（其中 `tile_idx` 为 `0..34`，`family_id` 为 `0..20`）；
+- 后 `4` 维（`680..=683`）为花色无关的全局动作；
+- 合法动作掩码表示为定长位集 `V2LegalMask([u64; 11])`。
 
-### 3.1 单赤五排他掩码规则 (Single-Aka Exclusivity Rule)
-手牌数据结构 `HandCounts` 以 `counts[34]` 记录每种牌总张数（含赤五），并以 `aka: [bool; 3]` 记录是否持有 `5mr / 5pr / 5sr`。在生成切牌掩码时：
-- **仅持有赤五**（例如 `counts[4] == 1 && aka[0] == true`）：此时手中没有普通黑五万，动作 `4`（切黑五万）必须严格设为 **`false`**，唯有动作 `34`（`DISCARD_AKA_5M`）为 **`true`**！
-- **仅持有黑五**（`counts[4] >= 1 && aka[0] == false`）：动作 `4` 为 **`true`**，动作 `34` 严格为 **`false`**。
-- **同时持有黑五与赤五**（`counts[4] >= 2 && aka[0] == true`）：动作 `4` 与动作 `34` **同时为 `true`**，允许模型自主决定保留赤宝牌还是因防守/迷彩切出赤宝牌。
+### 3.1 逐牌 20 类动作族 (`V2TileFamily`, `0..=19`) 与 4 个全局动作 (`680..=683`)
 
-### 3.2 食替禁手与死锁前置拦截 (Kuikae & Deadlock Prevention)
-日本立直麻将禁止“食替”（鸣牌后同一巡立刻打出与所鸣面子构成完全等价替换的现物或筋牌，例如用 `4m, 5m` 执行 `ChiLow` 吃 `3m` 后当巡禁切 `3m` 与 `6m`；碰牌后当巡禁切第四张同种牌）。
-更微妙的是**鸣牌死锁前置拦截**：
-- 假设玩家已有 3 组副露，暗手仅剩 4 张牌 `4m, 5m, 6m, 6m`，此时上家打出 `3m`。
-- 如果允许其执行 `ChiLow`（消耗 `4m, 5m`），玩家手中将只剩下两张 `6m`，而 `6m` 恰为本次吃牌的筋食替禁切牌，导致玩家陷入无牌可打的死锁！
-- `janri-core::meld::can_chi` 与 `can_pon` 在生成 `Claim` 阶段合法动作掩码时，**预先模拟扣除副露牌并检查剩余暗手中是否至少存在 1 张非食替合法切牌**；若剩余牌全部被食替锁死，则直接将该 `Chi` / `Pon` 动作在 `Claim` 阶段屏蔽为 `false`。
+| 编码公式 / 索引 | 枚举名 | 适用窗口 | 原子语义与红五规则 |
+| :---: | :--- | :--- | :--- |
+| `20t + 0` / `20t + 1` | `Tedashi` / `TedashiRed` | `SelfTurn` / `MeldDiscard` | **手切**普通牌 $t$ / **手切**暗手红五（非本巡刚摸入的那张物理牌） |
+| `20t + 2` / `20t + 3` | `Tsumogiri` / `TsumogiriRed` | `SelfTurn` | **摸切**本巡刚摸入（`last_drawn`）的普通牌 $t$ / 红五 |
+| `20t + 4` / `20t + 5` | `RiichiTedashi` / `RiichiTedashiRed` | `SelfTurn` | **一步原子立直**并手切普通牌 $t$ / 手切红五宣言听牌 |
+| `20t + 6` / `20t + 7` | `RiichiTsumogiri` / `RiichiTsumogiriRed` | `SelfTurn` | **一步原子立直**并摸切刚摸入的普通牌 $t$ / 红五宣言听牌 |
+| `20t + 8` | `Kan` | `SelfTurn` | 对牌种 $t$ 执行**暗杠**（手牌持 4 张）或**加杠**（已碰 $t$ 且手牌持第 4 张，二者状态互斥唯一定位） |
+| `20t + 9` / `20t + 10` | `Tsumo` / `Ron` | `SelfTurn` / `Claim` | 以自摸牌 $t$ 自摸和牌 / 对待响应牌 $t$ 荣和或抢杠 |
+| `20t + 11` / `20t + 12` | `Pon` / `PonRed` | `Claim` | 碰目标牌 $t$：`Pon` 消耗**本家暗手 2 张普通牌**；`PonRed` 严格定义为**消耗本家暗手 1 张红五 + 1 张普通牌**（无论被碰的目标牌本身是否为红五） |
+| `20t + 13` | `OpenKan` | `Claim` | 对目标牌 $t$ 执行大明杠（消耗暗手全部 3 张同种牌） |
+| `20t + 14..=16` | `ChiLow` / `ChiMid` / `ChiHigh` | `Claim`（下家） | 低/嵌/高位吃目标牌 $t$，消耗**本家暗手 2 张普通搭子牌** |
+| `20t + 17..=19` | `ChiLowRed` / `ChiMidRed` / `ChiHighRed` | `Claim`（下家） | 低/嵌/高位吃目标牌 $t$，严格定义为**消耗本家暗手中的 1 张红五 + 1 张普通搭子牌** |
+| **`680`** | `PASS` | `Claim` | 本家在 `Claim` 窗口拥有至少一种合法吃/碰/杠/荣和资格时，主动选择放弃 |
+| **`681`** | `KYUUSHU` | `SelfTurn` | 第一巡无鸣牌前的九种九牌途中流局宣言 |
+| **`682`** | `DUMMY` | 占位保留 | 恒为非法（对齐 `684` 维结构布局） |
+| **`683`** | `NOOP` | 被动观测帧 | 本家在当前公开事件窗口无任何合法鸣牌或荣和资格时的唯一强制动作（`legal_count == 1`） |
 
-### 3.3 立直后暗杠结构不变性 (Post-Riichi Ankan Invariance)
-玩家宣布立直并成立后，摸入第四张同种牌能否暗杠遵循严格约束：
-1. **禁止送杠 (No Okurikan)**：拟暗杠的牌种必须包含**本巡刚刚自摸的那张牌**（不能把以前留在手里的四张牌延后开杠），且不能包含原本的听牌和牌张；
-2. **听牌集合严格不变 (`Tenhou` 标准)**：开杠前后手牌的 34-bit 听牌集合 `tenpai_waits_mask` 必须 100% 相同，且不破坏任何潜在役种成立性；
-3. **全分解面子严格不变 (`Mahjong Soul` / `M-League` 扩展开关 `strict_riichi_ankan_mentsu = true`)**：当手牌存在多种拆解（例如 `111234m` 既可看作刻子+顺子，也可参与三杯口/一气通贯等备选顺子拆解）时，只要该四张牌在**任意一种**有效听牌面子/七对子分解中充当了顺子或雀头的一部分，即禁止立直暗杠。
+由于动作索引满足 `action_id = tile * 20 + family`，对万/筒/索三门数牌 `0..27` 施加任意置换 $\sigma \in S_3$ 时，前 `540` 个数牌动作严格按牌行重排，字牌动作 `540..680` 与全局动作 `680..684` 保持不变。
 
-### 3.4 四杠散了、第五杠禁令与枪杠优先级
-- 全场累计开杠数已达 4 次时：若 4 个杠由 **2 名及以上不同玩家**开出，则在第四次开杠翻宝/弃牌落地且**无人荣和（枪杠或舍牌荣和）**的瞬间判定 `Suukaikan`（四杠散了）途中流局（M-League 规则无途中流局时则禁止全场开出第 5 杠）；若 4 个杠由同一名玩家独自包办（四杠子预备态），则游戏继续，但全场任何玩家（包括该玩家本人）均被禁止开出第 5 杠（`legal_actions` 屏蔽 `42: Kan`）。
-- 暗杠正常情况下不可被枪杠，**唯一例外为国士无双听牌抢暗杠**（由 `allow_kokushi_ankan_chankan` 控制，在天凤、雀魂与 M-League 中均默认开启）。
+### 3.2 帧发射契约 (`Frame Emission Contract`, 单小局 `<= 96` 帧)
+
+为了让有状态 `RingHistory` 完整观测全场每一次手切/摸切与副露的精确时序，同时控制单小局序列长度，`V2TableStepper` 与在线会话严格遵循以下帧发射规则：
+1. **对手暗摸不发帧**：对手从牌山摸牌（`mjai` 中 `pai: "?"`）不改变其他玩家的可见信息集，不发射冗余帧；
+2. **公开事件全员同步推进**：每当任一玩家完成公开出牌（进入 `Claim`）、暗杠或加杠时，其余三家均发射一帧推进各自的 `RingHistory`（有合法响应权者决策具体鸣牌或 `PASS`，无合法响应权者唯一合法动作为强制 `NOOP`）；每当某家完成吃、碰或大明杠亮明副露时，其余三家同样记录一帧 `NOOP` 观测，鸣牌家本人则在随后的 `MeldDiscard`（或大明杠岭上 `SelfTurn`）发射自身决策帧；
+3. **本家回合必发帧**：玩家自身的 `SelfTurn`（含立直后唯一合法动作 `Tsumogiri` 的强制帧）与 `MeldDiscard` 均发射一帧。
+
+由于一副牌山最多摸打 70 张活牌且最多开 4 次杠，任一座位在单小局内接收到的总帧数严格满足 $T_{\text{kyoku}} \le 96$，被 `W = 128` 的 `RingHistory` 窗口完整覆盖，无任何历史截断。
 
 ---
 
-## 4. 三重振听状态机 (`FuritenState`)
+## 4. 关键合法性掩码与振听规则
 
-`janri-core::furiten::FuritenState` 实时维护每位玩家的三种振听标志（并在 `PublicObs` 的 `global[59..62]` 与 `HandsOnlyOracleObs` 中完整暴露）：
+以下规则在 `v1` 与 `v2` 两套动作层中共享同一套底层校验逻辑：
 
-1. **舍牌振听 (`Sutehai` Furiten, `discarded_mask: u64`)**：以 34-bit 位集 `discarded_mask` 累积记录本家曾打出的全部牌种（**包括打出后被他家吃、碰、大明杠鸣走的牌**）。只要玩家当前的 34-bit 听牌掩码 `waits_mask`（含无役听牌张！）与之存在非空交集 `(waits_mask & discarded_mask) != 0`，即处于舍牌振听，禁止荣和（允许有役自摸）。
-2. **同巡振听 (`temp_furiten: bool`)**：未立直状态下，他家打出本家听牌范围内的牌（无论是否有役可和）而本家选择 `Pass` 未荣和，立刻置 `temp_furiten = true`；直至本家下一次摸牌或完成吃碰切牌（`MeldDiscard`）时自动清零。
-3. **立直永久振听 (`riichi_furiten: bool`)**：立直宣言成立后（含宣言牌本身被放过或立直后见逃任意一张本家听牌张，即便该张无役如后附片听），永久置 `riichi_furiten = true` 直至本小局结束。
+1. **红五与普通五精确区分**：手牌 `HandCounts` 同时记录 `counts[34]` 与 `aka: [bool; 3]`。当手中仅持红五而无黑五时，普通五切牌/普通吃碰被严格屏蔽；当同时持有黑五与红五时，两类动作同时开放（在 `v2` 中进一步按 `last_drawn` 是否为红五精确拆分 `Tedashi` / `TedashiRed` / `Tsumogiri` / `TsumogiriRed`）。
+2. **食替禁手与死锁前置拦截**：吃碰后同一巡禁止打出与所鸣面子构成等价替换的现物或筋食替牌；在生成 `Claim` 阶段 `Chi` / `Pon` 合法掩码前，预先模拟扣除副露消耗牌并确认剩余暗手至少存在 1 张非食替可切牌，否则直接屏蔽该鸣牌动作。
+3. **立直后暗杠约束**：禁止送杠；开杠前后 34-bit 听牌掩码必须一致；当规则启用 `strict_riichi_ankan_mentsu = true`（雀魂与 `M-League`）时，若该四张牌在任意有效听牌拆解中参与了顺子或雀头，即禁止立直暗杠。
+4. **四杠散了与抢杠**：两家及以上累计开满 4 杠且无人枪杠/荣和时触发四杠散了（无途中流局规则下则禁止开第 5 杠）；一人包办 4 杠允许继续对局但全场禁开第 5 杠；暗杠仅允许国士无双听牌抢暗杠。
+5. **三重振听 (`FuritenState`)**：实时维护舍牌振听（含曾打出后被他家鸣走的牌，且计入无役听牌张）、同巡临时振听与立直后见逃永久振听。

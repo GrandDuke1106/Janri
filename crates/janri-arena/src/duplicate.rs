@@ -11,19 +11,27 @@
 
 use crate::batcher::BatchClient;
 use crate::buffer::compute_terminal_v_dp;
+use crate::v2_runner::{
+    MAX_CONCURRENT_V2_SELF_PLAY_TABLES, V2MultiEngineRingPool, apply_stepper_tick_actions,
+};
 use anyhow::Result;
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use janri_core::{
     Action, DecisionPhase, GameState, KyokuOutcome, KyokuState, LegalActionMask, RankWeights,
-    RulesetConfig, TieBreakPolicy, Wall,
+    RulesetConfig, TieBreakPolicy, V2Action, V2LegalMask, V2TableStepper, Wall,
 };
-use janri_nn::InferenceGatingConfig;
-use janri_obs::PublicObs;
+use janri_nn::{
+    InferenceEngine, InferenceGatingConfig, ModelGeneration, V2_DEFAULT_EVAL_ALPHA,
+    V2InferenceOutput,
+};
+use janri_obs::{PublicObs, V2EntityObs};
 use janri_search::{PosteriorSearchEngine, SearchConfig};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 const CI95_Z: f64 = 1.96;
@@ -946,6 +954,86 @@ pub(crate) fn score_aivat_quad_outputs(
     outs: &[janri_nn::InferenceOutput],
     cand_seat: u8,
 ) -> (f64, f64) {
+    debug_assert_eq!(outs.len(), 4);
+    let c_idx = (cand_seat as usize) % 4;
+    let mut u_vals = [0.0_f64; 4];
+    let mut th_vals = [0.0_f64; 4];
+    for j in 0..4 {
+        u_vals[j] = outs[j].expected_utility as f64;
+        let dp = outs[j].v_dp;
+        th_vals[j] = 90.0 * (dp[0] as f64) + 45.0 * (dp[1] as f64) - 135.0 * (dp[3] as f64);
+    }
+    let u_mean = 0.25 * (u_vals[0] + u_vals[1] + u_vals[2] + u_vals[3]);
+    let th_mean = 0.25 * (th_vals[0] + th_vals[1] + th_vals[2] + th_vals[3]);
+    (u_vals[c_idx] - u_mean, th_vals[c_idx] - th_mean)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_aivat_13tile_v2_obs_quad(
+    out: &mut Vec<V2EntityObs>,
+    rules: RulesetConfig,
+    round_number: u8,
+    honba: u8,
+    kyotaku: u8,
+    scores: [i32; 4],
+    table_history: [janri_core::SeatGameHistory; 4],
+    wall: &Wall,
+    cand_seat: u8,
+    cand_rw: RankWeights,
+) {
+    let init_hands = wall.initial_hands();
+    let dora_card = wall.initial_dora_indicator();
+    let dora_tile = dora_card.tile34();
+    let dora_aka_mask = if dora_card.is_aka() {
+        dora_tile.aka_slot().map_or(0u8, |slot| 1u8 << slot)
+    } else {
+        0u8
+    };
+    let oya = round_number % 4;
+    let cand_idx = (cand_seat as usize) % 4;
+
+    out.reserve(4);
+    for hand_cards in &init_hands {
+        let mut hc = janri_shanten::HandCounts::new();
+        for &c in hand_cards {
+            hc.add(c.tile34(), c.is_aka());
+        }
+        let mut players: [janri_core::PlayerState; 4] = Default::default();
+        for (s, pl) in players.iter_mut().enumerate() {
+            if s == cand_idx {
+                pl.hand = hc;
+                pl.unknown_tiles = 0;
+            } else {
+                pl.unknown_tiles = 13;
+            }
+        }
+        let mut ks = KyokuState::new_from_stream(
+            rules,
+            round_number / 4,
+            round_number % 4,
+            honba,
+            kyotaku,
+            oya,
+            scores,
+            dora_tile,
+            players,
+        );
+        ks.dora_indicator_aka_mask = dora_aka_mask;
+        ks.live_remaining = 70;
+        ks.table_history = table_history;
+        ks.phase = DecisionPhase::SelfTurn { actor: oya };
+        out.push(V2EntityObs::encode(
+            &ks,
+            cand_seat,
+            cand_rw,
+            V2_DEFAULT_EVAL_ALPHA,
+            false,
+        ));
+    }
+}
+
+#[inline]
+fn score_aivat_quad_v2_outputs(outs: &[V2InferenceOutput], cand_seat: u8) -> (f64, f64) {
     debug_assert_eq!(outs.len(), 4);
     let c_idx = (cand_seat as usize) % 4;
     let mut u_vals = [0.0_f64; 4];
@@ -1960,28 +2048,643 @@ pub fn evaluate_duplicate_4seat(
     }
 
     let total_games = 4 * n;
-    let use_search = cfg
-        .challenger_search
-        .as_ref()
-        .is_some_and(|s| s.sampler.num_worlds > 0);
+    let is_any_v2 = candidate.engine().generation() == ModelGeneration::V2
+        || baseline.engine().generation() == ModelGeneration::V2;
 
-    let raw_outcomes: Vec<SingleDuplicateGameResult> = if use_search {
-        (0..total_games)
-            .into_par_iter()
-            .map(|flat_idx| {
-                let set_idx = flat_idx / 4;
-                let cand_seat = (flat_idx % 4) as u8;
-                let wall_seed = cfg
-                    .base_seed
-                    .wrapping_add((set_idx as u64).wrapping_mul(GOLDEN_GAMMA));
-                play_duplicate_game(wall_seed, cand_seat, candidate, baseline, cfg)
-            })
-            .collect()
+    let raw_outcomes: Vec<SingleDuplicateGameResult> = if is_any_v2 {
+        let indices: Vec<usize> = (0..total_games).collect();
+        let pairs = play_duplicate_v2_or_crossgen_indices(
+            &indices,
+            candidate.engine(),
+            baseline.engine(),
+            cfg,
+        );
+        pairs.into_iter().map(|(_, r)| r).collect()
     } else {
-        evaluate_duplicate_rolling_vectorized(total_games, candidate, baseline, cfg)
+        let use_search = cfg
+            .challenger_search
+            .as_ref()
+            .is_some_and(|s| s.sampler.num_worlds > 0);
+        if use_search {
+            (0..total_games)
+                .into_par_iter()
+                .map(|flat_idx| {
+                    let set_idx = flat_idx / 4;
+                    let cand_seat = (flat_idx % 4) as u8;
+                    let wall_seed = cfg
+                        .base_seed
+                        .wrapping_add((set_idx as u64).wrapping_mul(GOLDEN_GAMMA));
+                    play_duplicate_game(wall_seed, cand_seat, candidate, baseline, cfg)
+                })
+                .collect()
+        } else {
+            evaluate_duplicate_rolling_vectorized(total_games, candidate, baseline, cfg)
+        }
     };
 
     aggregate_duplicate_outcomes(n, &raw_outcomes, cfg)
+}
+
+/// Vectorized stateful `RingHistory` + Cross-Generation (`V2 vs V2`, `V2 vs V1`, `V1 vs V2`)
+/// 4-seat symmetric duplicate evaluator over an arbitrary list of `flat_indices` (`flat_idx = 4 * wall_set_idx + cand_seat`),
+/// shared seamlessly by single-node `evaluate_duplicate_4seat` and distributed `WorkerCoordinator / run_worker`!
+#[allow(clippy::needless_range_loop)]
+pub(crate) fn play_duplicate_v2_or_crossgen_indices(
+    flat_indices: &[usize],
+    cand_eng: &Arc<InferenceEngine>,
+    base_eng: &Arc<InferenceEngine>,
+    cfg: &DuplicateConfig,
+) -> Vec<(usize, SingleDuplicateGameResult)> {
+    if flat_indices.is_empty() {
+        return Vec::new();
+    }
+
+    struct ActiveV2DupTable {
+        flat_idx: usize,
+        wall_seed: u64,
+        cand_seat: u8,
+        seat_engines: [Arc<InferenceEngine>; 4],
+        is_v2_seat: [bool; 4],
+        ring_slots: [Option<u32>; 4],
+        game: GameState,
+        stepper: V2TableStepper,
+        kyoku_start_scores: [i32; 4],
+        cur_round_number: u8,
+        safety_ticks: usize,
+        cand_non_forced_decisions: usize,
+        cand_search_triggered_decisions: usize,
+        aivat_v1_obs: Vec<PublicObs>,
+        aivat_v2_obs: Vec<V2EntityObs>,
+        cand_accum: SideStatsAccum,
+        anchor_accum: SideStatsAccum,
+    }
+
+    let cand_rw = cfg.ruleset.rank_weights;
+    let base_rw = if cfg.anchor_zero_cond {
+        RankWeights::TENHOU
+    } else {
+        cfg.ruleset.rank_weights
+    };
+    let base_is_v2 = base_eng.generation() == ModelGeneration::V2;
+
+    let max_slots = flat_indices.len().min(MAX_CONCURRENT_V2_SELF_PLAY_TABLES);
+    let mut ring_pool = V2MultiEngineRingPool::new();
+    let aivat_v2_slot = if base_is_v2 {
+        ring_pool.acquire_slot(base_eng)
+    } else {
+        None
+    };
+
+    let mut slots: Vec<Option<ActiveV2DupTable>> = (0..max_slots).map(|_| None).collect();
+    let mut cursor = 0usize;
+    let mut active_count = 0usize;
+    let mut finished_tables: Vec<ActiveV2DupTable> = Vec::with_capacity(flat_indices.len());
+
+    let spawn_dup_table =
+        |flat_idx: usize, ring_pool: &mut V2MultiEngineRingPool| -> ActiveV2DupTable {
+            let set_idx = flat_idx / 4;
+            let cand_seat = (flat_idx % 4) as u8;
+            let wall_seed = cfg
+                .base_seed
+                .wrapping_add((set_idx as u64).wrapping_mul(GOLDEN_GAMMA));
+            let game = GameState::new(cfg.ruleset, wall_seed);
+            let seat_engines: [Arc<InferenceEngine>; 4] = std::array::from_fn(|s| {
+                if s as u8 == cand_seat {
+                    Arc::clone(cand_eng)
+                } else {
+                    Arc::clone(base_eng)
+                }
+            });
+            let is_v2_seat: [bool; 4] =
+                std::array::from_fn(|s| seat_engines[s].generation() == ModelGeneration::V2);
+            let ring_slots: [Option<u32>; 4] =
+                std::array::from_fn(|s| ring_pool.acquire_slot(&seat_engines[s]));
+            let stepper = V2TableStepper::new(&game.kyoku, is_v2_seat);
+            let kyoku_start_scores = game.kyoku.scores;
+            let cur_round_number = game.round_number;
+
+            let mut aivat_v1_obs = Vec::new();
+            let mut aivat_v2_obs = Vec::new();
+            let wall0 = Wall::from_seed(wall_seed, 0);
+            if base_is_v2 {
+                push_aivat_13tile_v2_obs_quad(
+                    &mut aivat_v2_obs,
+                    game.rules,
+                    0,
+                    0,
+                    0,
+                    game.scores,
+                    game.table_history,
+                    &wall0,
+                    cand_seat,
+                    cand_rw,
+                );
+            } else {
+                push_aivat_13tile_obs_quad(
+                    &mut aivat_v1_obs,
+                    game.rules,
+                    0,
+                    0,
+                    0,
+                    game.scores,
+                    game.table_history,
+                    &wall0,
+                    cand_seat,
+                );
+            }
+
+            ActiveV2DupTable {
+                flat_idx,
+                wall_seed,
+                cand_seat,
+                seat_engines,
+                is_v2_seat,
+                ring_slots,
+                game,
+                stepper,
+                kyoku_start_scores,
+                cur_round_number,
+                safety_ticks: 0,
+                cand_non_forced_decisions: 0,
+                cand_search_triggered_decisions: 0,
+                aivat_v1_obs,
+                aivat_v2_obs,
+                cand_accum: SideStatsAccum::default(),
+                anchor_accum: SideStatsAccum::default(),
+            }
+        };
+
+    loop {
+        for s_opt in &mut slots {
+            if s_opt.is_none() && cursor < flat_indices.len() {
+                let f_idx = flat_indices[cursor];
+                cursor += 1;
+                *s_opt = Some(spawn_dup_table(f_idx, &mut ring_pool));
+                active_count += 1;
+            }
+        }
+        if active_count == 0 {
+            break;
+        }
+
+        // Settle completed kyokus (with synchronized `(round_number, honba)` walls!) & retire finished games
+        for s_opt in &mut slots {
+            let mut game_done = false;
+            if let Some(tbl) = s_opt.as_mut() {
+                while !tbl.game.is_game_over
+                    && tbl.game.kyoku.phase == DecisionPhase::Finished
+                    && tbl.stepper.pending_v2_frames_mask() == 0
+                    && tbl.stepper.pending_v1_actions_mask() == 0
+                {
+                    let outcome = tbl
+                        .game
+                        .kyoku
+                        .outcome
+                        .clone()
+                        .expect("finished kyoku has outcome");
+                    record_kyoku_tactical_stats(
+                        &tbl.game.kyoku,
+                        tbl.cur_round_number,
+                        tbl.kyoku_start_scores,
+                        &outcome,
+                        tbl.cand_seat,
+                        &mut tbl.cand_accum,
+                        &mut tbl.anchor_accum,
+                    );
+
+                    tbl.game.scores = tbl.game.kyoku.scores;
+                    tbl.game.kyotaku = tbl.game.kyoku.kyotaku;
+                    tbl.game
+                        .kyoku
+                        .record_completed_into_history(&mut tbl.game.table_history);
+                    if let Some((nr, nh, nk, sc)) = GameState::compute_next_kyoku_params(
+                        &tbl.game.rules,
+                        tbl.game.round_number,
+                        tbl.game.honba,
+                        tbl.game.kyotaku,
+                        tbl.game.scores,
+                        &outcome,
+                    ) {
+                        tbl.game.round_number = nr;
+                        tbl.game.honba = nh;
+                        tbl.game.kyotaku = nk;
+                        tbl.game.kyoku_counter += 1;
+                        let kyoku_salt = ((nr as u64) << 16) | (nh as u64);
+                        let synced_wall = Wall::from_seed(tbl.wall_seed, kyoku_salt);
+                        if base_is_v2 {
+                            push_aivat_13tile_v2_obs_quad(
+                                &mut tbl.aivat_v2_obs,
+                                tbl.game.rules,
+                                nr,
+                                nh,
+                                nk,
+                                sc,
+                                tbl.game.table_history,
+                                &synced_wall,
+                                tbl.cand_seat,
+                                cand_rw,
+                            );
+                        } else {
+                            push_aivat_13tile_obs_quad(
+                                &mut tbl.aivat_v1_obs,
+                                tbl.game.rules,
+                                nr,
+                                nh,
+                                nk,
+                                sc,
+                                tbl.game.table_history,
+                                &synced_wall,
+                                tbl.cand_seat,
+                            );
+                        }
+                        let mut next_k = KyokuState::new_with_wall(
+                            tbl.game.rules,
+                            nr / 4,
+                            nr % 4,
+                            nh,
+                            nk,
+                            sc,
+                            synced_wall,
+                        );
+                        next_k.table_history = tbl.game.table_history;
+                        tbl.game.kyoku = next_k;
+                        tbl.kyoku_start_scores = tbl.game.kyoku.scores;
+                        tbl.cur_round_number = tbl.game.round_number;
+                        for s in 0..4 {
+                            if let Some(rslot) = tbl.ring_slots[s] {
+                                tbl.seat_engines[s].v2_pool_reset_slots(&[rslot]);
+                            }
+                        }
+                        tbl.stepper = V2TableStepper::new(&tbl.game.kyoku, tbl.is_v2_seat);
+                    } else {
+                        tbl.game.is_game_over = true;
+                        let (ranks, utils) = tbl
+                            .game
+                            .rules
+                            .settle_final_game(tbl.game.scores, tbl.game.kyotaku);
+                        tbl.game.final_ranks = Some(ranks);
+                        tbl.game.final_utilities = Some(utils);
+                    }
+                }
+
+                if tbl.game.is_game_over {
+                    game_done = true;
+                } else {
+                    tbl.safety_ticks += 1;
+                    assert!(
+                        tbl.safety_ticks <= 50_000,
+                        "Cross-gen duplicate game (wall_seed={}, cand_seat={}) exceeded 50,000 ticks",
+                        tbl.wall_seed,
+                        tbl.cand_seat
+                    );
+                }
+            }
+            if game_done {
+                let done = s_opt.take().unwrap();
+                for s in 0..4 {
+                    ring_pool.release_slot(&done.seat_engines[s], done.ring_slots[s]);
+                }
+                active_count -= 1;
+                finished_tables.push(done);
+            }
+        }
+        if active_count == 0 && cursor >= flat_indices.len() {
+            break;
+        }
+        if slots.iter().all(Option::is_none) {
+            continue;
+        }
+
+        // Encode all pending V2 frames (`alpha = 0.003`) & V1 actions in parallel
+        struct DupV2Req {
+            table_idx: usize,
+            seat: u8,
+            ring_slot: u32,
+            mask: V2LegalMask,
+            rw: RankWeights,
+            obs: V2EntityObs,
+        }
+        struct DupV1Req {
+            table_idx: usize,
+            seat: u8,
+            is_cand: bool,
+            mask: LegalActionMask,
+            rw: RankWeights,
+            pub_obs: PublicObs,
+        }
+
+        #[allow(clippy::type_complexity)]
+        let encoded: Vec<(
+            Vec<(usize, Arc<InferenceEngine>, DupV2Req)>,
+            Vec<(usize, Arc<InferenceEngine>, DupV1Req)>,
+        )> = slots
+            .par_iter()
+            .enumerate()
+            .filter_map(|(t_idx, s_opt)| {
+                let tbl = s_opt.as_ref()?;
+                let awaiting_dmk = tbl.stepper.is_awaiting_daiminkan_noop();
+                let mut v2_reqs = Vec::with_capacity(4);
+                let mut v1_reqs = Vec::with_capacity(2);
+                for seat in 0..4u8 {
+                    let s = seat as usize;
+                    let is_cand = seat == tbl.cand_seat;
+                    let rw = if is_cand { cand_rw } else { base_rw };
+                    let eng = Arc::clone(&tbl.seat_engines[s]);
+                    let ptr_k = Arc::as_ptr(&eng) as usize;
+                    if tbl.stepper.has_pending_v2_frame(seat) {
+                        let mask = tbl.stepper.pending_v2_legal_mask(&tbl.game.kyoku, seat);
+                        let obs = V2EntityObs::encode(
+                            &tbl.game.kyoku,
+                            seat,
+                            rw,
+                            V2_DEFAULT_EVAL_ALPHA,
+                            awaiting_dmk,
+                        );
+                        v2_reqs.push((
+                            ptr_k,
+                            eng,
+                            DupV2Req {
+                                table_idx: t_idx,
+                                seat,
+                                ring_slot: tbl.ring_slots[s].unwrap(),
+                                mask,
+                                rw,
+                                obs,
+                            },
+                        ));
+                    } else if tbl.stepper.has_pending_v1_action(seat) {
+                        let mask = tbl.game.kyoku.legal_actions(seat);
+                        if !mask.is_empty() {
+                            let pub_obs = PublicObs::encode(&tbl.game.kyoku, seat);
+                            v1_reqs.push((
+                                ptr_k,
+                                eng,
+                                DupV1Req {
+                                    table_idx: t_idx,
+                                    seat,
+                                    is_cand,
+                                    mask,
+                                    rw,
+                                    pub_obs,
+                                },
+                            ));
+                        }
+                    }
+                }
+                Some((v2_reqs, v1_reqs))
+            })
+            .collect();
+
+        let mut v2_groups: HashMap<usize, (Arc<InferenceEngine>, Vec<DupV2Req>)> = HashMap::new();
+        let mut v1_groups: HashMap<(usize, bool), (Arc<InferenceEngine>, Vec<DupV1Req>)> =
+            HashMap::new();
+        for (v2s, v1s) in encoded {
+            for (k, eng, r) in v2s {
+                v2_groups
+                    .entry(k)
+                    .or_insert_with(|| (eng, Vec::new()))
+                    .1
+                    .push(r);
+            }
+            for (k, eng, r) in v1s {
+                if r.mask.is_forced() {
+                    // Skip V1 neural forward on single-action forced moves
+                    v1_groups
+                        .entry((0, false))
+                        .or_insert_with(|| (eng, Vec::new()))
+                        .1
+                        .push(r);
+                } else {
+                    v1_groups
+                        .entry((k, r.is_cand))
+                        .or_insert_with(|| (eng, Vec::new()))
+                        .1
+                        .push(r);
+                }
+            }
+        }
+
+        let mut chosen_v2_by_tbl: Vec<[Option<V2Action>; 4]> = vec![[None; 4]; slots.len()];
+        let mut chosen_v1_by_tbl: Vec<[Option<Action>; 4]> = vec![[None; 4]; slots.len()];
+        let mut cand_nf_inc: Vec<usize> = vec![0; slots.len()];
+
+        for (_, (eng, reqs)) in v2_groups {
+            let b = reqs.len();
+            let mut rslots = Vec::with_capacity(b);
+            let mut frames = Vec::with_capacity(b);
+            let mut masks = Vec::with_capacity(b);
+            let mut rws = Vec::with_capacity(b);
+            for r in &reqs {
+                rslots.push(r.ring_slot);
+                frames.push(r.obs);
+                masks.push(r.mask);
+                rws.push(r.rw);
+            }
+            let outs = eng.v2_pool_forward_batch(&rslots, true, &frames, None, &masks, &rws);
+            for (r, out) in reqs.into_iter().zip(outs) {
+                if !r.mask.is_forced()
+                    && slots[r.table_idx]
+                        .as_ref()
+                        .is_some_and(|t| t.cand_seat == r.seat)
+                {
+                    cand_nf_inc[r.table_idx] += 1;
+                }
+                chosen_v2_by_tbl[r.table_idx][r.seat as usize] = Some(out.greedy_action(r.mask));
+            }
+        }
+
+        for ((ptr_k, is_cand), (eng, reqs)) in v1_groups {
+            if ptr_k == 0 {
+                for r in reqs {
+                    chosen_v1_by_tbl[r.table_idx][r.seat as usize] = r.mask.first_action();
+                }
+                continue;
+            }
+            let b = reqs.len();
+            let mut pubs = Vec::with_capacity(b);
+            let mut masks = Vec::with_capacity(b);
+            let mut rws = Vec::with_capacity(b);
+            for r in &reqs {
+                pubs.push(r.pub_obs.clone());
+                masks.push(r.mask);
+                rws.push(r.rw);
+            }
+            let gating = if is_cand {
+                cfg.gating
+            } else {
+                cfg.anchor_gating
+            };
+            let outs = eng.forward_batch(&pubs, None, &masks, &rws, gating);
+            for (r, out) in reqs.into_iter().zip(outs) {
+                if r.is_cand {
+                    cand_nf_inc[r.table_idx] += 1;
+                }
+                chosen_v1_by_tbl[r.table_idx][r.seat as usize] = Some(out.greedy_action(r.mask));
+            }
+        }
+
+        slots
+            .par_iter_mut()
+            .zip(
+                chosen_v2_by_tbl
+                    .into_par_iter()
+                    .zip(chosen_v1_by_tbl.into_par_iter())
+                    .zip(cand_nf_inc.into_par_iter()),
+            )
+            .for_each(|(s_opt, ((cv2, cv1), nf))| {
+                if let Some(tbl) = s_opt.as_mut() {
+                    tbl.cand_non_forced_decisions += nf;
+                    apply_stepper_tick_actions(&mut tbl.stepper, &mut tbl.game.kyoku, &cv2, &cv1)
+                        .expect("duplicate legal stepper tick must succeed");
+                }
+            });
+    }
+
+    ring_pool.release_slot(base_eng, aivat_v2_slot);
+    finished_tables.sort_by_key(|t| t.flat_idx);
+
+    // Batch-evaluate 13-tile 4-hand rotation AIVAT across all finished duplicate games!
+    let mut aivat_corrs: Vec<(f64, f64)> = vec![(0.0, 0.0); finished_tables.len()];
+    if base_is_v2 {
+        let a_slot = aivat_v2_slot.unwrap_or(0);
+        base_eng.v2_pool_init((a_slot as usize) + 1);
+        base_eng.v2_pool_reset_slots(&[a_slot]);
+        let mut flat_v2_obs = Vec::new();
+        let mut quad_meta = Vec::new();
+        for (idx, tbl) in finished_tables.iter().enumerate() {
+            let n_q = tbl.aivat_v2_obs.len() / 4;
+            for _ in 0..n_q {
+                quad_meta.push((idx, tbl.cand_seat));
+            }
+            flat_v2_obs.extend_from_slice(&tbl.aivat_v2_obs);
+        }
+        const CHUNK: usize = 256;
+        let mut start = 0usize;
+        let mut q_cur = 0usize;
+        while start < flat_v2_obs.len() {
+            let end = (start + CHUNK).min(flat_v2_obs.len());
+            let len = end - start;
+            let slot_vec = vec![a_slot; len];
+            let mask_vec = vec![V2LegalMask::NOOP_ONLY; len];
+            let rw_vec = vec![cand_rw; len];
+            let outs = base_eng.v2_pool_forward_batch(
+                &slot_vec,
+                false, // commit = false keeps `a_slot` at `total_steps = 0` for every item!
+                &flat_v2_obs[start..end],
+                None,
+                &mask_vec,
+                &rw_vec,
+            );
+            for chunk in outs.as_chunks::<4>().0 {
+                let (idx, c_seat) = quad_meta[q_cur];
+                q_cur += 1;
+                let (du, dth) = score_aivat_quad_v2_outputs(chunk, c_seat);
+                aivat_corrs[idx].0 += du;
+                aivat_corrs[idx].1 += dth;
+            }
+            start = end;
+        }
+    } else {
+        let mut flat_v1_obs = Vec::new();
+        let mut quad_meta = Vec::new();
+        for (idx, tbl) in finished_tables.iter().enumerate() {
+            let n_q = tbl.aivat_v1_obs.len() / 4;
+            for _ in 0..n_q {
+                quad_meta.push((idx, tbl.cand_seat));
+            }
+            flat_v1_obs.extend_from_slice(&tbl.aivat_v1_obs);
+        }
+        const CHUNK: usize = 512;
+        let empty_masks = [LegalActionMask::EMPTY; CHUNK];
+        let rws = [cand_rw; CHUNK];
+        let mut start = 0usize;
+        let mut q_cur = 0usize;
+        while start < flat_v1_obs.len() {
+            let end = (start + CHUNK).min(flat_v1_obs.len());
+            let len = end - start;
+            let outs = base_eng.forward_batch(
+                &flat_v1_obs[start..end],
+                None,
+                &empty_masks[..len],
+                &rws[..len],
+                cfg.anchor_gating,
+            );
+            for chunk in outs.as_chunks::<4>().0 {
+                let (idx, c_seat) = quad_meta[q_cur];
+                q_cur += 1;
+                let (du, dth) = score_aivat_quad_outputs(chunk, c_seat);
+                aivat_corrs[idx].0 += du;
+                aivat_corrs[idx].1 += dth;
+            }
+            start = end;
+        }
+    }
+
+    finished_tables
+        .into_iter()
+        .zip(aivat_corrs)
+        .map(|(mut tbl, (au_corr, ath_corr))| {
+            let all_v_dp =
+                compute_terminal_v_dp(&tbl.game.rules, tbl.game.scores, tbl.game.kyotaku);
+            let exact_final_scores =
+                compute_final_exact_scores(&tbl.game.rules, tbl.game.scores, tbl.game.kyotaku);
+            let start_score_f = tbl.game.rules.start_score as f64;
+            let mut cand_probs_out = [0.25_f64; 4];
+
+            for (s, &v_dp) in all_v_dp.iter().enumerate() {
+                let mut probs = [
+                    (v_dp[0] as f64 + 0.25).clamp(0.0, 1.0),
+                    (v_dp[1] as f64 + 0.25).clamp(0.0, 1.0),
+                    (v_dp[2] as f64 + 0.25).clamp(0.0, 1.0),
+                    (v_dp[3] as f64 + 0.25).clamp(0.0, 1.0),
+                ];
+                let p_sum: f64 = probs.iter().sum();
+                if p_sum > 1e-9 {
+                    for p in &mut probs {
+                        *p /= p_sum;
+                    }
+                } else {
+                    probs = [0.25; 4];
+                }
+                let acc = if s == tbl.cand_seat as usize {
+                    cand_probs_out = probs;
+                    &mut tbl.cand_accum
+                } else {
+                    &mut tbl.anchor_accum
+                };
+                acc.games += 1;
+                for (dst, &p) in acc.rank_counts.iter_mut().zip(probs.iter()) {
+                    *dst += p;
+                }
+                if tbl.game.scores[s] < 0 {
+                    acc.tobi_count += 1;
+                }
+                acc.game_delta_score_sum += exact_final_scores[s] - start_score_f;
+            }
+
+            let c_idx = tbl.cand_seat as usize;
+            let util = tbl.game.final_utilities.unwrap()[c_idx];
+            let rank_1based = 1.0 * cand_probs_out[0]
+                + 2.0 * cand_probs_out[1]
+                + 3.0 * cand_probs_out[2]
+                + 4.0 * cand_probs_out[3];
+
+            (
+                tbl.flat_idx,
+                SingleDuplicateGameResult {
+                    cand_rank_1based: rank_1based,
+                    cand_rank_probs: cand_probs_out,
+                    cand_final_utility: util,
+                    cand_aivat_u_corr: au_corr,
+                    cand_aivat_th_corr: ath_corr,
+                    cand_non_forced_decisions: tbl.cand_non_forced_decisions,
+                    cand_search_triggered_decisions: tbl.cand_search_triggered_decisions,
+                    cand_accum: tbl.cand_accum,
+                    anchor_accum: tbl.anchor_accum,
+                },
+            )
+        })
+        .collect()
 }
 
 pub(crate) fn aggregate_duplicate_outcomes(

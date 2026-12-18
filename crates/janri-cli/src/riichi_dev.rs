@@ -15,8 +15,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use chrono::Utc;
 use janri_core::mjai::{decode_mjai_chi, parse_known_tile};
-use janri_core::{Action, KyokuState, LegalActionMask, MjaiEvent, RankWeights, RulesetConfig};
-use janri_nn::{InferenceEngine, InferenceGatingConfig, InferenceOutput};
+use janri_core::{
+    Action, DecisionPhase, KyokuState, LegalActionMask, MjaiEvent, RankWeights, RulesetConfig,
+    V2Action, V2LegalMask, V2TileFamily, v2_action_to_mjai_response,
+};
+use janri_nn::{InferenceEngine, InferenceGatingConfig, InferenceOutput, ModelGeneration};
 use janri_search::SearchConfig;
 use janri_shanten::{MjaiTile, Tile34, Tile136};
 use serde::{Deserialize, Serialize};
@@ -753,6 +756,10 @@ fn select_best_allowed_fallback(
     session: &LiveMjaiSession,
     engine: &InferenceEngine,
 ) -> Value {
+    if engine.generation() == ModelGeneration::V2 {
+        return select_best_allowed_fallback_v2(allowed, session, engine);
+    }
+
     let kyoku_ref = session.kyoku.as_ref();
     let mapped: Vec<(usize, Action)> = allowed
         .iter()
@@ -846,6 +853,240 @@ fn select_best_allowed_fallback(
         return none_entry.clone();
     }
 
+    allowed
+        .last()
+        .cloned()
+        .unwrap_or_else(|| json!({ "type": "none" }))
+}
+
+fn mjai_value_to_v2_actions(
+    cand: &Value,
+    kyoku: Option<&KyokuState>,
+    hero_seat: u8,
+) -> Vec<V2Action> {
+    let Some(kind) = cand.get("type").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    match kind {
+        "none" => vec![V2Action::PASS],
+        "ryukyoku" => vec![V2Action::KYUUSHU],
+        "reach" => {
+            let mut out = Vec::new();
+            if let Some(ks) = kyoku {
+                let legal = ks.legal_v2_actions(hero_seat);
+                for act in legal.iter() {
+                    if let Some(janri_core::V2DecodedAction::Tile { family, .. }) = act.decode()
+                        && matches!(
+                            family,
+                            V2TileFamily::RiichiTedashi
+                                | V2TileFamily::RiichiTedashiRed
+                                | V2TileFamily::RiichiTsumogiri
+                                | V2TileFamily::RiichiTsumogiriRed
+                        )
+                    {
+                        out.push(act);
+                    }
+                }
+            }
+            if out.is_empty() {
+                for t in 0..34u8 {
+                    out.push(V2Action::from_tile_family(
+                        Tile34(t),
+                        V2TileFamily::RiichiTedashi,
+                    ));
+                    out.push(V2Action::from_tile_family(
+                        Tile34(t),
+                        V2TileFamily::RiichiTsumogiri,
+                    ));
+                }
+            }
+            out
+        }
+        "dahai" => {
+            let Some((tile, is_aka)) = parse_value_tile(cand.get("pai")) else {
+                return Vec::new();
+            };
+            let tg = cand
+                .get("tsumogiri")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let in_reach = kyoku.is_some_and(|ks| {
+                matches!(ks.phase, DecisionPhase::ReachDiscard { .. })
+                    || (ks.players[(hero_seat as usize) & 3].reach_declared
+                        && !ks.players[(hero_seat as usize) & 3].is_riichi)
+            });
+            let primary = match (in_reach, tg, is_aka) {
+                (false, false, false) => V2TileFamily::Tedashi,
+                (false, false, true) => V2TileFamily::TedashiRed,
+                (false, true, false) => V2TileFamily::Tsumogiri,
+                (false, true, true) => V2TileFamily::TsumogiriRed,
+                (true, false, false) => V2TileFamily::RiichiTedashi,
+                (true, false, true) => V2TileFamily::RiichiTedashiRed,
+                (true, true, false) => V2TileFamily::RiichiTsumogiri,
+                (true, true, true) => V2TileFamily::RiichiTsumogiriRed,
+            };
+            let alt = match (in_reach, !tg, is_aka) {
+                (false, false, false) => V2TileFamily::Tedashi,
+                (false, false, true) => V2TileFamily::TedashiRed,
+                (false, true, false) => V2TileFamily::Tsumogiri,
+                (false, true, true) => V2TileFamily::TsumogiriRed,
+                (true, false, false) => V2TileFamily::RiichiTedashi,
+                (true, false, true) => V2TileFamily::RiichiTedashiRed,
+                (true, true, false) => V2TileFamily::RiichiTsumogiri,
+                (true, true, true) => V2TileFamily::RiichiTsumogiriRed,
+            };
+            vec![
+                V2Action::from_tile_family(tile, primary),
+                V2Action::from_tile_family(tile, alt),
+            ]
+        }
+        "pon" => {
+            let Some((tile, _)) = parse_value_tile(cand.get("pai")) else {
+                return Vec::new();
+            };
+            let own_red = cand
+                .get("consumed")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|v| parse_value_tile(Some(v)).is_some_and(|(_, aka)| aka))
+                });
+            vec![V2Action::from_tile_family(
+                tile,
+                if own_red {
+                    V2TileFamily::PonRed
+                } else {
+                    V2TileFamily::Pon
+                },
+            )]
+        }
+        "daiminkan" => parse_value_tile(cand.get("pai"))
+            .map(|(tile, _)| vec![V2Action::from_tile_family(tile, V2TileFamily::OpenKan)])
+            .unwrap_or_default(),
+        "ankan" => cand
+            .get("consumed")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|first| parse_value_tile(Some(first)))
+            .map(|(tile, _)| vec![V2Action::from_tile_family(tile, V2TileFamily::Kan)])
+            .unwrap_or_default(),
+        "kakan" => parse_value_tile(cand.get("pai"))
+            .map(|(tile, _)| vec![V2Action::from_tile_family(tile, V2TileFamily::Kan)])
+            .unwrap_or_default(),
+        "chi" => {
+            let Some((ct, _)) = parse_value_tile(cand.get("pai")) else {
+                return Vec::new();
+            };
+            let Some(arr) = cand.get("consumed").and_then(Value::as_array) else {
+                return Vec::new();
+            };
+            if arr.len() != 2 {
+                return Vec::new();
+            }
+            let Some((p1, a1)) = parse_value_tile(Some(&arr[0])) else {
+                return Vec::new();
+            };
+            let Some((p2, a2)) = parse_value_tile(Some(&arr[1])) else {
+                return Vec::new();
+            };
+            let own_red = a1 || a2;
+            let min_p = p1.0.min(p2.0);
+            let max_p = p1.0.max(p2.0);
+            let fam = if ct.0 < min_p {
+                if own_red {
+                    V2TileFamily::ChiLowRed
+                } else {
+                    V2TileFamily::ChiLow
+                }
+            } else if ct.0 > max_p {
+                if own_red {
+                    V2TileFamily::ChiHighRed
+                } else {
+                    V2TileFamily::ChiHigh
+                }
+            } else if own_red {
+                V2TileFamily::ChiMidRed
+            } else {
+                V2TileFamily::ChiMid
+            };
+            vec![V2Action::from_tile_family(ct, fam)]
+        }
+        "hora" => match kyoku.map(|ks| ks.phase) {
+            Some(DecisionPhase::Claim { tile, .. }) => {
+                vec![V2Action::from_tile_family(tile, V2TileFamily::Ron)]
+            }
+            Some(_) => {
+                let ks = kyoku.unwrap();
+                if let Some((dt, _)) = ks.players[(hero_seat as usize) & 3].last_drawn {
+                    vec![V2Action::from_tile_family(dt, V2TileFamily::Tsumo)]
+                } else {
+                    (0..34u8)
+                        .map(|t| V2Action::from_tile_family(Tile34(t), V2TileFamily::Tsumo))
+                        .collect()
+                }
+            }
+            None => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn select_best_allowed_fallback_v2(
+    allowed: &[Value],
+    session: &LiveMjaiSession,
+    engine: &InferenceEngine,
+) -> Value {
+    let kyoku_ref = session.kyoku.as_ref();
+    let mut mask = V2LegalMask::EMPTY;
+    let mut mapped: Vec<(usize, Vec<V2Action>)> = Vec::new();
+    for (idx, cand) in allowed.iter().enumerate() {
+        let acts = mjai_value_to_v2_actions(cand, kyoku_ref, session.hero_seat);
+        if !acts.is_empty() {
+            for &a in &acts {
+                mask.set(a);
+            }
+            mapped.push((idx, acts));
+        }
+    }
+    if !mapped.is_empty()
+        && let Some(v2_out) = session.evaluate_v2_custom_mask(engine, mask)
+    {
+        let mut best_cand_idx = None;
+        let mut best_v2_act = V2Action::PASS;
+        let mut best_score = f32::NEG_INFINITY;
+        for (cand_idx, acts) in &mapped {
+            for &act in acts {
+                let i = act.index();
+                let score = if v2_out.masked_log_probs[i].is_finite() {
+                    v2_out.masked_log_probs[i]
+                } else {
+                    v2_out.policy_logits[i] - 1_000.0
+                };
+                if score > best_score {
+                    best_score = score;
+                    best_cand_idx = Some(*cand_idx);
+                    best_v2_act = act;
+                }
+            }
+        }
+        if let Some(idx) = best_cand_idx {
+            if allowed[idx].get("type").and_then(Value::as_str) == Some("reach")
+                && let Some(ks) = kyoku_ref
+            {
+                let followup =
+                    v2_action_to_mjai_response(ks, session.hero_seat, best_v2_act, false);
+                session.set_v2_pending_riichi_dahai(followup);
+            }
+            return allowed[idx].clone();
+        }
+    }
+
+    if let Some(none_entry) = allowed
+        .iter()
+        .find(|v| v.get("type").and_then(Value::as_str) == Some("none"))
+    {
+        return none_entry.clone();
+    }
     allowed
         .last()
         .cloned()

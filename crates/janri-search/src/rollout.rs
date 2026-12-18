@@ -5,14 +5,22 @@
 //! on its own `PublicObs::encode(&sim, seat)` (`ora_obs = None`), never observing any opponent's
 //! sampled hand or future wall tiles.
 
-use crate::sampler::{BeliefSamplerConfig, SampledWorld, sample_consistent_worlds};
-use crate::trigger::{SearchTriggerConfig, TriggerReason, should_trigger_search};
+use crate::sampler::{
+    BeliefSamplerConfig, SampledWorld, sample_consistent_worlds, sample_consistent_worlds_v2,
+};
+use crate::trigger::{
+    SearchTriggerConfig, TriggerReason, should_trigger_search, should_trigger_v2_search,
+};
 use janri_core::{
     Action, DecisionPhase, FuritenState, GameState, KyokuState, LegalActionMask, PlayerState,
-    RankWeights, RulesetConfig,
+    RankWeights, RulesetConfig, V2Action, V2DecodedAction, V2LegalMask, V2TableStepper,
+    V2TileFamily,
 };
-use janri_nn::{InferenceEngine, InferenceGatingConfig, InferenceOutput, ModelGeneration};
-use janri_obs::{PublicObs, TABLE_OBS_DIM, encode_table_obs};
+use janri_nn::{
+    InferenceEngine, InferenceGatingConfig, InferenceOutput, ModelGeneration,
+    V2_DEFAULT_EVAL_ALPHA, V2InferenceOutput, V2RingHistory, V2RingProbe,
+};
+use janri_obs::{PublicObs, TABLE_OBS_DIM, V2EntityObs, encode_table_obs};
 use janri_shanten::{HandCounts, Tile34};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -80,6 +88,34 @@ pub struct SearchResult {
     pub base_output: InferenceOutput,
     /// Evaluated root candidate actions sorted by `score` descending (empty if search did not run).
     pub candidates: Vec<CandidateEval>,
+}
+
+/// Posterior rollout evaluation summary for a single `Janri v2` (`684`-action) root candidate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct V2CandidateEval {
+    /// Root candidate atomic V2 action (`0..684`).
+    pub action: V2Action,
+    /// Base policy prior probability `\pi(a | I_t)`.
+    pub prior_prob: f32,
+    /// Mean leaf expected rank utility across all evaluated `SampledWorld`s.
+    pub mean_rollout_utility: f32,
+    /// Combined decision score.
+    pub score: f32,
+}
+
+/// Complete output of [`PosteriorSearchEngine::search_v2_with_ring`].
+#[derive(Clone, Debug)]
+pub struct V2SearchResult {
+    /// Selected legal V2 action (`0..684`).
+    pub chosen_action: V2Action,
+    /// Heuristic reason that triggered search (`None` if skipped or triggered solely by `force_trigger`).
+    pub trigger_reason: Option<TriggerReason>,
+    /// Number of consistent posterior worlds evaluated (`0` when greedy fast-path was taken).
+    pub num_worlds_evaluated: usize,
+    /// Root `RingHistory` neural network forward output.
+    pub base_output: Box<V2InferenceOutput>,
+    /// Evaluated root candidate actions sorted by `score` descending.
+    pub candidates: Vec<V2CandidateEval>,
 }
 
 /// Stateless inference-time posterior rollout search engine.
@@ -691,6 +727,400 @@ impl PosteriorSearchEngine {
             num_worlds_evaluated: num_worlds,
             base_output: base_out,
             candidates,
+        }
+    }
+
+    /// Run `Janri v2` (`684`-action stateful FTT) selective `AuxHiddenHead` 136-tile posterior
+    /// belief sampling and strictly blind rollout search using zero-copy [`V2RingHistory::probe`]
+    /// overlays for `observer_seat`'s speculative rollout branches!
+    ///
+    /// Always advances `parent_ring` by committing the current public root frame once (`commit = true`),
+    /// then forks `num_cands * num_worlds` zero-copy [`V2RingProbe`] overlays from `parent_ring` without
+    /// mutating or copying `parent_ring`'s historical KV cache!
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_v2_with_ring(
+        engine: &InferenceEngine,
+        parent_ring: &mut V2RingHistory,
+        kyoku: &KyokuState,
+        observer_seat: u8,
+        legal_mask: V2LegalMask,
+        awaiting_daiminkan_noop: bool,
+        rank_weights: RankWeights,
+        alpha: f32,
+        cfg: &SearchConfig,
+    ) -> V2SearchResult {
+        let root_obs = V2EntityObs::encode(
+            kyoku,
+            observer_seat,
+            rank_weights,
+            alpha,
+            awaiting_daiminkan_noop,
+        );
+        let base_out = engine.v2_forward_with_ring(
+            parent_ring,
+            &root_obs,
+            None,
+            legal_mask,
+            rank_weights,
+            true,
+        );
+        let greedy_fallback = base_out.greedy_action(legal_mask);
+
+        if kyoku.phase == DecisionPhase::Finished
+            || awaiting_daiminkan_noop
+            || legal_mask.count() < 2
+            || observer_seat >= 4
+        {
+            return V2SearchResult {
+                chosen_action: greedy_fallback,
+                trigger_reason: None,
+                num_worlds_evaluated: 0,
+                base_output: Box::new(base_out),
+                candidates: Vec::new(),
+            };
+        }
+
+        let trigger_reason =
+            should_trigger_v2_search(kyoku, observer_seat, legal_mask, &base_out, &cfg.trigger);
+        if trigger_reason.is_none() && !cfg.force_trigger {
+            return V2SearchResult {
+                chosen_action: greedy_fallback,
+                trigger_reason: None,
+                num_worlds_evaluated: 0,
+                base_output: Box::new(base_out),
+                candidates: Vec::new(),
+            };
+        }
+
+        if cfg.sampler.num_worlds == 0 || cfg.top_k_candidates == 0 {
+            return V2SearchResult {
+                chosen_action: greedy_fallback,
+                trigger_reason,
+                num_worlds_evaluated: 0,
+                base_output: Box::new(base_out),
+                candidates: Vec::new(),
+            };
+        }
+
+        let deadline = (cfg.budget_ms > 0)
+            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(cfg.budget_ms));
+
+        let rng_seed = derive_public_rng_seed(cfg.seed, kyoku, observer_seat);
+        let mut rng = ChaCha8Rng::seed_from_u64(rng_seed);
+        let worlds =
+            sample_consistent_worlds_v2(kyoku, observer_seat, &base_out, &cfg.sampler, &mut rng);
+        let num_worlds = worlds.len();
+        if num_worlds == 0 {
+            return V2SearchResult {
+                chosen_action: greedy_fallback,
+                trigger_reason,
+                num_worlds_evaluated: 0,
+                base_output: Box::new(base_out),
+                candidates: Vec::new(),
+            };
+        }
+
+        let root_actions = select_v2_root_candidates(legal_mask, &base_out, cfg.top_k_candidates);
+        let num_cands = root_actions.len();
+        let total_trajs = num_cands * num_worlds;
+
+        // 1. Initialize `(a_root, world)` sanitized trajectories with zero-copy `parent_ring.probe()`
+        //    for `observer_seat` and lightweight local blind `V2RingHistory`s for the 3 opponents.
+        let mut sims: Vec<KyokuState> = Vec::with_capacity(total_trajs);
+        let mut steppers: Vec<V2TableStepper> = Vec::with_capacity(total_trajs);
+        let mut hero_probes: Vec<V2RingProbe<'_>> = Vec::with_capacity(total_trajs);
+        let mut opp_rings: Vec<[V2RingHistory; 3]> = Vec::with_capacity(total_trajs);
+
+        for &a_root in &root_actions {
+            for world in &worlds {
+                let mut sim = build_sanitized_world_sim(kyoku, observer_seat, world);
+                let mut stepper = V2TableStepper::new(&sim, [true; 4]);
+                let ok = stepper.submit_v2_action(&mut sim, observer_seat, a_root);
+                debug_assert!(ok, "V2 root candidate action must be legal");
+                sims.push(sim);
+                steppers.push(stepper);
+                hero_probes.push(parent_ring.probe());
+                opp_rings.push([
+                    engine.v2_new_ring(),
+                    engine.v2_new_ring(),
+                    engine.v2_new_ring(),
+                ]);
+            }
+        }
+
+        // 2. Blind V2 rollout up to `cfg.horizon_decisions` table ticks (`ora_obs = None` everywhere!).
+        for _step in 0..cfg.horizon_decisions {
+            if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+                break;
+            }
+            let mut any_progressed = false;
+
+            for idx in 0..total_trajs {
+                let sim = &mut sims[idx];
+                let stepper = &mut steppers[idx];
+                if sim.phase == DecisionPhase::Finished && stepper.pending_v2_frames_mask() == 0 {
+                    continue;
+                }
+                let pending_mask = stepper.pending_v2_frames_mask();
+                if pending_mask == 0 {
+                    continue;
+                }
+                any_progressed = true;
+                let awaiting_dmk = stepper.is_awaiting_daiminkan_noop();
+                let mut chosen: [Option<V2Action>; 4] = [None; 4];
+
+                for seat in 0..4u8 {
+                    if !stepper.has_pending_v2_frame(seat) {
+                        continue;
+                    }
+                    let mask = stepper.pending_v2_legal_mask(sim, seat);
+                    let seat_alpha = if seat == observer_seat {
+                        alpha
+                    } else {
+                        V2_DEFAULT_EVAL_ALPHA
+                    };
+                    let obs =
+                        V2EntityObs::encode(sim, seat, rank_weights, seat_alpha, awaiting_dmk);
+                    let out = if seat == observer_seat {
+                        engine.v2_probe_with_ring(
+                            &mut hero_probes[idx],
+                            &obs,
+                            None,
+                            mask,
+                            rank_weights,
+                        )
+                    } else {
+                        let rel = (((seat + 4 - observer_seat) as usize) - 1) & 3;
+                        engine.v2_forward_with_ring(
+                            &mut opp_rings[idx][rel],
+                            &obs,
+                            None,
+                            mask,
+                            rank_weights,
+                            true,
+                        )
+                    };
+                    chosen[seat as usize] = Some(out.greedy_action(mask));
+                }
+
+                apply_v2_stepper_tick(stepper, sim, &chosen);
+            }
+
+            if !any_progressed {
+                break;
+            }
+        }
+
+        // 3. Leaf Utility Evaluation for `observer_seat`:
+        //    - Game Over (`None`): exact `settle_final_game` utility!
+        //    - Kyoku boundary (`Some(...)`): 4-seat doubly-zero-sum `TableValueHead`!
+        //    - Mid-kyoku cutoff: `observer_seat`'s zero-copy `V2RingProbe` (`commit = false`)!
+        let mut traj_utilities = vec![0.0f32; total_trajs];
+        let mut table_leaf_indices: Vec<usize> = Vec::new();
+        let mut table_leaf_obs: Vec<[f32; TABLE_OBS_DIM]> = Vec::new();
+
+        for idx in 0..total_trajs {
+            let sim = &sims[idx];
+            let stepper = &steppers[idx];
+            if sim.phase == DecisionPhase::Finished
+                && stepper.pending_v2_frames_mask() == 0
+                && let Some(ref outcome) = sim.outcome
+            {
+                let round_num = sim.round_wind * 4 + sim.kyoku_idx;
+                match GameState::compute_next_kyoku_params(
+                    &sim.rules,
+                    round_num,
+                    sim.honba,
+                    sim.kyotaku,
+                    sim.scores,
+                    outcome,
+                ) {
+                    None => {
+                        let mut r_cfg = sim.rules;
+                        r_cfg.rank_weights = rank_weights;
+                        let (_, final_utils) = r_cfg.settle_final_game(sim.scores, sim.kyotaku);
+                        traj_utilities[idx] = final_utils[observer_seat as usize];
+                    }
+                    Some((nr, nh, nk, next_scores)) => {
+                        table_leaf_indices.push(idx);
+                        for seat in 0..4u8 {
+                            table_leaf_obs.push(encode_table_obs(
+                                &sim.rules,
+                                nr / 4,
+                                nr % 4,
+                                nh,
+                                nk,
+                                next_scores,
+                                seat,
+                            ));
+                        }
+                    }
+                }
+            } else {
+                let leaf_obs = V2EntityObs::encode(
+                    sim,
+                    observer_seat,
+                    rank_weights,
+                    alpha,
+                    stepper.is_awaiting_daiminkan_noop(),
+                );
+                let leaf_out = engine.v2_probe_with_ring(
+                    &mut hero_probes[idx],
+                    &leaf_obs,
+                    None,
+                    V2LegalMask::NOOP_ONLY,
+                    rank_weights,
+                );
+                traj_utilities[idx] = leaf_out.expected_utility;
+            }
+        }
+
+        if !table_leaf_obs.is_empty() {
+            let tbl_rws = vec![rank_weights; table_leaf_obs.len()];
+            let tbl_vs = engine.forward_table_values(&table_leaf_obs, &tbl_rws);
+            let w = rank_weights.0;
+            let obs_s = (observer_seat as usize) & 3;
+            for (&idx, quad_tv) in table_leaf_indices.iter().zip(tbl_vs.as_chunks::<4>().0) {
+                let mut col_mean = [0.0f32; 4];
+                for row in quad_tv {
+                    for (cm, &val) in col_mean.iter_mut().zip(row.iter()) {
+                        *cm += 0.25 * val;
+                    }
+                }
+                let mut centered = [
+                    quad_tv[obs_s][0] - col_mean[0],
+                    quad_tv[obs_s][1] - col_mean[1],
+                    quad_tv[obs_s][2] - col_mean[2],
+                    quad_tv[obs_s][3] - col_mean[3],
+                ];
+                let row_mean = 0.25 * (centered[0] + centered[1] + centered[2] + centered[3]);
+                for v in &mut centered {
+                    *v -= row_mean;
+                }
+                traj_utilities[idx] = w[0] * centered[0]
+                    + w[1] * centered[1]
+                    + w[2] * centered[2]
+                    + w[3] * centered[3];
+            }
+        }
+
+        // 4. Rank root candidates by mean rollout utility + weak policy log-prob tie-breaker.
+        let mut sum_legal_lp = 0.0f32;
+        let mut cnt_legal_lp = 0usize;
+        for act in legal_mask.iter() {
+            let lp = base_out.masked_log_probs[act.index()];
+            if lp.is_finite() {
+                sum_legal_lp += lp;
+                cnt_legal_lp += 1;
+            }
+        }
+        let mean_legal_lp = if cnt_legal_lp > 0 {
+            sum_legal_lp / (cnt_legal_lp as f32)
+        } else {
+            0.0
+        };
+
+        let inv_worlds = 1.0f32 / (num_worlds as f32);
+        let mut candidates: Vec<V2CandidateEval> = Vec::with_capacity(num_cands);
+        for (c_idx, &act) in root_actions.iter().enumerate() {
+            let slice = &traj_utilities[c_idx * num_worlds..(c_idx + 1) * num_worlds];
+            let mean_u: f32 = slice.iter().copied().sum::<f32>() * inv_worlds;
+            let a_i = act.index();
+            let prior_prob = base_out.probs[a_i];
+            let prior_adv =
+                0.05 * (base_out.masked_log_probs[a_i] - mean_legal_lp).clamp(-2.0, 2.0);
+            let score = mean_u + cfg.prior_utility_blend * prior_adv;
+            candidates.push(V2CandidateEval {
+                action: act,
+                prior_prob,
+                mean_rollout_utility: mean_u,
+                score,
+            });
+        }
+
+        candidates.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| {
+                    base_out.masked_log_probs[b.action.index()]
+                        .total_cmp(&base_out.masked_log_probs[a.action.index()])
+                })
+                .then_with(|| a.action.0.cmp(&b.action.0))
+        });
+
+        let chosen_action = candidates[0].action;
+        V2SearchResult {
+            chosen_action,
+            trigger_reason,
+            num_worlds_evaluated: num_worlds,
+            base_output: Box::new(base_out),
+            candidates,
+        }
+    }
+}
+
+fn select_v2_root_candidates(
+    legal_mask: V2LegalMask,
+    base_out: &V2InferenceOutput,
+    top_k: usize,
+) -> Vec<V2Action> {
+    let mut ordered: Vec<V2Action> = legal_mask.iter().collect();
+    ordered.sort_by(|&a, &b| {
+        base_out.masked_log_probs[b.index()]
+            .total_cmp(&base_out.masked_log_probs[a.index()])
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let keep = top_k.max(2).min(ordered.len());
+    let mut cands: Vec<V2Action> = ordered[..keep].to_vec();
+
+    if legal_mask.contains(V2Action::PASS) && !cands.contains(&V2Action::PASS) {
+        cands.push(V2Action::PASS);
+    }
+    for act in legal_mask.iter() {
+        if matches!(
+            act.decode(),
+            Some(V2DecodedAction::Tile {
+                family: V2TileFamily::Ron | V2TileFamily::Tsumo,
+                ..
+            })
+        ) && !cands.contains(&act)
+        {
+            cands.push(act);
+        }
+    }
+    cands
+}
+
+fn apply_v2_stepper_tick(
+    stepper: &mut V2TableStepper,
+    kyoku: &mut KyokuState,
+    v2_actions: &[Option<V2Action>; 4],
+) {
+    let initial_pending = stepper.pending_v2_frames_mask();
+    let initial_dmk = stepper.is_awaiting_daiminkan_noop();
+    let meld_caller = match kyoku.phase {
+        DecisionPhase::MeldDiscard { actor } => Some(actor),
+        _ => None,
+    };
+    let mut rem = *v2_actions;
+    for seat in 0..4u8 {
+        let s = seat as usize;
+        if (initial_pending & (1u8 << seat)) != 0
+            && (initial_dmk || (meld_caller.is_some() && meld_caller != Some(seat)))
+            && let Some(act) = rem[s].take()
+        {
+            let ok = stepper.submit_v2_action(kyoku, seat, act);
+            debug_assert!(ok);
+        }
+    }
+    for seat in 0..4u8 {
+        let s = seat as usize;
+        if (initial_pending & (1u8 << seat)) != 0
+            && let Some(act) = rem[s].take()
+        {
+            let ok = stepper.submit_v2_action(kyoku, seat, act);
+            debug_assert!(ok);
         }
     }
 }

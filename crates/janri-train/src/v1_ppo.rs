@@ -5,13 +5,9 @@ use crate::checkpoint::{
     restore_league_from_checkpoint_on_device, save_rl_checkpoint, try_load_rl_checkpoint,
 };
 use crate::optim::RlCooldownSchedule;
-use crate::shard::save_safetensors_atomic;
+use crate::shard::{recenter_zero_sum_v_dp, save_safetensors_atomic};
 use crate::telemetry::{
     TelemetryLogger, TelemetryRecord, estimate_tenhou_phoenix_stable_dan, resolve_telemetry_dir,
-};
-use crate::v2_rnad::{
-    StepGaeMeta, cap_saved_tail_checkpoints, check_magnet_non_regression_on_ruleset,
-    compute_rnad_gae_episode, normalize_active_advantages,
 };
 use anyhow::{Result, bail};
 use crossbeam_channel::bounded;
@@ -43,6 +39,223 @@ const fn default_eval_wall_sets() -> usize {
 
 const fn default_v1_magnet_update_interval() -> usize {
     50
+}
+
+#[inline]
+fn dot4(w: [f32; 4], v: [f32; 4]) -> f32 {
+    w[0] * v[0] + w[1] * v[1] + w[2] * v[2] + w[3] * v[3]
+}
+
+/// Zero-copy per-decision GAE metadata indexing directly into `episodes[ep_idx].steps[step_idx]`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StepGaeMeta {
+    pub ep_idx: u32,
+    pub step_idx: u32,
+    pub is_forced: bool,
+    pub advantage: f32,
+    pub raw_advantage: f32,
+    pub target_v_dp: [f32; 4],
+}
+
+/// Normalize advantages (`mean = 0, std = 1`) strictly across active (`!is_forced`) decisions,
+/// zeroing forced-step advantages (`is_forced == true`) while preserving physical `raw_advantage`
+/// for `AdvHead` (`Janri v1` single-ruleset KL-PPO).
+pub(crate) fn normalize_active_advantages(metas: &mut [StepGaeMeta]) {
+    let mut count = 0usize;
+    let mut sum = 0.0f64;
+    for m in metas.iter() {
+        if !m.is_forced {
+            sum += m.advantage as f64;
+            count += 1;
+        }
+    }
+    if count < 2 {
+        for m in metas.iter_mut() {
+            if m.is_forced {
+                m.advantage = 0.0;
+                m.raw_advantage = 0.0;
+            }
+        }
+        return;
+    }
+    let mean = sum / (count as f64);
+    let mut var_sum = 0.0f64;
+    for m in metas.iter() {
+        if !m.is_forced {
+            let d = (m.advantage as f64) - mean;
+            var_sum += d * d;
+        }
+    }
+    let std = (var_sum / (count as f64)).sqrt();
+    let inv_std = if std > 1e-6 { 1.0 / (std + 1e-8) } else { 1.0 };
+
+    for m in metas.iter_mut() {
+        if m.is_forced {
+            m.advantage = 0.0;
+            m.raw_advantage = 0.0;
+        } else {
+            m.advantage = (((m.advantage as f64) - mean) * inv_std) as f32;
+        }
+    }
+}
+
+/// Exact Unbiased Micro-Step-Invariant Critic GAE estimator for `Janri v1` KL-PPO:
+/// sets `\gamma_t = 1.0, \lambda_t = 1.0` whenever `step[t + 1].is_micro_followup || step[t + 1].is_forced`,
+/// so intra-turn two-step `Chi/Pon/Reach` micro-states and forced post-Riichi tsumogiri steps
+/// telescope cleanly without artificial decay.
+pub fn compute_rnad_gae_episode(
+    ep: &PlayerEpisode,
+    gamma: f32,
+    gae_lambda: f32,
+    oracle_alpha: f32,
+) -> (Vec<f32>, Vec<[f32; 4]>) {
+    let t_len = ep.steps.len();
+    if t_len == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let w = ep.rank_weights.0;
+    let alpha = oracle_alpha.clamp(0.0, 1.0);
+    let one_minus_alpha = 1.0 - alpha;
+
+    let mut v_mix = Vec::with_capacity(t_len);
+    let mut v4_mix = Vec::with_capacity(t_len);
+
+    for step in &ep.steps {
+        let v_pub = dot4(w, step.v_public_pred);
+        let ora_vec = step.v_oracle_pred.unwrap_or(step.v_public_pred);
+        let v_ora = dot4(w, ora_vec);
+        v_mix.push(one_minus_alpha * v_pub + alpha * v_ora);
+        v4_mix.push([
+            one_minus_alpha * step.v_public_pred[0] + alpha * ora_vec[0],
+            one_minus_alpha * step.v_public_pred[1] + alpha * ora_vec[1],
+            one_minus_alpha * step.v_public_pred[2] + alpha * ora_vec[2],
+            one_minus_alpha * step.v_public_pred[3] + alpha * ora_vec[3],
+        ]);
+    }
+
+    let mut advantages = vec![0.0f32; t_len];
+    let mut target_v_dps = vec![[0.0f32; 4]; t_len];
+    let mut gae = 0.0f32;
+    let mut gae4 = [0.0f32; 4];
+
+    for t in (0..t_len).rev() {
+        if t == t_len - 1 {
+            gae = ep.final_utility - v_mix[t];
+            for r in 0..4 {
+                gae4[r] = ep.steps[t].terminal_v_dp[r] - v4_mix[t][r];
+            }
+        } else {
+            let no_discount = ep.steps[t + 1].is_micro_followup || ep.steps[t + 1].is_forced;
+            let gamma_t = if no_discount { 1.0 } else { gamma };
+            let lambda_t = if no_discount { 1.0 } else { gae_lambda };
+            let delta_t = gamma_t * v_mix[t + 1] - v_mix[t];
+            gae = delta_t + gamma_t * lambda_t * gae;
+            for r in 0..4 {
+                let d4 = gamma_t * v4_mix[t + 1][r] - v4_mix[t][r];
+                gae4[r] = d4 + gamma_t * lambda_t * gae4[r];
+            }
+        }
+        advantages[t] = gae;
+        let raw_tv = [
+            v4_mix[t][0] + gae4[0],
+            v4_mix[t][1] + gae4[1],
+            v4_mix[t][2] + gae4[2],
+            v4_mix[t][3] + gae4[3],
+        ];
+        target_v_dps[t] = recenter_zero_sum_v_dp(raw_tv);
+    }
+
+    (advantages, target_v_dps)
+}
+
+fn parse_tail_epoch_number(path: &std::path::Path, fallback: usize) -> usize {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return fallback;
+    };
+    stem.rsplit('_')
+        .next()
+        .and_then(|tok| tok.parse::<usize>().ok())
+        .unwrap_or(fallback)
+}
+
+pub(crate) fn cap_saved_tail_checkpoints(saved: &mut Vec<PathBuf>, max_keep: usize) {
+    if max_keep == 0 || saved.len() <= max_keep {
+        return;
+    }
+    if max_keep == 1 {
+        while saved.len() > 1 {
+            let removed = saved.remove(0);
+            let _ = std::fs::remove_file(removed);
+        }
+        return;
+    }
+    while saved.len() > max_keep {
+        let mut best_idx = 1usize;
+        let mut best_span = usize::MAX;
+        for i in 1..(saved.len() - 1) {
+            let prev_ep = parse_tail_epoch_number(&saved[i - 1], i - 1);
+            let next_ep = parse_tail_epoch_number(&saved[i + 1], i + 1);
+            let span = next_ep.saturating_sub(prev_ep);
+            if span < best_span {
+                best_span = span;
+                best_idx = i;
+            }
+        }
+        let evicted = saved.remove(best_idx);
+        let _ = std::fs::remove_file(evicted);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_magnet_non_regression_on_ruleset(
+    cand_weights: &JanriWeights,
+    magnet_client: &BatchClient,
+    ruleset: RulesetConfig,
+    num_wall_sets: usize,
+    seed: u64,
+    use_cuda: bool,
+    cuda_device: usize,
+    use_bf16: bool,
+    coordinator: Option<&WorkerCoordinator>,
+) -> Result<(bool, f64)> {
+    if num_wall_sets == 0 {
+        return Ok((true, 0.0));
+    }
+    let stripped = if cand_weights.config.has_oracle_critic {
+        cand_weights.strip_oracle_critic()
+    } else {
+        cand_weights.clone()
+    };
+    let cand_eng = Arc::new(InferenceEngine::from_weights_on_device(
+        stripped,
+        use_cuda,
+        cuda_device,
+        use_bf16,
+    )?);
+    let max_b = (num_wall_sets * 4).clamp(4, if use_cuda { 256 } else { 128 });
+    let _cand_q = (use_cuda || num_wall_sets > 2)
+        .then(|| BatchInferenceQueue::new(Arc::clone(&cand_eng), max_b, 250));
+    let cand_client = match &_cand_q {
+        Some(q) => q.client(),
+        None => BatchClient::direct(Arc::clone(&cand_eng)),
+    };
+
+    let dup_cfg = DuplicateConfig {
+        num_wall_sets,
+        ruleset,
+        base_seed: seed,
+        gating: InferenceGatingConfig::default(),
+        ..DuplicateConfig::default()
+    };
+    let rep =
+        evaluate_duplicate_4seat_distributed(&cand_client, magnet_client, &dup_cfg, coordinator);
+    let u_est = if num_wall_sets >= 8 {
+        rep.aivat_utility
+    } else {
+        rep.mean_utility
+    };
+    Ok((u_est >= -1e-4, u_est))
 }
 
 const fn default_v1_magnet_eval_wall_sets() -> usize {
@@ -531,11 +744,9 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
                         ep_idx: ep_u32,
                         step_idx: step_idx as u32,
                         is_forced: step.is_forced,
-                        rms_w: step.rank_weights.rms(),
                         advantage: adv,
                         raw_advantage: adv,
                         target_v_dp: tv,
-                        kyoku_step_weight: 1.0,
                     });
                 }
                 (ep_vec, all_ora)

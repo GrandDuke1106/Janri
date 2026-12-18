@@ -2,6 +2,7 @@
 //! and exact Takane-dori (高点法) han/fu/yaku/yakuman settlement library.
 
 pub mod decomp;
+pub mod dp_distance;
 pub mod score;
 pub mod shanten;
 pub mod tables;
@@ -11,6 +12,11 @@ pub mod yaku;
 pub use decomp::{
     MeldInfo, MeldKind, ResolvedMentsu, WaitKind, WinningInterpretation,
     enumerate_winning_interpretations,
+};
+pub use dp_distance::{
+    DIST_INF, DISTANCE_ABSENT, DISTANCE_UNREACHABLE, NUM_DISTANCE_FAMILIES, PrivateDistanceResult,
+    compute_private_distances_meld_only, compute_private_distances_public_capped,
+    compute_zero_table_wait_mask,
 };
 pub use score::{AgariScore, PaoLiability, ceil100, score_agari, settle_hora_deltas};
 pub use shanten::{

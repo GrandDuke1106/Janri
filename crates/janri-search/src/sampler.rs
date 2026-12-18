@@ -5,7 +5,7 @@
 //! for Riichi tenpai + non-furiten wait constraints.
 
 use janri_core::{DecisionPhase, KyokuState, Wall, wall::DEAD_WALL_TILES};
-use janri_nn::InferenceOutput;
+use janri_nn::{InferenceOutput, V2InferenceOutput};
 use janri_shanten::{
     HandCounts, MeldKind, Tile34, Tile136, compute_shanten, compute_shanten_and_ukeire,
 };
@@ -485,7 +485,8 @@ fn run_non_riichi_ownership_sweeps(
 fn sample_worlds_internal(
     kyoku: &KyokuState,
     observer_seat: u8,
-    base_out: &InferenceOutput,
+    opp_owns_probs: &[[f32; 34]; 3],
+    opp_wait_probs: &[[f32; 34]; 3],
     cfg: &BeliefSamplerConfig,
     rng: &mut impl Rng,
     #[cfg(test)] mut raw_audit_out: Option<&mut Vec<RawWallAudit>>,
@@ -610,17 +611,13 @@ fn sample_worlds_internal(
         opp_full_ban_mask[rel] = full_m;
 
         for t in 0..34usize {
-            let mut ow = base_out.opp_owns_probs[rel][t]
-                .clamp(0.01, 0.99)
-                .powf(inv_temp);
+            let mut ow = opp_owns_probs[rel][t].clamp(0.01, 0.99).powf(inv_temp);
             if opp_is_riichi[rel] && (own_m & (1u64 << t)) != 0 {
                 // Downweight already-discarded tiles in a Riichi player's closed hand prior.
                 ow *= 0.25;
             }
             own_w[rel][t] = ow;
-            wait_w[rel][t] = base_out.opp_wait_probs[rel][t]
-                .clamp(0.01, 0.99)
-                .powf(inv_temp);
+            wait_w[rel][t] = opp_wait_probs[rel][t].clamp(0.01, 0.99).powf(inv_temp);
         }
     }
 
@@ -914,7 +911,42 @@ fn sample_worlds_internal(
     worlds
 }
 
-/// Sample `cfg.num_worlds` physically conserved hidden-information worlds guided by `AuxHiddenHead`
+/// Sample `cfg.num_worlds` physically conserved hidden-information worlds directly from
+/// `[3][34]` ownership & wait posteriors (`AuxHiddenHead` of either `Janri v1` or `Janri v2`).
+pub fn sample_consistent_worlds_from_posteriors(
+    kyoku: &KyokuState,
+    observer_seat: u8,
+    opp_owns_probs: &[[f32; 34]; 3],
+    opp_wait_probs: &[[f32; 34]; 3],
+    cfg: &BeliefSamplerConfig,
+    rng: &mut impl Rng,
+) -> Vec<SampledWorld> {
+    #[cfg(test)]
+    {
+        sample_worlds_internal(
+            kyoku,
+            observer_seat,
+            opp_owns_probs,
+            opp_wait_probs,
+            cfg,
+            rng,
+            None,
+        )
+    }
+    #[cfg(not(test))]
+    {
+        sample_worlds_internal(
+            kyoku,
+            observer_seat,
+            opp_owns_probs,
+            opp_wait_probs,
+            cfg,
+            rng,
+        )
+    }
+}
+
+/// Sample `cfg.num_worlds` physically conserved hidden-information worlds guided by `Janri v1` `AuxHiddenHead`
 /// (`base_out.opp_owns_probs` and `base_out.opp_wait_probs`) and Riichi tenpai/non-furiten constraints.
 pub fn sample_consistent_worlds(
     kyoku: &KyokuState,
@@ -923,14 +955,33 @@ pub fn sample_consistent_worlds(
     cfg: &BeliefSamplerConfig,
     rng: &mut impl Rng,
 ) -> Vec<SampledWorld> {
-    #[cfg(test)]
-    {
-        sample_worlds_internal(kyoku, observer_seat, base_out, cfg, rng, None)
-    }
-    #[cfg(not(test))]
-    {
-        sample_worlds_internal(kyoku, observer_seat, base_out, cfg, rng)
-    }
+    sample_consistent_worlds_from_posteriors(
+        kyoku,
+        observer_seat,
+        &base_out.opp_owns_probs,
+        &base_out.opp_wait_probs,
+        cfg,
+        rng,
+    )
+}
+
+/// Sample `cfg.num_worlds` physically conserved hidden-information worlds guided by `Janri v2` `AuxHiddenHead`
+/// (`base_out.opp_owns_probs` and `base_out.opp_wait_probs`) and Riichi tenpai/non-furiten constraints.
+pub fn sample_consistent_worlds_v2(
+    kyoku: &KyokuState,
+    observer_seat: u8,
+    base_out: &V2InferenceOutput,
+    cfg: &BeliefSamplerConfig,
+    rng: &mut impl Rng,
+) -> Vec<SampledWorld> {
+    sample_consistent_worlds_from_posteriors(
+        kyoku,
+        observer_seat,
+        &base_out.opp_owns_probs,
+        &base_out.opp_wait_probs,
+        cfg,
+        rng,
+    )
 }
 
 #[cfg(test)]
@@ -942,7 +993,14 @@ pub(crate) fn sample_consistent_worlds_with_audit(
     rng: &mut impl Rng,
 ) -> (Vec<SampledWorld>, Vec<RawWallAudit>) {
     let mut audits = Vec::with_capacity(cfg.num_worlds);
-    let worlds =
-        sample_worlds_internal(kyoku, observer_seat, base_out, cfg, rng, Some(&mut audits));
+    let worlds = sample_worlds_internal(
+        kyoku,
+        observer_seat,
+        &base_out.opp_owns_probs,
+        &base_out.opp_wait_probs,
+        cfg,
+        rng,
+        Some(&mut audits),
+    );
     (worlds, audits)
 }

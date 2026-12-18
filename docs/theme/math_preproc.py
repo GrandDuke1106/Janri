@@ -2,11 +2,10 @@
 """mdBook preprocessor that:
 1. Protects inline ($...$) and display ($$...$$) LaTeX from pulldown-cmark emphasis/backslash/table
    mangling by encoding raw TeX bytes into Base64 data attributes (.janri-math[data-tex-b64]),
-   while normalizing \\_ -> _ inside \\text{...} / \\texttt{...} so MathJax v3 HBox renders clean underscores
-   without literal backslashes;
+   while normalizing \\_ -> _ inside TeX text macros (\\text{...}, \\mathrm{...}, etc.) so MathJax v3
+   renders clean underscores without literal backslashes;
 2. Converts prose **...** bold spans (outside fenced/inline code and math) directly to <strong>...</strong>
-   to bypass pulldown-cmark's CommonMark 0.30 right/left-flanking failure around CJK fullwidth punctuation
-   (e.g. `**术语（Term）**是...`).
+   to bypass pulldown-cmark's CommonMark 0.30 right/left-flanking failure around CJK fullwidth punctuation.
 """
 import base64
 import json
@@ -19,21 +18,52 @@ FENCE_OR_CODE_RE = re.compile(
     re.MULTILINE,
 )
 
-MATH_RE = re.compile(
-    r"(?<!\\)\$\$([\s\S]+?)(?<!\\)\$\$|(?<!\\)\$(?!\s)([^$\n]+?)(?<!\s)(?<!\\)\$"
-)
-SINGLE_CHAR_MATH_RE = re.compile(r"(?<!\\)\$([^$\s\\])\$")
-TEXT_MACRO_RE = re.compile(r"(\\(?:text|textrm|textbf|textit|texttt)\{)([^{}]*)(\})")
+DISPLAY_MATH_RE = re.compile(r"(?<!\\)\$\$([\s\S]+?)(?<!\\)\$\$")
+INLINE_MATH_RE = re.compile(r"(?<!\\)\$(?!\s|\$)([^$\n]+?)(?<!\s)(?<!\\)\$(?!\$)")
+SINGLE_CHAR_MATH_RE = re.compile(r"(?<!\\)\$([^$\s\\])\$(?!\$)")
+TEXT_MACRO_START_RE = re.compile(r"\\(?:text|textrm|textbf|textit|texttt|operatorname)\s*\{")
 BOLD_PROSE_RE = re.compile(r"(?<!\*)\*\*(?!\s)([^\n*]+?)(?<!\s)\*\*(?!\*)")
 
 
 def normalize_mathjax_text(tex: str) -> str:
-    # MathJax v3's built-in \text{...} (HBox InternalMath) renders characters literally without
-    # running TeX text-mode macro expansion, so \_ inside \text{...} would display a literal '\'.
-    return TEXT_MACRO_RE.sub(
-        lambda m: m.group(1) + m.group(2).replace(r"\_", "_") + m.group(3),
-        tex,
-    )
+    """Replace `\\_` with `_` inside `\\text{...}` (supporting nested braces) for MathJax v3 HBox."""
+    out = []
+    i = 0
+    n = len(tex)
+    while i < n:
+        m = TEXT_MACRO_START_RE.search(tex, i)
+        if not m:
+            out.append(tex[i:])
+            break
+        out.append(tex[i : m.end()])
+        depth = 1
+        j = m.end()
+        buf = []
+        while j < n and depth > 0:
+            ch = tex[j]
+            if ch == "\\" and j + 1 < n:
+                nxt = tex[j + 1]
+                if nxt == "_":
+                    buf.append("_")
+                    j += 2
+                    continue
+                buf.append(ch)
+                buf.append(nxt)
+                j += 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    buf.append("}")
+                    j += 1
+                    break
+            buf.append(ch)
+            j += 1
+        out.append("".join(buf))
+        i = j
+    return "".join(out)
 
 
 def encode_span(tex: str, is_display: bool) -> str:
@@ -53,21 +83,18 @@ def protect_markdown(content: str) -> str:
         return f"\x00JANRITOK{idx}\x00"
 
     masked = FENCE_OR_CODE_RE.sub(lambda m: mask_token(m.group(0)), content)
-
-    def replace_math(m: re.Match) -> str:
-        if m.group(1) is not None:
-            return mask_token(encode_span(m.group(1).strip(), True))
-        return mask_token(encode_span(m.group(2), False))
-
-    protected = MATH_RE.sub(replace_math, masked)
+    protected = DISPLAY_MATH_RE.sub(
+        lambda m: mask_token(encode_span(m.group(1).strip(), True)), masked
+    )
+    protected = INLINE_MATH_RE.sub(
+        lambda m: mask_token(encode_span(m.group(1), False)), protected
+    )
     protected = SINGLE_CHAR_MATH_RE.sub(
         lambda m: mask_token(encode_span(m.group(1), False)), protected
     )
 
-    # Convert remaining prose **...** to <strong>...</strong> so CJK + fullwidth parens never fail flanking rules
     protected = BOLD_PROSE_RE.sub(r"<strong>\1</strong>", protected)
 
-    # Unmask in reverse/iterative pass (since bold spans may wrap masked code/math tokens)
     while "\x00JANRITOK" in protected:
         protected = re.sub(
             r"\x00JANRITOK(\d+)\x00",

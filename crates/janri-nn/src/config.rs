@@ -1,6 +1,7 @@
-//! Neural network hyperparameters, generation tags (`V1` vs `V2`), and inference output contracts.
+//! Neural network hyperparameters, generation tags (`V1` and `V2` FTT),
+//! and inference output contracts.
 
-use janri_core::{Action, LegalActionMask, NUM_ACTIONS};
+use janri_core::{Action, LegalActionMask, NUM_ACTIONS, NUM_V2_ACTIONS, V2Action, V2LegalMask};
 use janri_obs::{
     NUM_SEQ_TOKENS, NUM_TILE_TOKENS, ORACLE_GLOBAL_DIM, ORACLE_SPATIAL_CHANNELS, PUBLIC_GLOBAL_DIM,
     PUBLIC_SPATIAL_CHANNELS,
@@ -10,10 +11,17 @@ use serde::{Deserialize, Serialize};
 /// `ln(6.0)` positive-class prior offset subtracted from `AuxHiddenHead` wait logits at inference.
 pub const LN_WAIT_POS_WEIGHT: f32 = 1.791_759_5;
 
-/// Model generation selector (`Janri v1` vs `Janri v2`).
+/// Default low-temperature QRE evaluation / live-play conditioning (`alpha = 0.003`).
+pub const V2_DEFAULT_EVAL_ALPHA: f32 = 0.003;
+
+/// Number of kyoku ending classes predicted by `Janri v2` detached `AuxHidden` decoder.
+pub const V2_ENDING_CLASSES: usize = 8;
+
+/// Model generation selector (`Janri v1` 46-action stateless and `Janri v2` 684-action stateful `FTT`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelGeneration {
     V1,
+    /// Full-blooded `Janri v2`: `$S_3$`-equivariant `6`-layer `FTT` + `W = 128` `RingHistory` + `684` atomic actions + `Q_oracle`.
     V2,
 }
 
@@ -25,34 +33,69 @@ impl ModelGeneration {
             Self::V2 => "v2",
         }
     }
+
+    /// True iff this model uses the stateless 46-action `PublicObs` interface (`V1`).
+    #[inline]
+    pub const fn is_46_action(self) -> bool {
+        matches!(self, Self::V1)
+    }
+
+    /// True iff this model uses the stateful 684-action `RingHistory` FTT interface (`V2`).
+    #[inline]
+    pub const fn is_v2_ftt(self) -> bool {
+        matches!(self, Self::V2)
+    }
 }
 
 const fn default_event_dim() -> usize {
     192
 }
-
 const fn default_num_event_layers() -> usize {
     2
 }
-
 const fn default_num_event_heads() -> usize {
     3
 }
-
 const fn default_event_ffn_dim() -> usize {
     384
 }
+const fn default_ftt_temporal_heads() -> usize {
+    6
+}
+const fn default_ftt_temporal_kv_heads() -> usize {
+    2
+}
+const fn default_ftt_window() -> usize {
+    128
+}
+const fn default_rope_base() -> f32 {
+    10_000.0
+}
+const fn default_oracle_layers() -> usize {
+    2
+}
+const fn default_oracle_heads() -> usize {
+    4
+}
+const fn default_oracle_ffn_dim() -> usize {
+    768
+}
 
-/// Architectural configuration of the 12-layer hybrid Mahjong backbone and heads.
+/// Architectural configuration of `Janri v1` and `Janri v2` (`FTT`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfig {
     pub generation: ModelGeneration,
+    #[serde(default)]
+    pub is_ftt_v2: bool,
     pub d_model: usize,
     pub num_layers: usize,
     pub num_heads: usize,
     pub ffn_dim: usize,
+    #[serde(default)]
     pub num_pool_queries: usize,
+    #[serde(default)]
     pub pool_value_dim: usize,
+    #[serde(default)]
     pub pool_dim: usize,
     pub cond_dim: usize,
     pub oracle_dim: usize,
@@ -64,9 +107,25 @@ pub struct ModelConfig {
     pub num_event_heads: usize,
     #[serde(default = "default_event_ffn_dim")]
     pub event_ffn_dim: usize,
+    #[serde(default = "default_ftt_temporal_heads")]
+    pub ftt_temporal_heads: usize,
+    #[serde(default = "default_ftt_temporal_kv_heads")]
+    pub ftt_temporal_kv_heads: usize,
+    #[serde(default = "default_ftt_window")]
+    pub ftt_window: usize,
+    #[serde(default = "default_rope_base")]
+    pub rope_base: f32,
+    #[serde(default = "default_oracle_layers")]
+    pub oracle_layers: usize,
+    #[serde(default = "default_oracle_heads")]
+    pub oracle_heads: usize,
+    #[serde(default = "default_oracle_ffn_dim")]
+    pub oracle_ffn_dim: usize,
     pub rms_eps: f32,
+    #[serde(default)]
     pub layer_scale_init: f32,
     pub wait_pos_weight: f32,
+    #[serde(default)]
     pub eb_lambda_shrink: f32,
     pub has_oracle_critic: bool,
 }
@@ -76,6 +135,7 @@ impl ModelConfig {
     pub const fn v1_default() -> Self {
         Self {
             generation: ModelGeneration::V1,
+            is_ftt_v2: false,
             d_model: 320,
             num_layers: 12,
             num_heads: 5,
@@ -89,6 +149,13 @@ impl ModelConfig {
             num_event_layers: 2,
             num_event_heads: 3,
             event_ffn_dim: 384,
+            ftt_temporal_heads: 6,
+            ftt_temporal_kv_heads: 2,
+            ftt_window: 128,
+            rope_base: 10_000.0,
+            oracle_layers: 2,
+            oracle_heads: 4,
+            oracle_ffn_dim: 768,
             rms_eps: 1e-6,
             layer_scale_init: 0.1,
             wait_pos_weight: 6.0,
@@ -97,36 +164,103 @@ impl ModelConfig {
         }
     }
 
-    /// Production `Janri v2` specification (`v1` + `V2ExtraStem` + `128`-step `EventHistory` + `0..=45` equivariant head + `AdaRMSNorm` + `TableValueHead` + `HL-Gauss` + Dual-Head Critic).
+    /// Production `Janri v2` FTT specification:
+    /// `L = 6` symmetric 6-sublayer FTT blocks (`D = 512, FFN = 1536 ReLU²`),
+    /// Spatial MHA `8 × 64`, Temporal GQA `Q = 6 × 64, KV = 2 × 64`, `W = 128` full-kyoku window,
+    /// `684` `$S_3$`-equivariant actions + `TableValueHead` + 2-layer `D_ora = 256` `Q_oracle`.
     pub const fn v2_default() -> Self {
-        let mut cfg = Self::v1_default();
-        cfg.generation = ModelGeneration::V2;
-        cfg.has_oracle_critic = true;
-        cfg
-    }
-
-    /// Compact smoke-test configuration (`d_model=64, layers=2, heads=4, ffn=128, pool=128`) for sub-second CPU gradient tests.
-    pub const fn tiny_smoke(generation: ModelGeneration) -> Self {
         Self {
-            generation,
-            d_model: 64,
-            num_layers: 2,
-            num_heads: 4,
-            ffn_dim: 128,
-            num_pool_queries: 4,
-            pool_value_dim: 32,
-            pool_dim: 128,
-            cond_dim: 16,
-            oracle_dim: 32,
-            event_dim: 48,
-            num_event_layers: 2,
-            num_event_heads: 3,
-            event_ffn_dim: 96,
+            generation: ModelGeneration::V2,
+            is_ftt_v2: true,
+            d_model: 512,
+            num_layers: 6,
+            num_heads: 8,
+            ffn_dim: 1536,
+            num_pool_queries: 0,
+            pool_value_dim: 0,
+            pool_dim: 512,
+            cond_dim: 64,
+            oracle_dim: 256,
+            event_dim: 0,
+            num_event_layers: 0,
+            num_event_heads: 1,
+            event_ffn_dim: 0,
+            ftt_temporal_heads: 6,
+            ftt_temporal_kv_heads: 2,
+            ftt_window: 128,
+            rope_base: 10_000.0,
+            oracle_layers: 2,
+            oracle_heads: 4,
+            oracle_ffn_dim: 768,
             rms_eps: 1e-6,
             layer_scale_init: 0.1,
             wait_pos_weight: 6.0,
             eb_lambda_shrink: 4e-4,
-            has_oracle_critic: matches!(generation, ModelGeneration::V2),
+            has_oracle_critic: true,
+        }
+    }
+
+    /// Compact smoke-test configuration for fast CPU & GPU unit tests.
+    pub const fn tiny_smoke(generation: ModelGeneration) -> Self {
+        match generation {
+            ModelGeneration::V1 => Self {
+                generation: ModelGeneration::V1,
+                is_ftt_v2: false,
+                d_model: 64,
+                num_layers: 2,
+                num_heads: 4,
+                ffn_dim: 128,
+                num_pool_queries: 4,
+                pool_value_dim: 32,
+                pool_dim: 128,
+                cond_dim: 16,
+                oracle_dim: 32,
+                event_dim: 48,
+                num_event_layers: 2,
+                num_event_heads: 3,
+                event_ffn_dim: 96,
+                ftt_temporal_heads: 4,
+                ftt_temporal_kv_heads: 2,
+                ftt_window: 128,
+                rope_base: 10_000.0,
+                oracle_layers: 2,
+                oracle_heads: 4,
+                oracle_ffn_dim: 96,
+                rms_eps: 1e-6,
+                layer_scale_init: 0.1,
+                wait_pos_weight: 6.0,
+                eb_lambda_shrink: 4e-4,
+                has_oracle_critic: false,
+            },
+            ModelGeneration::V2 => Self {
+                generation: ModelGeneration::V2,
+                is_ftt_v2: true,
+                d_model: 64,
+                num_layers: 2,
+                num_heads: 4,
+                ffn_dim: 192,
+                num_pool_queries: 0,
+                pool_value_dim: 0,
+                pool_dim: 64,
+                cond_dim: 16,
+                oracle_dim: 32,
+                event_dim: 0,
+                num_event_layers: 0,
+                num_event_heads: 1,
+                event_ffn_dim: 0,
+                ftt_temporal_heads: 4,
+                ftt_temporal_kv_heads: 2,
+                ftt_window: 128,
+                rope_base: 10_000.0,
+                oracle_layers: 2,
+                oracle_heads: 4,
+                oracle_ffn_dim: 96,
+                rms_eps: 1e-6,
+                layer_scale_init: 0.1,
+                wait_pos_weight: 6.0,
+                eb_lambda_shrink: 4e-4,
+                has_oracle_critic: true,
+            },
         }
     }
 
@@ -136,8 +270,31 @@ impl ModelConfig {
     }
 
     #[inline]
+    pub const fn temporal_head_dim(&self) -> usize {
+        self.d_model / self.num_heads
+    }
+
+    #[inline]
+    pub const fn temporal_q_dim(&self) -> usize {
+        self.ftt_temporal_heads * self.temporal_head_dim()
+    }
+
+    #[inline]
+    pub const fn temporal_kv_dim(&self) -> usize {
+        self.ftt_temporal_kv_heads * self.temporal_head_dim()
+    }
+
+    #[inline]
+    pub const fn oracle_head_dim(&self) -> usize {
+        self.oracle_dim / self.oracle_heads
+    }
+
+    #[inline]
     pub const fn event_head_dim(&self) -> usize {
-        self.event_dim / self.num_event_heads
+        match self.event_dim.checked_div(self.num_event_heads) {
+            Some(d) => d,
+            None => 64,
+        }
     }
 
     #[inline]
@@ -184,37 +341,24 @@ impl Default for InferenceGatingConfig {
     }
 }
 
-/// Complete single-decision output produced by `Janri v1` or `Janri v2`.
+/// Complete single-decision output produced by 46-action `Janri v1`.
 #[derive(Clone, Debug)]
 pub struct InferenceOutput {
-    /// Unmasked 46-action logits (`0..=33` already routed through `kan_select_head` if `at_kan_select == true`).
     pub policy_logits: [f32; NUM_ACTIONS],
-    /// `FP32` `SafeLogSoftmax` over `legal_mask` (`f32::NEG_INFINITY` on illegal actions).
     pub masked_log_probs: [f32; NUM_ACTIONS],
-    /// Masked action probabilities (`0.0` on illegal actions, sums to `1.0`).
     pub probs: [f32; NUM_ACTIONS],
-    /// Zero-sum 4-rank probability offset `v_dp = raw - mean(raw)` (`sum(v_dp) == 0`).
     pub v_dp: [f32; 4],
-    /// Expected game rank utility `sum_r w_r * v_dp[r]` under active ruleset weights `w`.
     pub expected_utility: f32,
-    /// Policy-centered & Empirical-Bayes shrunk action advantages (`sum_a pi(a) * A(a) == 0`).
     pub advantages: [f32; NUM_ACTIONS],
-    /// Debiased opponent active tenpai wait probabilities `[Shimocha, Toimen, Kamicha] x 34` in `[0, 1]`.
     pub opp_wait_probs: [[f32; NUM_TILE_TOKENS]; 3],
-    /// Opponent closed tile ownership probabilities `[Shimocha, Toimen, Kamicha] x 34` in `[0, 1]`.
     pub opp_owns_probs: [[f32; NUM_TILE_TOKENS]; 3],
-    /// `Janri v2` hand-free scoreboard potential `v_dp_table[4]` (`[0.0; 4]` on `v1`).
     pub table_v_dp: [f32; 4],
-    /// Expected scoreboard rank utility `sum_r w_r * table_v_dp[r]` (`0.0` on `v1`).
     pub table_expected_utility: f32,
-    /// `Janri v2` `HL-Gauss` expected single-kyoku net point delta in `[-32000, +32000]` (`0.0` on `v1`).
     pub kyoku_delta_ev: f32,
-    /// Training-only non-spoiler Oracle Critic `v_dp_oracle[4]` (when `HandsOnlyOracleObs` is evaluated).
     pub oracle_v_dp: Option<[f32; 4]>,
 }
 
 impl InferenceOutput {
-    /// Greedy legal action (`argmax` over `masked_log_probs`).
     pub fn greedy_action(&self, legal_mask: LegalActionMask) -> Action {
         let mut best_act = legal_mask.first_action().unwrap_or(Action::PASS);
         let mut best_lp = f32::NEG_INFINITY;
@@ -228,7 +372,6 @@ impl InferenceOutput {
         best_act
     }
 
-    /// Shannon entropy `H(π) = -sum_a π(a) log π(a)` over legal actions (in nats).
     pub fn policy_entropy(&self, legal_mask: LegalActionMask) -> f32 {
         let mut h = 0.0f32;
         for act in legal_mask.iter() {
@@ -241,7 +384,81 @@ impl InferenceOutput {
         h
     }
 
-    /// Reconstruct normalized 4-rank finish probabilities `[p_1, p_2, p_3, p_4]` from zero-sum `v_dp`.
+    pub fn rank_probabilities(&self) -> [f32; 4] {
+        let mut p = [0.0f32; 4];
+        let mut sum = 0.0f32;
+        for (dst, &dv) in p.iter_mut().zip(self.v_dp.iter()) {
+            *dst = (0.25 + dv).clamp(0.0, 1.0);
+            sum += *dst;
+        }
+        if sum > 1e-8 {
+            for val in &mut p {
+                *val /= sum;
+            }
+        } else {
+            p = [0.25; 4];
+        }
+        p
+    }
+}
+
+/// Complete single-frame output produced by 684-action `Janri v2` (`FTT` + `RingHistory`).
+#[derive(Clone, Debug)]
+pub struct V2InferenceOutput {
+    /// Unmasked 684-action logits (`34 * 20` tile actions + `4` global actions).
+    pub policy_logits: [f32; NUM_V2_ACTIONS],
+    /// `FP32` `SafeLogSoftmax` over `V2LegalMask` (`f32::NEG_INFINITY` on illegal actions).
+    pub masked_log_probs: [f32; NUM_V2_ACTIONS],
+    /// Masked 684-action probabilities (`0.0` on illegal actions, sums to `1.0`).
+    pub probs: [f32; NUM_V2_ACTIONS],
+    /// Detached public zero-sum 4-rank offset `v_dp[4]` (`sum == 0.0`, used for AIVAT, search cutoffs, and review).
+    pub v_dp: [f32; 4],
+    /// Expected game rank utility `sum_r w_r * v_dp[r]` under active ruleset weights `w`.
+    pub expected_utility: f32,
+    /// Detached `AuxHidden` debiased opponent active tenpai wait probabilities `[Shimocha, Toimen, Kamicha] x 34`.
+    pub opp_wait_probs: [[f32; NUM_TILE_TOKENS]; 3],
+    /// Detached `AuxHidden` opponent closed tile ownership probabilities `[Shimocha, Toimen, Kamicha] x 34`.
+    pub opp_owns_probs: [[f32; NUM_TILE_TOKENS]; 3],
+    /// Detached `AuxHidden` opponent active deal-in danger probabilities `[Shimocha, Toimen, Kamicha] x 34`.
+    pub opp_danger_probs: [[f32; NUM_TILE_TOKENS]; 3],
+    /// Detached `AuxHidden` 8-class kyoku ending probability distribution.
+    pub ending_probs: [f32; V2_ENDING_CLASSES],
+    /// Training-only non-spoiler `V_base(s_t)` (`[4]`) and $\pi_{\text{old}}$-centered Dueling `Q_oracle(s_t, a)` (`[684][4]`).
+    pub oracle_q: Option<Box<V2OracleQOutput>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct V2OracleQOutput {
+    pub v_base: [f32; 4],
+    pub q_actions: [[f32; 4]; NUM_V2_ACTIONS],
+}
+
+impl V2InferenceOutput {
+    pub fn greedy_action(&self, legal_mask: V2LegalMask) -> V2Action {
+        let mut best_act = legal_mask.first_action().unwrap_or(V2Action::NOOP);
+        let mut best_lp = f32::NEG_INFINITY;
+        for act in legal_mask.iter() {
+            let lp = self.masked_log_probs[act.index()];
+            if lp > best_lp {
+                best_lp = lp;
+                best_act = act;
+            }
+        }
+        best_act
+    }
+
+    pub fn policy_entropy(&self, legal_mask: V2LegalMask) -> f32 {
+        let mut h = 0.0f32;
+        for act in legal_mask.iter() {
+            let i = act.index();
+            let p = self.probs[i];
+            if p > 1e-12 {
+                h -= p * self.masked_log_probs[i];
+            }
+        }
+        h
+    }
+
     pub fn rank_probabilities(&self) -> [f32; 4] {
         let mut p = [0.0f32; 4];
         let mut sum = 0.0f32;

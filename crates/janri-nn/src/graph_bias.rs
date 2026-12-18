@@ -164,6 +164,120 @@ pub const fn tile_role_index(tile_idx: usize) -> usize {
     }
 }
 
+/// Number of unique `$S_3$`-invariant entity identity embeddings in `Janri v2` FTT (`9` suited ranks + `7` honors + `4` relative seats + `1` global register = `21`).
+pub const NUM_V2_KEY_ROLES: usize = 21;
+
+/// Canonical mapping from `K = 39` FTT entity index (`0..39`) to shared `$S_3$`-invariant key role (`0..21`).
+pub const V2_KEY_ROLE_INDEX: [usize; 39] = build_v2_key_role_index();
+
+const fn build_v2_key_role_index() -> [usize; 39] {
+    let mut m = [0usize; 39];
+    let mut k = 0usize;
+    while k < 39 {
+        m[k] = if k < 27 {
+            k % 9
+        } else if k < 34 {
+            9 + (k - 27)
+        } else if k < 38 {
+            16 + (k - 34)
+        } else {
+            20
+        };
+        k += 1;
+    }
+    m
+}
+
+/// Number of `$S_3$`-invariant directed spatial relation buckets across `39 × 39` FTT entities (`0..70`).
+pub const NUM_V2_SPATIAL_RELATIONS: usize = 70;
+
+/// Precomputed `[39][39]` `$S_3$`-invariant directed relation matrix for `Janri v2` FTT & `Q_oracle` spatial attention:
+/// - `0..=16`: same-suit directed rank difference `(rj - ri + 8)` (`-8..=+8`, `8` = self)
+/// - `17`: cross-suit same-rank (Sanshoku!)
+/// - `18`: cross-suit different-rank
+/// - `19`: same honor (`i == j` in `27..34`)
+/// - `20`: distinct wind-to-wind (`27..31`)
+/// - `21`: distinct dragon-to-dragon (`31..34`)
+/// - `22`: wind <-> dragon
+/// - `23`: suited -> honor, `24`: honor -> suited
+/// - `25..29`: suited -> seat `0..4`, `29..33`: seat `0..4` -> suited
+/// - `33..37`: honor -> seat `0..4`, `37..41`: seat `0..4` -> honor
+/// - `41..57`: seat `0..4` -> seat `0..4` (`4 * s_i + s_j`)
+/// - `57`: suited -> register, `58`: register -> suited
+/// - `59`: honor -> register, `60`: register -> honor
+/// - `61..65`: seat `0..4` -> register, `65..69`: register -> seat `0..4`
+/// - `69`: register -> register (`38 == 38`).
+pub const V2_SPATIAL_REL_MATRIX: [[u8; 39]; 39] = build_v2_spatial_rel_matrix();
+
+#[inline]
+pub const fn v2_spatial_rel_id(i: usize, j: usize) -> u8 {
+    if i < 27 && j < 27 {
+        let si = i / 9;
+        let sj = j / 9;
+        let ri = i % 9;
+        let rj = j % 9;
+        if si == sj {
+            ((rj as i32) - (ri as i32) + 8) as u8
+        } else if ri == rj {
+            17
+        } else {
+            18
+        }
+    } else if i >= 27 && i < 34 && j >= 27 && j < 34 {
+        if i == j {
+            19
+        } else if i < 31 && j < 31 {
+            20
+        } else if i >= 31 && j >= 31 {
+            21
+        } else {
+            22
+        }
+    } else if i < 27 && j >= 27 && j < 34 {
+        23
+    } else if i >= 27 && i < 34 && j < 27 {
+        24
+    } else if i < 27 && j >= 34 && j < 38 {
+        (25 + (j - 34)) as u8
+    } else if i >= 34 && i < 38 && j < 27 {
+        (29 + (i - 34)) as u8
+    } else if i >= 27 && i < 34 && j >= 34 && j < 38 {
+        (33 + (j - 34)) as u8
+    } else if i >= 34 && i < 38 && j >= 27 && j < 34 {
+        (37 + (i - 34)) as u8
+    } else if i >= 34 && i < 38 && j >= 34 && j < 38 {
+        (41 + (i - 34) * 4 + (j - 34)) as u8
+    } else if i < 27 && j == 38 {
+        57
+    } else if i == 38 && j < 27 {
+        58
+    } else if i >= 27 && i < 34 && j == 38 {
+        59
+    } else if i == 38 && j >= 27 && j < 34 {
+        60
+    } else if i >= 34 && i < 38 && j == 38 {
+        (61 + (i - 34)) as u8
+    } else if i == 38 && j >= 34 && j < 38 {
+        (65 + (j - 34)) as u8
+    } else {
+        69
+    }
+}
+
+const fn build_v2_spatial_rel_matrix() -> [[u8; 39]; 39] {
+    let mut m = [[69u8; 39]; 39];
+    let mut i = 0usize;
+    while i < 39 {
+        let mut j = 0usize;
+        while j < 39 {
+            m[i][j] = v2_spatial_rel_id(i, j);
+            j += 1;
+        }
+        i += 1;
+    }
+    m
+}
+
 /// Center value (in points) of `HL-Gauss` bin `k in 0..51`.
 #[inline]
 pub const fn hl_gauss_bin_center(k: usize) -> f32 {

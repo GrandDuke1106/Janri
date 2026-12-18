@@ -30,19 +30,20 @@ use janri_core::{
 };
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, JanriWeights, ModelConfig, ModelGeneration,
-    SafetensorsDtype,
+    SafetensorsDtype, V2_DEFAULT_EVAL_ALPHA, V2MuonAdamwConfig,
 };
 use janri_obs::{
     ORACLE_GLOBAL_DIM, ORACLE_SPATIAL_FLOATS, OracleHandsView, PUBLIC_GLOBAL_DIM,
-    PUBLIC_SPATIAL_FLOATS, PublicObs, encode_oracle_obs_into, encode_public_obs_into,
+    PUBLIC_SPATIAL_FLOATS, PublicObs, V2EntityObs, encode_oracle_obs_into, encode_public_obs_into,
 };
 use janri_shanten::{
     AgariContext, HandCounts, MeldInfo, MeldKind, ScoringRules, Tile34, compute_shanten,
     compute_shanten_and_ukeire, score_agari,
 };
 use janri_train::{
-    ShardPackConfig, SoupConfig, V1MpoConfig, V1PpoConfig, V1SlConfig, V2RnadConfig,
-    pack_mjson_to_jshards, run_greedy_model_soup, run_v1_mpo, run_v1_ppo, run_v1_sl, run_v2_rnad,
+    RlCooldownSchedule, ShardPackConfig, SoupConfig, V1MpoConfig, V1PpoConfig, V1SlConfig,
+    V2VrpoConfig, pack_mjson_to_jshards, run_greedy_model_soup, run_v1_mpo, run_v1_ppo, run_v1_sl,
+    run_v2_vrpo,
 };
 use rayon::prelude::*;
 use std::fs;
@@ -83,8 +84,9 @@ pub enum Commands {
     TrainV1Mpo(TrainV1MpoArgs),
     /// Run `Janri v1` Online Self-Play KL-Anchored PFSP PPO.
     TrainV1Ppo(TrainV1PpoArgs),
-    /// Run `Janri v2` Zero-Loss Warm-Start Multi-Ruleset `R-NaD` with Non-Spoiler Dual-Head Critic.
-    TrainV2Rnad(TrainV2RnadArgs),
+    /// Run `Janri v2` `$S_3$`-Equivariant `FTT + W=128 RingHistory` Online Sequence Distillation & Closed-Loop `Soft-VRPO + Muon` RL.
+    #[command(name = "train-v2-vrpo", visible_aliases = ["train-v2", "train-v2-rnad"])]
+    TrainV2Vrpo(TrainV2VrpoArgs),
     /// Run 4-seat symmetric duplicate Greedy Model Soup across tail `EMA(0.9999)` checkpoints.
     Soup(SoupArgs),
     /// Initialize and export a fresh `Janri v1` or `Janri v2` `.safetensors` checkpoint.
@@ -110,7 +112,7 @@ impl Commands {
             Self::TrainV1Sl(a) => a.threads,
             Self::TrainV1Mpo(a) => a.threads,
             Self::TrainV1Ppo(a) => a.threads,
-            Self::TrainV2Rnad(a) => a.threads,
+            Self::TrainV2Vrpo(a) => a.threads,
             Self::Soup(a) => a.threads,
             Self::Bench(a) => a.threads,
             Self::Worker(a) => a.threads,
@@ -724,115 +726,79 @@ pub struct TrainV1PpoArgs {
 }
 
 #[derive(Clone, Debug, Args)]
-pub struct TrainV2RnadArgs {
-    /// `Janri v1` (or `v2`) `.safetensors` checkpoint for Zero-Loss Warm-Start.
+pub struct TrainV2VrpoArgs {
+    /// Optional existing `Janri v2` `.safetensors` checkpoint to initialize FTT weights directly.
     #[arg(long)]
-    pub warm_start: Option<PathBuf>,
-    /// Comma-separated curriculum rulesets (e.g. `tenhou-hanchan,riichi-dev-openskill,mahjong-soul,m-league,dirichlet`).
+    pub init_weights: Option<PathBuf>,
+    /// Optional `Janri v1` Teacher `.safetensors` (e.g. `models/janri_v1_ppo.safetensors`) for
+    /// Stage A Online `Teacher -> FTT-Student` Sequence Distillation Warmup (`0%` anchor afterward).
+    #[arg(long, visible_alias = "warm-start")]
+    pub distill_teacher: Option<PathBuf>,
+    /// Optional `.mjson` / `.mjson.gz` files or directories for Stage A offline sequence BC warmup.
+    #[arg(long, num_args = 0..)]
+    pub mjson_bc: Vec<PathBuf>,
+    /// Number of Stage A Online Sequence Distillation / `.mjson` BC warmup epochs (`0` = skip Stage A).
     #[arg(long)]
-    pub rulesets: Option<String>,
-    /// Comma-separated sampling probabilities matching `--rulesets` (e.g. `0.30,0.25,0.15,0.20,0.10`).
+    pub distill_epochs: Option<usize>,
+    /// Disable `$S_3$` suit permutation augmentation during Stage A sequence distillation / BC.
     #[arg(long)]
-    pub ruleset_probs: Option<String>,
-    /// Strictly `0.0` by default (zero human cross-entropy anchor during `Janri v2` `R-NaD`).
-    #[arg(long, default_value_t = 0.0)]
-    pub human_ce_weight: f32,
-    /// Self-play games generated per `R-NaD` epoch.
-    #[arg(long, default_value_t = 64)]
-    pub num_envs: usize,
-    #[arg(long, default_value_t = 100)]
+    pub no_distill_suit_augment: bool,
+    /// Number of Stage B frozen-Actor Critic warmup epochs (`freeze_actor = true`).
+    #[arg(long)]
+    pub warmup_critic_epochs: Option<usize>,
+    /// Total training epochs (`Stage A + Stage B + Stage C <= epochs`).
+    #[arg(long, default_value_t = 200)]
     pub epochs: usize,
-    #[arg(long, default_value_t = 1024)]
-    pub batch_size: usize,
-    /// Number of `R-NaD` optimization passes over each collected rollout buffer.
+    /// Self-play (or Teacher distillation) 4-player Hanchan games generated per epoch.
+    #[arg(long, visible_alias = "num-envs", default_value_t = 64)]
+    pub games_per_epoch: usize,
+    /// Number of whole-kyoku sequences packed per forward/backward micro-batch (`8` default).
+    #[arg(long, default_value_t = 8)]
+    pub microbatch_kyokus: usize,
+    /// Number of micro-batches accumulated per `Muon + AdamW` optimizer step (`4` default).
+    #[arg(long, default_value_t = 4)]
+    pub grad_accum_steps: usize,
+    /// Number of PPO/VRPO optimization passes over each epoch's collected rollout sequences (`2` default).
     #[arg(long, default_value_t = 2)]
     pub ppo_epochs: usize,
-    #[arg(long, default_value_t = 1.5e-5)]
-    pub lr_top_backbone: f32,
-    #[arg(long, default_value_t = 1.5e-5)]
-    pub lr_policy: f32,
-    #[arg(long, default_value_t = 1.2e-4)]
-    pub lr_critic: f32,
-    /// Decoupled LR multiplier applied to newly zero-initialized `v2.*` side-branches (`3.5` default).
-    #[arg(long, default_value_t = 3.5)]
-    pub v2_side_lr_mult: f64,
-    #[arg(long, default_value_t = 0.88)]
-    pub llrd_decay: f64,
-    #[arg(long, default_value_t = 0.0)]
-    pub wd_backbone: f64,
-    #[arg(long, default_value_t = 1e-4)]
-    pub wd_critic: f64,
+    /// Minimum QRE exploration temperature `\alpha` sampled log-uniformly per `(kyoku, seat)`.
+    #[arg(long, default_value_t = 0.002)]
+    pub alpha_min: f32,
+    /// Maximum QRE exploration temperature `\alpha` sampled log-uniformly per `(kyoku, seat)`.
+    #[arg(long, default_value_t = 0.040)]
+    pub alpha_max: f32,
+    /// Soft cross-kyoku `TableValueHead` bootstrap mix during Stage C RL (`0.70` default).
+    #[arg(long, default_value_t = 0.70)]
+    pub kyoku_bootstrap_mix: f32,
     #[arg(long, default_value_t = 1.0)]
     pub gamma: f32,
     #[arg(long, default_value_t = 0.95)]
     pub gae_lambda: f32,
     #[arg(long, default_value_t = 0.18)]
     pub clip_eps: f32,
-    /// `R-NaD` Nash regularization magnet KL coefficient aligned with deterministic `rms(w)` physical utility scale (`0.018` default).
-    #[arg(long, default_value_t = 0.018)]
-    pub eta_rnad: f32,
-    /// Adaptive policy entropy floor in nats (`0.26` default; `0.0` disables entropy guard).
-    #[arg(long, default_value_t = 0.26)]
-    pub entropy_floor: f32,
-    /// Peak direct entropy bonus coefficient when policy entropy dips below `--entropy-floor` (`0.015` default).
-    #[arg(long, default_value_t = 0.015)]
-    pub entropy_coef_max: f32,
-    #[arg(long, default_value_t = 0.5)]
-    pub oracle_alpha_start: f32,
-    #[arg(long, default_value_t = 0.2)]
-    pub oracle_alpha_end: f32,
-    /// Number of initial epochs freezing Actor while warming up zero-initialized residual `V_oracle` (`3` by default when upgrading from `v1`).
-    #[arg(long)]
-    pub warmup_critic_epochs: Option<usize>,
-    /// Fraction of opponent seats assigned to historical PFSP league snapshots (`0.25` -> `75%` pure self-play).
-    #[arg(long, default_value_t = 0.25)]
-    pub pfsp_ratio: f32,
-    /// PFSP opponent difficulty weighting exponent.
-    #[arg(long, default_value_t = 2.0)]
-    pub pfsp_power: f64,
-    /// Minimum number of table seats guaranteed to run the active learner per self-play game (`1..=4`).
-    #[arg(long, default_value_t = 1)]
-    pub min_learner_seats: usize,
-    /// Optional fixed baseline examiner `.safetensors` pinned into `OpponentLeague` (omitted by default so `Janri v2` starts purely from online `janri_v1_ppo`).
-    #[arg(long)]
-    pub examiner_weights: Option<PathBuf>,
-    /// Initial share (`0.0..=1.0`) of non-learner opponent draws guaranteed for the initial seed examiner before retirement (`0.25` default).
-    #[arg(long, default_value_t = 0.25)]
-    pub examiner_floor_prob: f64,
-    /// Optional final examiner floor probability (`0.0..=1.0`) for linear annealing.
-    #[arg(long)]
-    pub examiner_floor_end_prob: Option<f64>,
-    /// Epoch milestone after which the initial `v1` examiner/seed is physically evicted from `OpponentLeague` once `>= active_league_cohort` `v2` snapshots exist (`120` default; `0` = never pin as examiner).
-    #[arg(long, default_value_t = 120)]
-    pub examiner_retire_epochs: usize,
-    /// Keep the initial examiner permanently pinned in `OpponentLeague` across all epochs instead of retiring after `--examiner-retire-epochs`.
-    #[arg(long)]
-    pub no_examiner_retire: bool,
-    /// Maximum number of non-pinned historical PFSP snapshots active per epoch cohort (`0` = all active).
-    #[arg(long, default_value_t = 4)]
-    pub active_league_cohort: usize,
-    /// Per-opponent-seat probability (`0.0` default = pure symmetric table payoffs) of injecting extreme top-heavy / 4th-avoiding `Δw_opp` onto historical league seats.
-    #[arg(long, default_value_t = 0.0)]
-    pub exploiter_prob: f32,
-    /// Soft cross-kyoku `V_table` bootstrap blend (`0.70` default = `70%` centered `V_table` + `30%` downstream TD(λ) return; `1.0` = hard truncation, `0.0` = full-game Monte Carlo).
-    #[arg(long, default_value_t = 0.70)]
-    pub kyoku_bootstrap_mix: f32,
-    /// Disable dual-anchor Magnet non-regression gating against the initial `t=0` warm-start / `--eval-anchor` policy.
-    #[arg(long)]
-    pub no_dual_magnet_gate: bool,
-    /// Rolling Nash regularization magnet promotion interval in epochs (`0` = static magnet).
-    #[arg(long, default_value_t = 25)]
-    pub magnet_update_interval: usize,
-    /// Number of 4-seat duplicate wall sets (`4 * N` games) evaluated **per active ruleset** when gating rolling magnet promotion (defaults to `1` if `--tiny-smoke`, else `128`; use `2500` for `10,000` games/ruleset).
-    #[arg(long)]
-    pub magnet_eval_wall_sets: Option<usize>,
-    /// Epoch interval for pushing a new stripped EMA snapshot into the PFSP historical league (`0` = disabled).
-    #[arg(long, default_value_t = 20)]
-    pub league_snapshot_interval: usize,
-    /// Maximum historical snapshots retained in the PFSP opponent league.
-    #[arg(long, default_value_t = 24)]
-    pub max_league_snapshots: usize,
-    #[arg(long, default_value_t = 0.9995)]
+    #[arg(long, default_value_t = 0.50)]
+    pub q_loss_coef: f32,
+    #[arg(long, default_value_t = 0.20)]
+    pub aux_loss_coef: f32,
+    /// Stage C `Muon` 5-step Newton-Schulz learning rate on FTT internal 2D matrices (`3.5e-5` default -> `2%~12%` clip fraction).
+    #[arg(long, default_value_t = 3.5e-5)]
+    pub muon_lr: f32,
+    /// Stage A Sequence Distillation `Muon` learning rate (`1.2e-3` default).
+    #[arg(long, default_value_t = 1.2e-3)]
+    pub distill_muon_lr: f32,
+    /// Stage C `AdamW` learning rate for Actor embeddings, 1D norms, conditioning, and Actor readout heads (`2.0e-5` default).
+    #[arg(long, visible_alias = "lr-policy", default_value_t = 2.0e-5)]
+    pub lr_actor: f32,
+    /// Stage C `AdamW` learning rate for `Q_oracle`, `TableValueHead`, `pub_value`, and `AuxHidden` (`1.5e-4` default).
+    #[arg(long, default_value_t = 1.5e-4)]
+    pub lr_critic: f32,
+    #[arg(long, visible_alias = "wd-backbone", default_value_t = 0.0)]
+    pub wd_actor: f32,
+    #[arg(long, default_value_t = 1.0e-4)]
+    pub wd_critic: f32,
+    #[arg(long, default_value_t = 1.0)]
+    pub max_grad_norm: f32,
+    #[arg(long, default_value_t = 0.999)]
     pub ema_decay: f32,
     #[arg(long, default_value_t = 0.15)]
     pub tail_fraction: f32,
@@ -840,23 +806,40 @@ pub struct TrainV2RnadArgs {
     pub tail_lr_scale: f32,
     #[arg(long, default_value_t = 0.9999)]
     pub tail_ema_decay: f32,
-    /// Save `tail_epoch_XXXX.safetensors` every N epochs inside the tail cooldown phase (`25` default; `0` = disabled).
-    #[arg(long, default_value_t = 25)]
-    pub tail_save_interval: usize,
-    /// Maximum number of `tail_epoch_XXXX.safetensors` snapshots retained on disk (`24` default; `0` = unlimited).
+    /// Comma-separated curriculum rulesets (`tenhou-hanchan,tenhou-tonpu,riichi-dev-openskill,mahjong-soul,m-league,dirichlet`).
+    #[arg(long)]
+    pub rulesets: Option<String>,
+    /// Comma-separated sampling probabilities matching `--rulesets`.
+    #[arg(long)]
+    pub ruleset_probs: Option<String>,
+    /// Fraction of opponent seats assigned to historical PFSP league snapshots (`0.20` default -> `80%` active learner seats).
+    #[arg(long, default_value_t = 0.20)]
+    pub pfsp_ratio: f32,
+    #[arg(long, default_value_t = 2.0)]
+    pub pfsp_power: f64,
+    #[arg(long, default_value_t = 1)]
+    pub min_learner_seats: usize,
+    /// Optional fixed baseline examiner `.safetensors` placed in `OpponentLeague` (defaults to `--distill-teacher` if provided).
+    #[arg(long)]
+    pub examiner_weights: Option<PathBuf>,
+    #[arg(long, default_value_t = 0.25)]
+    pub examiner_floor_prob: f64,
+    #[arg(long, default_value_t = 80)]
+    pub examiner_retire_epochs: usize,
+    #[arg(long)]
+    pub no_examiner_retire: bool,
+    #[arg(long, default_value_t = 4)]
+    pub active_league_cohort: usize,
+    #[arg(long, default_value_t = 10)]
+    pub league_snapshot_interval: usize,
     #[arg(long, default_value_t = 24)]
-    pub max_tail_checkpoints: usize,
-    /// Action sampling temperature during self-play trajectory collection.
-    #[arg(long, default_value_t = 1.0)]
-    pub temperature: f32,
-    #[arg(long, default_value_t = 1.0)]
-    pub max_grad_norm: f32,
+    pub max_league_snapshots: usize,
     /// Optional Rayon worker thread count.
     #[arg(long)]
     pub threads: Option<usize>,
     #[arg(long)]
     pub bf16: bool,
-    /// Save exported `.safetensors` in half-size `BF16` instead of lossless `FP32` (default).
+    /// Save exported `--output` `.safetensors` in half-size `BF16` instead of lossless `FP32` (default).
     #[arg(long)]
     pub save_bf16: bool,
     #[arg(long)]
@@ -864,13 +847,12 @@ pub struct TrainV2RnadArgs {
     /// Target CUDA device index (`0` default).
     #[arg(long, default_value_t = 0)]
     pub cuda_device: usize,
-    /// Optional WebSocket listener (`<HOST:PORT>`) accepting hot-pluggable `janri worker` GPUs.
+    /// Optional WebSocket listener (`<HOST:PORT>`) accepting hot-pluggable `janri worker` GPUs (compact `< 12 KB/game` wire protocol).
     #[arg(long)]
     pub worker_listen: Option<String>,
     /// Optional shared authentication token required from connecting `janri worker` nodes (`JANRI_WORKER_TOKEN`).
     #[arg(long, env = "JANRI_WORKER_TOKEN")]
     pub worker_token: Option<String>,
-    /// Refresh the transient learner model & league cohort published to remote Workers every N epochs (`1` default).
     #[arg(long, default_value_t = 1)]
     pub worker_sync_every: usize,
     #[arg(long)]
@@ -880,31 +862,26 @@ pub struct TrainV2RnadArgs {
     /// Strip training-only `v2.oracle_critic.*` tensors when exporting `--output` (enabled by default unless `--keep-oracle-critic` is passed).
     #[arg(long, conflicts_with = "keep_oracle_critic")]
     pub strip_oracle_critic: bool,
-    /// Retain training-only `v2.oracle_critic.*` tensors in the final `--output` checkpoint instead of stripping them by default.
+    /// Retain training-only `v2.oracle_critic.*` tensors in the final `--output` checkpoint.
     #[arg(long, conflicts_with = "strip_oracle_critic")]
     pub keep_oracle_critic: bool,
-    /// Optional fixed `.safetensors` anchor for periodic 4-seat duplicate evaluation (defaults to `t=0` initial weights).
+    /// Optional fixed `.safetensors` anchor (e.g. `models/janri_v1_ppo.safetensors`) for periodic cross-gen 4-seat duplicate AIVAT.
     #[arg(long)]
     pub eval_anchor: Option<PathBuf>,
     /// Run periodic 4-seat duplicate evaluation every N epochs (`0` = disabled; defaults to `0` if `--tiny-smoke`, else `25`).
     #[arg(long)]
     pub eval_interval: Option<usize>,
-    /// Number of 4-seat duplicate wall sets (`4 * N` games) per ruleset on each periodic evaluation.
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, default_value_t = 32)]
     pub eval_wall_sets: usize,
-    /// Optional comma-separated rulesets for periodic duplicate evaluation (defaults to `tenhou-hanchan,riichi-dev-openskill,mahjong-soul,m-league`).
+    /// Optional comma-separated rulesets for periodic duplicate evaluation (defaults to `tenhou-hanchan,riichi-dev-openskill`).
     #[arg(long)]
     pub eval_rulesets: Option<String>,
-    /// Save full `--resume` bundle (`master + ema + magnet + AdamW moments + league`) every N epochs when `--save-dir` is set (`0` = disabled).
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = 5)]
     pub checkpoint_interval: usize,
-    /// Automatically resume from `<save_dir>/resume/resume_state.json` if present.
     #[arg(long)]
     pub resume: bool,
-    /// Optional explicit resume directory (defaults to `--save-dir` when `--resume` is set).
     #[arg(long)]
     pub resume_dir: Option<PathBuf>,
-    /// Directory to save tail `EMA(0.9999)` checkpoints (`tail_*.safetensors`) for Model Soup.
     #[arg(long)]
     pub save_dir: Option<PathBuf>,
     #[arg(long, default_value_t = 2027)]
@@ -1834,7 +1811,7 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
-        Commands::TrainV2Rnad(args) => {
+        Commands::TrainV2Vrpo(args) => {
             configure_rayon_threads(args.threads);
             let ruleset_mix =
                 parse_ruleset_mix(args.rulesets.as_deref(), args.ruleset_probs.as_deref())?;
@@ -1843,12 +1820,18 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
             } else {
                 ModelConfig::v2_default()
             };
-            let pfsp_self_play_prob = (1.0 - args.pfsp_ratio).clamp(0.0, 1.0);
-            let (warmup_critic_epochs, warmup_only_on_cold_oracle) = match args.warmup_critic_epochs
-            {
-                Some(n) => (n, false),
-                None if args.tiny_smoke => (0, true),
-                None => (3, true),
+            let has_stage_a_source = args.distill_teacher.is_some() || !args.mjson_bc.is_empty();
+            let distill_epochs = match args.distill_epochs {
+                Some(n) => n,
+                None if !has_stage_a_source => 0,
+                None if args.tiny_smoke => 1,
+                None => 4,
+            };
+            let warmup_critic_epochs = match args.warmup_critic_epochs {
+                Some(n) => n,
+                None if args.tiny_smoke => 0,
+                None if has_stage_a_source || args.init_weights.is_some() => 2,
+                None => 1,
             };
             let mut eval_rulesets = Vec::new();
             if let Some(ref rs_list) = args.eval_rulesets {
@@ -1858,78 +1841,106 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                         eval_rulesets.push((t.to_string(), parse_ruleset_name(t)?));
                     }
                 }
+            } else {
+                eval_rulesets.push((
+                    "tenhou-hanchan".to_string(),
+                    RulesetConfig::tenhou_hanchan(),
+                ));
+                eval_rulesets.push((
+                    "riichi-dev-openskill".to_string(),
+                    RulesetConfig::riichi_dev_openskill(),
+                ));
             }
-            let cfg = V2RnadConfig {
-                warm_start_path: args.warm_start,
-                model_config,
-                ruleset_mix,
-                human_ce_weight: args.human_ce_weight,
-                games_per_epoch: args.num_envs,
+            let seat_assignment = SeatAssignmentConfig {
+                self_play_seat_prob: (1.0 - args.pfsp_ratio).clamp(0.0, 1.0),
+                pfsp_power: args.pfsp_power,
+                min_learner_seats: args.min_learner_seats.clamp(1, 4),
+                examiner_floor_prob: args.examiner_floor_prob.clamp(0.0, 1.0),
+                active_cohort_size: args.active_league_cohort,
+            };
+            let distill_optim = V2MuonAdamwConfig {
+                muon_lr: args.distill_muon_lr,
+                adamw_actor_lr: (args.distill_muon_lr * 0.25).max(args.lr_actor),
+                adamw_critic_lr: args.lr_critic.max(3.0e-4),
+                actor_weight_decay: 1.0e-2,
+                critic_weight_decay: args.wd_critic,
+                max_grad_norm: args.max_grad_norm,
+                ema_decay: 0.995,
+                freeze_actor: false,
+                ..V2MuonAdamwConfig::distill_warmup()
+            };
+            let critic_optim = V2MuonAdamwConfig {
+                muon_lr: 0.0,
+                adamw_actor_lr: 0.0,
+                adamw_critic_lr: args.lr_critic.max(3.0e-4),
+                actor_weight_decay: 0.0,
+                critic_weight_decay: args.wd_critic,
+                max_grad_norm: args.max_grad_norm,
+                ema_decay: 0.0,
+                freeze_actor: true,
+                ..V2MuonAdamwConfig::critic_warmup()
+            };
+            let rl_optim = V2MuonAdamwConfig {
+                muon_lr: args.muon_lr,
+                adamw_actor_lr: args.lr_actor,
+                adamw_critic_lr: args.lr_critic,
+                actor_weight_decay: args.wd_actor,
+                critic_weight_decay: args.wd_critic,
+                max_grad_norm: args.max_grad_norm,
+                ema_decay: args.ema_decay,
+                freeze_actor: false,
+                ..V2MuonAdamwConfig::soft_vrpo_rl()
+            };
+            let cooldown = RlCooldownSchedule {
+                tail_fraction: args.tail_fraction.clamp(0.0, 1.0),
+                tail_lr_scale: args.tail_lr_scale,
+                ema_decay: args.ema_decay,
+                tail_ema_decay: args.tail_ema_decay,
+                ..RlCooldownSchedule::default()
+            };
+            let cfg = V2VrpoConfig {
+                init_weights_path: args.init_weights,
+                distill_teacher_path: args.distill_teacher,
+                mjson_bc_paths: args.mjson_bc,
+                distill_epochs,
+                warmup_critic_epochs,
                 epochs: args.epochs,
+                games_per_epoch: args.games_per_epoch.max(1),
+                microbatch_kyokus: args.microbatch_kyokus.max(1),
+                grad_accum_steps: args.grad_accum_steps.max(1),
                 ppo_epochs_per_rollout: args.ppo_epochs.max(1),
-                batch_size: args.batch_size,
-                lr_top_backbone: args.lr_top_backbone,
-                lr_policy: args.lr_policy,
-                lr_critic: args.lr_critic,
-                v2_side_lr_mult: args.v2_side_lr_mult,
-                llrd_decay: args.llrd_decay,
-                wd_backbone: args.wd_backbone,
-                wd_critic: args.wd_critic,
+                distill_suit_augment: !args.no_distill_suit_augment,
+                alpha_min: args.alpha_min,
+                alpha_max: args.alpha_max,
+                kyoku_bootstrap_mix: args.kyoku_bootstrap_mix.clamp(0.0, 1.0),
                 gamma: args.gamma,
                 gae_lambda: args.gae_lambda,
                 clip_eps: args.clip_eps,
-                eta_rnad: args.eta_rnad,
-                entropy_floor: args.entropy_floor,
-                entropy_coef_max: args.entropy_coef_max,
-                oracle_alpha_start: args.oracle_alpha_start,
-                oracle_alpha_end: args.oracle_alpha_end,
-                warmup_critic_epochs,
-                warmup_only_on_cold_oracle,
-                pfsp_self_play_prob,
-                pfsp_power: args.pfsp_power,
-                min_learner_seats: args.min_learner_seats.clamp(1, 4),
+                q_loss_coef: args.q_loss_coef,
+                aux_loss_coef: args.aux_loss_coef,
+                distill_optim,
+                critic_optim,
+                rl_optim,
+                cooldown,
+                ruleset_mix,
+                seat_assignment,
+                league_snapshot_interval: args.league_snapshot_interval,
+                max_league_snapshots: args.max_league_snapshots,
                 examiner_weights_path: args.examiner_weights,
-                examiner_floor_prob: args.examiner_floor_prob.clamp(0.0, 1.0),
-                examiner_floor_end_prob: args.examiner_floor_end_prob,
                 examiner_retire_epochs: if args.no_examiner_retire {
                     None
                 } else {
                     Some(args.examiner_retire_epochs)
                 },
-                active_league_cohort: args.active_league_cohort,
-                exploiter_cond_prob: args.exploiter_prob.clamp(0.0, 1.0),
-                kyoku_bootstrap_mix: args.kyoku_bootstrap_mix.clamp(0.0, 1.0),
-                dual_anchor_magnet_gate: !args.no_dual_magnet_gate,
-                magnet_update_interval: args.magnet_update_interval,
-                magnet_eval_wall_sets: args.magnet_eval_wall_sets.unwrap_or(if args.tiny_smoke {
-                    1
-                } else {
-                    128
-                }),
-                league_snapshot_interval: args.league_snapshot_interval,
-                max_league_snapshots: args.max_league_snapshots,
-                ema_decay: args.ema_decay,
-                tail_fraction: args.tail_fraction,
-                tail_lr_scale: args.tail_lr_scale,
-                tail_ema_decay: args.tail_ema_decay,
-                tail_save_interval: args.tail_save_interval,
-                max_tail_checkpoints: args.max_tail_checkpoints,
-                temperature: args.temperature,
-                max_grad_norm: args.max_grad_norm,
+                model_config,
                 use_cuda: effective_use_cuda(args.cuda),
                 cuda_device: args.cuda_device,
                 use_bf16: args.bf16,
-                allow_pure_cpu_smoke: args.allow_pure_cpu_smoke || args.tiny_smoke,
                 worker_listen: args.worker_listen,
                 worker_token: args.worker_token,
                 worker_sync_every: args.worker_sync_every.max(1),
+                allow_pure_cpu_smoke: args.allow_pure_cpu_smoke || args.tiny_smoke,
                 seed: args.seed,
-                save_dtype: if args.save_bf16 {
-                    SafetensorsDtype::BF16
-                } else {
-                    SafetensorsDtype::F32
-                },
-                strip_oracle_on_output: !args.keep_oracle_critic,
                 eval_anchor_path: args.eval_anchor,
                 eval_interval: args
                     .eval_interval
@@ -1940,9 +1951,16 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 resume: args.resume,
                 resume_dir: args.resume_dir,
                 save_dir: args.save_dir,
+                tail_fraction: args.tail_fraction,
+                output_dtype: if args.save_bf16 {
+                    SafetensorsDtype::BF16
+                } else {
+                    SafetensorsDtype::F32
+                },
+                strip_oracle_critic_on_output: !args.keep_oracle_critic,
                 output_path: args.output,
             };
-            let report = run_v2_rnad(&cfg)?;
+            let report = run_v2_vrpo(&cfg)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
@@ -2084,34 +2102,82 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 }
             };
             let sample_gs = GameState::new(rules, 777);
-            let pub_obs = PublicObs::encode(&sample_gs.kyoku, sample_gs.kyoku.oya);
-            let legal_mask = sample_gs.kyoku.legal_actions(sample_gs.kyoku.oya);
-
             let t_nn = Instant::now();
-            if bsz == 1 {
-                for _ in 0..args.infer_steps {
-                    let out = engine.forward_single(
-                        &pub_obs,
-                        None,
-                        legal_mask,
-                        rules.rank_weights,
-                        InferenceGatingConfig::default(),
-                    );
-                    std::hint::black_box(out.expected_utility);
+            if engine.generation() == ModelGeneration::V2 {
+                let v2_obs = V2EntityObs::encode(
+                    &sample_gs.kyoku,
+                    sample_gs.kyoku.oya,
+                    rules.rank_weights,
+                    V2_DEFAULT_EVAL_ALPHA,
+                    false,
+                );
+                let v2_mask = sample_gs.kyoku.legal_v2_actions(sample_gs.kyoku.oya);
+                if bsz == 1 {
+                    let mut ring = engine.v2_new_ring();
+                    for step in 0..args.infer_steps {
+                        if step > 0 && step.is_multiple_of(64) {
+                            ring.reset();
+                        }
+                        let out = engine.v2_forward_with_ring(
+                            &mut ring,
+                            &v2_obs,
+                            None,
+                            v2_mask,
+                            rules.rank_weights,
+                            true,
+                        );
+                        std::hint::black_box(out.expected_utility);
+                    }
+                } else {
+                    engine.v2_pool_init(bsz);
+                    let slot_ids: Vec<u32> = (0..bsz as u32).collect();
+                    engine.v2_pool_reset_slots(&slot_ids);
+                    let obs_batch = vec![v2_obs; bsz];
+                    let mask_batch = vec![v2_mask; bsz];
+                    let rw_batch = vec![rules.rank_weights; bsz];
+                    for step in 0..args.infer_steps {
+                        if step > 0 && step.is_multiple_of(64) {
+                            engine.v2_pool_reset_slots(&slot_ids);
+                        }
+                        let outs = engine.v2_pool_forward_batch(
+                            &slot_ids,
+                            true,
+                            &obs_batch,
+                            None,
+                            &mask_batch,
+                            &rw_batch,
+                        );
+                        std::hint::black_box(outs[0].expected_utility);
+                    }
                 }
             } else {
-                let pub_batch = vec![pub_obs; bsz];
-                let mask_batch = vec![legal_mask; bsz];
-                let rw_batch = vec![rules.rank_weights; bsz];
-                for _ in 0..args.infer_steps {
-                    let outs = engine.forward_batch(
-                        &pub_batch,
-                        None,
-                        &mask_batch,
-                        &rw_batch,
-                        InferenceGatingConfig::default(),
-                    );
-                    std::hint::black_box(outs[0].expected_utility);
+                let pub_obs = PublicObs::encode(&sample_gs.kyoku, sample_gs.kyoku.oya);
+                let legal_mask = sample_gs.kyoku.legal_actions(sample_gs.kyoku.oya);
+                if bsz == 1 {
+                    for _ in 0..args.infer_steps {
+                        let out = engine.forward_single(
+                            &pub_obs,
+                            None,
+                            legal_mask,
+                            rules.rank_weights,
+                            InferenceGatingConfig::default(),
+                        );
+                        std::hint::black_box(out.expected_utility);
+                    }
+                } else {
+                    let pub_batch = vec![pub_obs; bsz];
+                    let mask_batch = vec![legal_mask; bsz];
+                    let rw_batch = vec![rules.rank_weights; bsz];
+                    for _ in 0..args.infer_steps {
+                        let outs = engine.forward_batch(
+                            &pub_batch,
+                            None,
+                            &mask_batch,
+                            &rw_batch,
+                            InferenceGatingConfig::default(),
+                        );
+                        std::hint::black_box(outs[0].expected_utility);
+                    }
                 }
             }
             let nn_secs = t_nn.elapsed().as_secs_f64().max(1e-6);
@@ -2625,6 +2691,10 @@ mod tests {
     }
 
     fn make_tiny_test_weights(seed: u64) -> JanriWeights {
+        JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V1), seed)
+    }
+
+    fn make_tiny_v2_ftt_weights(seed: u64) -> JanriWeights {
         JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), seed)
     }
 
@@ -2854,43 +2924,43 @@ mod tests {
             ],
             &[
                 "janri",
-                "train-v2-rnad",
-                "--warm-start",
+                "train-v2-vrpo",
+                "--distill-teacher",
                 "models/janri_v1_ppo.safetensors",
+                "--distill-epochs",
+                "8",
+                "--warmup-critic-epochs",
+                "4",
                 "--rulesets",
                 "tenhou-hanchan,tenhou-tonpu,riichi-dev-openskill,mahjong-soul,m-league",
                 "--ruleset-probs",
                 "0.30,0.10,0.25,0.10,0.25",
-                "--human-ce-weight",
-                "0.0",
-                "--num-envs",
-                "384",
-                "--batch-size",
-                "1024",
-                "--lr-top-backbone",
-                "1.5e-5",
-                "--lr-policy",
-                "1.5e-5",
+                "--games-per-epoch",
+                "64",
+                "--microbatch-kyokus",
+                "8",
+                "--grad-accum-steps",
+                "4",
+                "--muon-lr",
+                "3e-4",
+                "--lr-actor",
+                "4e-5",
                 "--lr-critic",
-                "1.2e-4",
-                "--llrd-decay",
-                "0.88",
-                "--wd-backbone",
-                "0.0",
+                "1.5e-4",
+                "--wd-actor",
+                "0.01",
                 "--wd-critic",
                 "1e-4",
                 "--gae-lambda",
                 "0.95",
                 "--clip-eps",
                 "0.18",
-                "--eta-rnad",
-                "0.014",
-                "--oracle-alpha-start",
-                "0.5",
-                "--oracle-alpha-end",
-                "0.2",
+                "--alpha-min",
+                "0.002",
+                "--alpha-max",
+                "0.04",
                 "--pfsp-ratio",
-                "0.25",
+                "0.20",
                 "--ema-decay",
                 "0.999",
                 "--tail-fraction",
@@ -2900,14 +2970,14 @@ mod tests {
                 "--tail-ema-decay",
                 "0.9999",
                 "--worker-listen",
-                "127.0.0.1:7878",
+                "127.0.0.1:10100",
                 "--worker-sync-every",
-                "3",
+                "1",
                 "--bf16",
                 "--save-dir",
-                "checkpoints/v2_rnad",
+                "checkpoints/v2_vrpo",
                 "--output",
-                "models/janri_v2_rnad.safetensors",
+                "models/janri_v2_ftt.safetensors",
             ],
             &[
                 "janri",
@@ -4121,26 +4191,24 @@ mod tests {
             "partially unrecognized embedded legal_actions must never be treated as complete"
         );
 
-        // 3. Verify `--bf16` keeps `--save-bf16 = false` (lossless FP32 default) and `make-shards` alias parses!
-        let parsed_rnad = Cli::try_parse_from([
+        // 3. Verify `--bf16` keeps `--save-bf16 = false` (lossless FP32 default), `train-v2` / `train-v2-rnad` aliases parse, and `make-shards` alias parses!
+        let parsed_vrpo = Cli::try_parse_from([
             "janri",
             "train-v2-rnad",
             "--cuda",
             "--bf16",
+            "--distill-teacher",
+            "/tmp/v1_ppo.safetensors",
+            "--distill-epochs",
+            "6",
             "--warmup-critic-epochs",
             "3",
             "--examiner-weights",
             "/tmp/exam.safetensors",
             "--examiner-floor-prob",
             "0.40",
-            "--examiner-floor-end-prob",
-            "0.20",
             "--active-league-cohort",
             "4",
-            "--magnet-update-interval",
-            "25",
-            "--magnet-eval-wall-sets",
-            "128",
             "--checkpoint-interval",
             "10",
             "--resume",
@@ -4150,19 +4218,17 @@ mod tests {
             "/tmp/out.safetensors",
         ])
         .unwrap();
-        match parsed_rnad.command {
-            Commands::TrainV2Rnad(a) => {
+        match parsed_vrpo.command {
+            Commands::TrainV2Vrpo(a) => {
                 assert!(a.cuda && a.bf16 && !a.save_bf16);
+                assert_eq!(a.distill_epochs, Some(6));
                 assert_eq!(a.warmup_critic_epochs, Some(3));
                 assert_eq!(a.examiner_floor_prob, 0.40);
-                assert_eq!(a.examiner_floor_end_prob, Some(0.20));
                 assert_eq!(a.active_league_cohort, 4);
-                assert_eq!(a.magnet_update_interval, 25);
-                assert_eq!(a.magnet_eval_wall_sets, Some(128));
                 assert_eq!(a.checkpoint_interval, 10);
                 assert!(a.resume);
             }
-            _ => panic!("expected TrainV2Rnad"),
+            _ => panic!("expected TrainV2Vrpo"),
         }
         assert!(
             Cli::try_parse_from([
@@ -4214,7 +4280,7 @@ mod tests {
         assert!(
             Cli::try_parse_from([
                 "janri",
-                "train-v2-rnad",
+                "train-v2-vrpo",
                 "--strip-oracle-critic",
                 "--keep-oracle-critic",
                 "--output",
@@ -4449,5 +4515,139 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cli_explicit.command.requested_threads(), Some(12));
+    }
+
+    #[test]
+    fn test_v2_ftt_auto_routing_across_bot_riichi_dev_review_bench_and_crossgen_eval() {
+        let tmp = unique_cli_test_dir("v2_ftt_autoroute");
+        let v1_path = tmp.join("v1_smoke.safetensors");
+        let v2_path = tmp.join("v2_ftt_smoke.safetensors");
+        make_tiny_test_weights(71)
+            .save_safetensors(&v1_path, SafetensorsDtype::F32, false)
+            .unwrap();
+
+        // 1) `LiveMjaiSession` (`janri bot`) driving a `ModelGeneration::V2` (`684`-action FTT + `RingHistory`) engine:
+        //    Verify atomic V2 `Riichi*` (`families 4..=7`) -> two-step `mjai` `Reach` + echoed `Reach` -> cached `Dahai`!
+        let mut w_v2_reach = make_tiny_v2_ftt_weights(88).strip_oracle_critic();
+        let tb = w_v2_reach
+            .get_mut("ftt.readout.tile.bias")
+            .expect("ftt.readout.tile.bias exists");
+        // Bias families 4..=7 (`RiichiTedashi..RiichiTsumogiriRed`) high so V2 selects atomic Riichi when legal!
+        for slot in &mut tb.data[4..=7] {
+            *slot = 25.0;
+        }
+        w_v2_reach
+            .save_safetensors(&v2_path, SafetensorsDtype::F32, true)
+            .unwrap();
+        let eng_v2 = InferenceEngine::load_safetensors(&v2_path, false, false).unwrap();
+        assert_eq!(eng_v2.generation(), ModelGeneration::V2);
+
+        let mut sess = LiveMjaiSession::new(
+            1,
+            RulesetConfig::tenhou_hanchan(),
+            RankWeights::TENHOU,
+            InferenceGatingConfig::default(),
+            None,
+        );
+        let unknown_hand: [String; 13] = std::array::from_fn(|_| "?".to_string());
+        let hero_reach_hand = [
+            "1m", "2m", "3m", "4p", "5p", "6p", "7s", "8s", "9s", "2p", "3p", "E", "E",
+        ]
+        .map(str::to_string);
+        sess.ingest_event(&MjaiEvent::StartKyoku {
+            bakaze: "E".into(),
+            kyoku: 1,
+            honba: 0,
+            kyotaku: 0,
+            oya: 0,
+            dora_marker: "9m".into(),
+            scores: Some([25_000; 4]),
+            tehais: [
+                unknown_hand.clone(),
+                hero_reach_hand,
+                unknown_hand.clone(),
+                unknown_hand.clone(),
+            ],
+        })
+        .unwrap();
+        sess.ingest_event(&MjaiEvent::Tsumo {
+            actor: 0,
+            pai: "?".into(),
+        })
+        .unwrap();
+        assert_eq!(sess.decide_response(&eng_v2).unwrap(), MjaiEvent::None);
+        sess.ingest_event(&MjaiEvent::Dahai {
+            actor: 0,
+            pai: "N".into(),
+            tsumogiri: true,
+        })
+        .unwrap();
+        assert_eq!(sess.decide_response(&eng_v2).unwrap(), MjaiEvent::None);
+
+        sess.ingest_event(&MjaiEvent::Tsumo {
+            actor: 1,
+            pai: "9p".into(),
+        })
+        .unwrap();
+        let r1 = sess.decide_response(&eng_v2).unwrap();
+        assert_eq!(r1, MjaiEvent::Reach { actor: 1 });
+
+        sess.ingest_event(&MjaiEvent::Reach { actor: 1 }).unwrap();
+        let r2 = sess.decide_response(&eng_v2).unwrap();
+        match r2 {
+            MjaiEvent::Dahai {
+                actor: 1,
+                ref pai,
+                tsumogiri,
+            } => {
+                assert_eq!(pai, "9p");
+                assert!(tsumogiri);
+            }
+            other => panic!("expected cached V2 atomic Riichi Dahai('9p'), got {other:?}"),
+        }
+
+        // 2) `riichi.dev` zero-forfeit fallback on `ModelGeneration::V2` (`V2RingHistory::probe` custom mask)!
+        let allowed_subset = vec![
+            json!({"type": "dahai", "actor": 1, "pai": "E", "tsumogiri": false}),
+            json!({"type": "dahai", "actor": 1, "pai": "2p", "tsumogiri": false}),
+        ];
+        let cand_missing = MjaiEvent::Dahai {
+            actor: 1,
+            pai: "1m".into(),
+            tsumogiri: false,
+        };
+        let fb = build_riichi_dev_response_json(
+            &cand_missing,
+            "req_v2_fb",
+            Some(&allowed_subset),
+            None,
+            &sess,
+            &eng_v2,
+        )
+        .unwrap();
+        assert_eq!(fb["request_id"], "req_v2_fb");
+        assert!(fb["pai"] == "E" || fb["pai"] == "2p");
+
+        // 3) Cross-generation `eval-duplicate` CLI (`V2` challenger vs `V1` anchor)!
+        let dup_out = tmp.join("crossgen_dup.json");
+        execute_cli(
+            Cli::try_parse_from([
+                "janri",
+                "eval-duplicate",
+                "--challenger",
+                v2_path.to_str().unwrap(),
+                "--anchor",
+                v1_path.to_str().unwrap(),
+                "--duplicate-seeds",
+                "1",
+                "--output",
+                dup_out.to_str().unwrap(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(dup_out.is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

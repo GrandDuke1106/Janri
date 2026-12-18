@@ -3,8 +3,11 @@
 //! Decides purely from public table state and `PublicObs` base policy/value outputs whether
 //! a decision warrants posterior belief sampling and blind 1~2 turn rollout evaluation.
 
-use janri_core::{Action, DecisionPhase, KyokuState, LegalActionMask, TieBreakPolicy};
-use janri_nn::InferenceOutput;
+use janri_core::{
+    Action, DecisionPhase, KyokuState, LegalActionMask, TieBreakPolicy, V2Action, V2DecodedAction,
+    V2LegalMask, V2TileFamily,
+};
+use janri_nn::{InferenceOutput, V2InferenceOutput};
 use serde::{Deserialize, Serialize};
 
 /// Diagnostic reason explaining why posterior rollout search was triggered at the root decision.
@@ -170,6 +173,91 @@ pub fn should_trigger_search(
     }
 
     // 5. Top-1 vs Top-2 action probability margin gate.
+    if (top1 - top2) <= cfg.top2_prob_gap_max {
+        return Some(TriggerReason::CloseTop2Margin);
+    }
+
+    None
+}
+
+/// Evaluate whether posterior belief rollout search should run for `observer_seat` on a `Janri v2`
+/// `684`-action [`V2InferenceOutput`].
+pub fn should_trigger_v2_search(
+    kyoku: &KyokuState,
+    observer_seat: u8,
+    legal_mask: V2LegalMask,
+    base_out: &V2InferenceOutput,
+    cfg: &SearchTriggerConfig,
+) -> Option<TriggerReason> {
+    if kyoku.phase == DecisionPhase::Finished || legal_mask.count() < 2 || observer_seat >= 4 {
+        return None;
+    }
+
+    let round_num = kyoku.round_wind * 4 + kyoku.kyoku_idx;
+    let is_all_last_or_later = round_num + 1 >= kyoku.rules.base_rounds;
+    let my_score = kyoku.scores[observer_seat as usize];
+    let (my_rank, lead_over_second, min_opp_diff) = observer_rank_and_margins(kyoku, observer_seat);
+
+    let has_hora = legal_mask.iter().any(|a| {
+        matches!(
+            a.decode(),
+            Some(V2DecodedAction::Tile {
+                family: V2TileFamily::Ron | V2TileFamily::Tsumo,
+                ..
+            })
+        )
+    });
+
+    if cfg.always_on_minogashi_check && has_hora && legal_mask.contains(V2Action::PASS) {
+        let comfortable_lead = cfg.close_race_point_margin.max(12_000);
+        let needs_return_threshold = is_all_last_or_later
+            && kyoku.rules.west_extension
+            && my_score < kyoku.rules.return_score;
+        let comfortably_first = my_rank == 0
+            && !needs_return_threshold
+            && if is_all_last_or_later {
+                lead_over_second > cfg.close_race_point_margin.max(0)
+            } else {
+                lead_over_second > comfortable_lead
+            };
+
+        if !comfortably_first {
+            return Some(TriggerReason::MinogashiCheck);
+        }
+    }
+
+    let mut top1 = 0.0f32;
+    let mut top2 = 0.0f32;
+    for act in legal_mask.iter() {
+        let p = base_out.probs[act.index()];
+        if p >= top1 {
+            top2 = top1;
+            top1 = p;
+        } else if p > top2 {
+            top2 = p;
+        }
+    }
+    if cfg.max_skip_top1_prob > 0.0 && top1 >= cfg.max_skip_top1_prob {
+        return None;
+    }
+
+    if cfg.always_in_all_last_close_race && is_all_last_or_later {
+        let margin = cfg.close_race_point_margin.max(0);
+        let max_table_score = kyoku.scores.iter().copied().max().unwrap_or(my_score);
+        let near_west_cutoff = kyoku.rules.west_extension
+            && max_table_score < kyoku.rules.return_score
+            && (kyoku.rules.return_score - my_score) <= margin;
+
+        if min_opp_diff <= margin || near_west_cutoff {
+            return Some(TriggerReason::AllLastRankBoundary);
+        }
+    }
+
+    let entropy = base_out.policy_entropy(legal_mask);
+    if entropy >= cfg.min_entropy_nats {
+        return Some(TriggerReason::HighPolicyEntropy);
+    }
+
     if (top1 - top2) <= cfg.top2_prob_gap_max {
         return Some(TriggerReason::CloseTop2Margin);
     }

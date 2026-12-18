@@ -679,6 +679,9 @@ version = "1.0.0"
 dependencies = [
  "janri-core",
  "janri-shanten",
+ "rand",
+ "rand_chacha",
+ "serde_json",
 ]
 
 [[package]]

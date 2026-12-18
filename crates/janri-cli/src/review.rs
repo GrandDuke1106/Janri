@@ -7,11 +7,14 @@ use clap::ValueEnum;
 use flate2::read::MultiGzDecoder;
 use janri_core::mjai::{decode_mjai_chi, parse_known_tile};
 use janri_core::{
-    Action, DecisionPhase, KyokuState, LegalActionMask, MjaiEvent, RulesetConfig,
-    action_to_mjai_response,
+    Action, DecisionPhase, KyokuState, LegalActionMask, MjaiEvent, NUM_V2_ACTIONS, RulesetConfig,
+    V2Action, V2DecodedAction, V2LegalMask, V2TileFamily, action_to_mjai_response,
+    v2_action_to_mjai_response,
 };
-use janri_nn::{InferenceEngine, InferenceGatingConfig};
-use janri_obs::{NUM_TILE_TOKENS, PublicObs};
+use janri_nn::{
+    InferenceEngine, InferenceGatingConfig, ModelGeneration, V2_DEFAULT_EVAL_ALPHA, V2RingHistory,
+};
+use janri_obs::{HandsOnlyOracleObs, NUM_TILE_TOKENS, OracleHandsView, PublicObs, V2EntityObs};
 use janri_search::{PosteriorSearchEngine, SearchConfig};
 use janri_shanten::{HandCounts, MeldInfo, MeldKind, Tile34, Tile136};
 use serde::{Deserialize, Serialize};
@@ -88,7 +91,7 @@ impl BlunderSeverity {
 /// Per-action policy, advantage, Q-value, and opponent deal-in danger evaluation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CandidateActionReview {
-    pub action_id: u8,
+    pub action_id: u16,
     pub label: String,
     pub prob: f32,
     pub advantage: f32,
@@ -113,11 +116,11 @@ pub struct DecisionReview {
     pub v_dp: [f32; 4],
     pub rank_probs: [f32; 4],
     pub expected_utility: f32,
-    pub player_action_id: u8,
+    pub player_action_id: u16,
     pub player_action_label: String,
     pub player_prob: f32,
     pub player_q_value: f32,
-    pub top_ai_action_id: u8,
+    pub top_ai_action_id: u16,
     pub top_ai_action_label: String,
     pub top_ai_prob: f32,
     pub top_ai_q_value: f32,
@@ -2030,6 +2033,18 @@ pub fn evaluate_game_review(
     {
         bail!("--seat must be 0..=3, got {s}");
     }
+    if engine.generation() == ModelGeneration::V2 {
+        return evaluate_game_review_v2(
+            source_format,
+            events,
+            rules,
+            ruleset_name,
+            reviewed_seat,
+            engine,
+            gating,
+            search_cfg,
+        );
+    }
 
     let mut player_names = vec![
         "Player0".to_string(),
@@ -2674,7 +2689,7 @@ pub fn evaluate_game_review(
                 };
                 let adv = out.advantages[act.index()];
                 CandidateActionReview {
-                    action_id: act.0,
+                    action_id: u16::from(act.0),
                     label: format_action_label(ks, cap.seat, act),
                     prob: out.probs[act.index()],
                     advantage: adv,
@@ -2713,11 +2728,11 @@ pub fn evaluate_game_review(
             v_dp: out.v_dp,
             rank_probs: out.rank_probabilities(),
             expected_utility: out.expected_utility,
-            player_action_id: cap.player_action.0,
+            player_action_id: u16::from(cap.player_action.0),
             player_action_label: format_action_label(ks, cap.seat, cap.player_action),
             player_prob: out.probs[cap.player_action.index()],
             player_q_value: out.expected_utility + player_adv,
-            top_ai_action_id: top_ai_act.0,
+            top_ai_action_id: u16::from(top_ai_act.0),
             top_ai_action_label: format_action_label(ks, cap.seat, top_ai_act),
             top_ai_prob: out.probs[top_ai_act.index()],
             top_ai_q_value: out.expected_utility + top_ai_adv,
@@ -2737,6 +2752,829 @@ pub fn evaluate_game_review(
         }
     }
 
+    let total_decisions = decisions.len();
+    let (top1_rate, top2_rate, mean_ev_loss, rating_score) = if total_decisions > 0 {
+        let r1 = top1_matches as f64 / total_decisions as f64;
+        let r2 = top2_matches as f64 / total_decisions as f64;
+        let mean_loss = sum_ev_loss / total_decisions as f64;
+        let rating = (100.0 * (-4.5 * mean_loss).exp()).clamp(0.0, 100.0);
+        (r1, r2, mean_loss, rating)
+    } else {
+        (1.0, 1.0, 0.0, 100.0)
+    };
+
+    Ok(ReviewReport {
+        source_format,
+        ruleset_name: ruleset_name.to_string(),
+        rank_weights: rules.rank_weights.0,
+        reviewed_seat,
+        player_names,
+        total_kyokus: kyoku_summaries.len(),
+        summary: ReviewSummary {
+            total_decisions,
+            top1_matches,
+            top2_matches,
+            top1_match_rate: top1_rate,
+            top2_match_rate: top2_rate,
+            mean_ev_loss,
+            optimal_count,
+            inaccuracy_count,
+            mistake_count,
+            blunder_count,
+            rating_score,
+        },
+        kyokus: kyoku_summaries,
+        decisions,
+    })
+}
+
+fn format_v2_action_label(ks: &KyokuState, seat: u8, act: V2Action) -> String {
+    match act.decode() {
+        Some(V2DecodedAction::Pass) => "Pass".to_string(),
+        Some(V2DecodedAction::Kyuushu) => "KyushuKyuhai".to_string(),
+        Some(V2DecodedAction::Dummy) => "Dummy".to_string(),
+        Some(V2DecodedAction::Noop) | None => "Noop".to_string(),
+        Some(V2DecodedAction::Tile { tile, family }) => match family {
+            V2TileFamily::Tedashi => format!("Cut {}", tile.to_mjai_str(false)),
+            V2TileFamily::TedashiRed => format!("Cut {}", tile.to_mjai_str(true)),
+            V2TileFamily::Tsumogiri => format!("Cut {} (tsumogiri)", tile.to_mjai_str(false)),
+            V2TileFamily::TsumogiriRed => format!("Cut {} (tsumogiri)", tile.to_mjai_str(true)),
+            V2TileFamily::RiichiTedashi => format!("Riichi + Cut {}", tile.to_mjai_str(false)),
+            V2TileFamily::RiichiTedashiRed => format!("Riichi + Cut {}", tile.to_mjai_str(true)),
+            V2TileFamily::RiichiTsumogiri => {
+                format!("Riichi + Cut {} (tsumogiri)", tile.to_mjai_str(false))
+            }
+            V2TileFamily::RiichiTsumogiriRed => {
+                format!("Riichi + Cut {} (tsumogiri)", tile.to_mjai_str(true))
+            }
+            V2TileFamily::Kan => format!("Kan({})", tile.to_mjai_str(false)),
+            V2TileFamily::Tsumo => format!("Tsumo({})", tile.to_mjai_str(false)),
+            V2TileFamily::Ron => format!("Ron({})", tile.to_mjai_str(false)),
+            V2TileFamily::Pon => format!("Pon({})", tile.to_mjai_str(false)),
+            V2TileFamily::PonRed => format!("PonRed({})", tile.to_mjai_str(false)),
+            V2TileFamily::OpenKan => format!("Daiminkan({})", tile.to_mjai_str(false)),
+            V2TileFamily::ChiLow
+            | V2TileFamily::ChiMid
+            | V2TileFamily::ChiHigh
+            | V2TileFamily::ChiLowRed
+            | V2TileFamily::ChiMidRed
+            | V2TileFamily::ChiHighRed => {
+                if let MjaiEvent::Chi { pai, consumed, .. } =
+                    v2_action_to_mjai_response(ks, seat, act, true)
+                {
+                    format!("Chi({pai} w/ {}{})", consumed[0], consumed[1])
+                } else {
+                    format!("{family:?}({})", tile.to_mjai_str(false))
+                }
+            }
+        },
+    }
+}
+
+fn match_v2_self_turn_action_in_log(tail: &[MjaiEvent], actor: u8) -> Option<V2Action> {
+    let first = tail.first()?;
+    match first {
+        MjaiEvent::Reach { actor: a } if *a == actor => {
+            if let Some(MjaiEvent::Dahai {
+                actor: a2,
+                pai,
+                tsumogiri,
+            }) = tail.get(1)
+                && *a2 == actor
+            {
+                let (t, is_aka) = parse_known_tile(pai).ok()?;
+                let fam = match (*tsumogiri, is_aka) {
+                    (false, false) => V2TileFamily::RiichiTedashi,
+                    (false, true) => V2TileFamily::RiichiTedashiRed,
+                    (true, false) => V2TileFamily::RiichiTsumogiri,
+                    (true, true) => V2TileFamily::RiichiTsumogiriRed,
+                };
+                return Some(V2Action::from_tile_family(t, fam));
+            }
+            None
+        }
+        MjaiEvent::Dahai {
+            actor: a,
+            pai,
+            tsumogiri,
+        } if *a == actor => {
+            let (t, is_aka) = parse_known_tile(pai).ok()?;
+            let fam = match (*tsumogiri, is_aka) {
+                (false, false) => V2TileFamily::Tedashi,
+                (false, true) => V2TileFamily::TedashiRed,
+                (true, false) => V2TileFamily::Tsumogiri,
+                (true, true) => V2TileFamily::TsumogiriRed,
+            };
+            Some(V2Action::from_tile_family(t, fam))
+        }
+        MjaiEvent::Ankan {
+            actor: a, consumed, ..
+        } if *a == actor => {
+            let (t, _) = parse_known_tile(&consumed[0]).ok()?;
+            Some(V2Action::from_tile_family(t, V2TileFamily::Kan))
+        }
+        MjaiEvent::Kakan { actor: a, pai, .. } if *a == actor => {
+            let (t, _) = parse_known_tile(pai).ok()?;
+            Some(V2Action::from_tile_family(t, V2TileFamily::Kan))
+        }
+        MjaiEvent::Hora {
+            actor: a,
+            target,
+            pai,
+            ..
+        } if *a == actor && *target == actor => {
+            let t = pai
+                .as_deref()
+                .and_then(|s| parse_known_tile(s).ok())
+                .map(|(x, _)| x)?;
+            Some(V2Action::from_tile_family(t, V2TileFamily::Tsumo))
+        }
+        MjaiEvent::Ryukyoku { .. } => Some(V2Action::KYUUSHU),
+        _ => None,
+    }
+}
+
+fn match_v2_claim_action_in_log(
+    ks: &KyokuState,
+    tail: &[MjaiEvent],
+    discarder: u8,
+    seat: u8,
+    ct: Tile34,
+) -> V2Action {
+    let mask = ks.legal_v2_actions(seat);
+    if mask.is_forced() {
+        return mask.first_action().unwrap_or(V2Action::NOOP);
+    }
+    let mut scan_idx = 0usize;
+    while scan_idx < tail.len() {
+        match &tail[scan_idx] {
+            MjaiEvent::ReachAccepted { .. } | MjaiEvent::Dora { .. } => {
+                scan_idx += 1;
+            }
+            MjaiEvent::Hora { actor, target, .. } if *target == discarder && *actor != *target => {
+                if *actor == seat {
+                    let ron_act = V2Action::from_tile_family(ct, V2TileFamily::Ron);
+                    if mask.contains(ron_act) {
+                        return ron_act;
+                    }
+                }
+                scan_idx += 1;
+            }
+            MjaiEvent::Pon {
+                actor, consumed, ..
+            } => {
+                if *actor == seat {
+                    let own_red = consumed
+                        .iter()
+                        .any(|s| parse_known_tile(s).is_ok_and(|(_, aka)| aka));
+                    let picked = V2Action::from_tile_family(
+                        ct,
+                        if own_red {
+                            V2TileFamily::PonRed
+                        } else {
+                            V2TileFamily::Pon
+                        },
+                    );
+                    if mask.contains(picked) {
+                        return picked;
+                    }
+                }
+                break;
+            }
+            MjaiEvent::Daiminkan { actor, .. } => {
+                if *actor == seat {
+                    let picked = V2Action::from_tile_family(ct, V2TileFamily::OpenKan);
+                    if mask.contains(picked) {
+                        return picked;
+                    }
+                }
+                break;
+            }
+            MjaiEvent::Chi {
+                actor, consumed, ..
+            } => {
+                if *actor == seat {
+                    let (p1, a1) = parse_known_tile(&consumed[0]).unwrap_or((ct, false));
+                    let (p2, a2) = parse_known_tile(&consumed[1]).unwrap_or((ct, false));
+                    let own_red = a1 || a2;
+                    let min_p = p1.0.min(p2.0);
+                    let max_p = p1.0.max(p2.0);
+                    let fam = if ct.0 < min_p {
+                        if own_red {
+                            V2TileFamily::ChiLowRed
+                        } else {
+                            V2TileFamily::ChiLow
+                        }
+                    } else if ct.0 > max_p {
+                        if own_red {
+                            V2TileFamily::ChiHighRed
+                        } else {
+                            V2TileFamily::ChiHigh
+                        }
+                    } else if own_red {
+                        V2TileFamily::ChiMidRed
+                    } else {
+                        V2TileFamily::ChiMid
+                    };
+                    let picked = V2Action::from_tile_family(ct, fam);
+                    if mask.contains(picked) {
+                        return picked;
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    if mask.contains(V2Action::PASS) {
+        V2Action::PASS
+    } else {
+        mask.first_action().unwrap_or(V2Action::NOOP)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_game_review_v2(
+    source_format: DetectedLogFormat,
+    events: &[MjaiEvent],
+    rules: RulesetConfig,
+    ruleset_name: &str,
+    reviewed_seat: Option<u8>,
+    engine: &InferenceEngine,
+    gating: InferenceGatingConfig,
+    search_cfg: Option<&SearchConfig>,
+) -> Result<ReviewReport> {
+    let _ = gating;
+    let active_seats: [bool; 4] = std::array::from_fn(|s| match reviewed_seat {
+        Some(rs) => rs as usize == s,
+        None => true,
+    });
+    let mut rings: [V2RingHistory; 4] = std::array::from_fn(|_| engine.v2_new_ring());
+
+    let mut player_names = vec![
+        "Player0".to_string(),
+        "Player1".to_string(),
+        "Player2".to_string(),
+        "Player3".to_string(),
+    ];
+    let mut tracked_scores = [rules.start_score; 4];
+    let mut table_history = [janri_core::SeatGameHistory::default(); 4];
+    let mut current_kyoku: Option<KyokuState> = None;
+    let mut kyoku_labels: Vec<String> = Vec::new();
+    let mut kyoku_summaries: Vec<KyokuReviewSummary> = Vec::new();
+    let mut decisions: Vec<DecisionReview> = Vec::new();
+
+    let mut top1_matches = 0usize;
+    let mut top2_matches = 0usize;
+    let mut sum_ev_loss = 0.0f64;
+    let mut optimal_count = 0usize;
+    let mut inaccuracy_count = 0usize;
+    let mut mistake_count = 0usize;
+    let mut blunder_count = 0usize;
+
+    #[allow(clippy::too_many_arguments)]
+    let mut eval_v2_seat_frame = |ks: &KyokuState,
+                                  seat: u8,
+                                  legal: V2LegalMask,
+                                  awaiting_dmk: bool,
+                                  player_action_opt: Option<V2Action>,
+                                  kyoku_index: usize,
+                                  kyoku_label: &str,
+                                  ring: &mut V2RingHistory| {
+        if !active_seats[seat as usize] || ks.players[seat as usize].unknown_tiles > 0 {
+            return;
+        }
+        let is_reviewable = !awaiting_dmk
+            && legal.count() >= 2
+            && player_action_opt.is_some_and(|pa| legal.contains(pa));
+
+        if !is_reviewable {
+            let obs = V2EntityObs::encode(
+                ks,
+                seat,
+                rules.rank_weights,
+                V2_DEFAULT_EVAL_ALPHA,
+                awaiting_dmk,
+            );
+            let _ = engine.v2_forward_with_ring(ring, &obs, None, legal, rules.rank_weights, true);
+            return;
+        }
+
+        let player_act = player_action_opt.unwrap();
+        let all_known = ks.players.iter().all(|p| p.unknown_tiles == 0);
+        let ora_opt = (all_known && engine.config().has_oracle_critic)
+            .then(|| HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(ks, seat)));
+
+        let mut search_worlds_evaluated = 0usize;
+        let mut search_override_top: Option<V2Action> = None;
+        let mut search_cands = Vec::new();
+
+        let out = if let Some(scfg) = search_cfg {
+            let s_res = PosteriorSearchEngine::search_v2_with_ring(
+                engine,
+                ring,
+                ks,
+                seat,
+                legal,
+                false,
+                rules.rank_weights,
+                V2_DEFAULT_EVAL_ALPHA,
+                scfg,
+            );
+            if s_res.num_worlds_evaluated > 0 && !s_res.candidates.is_empty() {
+                search_worlds_evaluated = s_res.num_worlds_evaluated;
+                search_override_top = Some(s_res.chosen_action);
+                search_cands = s_res.candidates;
+            }
+            *s_res.base_output
+        } else {
+            let obs =
+                V2EntityObs::encode(ks, seat, rules.rank_weights, V2_DEFAULT_EVAL_ALPHA, false);
+            engine.v2_forward_with_ring(
+                ring,
+                &obs,
+                ora_opt.as_ref(),
+                legal,
+                rules.rank_weights,
+                true,
+            )
+        };
+
+        let mut legal_acts: Vec<V2Action> = legal.iter().collect();
+        let w = rules.rank_weights.0;
+        let mut advs = vec![0.0f32; NUM_V2_ACTIONS];
+        if let Some(ref oq) = out.oracle_q {
+            let vb = oq.v_base;
+            let v_u = w[0] * vb[0] + w[1] * vb[1] + w[2] * vb[2] + w[3] * vb[3];
+            for &a in &legal_acts {
+                let qa = oq.q_actions[a.index()];
+                let q_u = w[0] * qa[0] + w[1] * qa[1] + w[2] * qa[2] + w[3] * qa[3];
+                advs[a.index()] = q_u - v_u;
+            }
+        } else {
+            // Calibrated QRE policy-implied Empirical-Bayes-shrunk utility advantages
+            let mean_lp: f32 = legal_acts
+                .iter()
+                .map(|&a| out.probs[a.index()] * out.masked_log_probs[a.index()].max(-16.0))
+                .sum();
+            let temp_scale = (V2_DEFAULT_EVAL_ALPHA * rules.rank_weights.rms()).max(0.02);
+            let mut center = 0.0f32;
+            for &a in &legal_acts {
+                let p = out.probs[a.index()];
+                let lp = out.masked_log_probs[a.index()].max(-16.0);
+                let shrink = p / (p + 4e-4);
+                let imp = ((lp - mean_lp) * temp_scale) * shrink;
+                advs[a.index()] = imp;
+                center += p * imp;
+            }
+            for &a in &legal_acts {
+                advs[a.index()] -= center;
+            }
+        }
+
+        if !search_cands.is_empty() {
+            let raw_max_adv = legal_acts
+                .iter()
+                .map(|&a| advs[a.index()])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let best_score = search_cands[0].score;
+            let mut min_searched_adv = raw_max_adv;
+            for ce in &search_cands {
+                let aligned = raw_max_adv + (ce.score - best_score);
+                advs[ce.action.index()] = aligned;
+                min_searched_adv = min_searched_adv.min(aligned);
+            }
+            for &act in &legal_acts {
+                if !search_cands.iter().any(|c| c.action == act) {
+                    advs[act.index()] = advs[act.index()].min(min_searched_adv - 1e-4);
+                }
+            }
+            legal_acts.sort_by(|&a, &b| {
+                let pos_a = search_cands.iter().position(|c| c.action == a);
+                let pos_b = search_cands.iter().position(|c| c.action == b);
+                match (pos_a, pos_b) {
+                    (Some(ia), Some(ib)) => ia.cmp(&ib),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => out.probs[b.index()]
+                        .total_cmp(&out.probs[a.index()])
+                        .then_with(|| a.0.cmp(&b.0)),
+                }
+            });
+        } else {
+            legal_acts.sort_by(|&a, &b| {
+                out.probs[b.index()]
+                    .total_cmp(&out.probs[a.index()])
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+        }
+
+        let top_ai_act = search_override_top.unwrap_or(legal_acts[0]);
+        let is_top1 = player_act == top_ai_act;
+        let is_top2 = legal_acts.iter().take(2).any(|&a| a == player_act);
+        let max_adv = legal_acts
+            .iter()
+            .map(|&a| advs[a.index()])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let player_adv = advs[player_act.index()];
+        let ev_loss = (max_adv - player_adv).max(0.0);
+        let severity = BlunderSeverity::from_ev_loss(ev_loss);
+
+        if is_top1 {
+            top1_matches += 1;
+        }
+        if is_top2 {
+            top2_matches += 1;
+        }
+        sum_ev_loss += f64::from(ev_loss);
+        match severity {
+            BlunderSeverity::Optimal => optimal_count += 1,
+            BlunderSeverity::Inaccuracy => inaccuracy_count += 1,
+            BlunderSeverity::Mistake => mistake_count += 1,
+            BlunderSeverity::Blunder => blunder_count += 1,
+        }
+
+        let tile_combined_risk = |t_idx: usize| -> f32 {
+            let mut p_safe = 1.0f32;
+            for opp_d in &out.opp_danger_probs {
+                p_safe *= 1.0 - opp_d[t_idx].clamp(0.0, 1.0);
+            }
+            (1.0 - p_safe).clamp(0.0, 1.0)
+        };
+
+        let candidates: Vec<CandidateActionReview> = legal_acts
+            .iter()
+            .map(|&act| {
+                let deal_in_risk = match act.decode() {
+                    Some(V2DecodedAction::Tile {
+                        tile,
+                        family:
+                            V2TileFamily::Tedashi
+                            | V2TileFamily::TedashiRed
+                            | V2TileFamily::Tsumogiri
+                            | V2TileFamily::TsumogiriRed
+                            | V2TileFamily::RiichiTedashi
+                            | V2TileFamily::RiichiTedashiRed
+                            | V2TileFamily::RiichiTsumogiri
+                            | V2TileFamily::RiichiTsumogiriRed,
+                    }) => tile_combined_risk(tile.index()),
+                    _ => 0.0,
+                };
+                let adv = advs[act.index()];
+                CandidateActionReview {
+                    action_id: act.0,
+                    label: format_v2_action_label(ks, seat, act),
+                    prob: out.probs[act.index()],
+                    advantage: adv,
+                    q_value: out.expected_utility + adv,
+                    deal_in_risk,
+                }
+            })
+            .collect();
+
+        let p_state = &ks.players[seat as usize];
+        let hand_str = format_hand_and_melds(&p_state.hand, &p_state.melds);
+        let doras: Vec<String> = ks
+            .dora_indicators
+            .iter()
+            .map(|&t| {
+                let is_aka = t
+                    .aka_slot()
+                    .is_some_and(|slot| (ks.dora_indicator_aka_mask & (1u8 << slot)) != 0);
+                t.to_mjai_str(is_aka).to_string()
+            })
+            .collect();
+        let turn = (p_state.discards.len() as u8).saturating_add(1);
+        let top_ai_adv = advs[top_ai_act.index()];
+        let d_idx = decisions.len();
+        decisions.push(DecisionReview {
+            decision_index: d_idx,
+            kyoku_index,
+            kyoku_label: kyoku_label.to_string(),
+            turn,
+            seat,
+            phase_kind: phase_kind_name(ks.phase).to_string(),
+            at_kan_select: false,
+            at_reach_discard: false,
+            hand_str,
+            dora_indicators: doras,
+            scores: ks.scores,
+            v_dp: out.v_dp,
+            rank_probs: out.rank_probabilities(),
+            expected_utility: out.expected_utility,
+            player_action_id: player_act.0,
+            player_action_label: format_v2_action_label(ks, seat, player_act),
+            player_prob: out.probs[player_act.index()],
+            player_q_value: out.expected_utility + player_adv,
+            top_ai_action_id: top_ai_act.0,
+            top_ai_action_label: format_v2_action_label(ks, seat, top_ai_act),
+            top_ai_prob: out.probs[top_ai_act.index()],
+            top_ai_q_value: out.expected_utility + top_ai_adv,
+            is_top1_match: is_top1,
+            is_top2_match: is_top2,
+            ev_loss,
+            severity,
+            candidates,
+            opp_wait_probs: out.opp_wait_probs.map(|row| row.to_vec()),
+            search_worlds_evaluated,
+        });
+    };
+
+    for (idx, ev) in events.iter().enumerate() {
+        match ev {
+            MjaiEvent::StartGame { names, .. } => {
+                if !names.is_empty() {
+                    player_names = names.clone();
+                }
+                table_history = [janri_core::SeatGameHistory::default(); 4];
+                for r in &mut rings {
+                    r.reset();
+                }
+            }
+            MjaiEvent::StartKyoku {
+                bakaze,
+                kyoku,
+                honba,
+                kyotaku,
+                oya,
+                dora_marker,
+                scores,
+                tehais,
+            } => {
+                if let Some(prev) = current_kyoku.as_mut() {
+                    prev.record_completed_into_history(&mut table_history);
+                }
+                for (s, r) in rings.iter_mut().enumerate() {
+                    if active_seats[s] {
+                        r.reset();
+                    }
+                }
+                let mut ks = KyokuState::from_start_kyoku_mjai(
+                    rules,
+                    bakaze,
+                    *kyoku,
+                    *honba,
+                    *kyotaku,
+                    *oya,
+                    dora_marker,
+                    *scores,
+                    tracked_scores,
+                    tehais,
+                )?;
+                ks.table_history = table_history;
+                tracked_scores = ks.scores;
+                let label = format_kyoku_label(ks.round_wind, ks.kyoku_idx, ks.honba);
+                let k_idx = kyoku_labels.len();
+                kyoku_labels.push(label.clone());
+                kyoku_summaries.push(KyokuReviewSummary {
+                    kyoku_index: k_idx,
+                    kyoku_label: label,
+                    decisions: 0,
+                    top1_matches: 0,
+                    mean_ev_loss: 0.0,
+                    inaccuracies: 0,
+                    mistakes: 0,
+                    blunders: 0,
+                });
+                current_kyoku = Some(ks);
+            }
+            MjaiEvent::Tsumo { actor, pai } => {
+                if let Some(ks) = current_kyoku.as_mut() {
+                    ks.apply_live_mjai_event(ev)?;
+                    tracked_scores = ks.scores;
+                    if pai != "?" && active_seats[*actor as usize] {
+                        let k_idx = kyoku_labels.len() - 1;
+                        let k_lbl = &kyoku_labels[k_idx];
+                        let legal = ks.legal_v2_actions(*actor);
+                        let p_act = match_v2_self_turn_action_in_log(&events[idx + 1..], *actor);
+                        eval_v2_seat_frame(
+                            ks,
+                            *actor,
+                            legal,
+                            false,
+                            p_act,
+                            k_idx,
+                            k_lbl,
+                            &mut rings[*actor as usize],
+                        );
+                    }
+                }
+            }
+            MjaiEvent::Dahai {
+                actor,
+                pai,
+                tsumogiri,
+            } => {
+                if let Some(ks) = current_kyoku.as_mut() {
+                    let k_idx = kyoku_labels.len() - 1;
+                    let k_lbl = &kyoku_labels[k_idx];
+                    let (tile, is_aka) = parse_known_tile(pai)?;
+                    let is_reach_discard = matches!(ks.phase, DecisionPhase::ReachDiscard { .. })
+                        || (ks.players[*actor as usize].reach_declared
+                            && !ks.players[*actor as usize].is_riichi);
+                    // Open transient Claim window BEFORE auto-resolve so all 3 non-discarders emit exact V2 claim/NOOP frames!
+                    if matches!(ks.phase, DecisionPhase::Claim { .. }) {
+                        ks.apply_live_mjai_event(&MjaiEvent::None)?;
+                    }
+                    ks.kuikae_forbidden = 0;
+                    ks.execute_discard_without_auto_resolve(
+                        *actor,
+                        tile,
+                        is_aka,
+                        is_reach_discard,
+                        Some(*tsumogiri),
+                    );
+                    for s in 0..4u8 {
+                        if s == *actor || !active_seats[s as usize] {
+                            continue;
+                        }
+                        let mask = ks.legal_v2_actions(s);
+                        let p_act =
+                            match_v2_claim_action_in_log(ks, &events[idx + 1..], *actor, s, tile);
+                        eval_v2_seat_frame(
+                            ks,
+                            s,
+                            mask,
+                            false,
+                            Some(p_act),
+                            k_idx,
+                            k_lbl,
+                            &mut rings[s as usize],
+                        );
+                    }
+                }
+            }
+            MjaiEvent::Chi { actor, .. } | MjaiEvent::Pon { actor, .. } => {
+                if let Some(ks) = current_kyoku.as_mut() {
+                    let k_idx = kyoku_labels.len() - 1;
+                    let k_lbl = &kyoku_labels[k_idx];
+                    ks.apply_live_mjai_event(ev)?;
+                    tracked_scores = ks.scores;
+                    for s in 0..4u8 {
+                        if !active_seats[s as usize] {
+                            continue;
+                        }
+                        if s == *actor {
+                            let mask = ks.legal_v2_actions(s);
+                            let p_act = match_v2_self_turn_action_in_log(&events[idx + 1..], s);
+                            eval_v2_seat_frame(
+                                ks,
+                                s,
+                                mask,
+                                false,
+                                p_act,
+                                k_idx,
+                                k_lbl,
+                                &mut rings[s as usize],
+                            );
+                        } else {
+                            eval_v2_seat_frame(
+                                ks,
+                                s,
+                                V2LegalMask::NOOP_ONLY,
+                                false,
+                                None,
+                                k_idx,
+                                k_lbl,
+                                &mut rings[s as usize],
+                            );
+                        }
+                    }
+                }
+            }
+            MjaiEvent::Daiminkan { actor, .. } => {
+                if let Some(ks) = current_kyoku.as_mut() {
+                    let k_idx = kyoku_labels.len() - 1;
+                    let k_lbl = &kyoku_labels[k_idx];
+                    ks.apply_live_mjai_event(ev)?;
+                    tracked_scores = ks.scores;
+                    for s in 0..4u8 {
+                        if s != *actor && active_seats[s as usize] {
+                            eval_v2_seat_frame(
+                                ks,
+                                s,
+                                V2LegalMask::NOOP_ONLY,
+                                true,
+                                None,
+                                k_idx,
+                                k_lbl,
+                                &mut rings[s as usize],
+                            );
+                        }
+                    }
+                }
+            }
+            MjaiEvent::Ankan { actor, consumed } => {
+                if let Some(ks) = current_kyoku.as_mut() {
+                    let k_idx = kyoku_labels.len() - 1;
+                    let k_lbl = &kyoku_labels[k_idx];
+                    ks.apply_live_mjai_event(ev)?;
+                    tracked_scores = ks.scores;
+                    let (kt, _) = parse_known_tile(&consumed[0])?;
+                    let saved_phase = ks.phase;
+                    ks.phase = DecisionPhase::Claim {
+                        discarder: *actor,
+                        tile: kt,
+                        is_aka: false,
+                        is_kakan: false,
+                        is_ankan: true,
+                    };
+                    for s in 0..4u8 {
+                        if s == *actor || !active_seats[s as usize] {
+                            continue;
+                        }
+                        let mask = ks.legal_v2_actions(s);
+                        let p_act =
+                            match_v2_claim_action_in_log(ks, &events[idx + 1..], *actor, s, kt);
+                        eval_v2_seat_frame(
+                            ks,
+                            s,
+                            mask,
+                            false,
+                            Some(p_act),
+                            k_idx,
+                            k_lbl,
+                            &mut rings[s as usize],
+                        );
+                    }
+                    ks.phase = saved_phase;
+                }
+            }
+            MjaiEvent::Kakan { actor, pai, .. } => {
+                if let Some(ks) = current_kyoku.as_mut() {
+                    let k_idx = kyoku_labels.len() - 1;
+                    let k_lbl = &kyoku_labels[k_idx];
+                    ks.apply_live_mjai_event(ev)?;
+                    tracked_scores = ks.scores;
+                    let (kt, k_aka) = parse_known_tile(pai)?;
+                    let saved_phase = ks.phase;
+                    ks.phase = DecisionPhase::Claim {
+                        discarder: *actor,
+                        tile: kt,
+                        is_aka: k_aka,
+                        is_kakan: true,
+                        is_ankan: false,
+                    };
+                    for s in 0..4u8 {
+                        if s == *actor || !active_seats[s as usize] {
+                            continue;
+                        }
+                        let mask = ks.legal_v2_actions(s);
+                        let p_act =
+                            match_v2_claim_action_in_log(ks, &events[idx + 1..], *actor, s, kt);
+                        eval_v2_seat_frame(
+                            ks,
+                            s,
+                            mask,
+                            false,
+                            Some(p_act),
+                            k_idx,
+                            k_lbl,
+                            &mut rings[s as usize],
+                        );
+                    }
+                    ks.phase = saved_phase;
+                }
+            }
+            MjaiEvent::Reach { .. }
+            | MjaiEvent::ReachAccepted { .. }
+            | MjaiEvent::Dora { .. }
+            | MjaiEvent::Hora { .. }
+            | MjaiEvent::Ryukyoku { .. }
+            | MjaiEvent::EndKyoku
+            | MjaiEvent::EndGame
+            | MjaiEvent::None => {
+                if let Some(ks) = current_kyoku.as_mut() {
+                    ks.apply_live_mjai_event(ev)?;
+                    tracked_scores = ks.scores;
+                    if matches!(ev, MjaiEvent::EndKyoku | MjaiEvent::EndGame) {
+                        ks.record_completed_into_history(&mut table_history);
+                    }
+                }
+            }
+        }
+    }
+
+    for d in &decisions {
+        if let Some(ksum) = kyoku_summaries.get_mut(d.kyoku_index) {
+            ksum.decisions += 1;
+            if d.is_top1_match {
+                ksum.top1_matches += 1;
+            }
+            ksum.mean_ev_loss += f64::from(d.ev_loss);
+            match d.severity {
+                BlunderSeverity::Optimal => {}
+                BlunderSeverity::Inaccuracy => ksum.inaccuracies += 1,
+                BlunderSeverity::Mistake => ksum.mistakes += 1,
+                BlunderSeverity::Blunder => ksum.blunders += 1,
+            }
+        }
+    }
+    for ksum in &mut kyoku_summaries {
+        if ksum.decisions > 0 {
+            ksum.mean_ev_loss /= ksum.decisions as f64;
+        }
+    }
     let total_decisions = decisions.len();
     let (top1_rate, top2_rate, mean_ev_loss, rating_score) = if total_decisions > 0 {
         let r1 = top1_matches as f64 / total_decisions as f64;

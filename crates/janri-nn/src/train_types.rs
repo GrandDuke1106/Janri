@@ -1,15 +1,18 @@
 //! Shared training minibatch containers, optimizer LLRD/weight-decay schedules,
 //! step metrics, and pure-Rust CPU head-calibration smoke trainer.
 
-use crate::config::{InferenceGatingConfig, LN_WAIT_POS_WEIGHT, ModelConfig};
+use crate::config::{InferenceGatingConfig, LN_WAIT_POS_WEIGHT, ModelConfig, V2_ENDING_CLASSES};
+use crate::ftt_v2::V2RingHistory;
 use crate::params::{JanriWeights, ParamGroupKind};
 use crate::pure_cpu::PureCpuEngine;
 use anyhow::{Result, bail};
-use janri_core::{LegalActionMask, MAX_PUBLIC_EVENTS, NUM_ACTIONS, RankWeights};
+use janri_core::{
+    LegalActionMask, MAX_PUBLIC_EVENTS, NUM_ACTIONS, NUM_V2_ACTIONS, RankWeights, V2LegalMask,
+};
 use janri_obs::{
     HandsOnlyOracleObs, NUM_TILE_TOKENS, ORACLE_GLOBAL_DIM, ORACLE_SPATIAL_FLOATS,
-    PUBLIC_GLOBAL_DIM, PUBLIC_SPATIAL_FLOATS, PublicObs, TABLE_OBS_DIM, V2_EXTRA_GLOBAL_DIM,
-    V2_EXTRA_SPATIAL_FLOATS,
+    PUBLIC_GLOBAL_DIM, PUBLIC_SPATIAL_FLOATS, PublicObs, TABLE_OBS_DIM, V2_CONT_DIM,
+    V2_EXTRA_GLOBAL_DIM, V2_EXTRA_SPATIAL_FLOATS, V2_MAX_SLOTS, V2_NUM_ENTITIES, V2EntityObs,
 };
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -105,7 +108,6 @@ impl OptimGroupConfig {
                     }
                     ParamGroupKind::Stem => self.llrd_decay.powi((nl + 1) as i32),
                     ParamGroupKind::PolicyHead => self.policy_lr_mult,
-                    ParamGroupKind::V2SideBranch => self.v2_side_lr_mult,
                     ParamGroupKind::CriticOrAuxHead => self.critic_lr_mult,
                 }
             };
@@ -825,6 +827,11 @@ struct PureCpuSmokeState {
     engine: PureCpuEngine,
     ema_weights: JanriWeights,
     step: u64,
+    v2_g_tile20: [f32; 20],
+    v2_g_glob4: [f32; 4],
+    v2_g_pubv4: [f32; 4],
+    v2_g_qv4: [f32; 4],
+    v2_g_tbl4: [f32; 4],
 }
 
 impl PureCpuSmokeTrainer {
@@ -836,6 +843,11 @@ impl PureCpuSmokeTrainer {
                 engine: PureCpuEngine::new(weights),
                 ema_weights,
                 step: 0,
+                v2_g_tile20: [0.0; 20],
+                v2_g_glob4: [0.0; 4],
+                v2_g_pubv4: [0.0; 4],
+                v2_g_qv4: [0.0; 4],
+                v2_g_tbl4: [0.0; 4],
             }),
             config,
         }
@@ -1354,4 +1366,507 @@ fn apply_smoke_bias_step(
         }
     }
     sq_norm.sqrt().max(1e-6)
+}
+
+// ============================================================================
+// Janri v2: Whole-Kyoku Sequence Evaluation, Distillation/VRPO Microbatches,
+// and Hybrid `Muon + AdamW` Optimizer Configuration
+// ============================================================================
+
+/// Hybrid `Muon` (5-step Newton-Schulz on internal 2D FTT matrices) + `AdamW`
+/// (embeddings, 1D norms/biases, conditioning, and all readout/critic/aux heads) configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct V2MuonAdamwConfig {
+    pub muon_lr: f32,
+    pub muon_momentum: f32,
+    pub adamw_actor_lr: f32,
+    pub adamw_critic_lr: f32,
+    pub actor_weight_decay: f32,
+    pub critic_weight_decay: f32,
+    pub max_grad_norm: f32,
+    pub ema_decay: f32,
+    pub freeze_actor: bool,
+}
+
+impl V2MuonAdamwConfig {
+    /// Online `Teacher -> FTT-Student` sequence distillation warmup schedule.
+    pub const fn distill_warmup() -> Self {
+        Self {
+            muon_lr: 2.0e-4,
+            muon_momentum: 0.95,
+            adamw_actor_lr: 3.0e-4,
+            adamw_critic_lr: 4.0e-4,
+            actor_weight_decay: 1.0e-2,
+            critic_weight_decay: 1.0e-4,
+            max_grad_norm: 1.0,
+            ema_decay: 0.995,
+            freeze_actor: false,
+        }
+    }
+
+    /// Critic-only (`Q_oracle` + `TableValueHead` + `pub_value` + `AuxHidden`) warmup schedule (`freeze_actor = true`).
+    pub const fn critic_warmup() -> Self {
+        Self {
+            muon_lr: 0.0,
+            muon_momentum: 0.95,
+            adamw_actor_lr: 0.0,
+            adamw_critic_lr: 2.5e-4,
+            actor_weight_decay: 0.0,
+            critic_weight_decay: 1.0e-4,
+            max_grad_norm: 1.0,
+            ema_decay: 0.999,
+            freeze_actor: true,
+        }
+    }
+
+    /// On-policy `Soft-VRPO + TableValueHead + Muon` schedule tuned so `clip_fraction` stays in `2% ~ 12%`.
+    pub const fn soft_vrpo_rl() -> Self {
+        Self {
+            muon_lr: 2.0e-5,
+            muon_momentum: 0.95,
+            adamw_actor_lr: 2.5e-5,
+            adamw_critic_lr: 1.5e-4,
+            actor_weight_decay: 0.0,
+            critic_weight_decay: 1.0e-4,
+            max_grad_norm: 1.0,
+            ema_decay: 0.999,
+            freeze_actor: false,
+        }
+    }
+}
+
+/// Padded whole-kyoku sequence batch `[B_seq, T_pad]` for `no_grad` epoch-start `Soft-VRPO` baseline caching.
+#[derive(Clone, Debug, Default)]
+pub struct V2SeqEvalMicroBatch {
+    pub batch_seqs: usize,
+    pub max_seq_len: usize,
+    pub seq_lens: Vec<i32>,
+    pub cells_i16: Vec<i16>,
+    pub cont_f32: Vec<f32>,
+    pub alphas_f32: Vec<f32>,
+    pub delta_w_f32: Vec<f32>,
+    pub legal_masks_u64: Vec<u64>,
+    pub executed_actions: Vec<i64>,
+    pub ora_sp: Vec<f32>,
+    pub ora_gl: Vec<f32>,
+}
+
+/// Output of `no_grad` whole-kyoku sequence evaluation `[B_seq, T_pad]`.
+#[derive(Clone, Debug, Default)]
+pub struct V2SeqEvalOutput {
+    /// Full masked legal policy probabilities `\pi_{old}(\cdot | I_t)` (`[B * T * 684]`).
+    pub old_probs: Vec<f32>,
+    /// Log-probability of executed action `\ln \pi_{old}(a_t | I_t)` (`[B * T]`).
+    pub exec_log_probs: Vec<f32>,
+    /// Exact policy Shannon entropy `H_t` (`[B * T]`).
+    pub entropies: Vec<f32>,
+    /// Zero-sum 4-rank `V_base(s_t)` (`[B * T * 4]`).
+    pub v_base: Vec<f32>,
+    /// `\pi_{old}`-centered Dueling `Q_oracle(s_t, a_t)` on the executed action (`[B * T * 4]`).
+    pub q_exec: Vec<f32>,
+    /// Detached public zero-sum `v_dp(I_t)` (`[B * T * 4]`).
+    pub pub_v_dp: Vec<f32>,
+}
+
+/// Padded whole-kyoku training microbatch `[B_seq, T_pad]` supporting both:
+/// - **Online Sequence Distillation / `.mjson` Sequence BC** (`target_policy_probs.is_some()`), and
+/// - **Closed-Loop `Soft-VRPO` Clipped PPO** (`target_policy_probs.is_none()`).
+#[derive(Clone, Debug, Default)]
+pub struct V2SeqTrainMicroBatch {
+    pub batch_seqs: usize,
+    pub max_seq_len: usize,
+    pub seq_lens: Vec<i32>,
+    pub cells_i16: Vec<i16>,
+    pub cont_f32: Vec<f32>,
+    pub alphas_f32: Vec<f32>,
+    pub delta_w_f32: Vec<f32>,
+    pub table_obs_f32: Vec<f32>,
+    pub terminal_v_dp: Vec<f32>,
+    pub legal_masks_u64: Vec<u64>,
+    pub executed_actions: Vec<i64>,
+    pub valid_frame_mask: Vec<f32>,
+    pub actor_active_mask: Vec<f32>,
+    pub target_g4: Vec<f32>,
+    pub ora_sp: Vec<f32>,
+    pub ora_gl: Vec<f32>,
+    pub aux_wait_targets: Vec<f32>,
+    pub aux_own_targets: Vec<f32>,
+    pub aux_danger_targets: Vec<f32>,
+    pub ending_targets: Vec<i64>,
+    /// Present in Online Sequence Distillation / BC mode (`[B * T * 684]`).
+    pub target_policy_probs: Option<Vec<f32>>,
+    /// Present in Soft-VRPO mode (`[B * T * 684]`) for exact `\pi_{old}` Dueling centering.
+    pub old_probs: Vec<f32>,
+    /// Present in Soft-VRPO mode (`[B * T]`).
+    pub old_log_probs: Vec<f32>,
+    /// Present in Soft-VRPO mode (`[B * T]`): closed-loop `\tilde{A}(s_t, a_t; \alpha)`.
+    pub soft_advantages: Vec<f32>,
+}
+
+/// Metrics returned by `Janri v2` sequence microbatch accumulation + `Muon/AdamW` step.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct V2TrainMetrics {
+    pub policy_loss: f32,
+    pub q_oracle_loss: f32,
+    pub pub_value_loss: f32,
+    pub table_value_loss: f32,
+    pub aux_loss: f32,
+    pub policy_entropy: f32,
+    pub clip_fraction: f32,
+    pub top1_acc: f32,
+    pub grad_norm: f32,
+}
+
+impl PureCpuSmokeTrainer {
+    #[allow(clippy::needless_range_loop)]
+    pub fn v2_eval_sequences_no_grad(&self, batch: &V2SeqEvalMicroBatch) -> V2SeqEvalOutput {
+        let guard = self.inner.lock();
+        let b = batch.batch_seqs;
+        let t_max = batch.max_seq_len;
+        let bt = b * t_max;
+        let mut out = V2SeqEvalOutput {
+            old_probs: vec![0.0; bt * NUM_V2_ACTIONS],
+            exec_log_probs: vec![0.0; bt],
+            entropies: vec![0.0; bt],
+            v_base: vec![0.0; bt * 4],
+            q_exec: vec![0.0; bt * 4],
+            pub_v_dp: vec![0.0; bt * 4],
+        };
+        let mut ring = V2RingHistory::new(&guard.engine.weights.config);
+        let cells_stride = V2_NUM_ENTITIES * V2_MAX_SLOTS;
+        let cont_stride = V2_NUM_ENTITIES * V2_CONT_DIM;
+
+        for bi in 0..b {
+            ring.reset();
+            let dw = &batch.delta_w_f32[bi * 4..(bi + 1) * 4];
+            let ten = RankWeights::TENHOU.0;
+            let rw = RankWeights([
+                ten[0] + dw[0],
+                ten[1] + dw[1],
+                ten[2] + dw[2],
+                ten[3] + dw[3],
+            ]);
+            let slen = (batch.seq_lens[bi].max(0) as usize).min(t_max);
+            for ti in 0..slen {
+                let idx = bi * t_max + ti;
+                let mut obs = V2EntityObs {
+                    cells: [[-1; V2_MAX_SLOTS]; V2_NUM_ENTITIES],
+                    cont: [[0.0; V2_CONT_DIM]; V2_NUM_ENTITIES],
+                    alpha: batch.alphas_f32[idx],
+                };
+                for ent in 0..V2_NUM_ENTITIES {
+                    let c_src = &batch.cells_i16[idx * cells_stride + ent * V2_MAX_SLOTS
+                        ..idx * cells_stride + (ent + 1) * V2_MAX_SLOTS];
+                    obs.cells[ent].copy_from_slice(c_src);
+                    let f_src = &batch.cont_f32[idx * cont_stride + ent * V2_CONT_DIM
+                        ..idx * cont_stride + (ent + 1) * V2_CONT_DIM];
+                    obs.cont[ent].copy_from_slice(f_src);
+                }
+                let mut mask_words = [0u64; 11];
+                mask_words.copy_from_slice(&batch.legal_masks_u64[idx * 11..(idx + 1) * 11]);
+                let mask = V2LegalMask(mask_words);
+
+                let ora = if batch.ora_sp.len() >= (idx + 1) * ORACLE_SPATIAL_FLOATS {
+                    let mut spatial = [0.0f32; ORACLE_SPATIAL_FLOATS];
+                    let mut global = [0.0f32; ORACLE_GLOBAL_DIM];
+                    spatial.copy_from_slice(
+                        &batch.ora_sp
+                            [idx * ORACLE_SPATIAL_FLOATS..(idx + 1) * ORACLE_SPATIAL_FLOATS],
+                    );
+                    global.copy_from_slice(
+                        &batch.ora_gl[idx * ORACLE_GLOBAL_DIM..(idx + 1) * ORACLE_GLOBAL_DIM],
+                    );
+                    Some(HandsOnlyOracleObs { spatial, global })
+                } else {
+                    None
+                };
+
+                let inf = guard.engine.v2_forward_with_ring(
+                    &mut ring,
+                    &obs,
+                    ora.as_ref(),
+                    mask,
+                    rw,
+                    true,
+                );
+                out.old_probs[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS]
+                    .copy_from_slice(&inf.probs);
+                let act = (batch.executed_actions[idx] as usize).min(NUM_V2_ACTIONS - 1);
+                out.exec_log_probs[idx] = inf.masked_log_probs[act];
+                out.entropies[idx] = inf.policy_entropy(mask);
+                out.pub_v_dp[idx * 4..(idx + 1) * 4].copy_from_slice(&inf.v_dp);
+                if let Some(oq) = &inf.oracle_q {
+                    out.v_base[idx * 4..(idx + 1) * 4].copy_from_slice(&oq.v_base);
+                    out.q_exec[idx * 4..(idx + 1) * 4].copy_from_slice(&oq.q_actions[act]);
+                } else {
+                    out.v_base[idx * 4..(idx + 1) * 4].copy_from_slice(&inf.v_dp);
+                    out.q_exec[idx * 4..(idx + 1) * 4].copy_from_slice(&inf.v_dp);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn v2_zero_grad(&self) {
+        let mut guard = self.inner.lock();
+        guard.v2_g_tile20 = [0.0; 20];
+        guard.v2_g_glob4 = [0.0; 4];
+        guard.v2_g_pubv4 = [0.0; 4];
+        guard.v2_g_qv4 = [0.0; 4];
+        guard.v2_g_tbl4 = [0.0; 4];
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+    pub fn v2_accum_seq_microbatch(
+        &self,
+        batch: &V2SeqTrainMicroBatch,
+        clip_eps: f32,
+        q_loss_coef: f32,
+        aux_loss_coef: f32,
+        micro_scale: f32,
+    ) -> V2TrainMetrics {
+        let mut guard = self.inner.lock();
+        let b = batch.batch_seqs;
+        let t_max = batch.max_seq_len;
+        let mut ring = V2RingHistory::new(&guard.engine.weights.config);
+        let cells_stride = V2_NUM_ENTITIES * V2_MAX_SLOTS;
+        let cont_stride = V2_NUM_ENTITIES * V2_CONT_DIM;
+
+        let valid_sum = batch.valid_frame_mask.iter().copied().sum::<f32>().max(1.0);
+        let active_sum = batch
+            .actor_active_mask
+            .iter()
+            .copied()
+            .sum::<f32>()
+            .max(1.0);
+
+        let mut pol_loss = 0.0f32;
+        let mut q_loss = 0.0f32;
+        let mut pv_loss = 0.0f32;
+        let mut tbl_loss = 0.0f32;
+        let mut aux_loss = 0.0f32;
+        let mut entropy_sum = 0.0f32;
+        let mut clip_sum = 0.0f32;
+        let mut top1_sum = 0.0f32;
+
+        for bi in 0..b {
+            ring.reset();
+            let dw = &batch.delta_w_f32[bi * 4..(bi + 1) * 4];
+            let ten = RankWeights::TENHOU.0;
+            let rw = RankWeights([
+                ten[0] + dw[0],
+                ten[1] + dw[1],
+                ten[2] + dw[2],
+                ten[3] + dw[3],
+            ]);
+            if batch.table_obs_f32.len() >= (bi + 1) * TABLE_OBS_DIM
+                && batch.terminal_v_dp.len() >= (bi + 1) * 4
+            {
+                let mut tbl_arr = [0.0f32; TABLE_OBS_DIM];
+                tbl_arr.copy_from_slice(
+                    &batch.table_obs_f32[bi * TABLE_OBS_DIM..(bi + 1) * TABLE_OBS_DIM],
+                );
+                let tv = guard.engine.v2_forward_table_values(&[tbl_arr], &[rw])[0];
+                let term = &batch.terminal_v_dp[bi * 4..(bi + 1) * 4];
+                let inv_b = 1.0 / (b.max(1) as f32);
+                for r in 0..4 {
+                    let diff = tv[r] - term[r];
+                    tbl_loss += 0.5 * diff * diff * inv_b;
+                    guard.v2_g_tbl4[r] += diff * inv_b * micro_scale;
+                }
+            }
+
+            let slen = (batch.seq_lens[bi].max(0) as usize).min(t_max);
+            for ti in 0..slen {
+                let idx = bi * t_max + ti;
+                if batch.valid_frame_mask[idx] <= 0.5 {
+                    continue;
+                }
+                let mut obs = V2EntityObs {
+                    cells: [[-1; V2_MAX_SLOTS]; V2_NUM_ENTITIES],
+                    cont: [[0.0; V2_CONT_DIM]; V2_NUM_ENTITIES],
+                    alpha: batch.alphas_f32[idx],
+                };
+                for ent in 0..V2_NUM_ENTITIES {
+                    obs.cells[ent].copy_from_slice(
+                        &batch.cells_i16[idx * cells_stride + ent * V2_MAX_SLOTS
+                            ..idx * cells_stride + (ent + 1) * V2_MAX_SLOTS],
+                    );
+                    obs.cont[ent].copy_from_slice(
+                        &batch.cont_f32[idx * cont_stride + ent * V2_CONT_DIM
+                            ..idx * cont_stride + (ent + 1) * V2_CONT_DIM],
+                    );
+                }
+                let mut mask_words = [0u64; 11];
+                mask_words.copy_from_slice(&batch.legal_masks_u64[idx * 11..(idx + 1) * 11]);
+                let mask = V2LegalMask(mask_words);
+
+                let ora = if batch.ora_sp.len() >= (idx + 1) * ORACLE_SPATIAL_FLOATS {
+                    let mut spatial = [0.0f32; ORACLE_SPATIAL_FLOATS];
+                    let mut global = [0.0f32; ORACLE_GLOBAL_DIM];
+                    spatial.copy_from_slice(
+                        &batch.ora_sp
+                            [idx * ORACLE_SPATIAL_FLOATS..(idx + 1) * ORACLE_SPATIAL_FLOATS],
+                    );
+                    global.copy_from_slice(
+                        &batch.ora_gl[idx * ORACLE_GLOBAL_DIM..(idx + 1) * ORACLE_GLOBAL_DIM],
+                    );
+                    Some(HandsOnlyOracleObs { spatial, global })
+                } else {
+                    None
+                };
+
+                let inf = guard.engine.v2_forward_with_ring(
+                    &mut ring,
+                    &obs,
+                    ora.as_ref(),
+                    mask,
+                    rw,
+                    true,
+                );
+                let act = (batch.executed_actions[idx] as usize).min(NUM_V2_ACTIONS - 1);
+
+                if batch.actor_active_mask[idx] > 0.5 {
+                    entropy_sum += inf.policy_entropy(mask) / active_sum;
+                    if let Some(tp_all) = &batch.target_policy_probs {
+                        let tp = &tp_all[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
+                        let mut best_a = 0usize;
+                        let mut best_p = -1.0f32;
+                        for la in mask.iter() {
+                            let a = la.index();
+                            pol_loss -= tp[a] * inf.masked_log_probs[a] / active_sum;
+                            let g = (inf.probs[a] - tp[a]) * micro_scale / active_sum;
+                            if a < 680 {
+                                guard.v2_g_tile20[a % 20] += g;
+                            } else {
+                                guard.v2_g_glob4[a - 680] += g;
+                            }
+                            if tp[a] > best_p {
+                                best_p = tp[a];
+                                best_a = a;
+                            }
+                        }
+                        if inf.greedy_action(mask).index() == best_a {
+                            top1_sum += 1.0 / active_sum;
+                        }
+                    } else {
+                        let old_lp = batch.old_log_probs[idx];
+                        let adv = batch.soft_advantages[idx];
+                        let ratio = (inf.masked_log_probs[act] - old_lp)
+                            .clamp(-10.0, 10.0)
+                            .exp();
+                        if (ratio - 1.0).abs() > clip_eps {
+                            clip_sum += 1.0 / active_sum;
+                        }
+                        let s1 = ratio * adv;
+                        let s2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv;
+                        pol_loss -= s1.min(s2) / active_sum;
+                        if s1 <= s2 {
+                            for la in mask.iter() {
+                                let a = la.index();
+                                let ind = if a == act { 1.0 } else { 0.0 };
+                                let g = -(ratio * adv * (ind - inf.probs[a])) * micro_scale
+                                    / active_sum;
+                                if a < 680 {
+                                    guard.v2_g_tile20[a % 20] += g;
+                                } else {
+                                    guard.v2_g_glob4[a - 680] += g;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let g4 = &batch.target_g4[idx * 4..(idx + 1) * 4];
+                for r in 0..4 {
+                    let diff_p = inf.v_dp[r] - g4[r];
+                    pv_loss += 0.5 * diff_p * diff_p / valid_sum;
+                    guard.v2_g_pubv4[r] += diff_p * micro_scale / valid_sum;
+                }
+                if let Some(oq) = &inf.oracle_q {
+                    for r in 0..4 {
+                        let diff_q = oq.q_actions[act][r] - g4[r];
+                        q_loss += 0.5 * diff_q * diff_q / valid_sum;
+                        guard.v2_g_qv4[r] += q_loss_coef * diff_q * micro_scale / valid_sum;
+                    }
+                }
+                let end_cls = (batch.ending_targets[bi] as usize).min(V2_ENDING_CLASSES - 1);
+                aux_loss += -inf.ending_probs[end_cls].max(1e-6).ln() * aux_loss_coef / valid_sum;
+            }
+        }
+
+        V2TrainMetrics {
+            policy_loss: pol_loss,
+            q_oracle_loss: q_loss,
+            pub_value_loss: pv_loss,
+            table_value_loss: tbl_loss,
+            aux_loss,
+            policy_entropy: entropy_sum,
+            clip_fraction: clip_sum,
+            top1_acc: top1_sum,
+            grad_norm: 0.0,
+        }
+    }
+
+    pub fn v2_step_muon_adamw(&self, cfg: &V2MuonAdamwConfig) -> f32 {
+        let mut guard = self.inner.lock();
+        guard.step += 1;
+        let mut sq = 0.0f32;
+        for &g in &guard.v2_g_tile20 {
+            sq += g * g;
+        }
+        for &g in &guard.v2_g_glob4 {
+            sq += g * g;
+        }
+        for &g in &guard.v2_g_pubv4 {
+            sq += g * g;
+        }
+        for &g in &guard.v2_g_qv4 {
+            sq += g * g;
+        }
+        for &g in &guard.v2_g_tbl4 {
+            sq += g * g;
+        }
+
+        if !cfg.freeze_actor && cfg.adamw_actor_lr > 0.0 {
+            let s = cfg.adamw_actor_lr * 10.0;
+            let gt = guard.v2_g_tile20;
+            let gg = guard.v2_g_glob4;
+            if let Some(tb) = guard.engine.weights.get_mut("ftt.readout.tile.bias") {
+                for (d, &g) in tb.data.iter_mut().zip(gt.iter()) {
+                    *d -= s * g;
+                }
+            }
+            if let Some(gb) = guard.engine.weights.get_mut("ftt.readout.global.bias") {
+                for (d, &g) in gb.data.iter_mut().zip(gg.iter()) {
+                    *d -= s * g;
+                }
+            }
+        }
+        if cfg.adamw_critic_lr > 0.0 {
+            let s = cfg.adamw_critic_lr * 10.0;
+            let gpv = guard.v2_g_pubv4;
+            let gqv = guard.v2_g_qv4;
+            let gtb = guard.v2_g_tbl4;
+            if let Some(pvb) = guard.engine.weights.get_mut("ftt.pub_value.fc2.bias") {
+                for (d, &g) in pvb.data.iter_mut().zip(gpv.iter()) {
+                    *d -= s * g;
+                }
+            }
+            if let Some(qvb) = guard.engine.weights.get_mut("ftt.q_oracle.v_fc2.bias") {
+                for (d, &g) in qvb.data.iter_mut().zip(gqv.iter()) {
+                    *d -= s * g;
+                }
+            }
+            if let Some(tvb) = guard.engine.weights.get_mut("ftt.table_value.fc3.bias") {
+                for (d, &g) in tvb.data.iter_mut().zip(gtb.iter()) {
+                    *d -= s * g;
+                }
+            }
+        }
+        let prev = guard.engine.weights.clone();
+        guard.engine = PureCpuEngine::new(prev);
+        Self::update_smoke_ema(&mut guard, cfg.ema_decay);
+        sq.sqrt().max(1e-6)
+    }
 }

@@ -1,70 +1,59 @@
-# 发布权重模型卡与推理契约 (Model Cards)
+# 发布权重模型卡与推理接口契约
 
-本页定义 `Janri` 系列公开发布的四款标准 `.safetensors` 模型权重的元数据模型卡（Model Cards）、精确输入/输出张量推理契约（Inference Tensor Contracts）以及合规使用规范。
+本页列出 `Janri v1` 与 `Janri v2` 标准 `.safetensors` 权重文件的规格参数、两代推理引擎的输入/输出契约以及开源使用规范。
 
 ---
 
-## 1. 标准发布权重总览
+## 1. 标准模型权重一览
 
-所有发布权重均采用 **SafeTensors (`.safetensors`)** 格式（默认以**无损 `FP32`** 存储以完整保留 `EMA(0.9999)` 与 `Model Soup` 尾数精度，亦支持 `--save-bf16` 导出半体积部署文件），以 **`MIT` License** 开源，同时兼容 `--features pure-cpu`（零外部动态库纯 Rust 引擎）与 `--features libtorch`（C++20 CUDA/CPU 引擎）。
+所有权重均采用 **SafeTensors (`.safetensors`)** 格式，以 `MIT` 协议发布，同时兼容 `--features pure-cpu` 与 `--features libtorch` 后端，`janri` 二进制通过文件头 `__metadata__` 自动识别代际并路由。
 
-| 模型文件名 | 架构代际 | 训练算法与数据来源 | 支持规则范围 | 是否剥离 `V_oracle` | 推荐用途 |
+| 模型文件名 | 架构代际 | 训练管线 | 支持规则范围 | 是否剥离上帝 Critic | 用途说明 |
 | :--- | :---: | :--- | :--- | :---: | :--- |
-| **`janri_v1_offline.safetensors`** | `Janri v1` | 离线监督 (`Foundation SL`) + 离线 `MPO` 经验贝叶斯收缩 `AdvHead` (`0%` 在线自博弈) | 天凤半庄 `(2,1,0,-3)` | 天然无 `V_oracle` | 离线基座评测锚点 (`Anchor B0`)、在线自博弈置顶考官与常规牌理参考 |
-| **`janri_v1_ppo.safetensors`** | `Janri v1` | 在线自博弈 `KL-PPO` (`llrd=0.88, clip=0.18`) + `EMA` | 天凤半庄 `(2,1,0,-3)` | 天然无 `V_oracle` | 单规则天凤基线、`Janri v2` 零损失热启动源检查点 |
-| **`janri_v2_rnad.safetensors`** | `Janri v2` | 零损失热启动 + `0.0%` 人类锚点多规则 `R-NaD` + PFSP 联盟 | **全规则单权重通用** (`Tenhou` / `Majsoul` / `riichi.dev` / `M-League`) | **是**（推理纯净版） | 单模型动态特性研究、Model Soup 融合对比基准 |
-| **`janri_v2_soup.safetensors`** | **`Janri v2` (旗舰)** | 尾段 `0.20x` LR 退火 + `EMA(0.9999)` 复式验证贪心模型汤 (`janri soup`) | **全规则单权重通用** (`Tenhou` / `Majsoul` / `riichi.dev` / `M-League`) | **是**（推理纯净版） | **`riichi.dev` 24/7 在线排位守护、`mjai` 实战竞技、高精度多规则牌谱复盘首选** |
+| **`janri_v1_offline.safetensors`** | `Janri v1` | 离线 `Foundation SL` + `MPO` | 天凤半庄 `(2,1,0,-3)` | 无上帝 Critic | 离线基座评测基准 (`B0`)、`v1` 自博弈置顶考官 |
+| **`janri_v1_ppo.safetensors`** | `Janri v1` | 在线 `KL-PPO` + `EMA` | 天凤半庄 `(2,1,0,-3)` | 无上帝 Critic | 单规则天凤在线权重、`Janri v2` 序列蒸馏 Teacher 与跨代评测锚点 |
+| **`janri_v2_ftt.safetensors`** | `Janri v2` | 在线序列蒸馏 + `Soft-VRPO + Muon` | 全规则单权重通用 (`Tenhou` / `Majsoul` / `riichi.dev` / `M-League`) | **是**（已剥离 `ftt.q_oracle.*`） | `v2` 单检查点参考权重 |
+| **`janri_v2_soup.safetensors`** | `Janri v2` | 尾段 `0.20x` LR + `EMA(0.9999)` 复式验证 `Greedy Model Soup` | 全规则单权重通用 (`Tenhou` / `Majsoul` / `riichi.dev` / `M-League`) | **是**（已剥离 `ftt.q_oracle.*`） | 多规则在线对局、`riichi.dev` 排位与牌谱复盘推荐权重 |
 
 ---
 
-## 2. 精确推理输入/输出张量契约 (Inference I/O Contract)
+## 2. 两代推理接口契约 (`InferenceEngine`)
 
-无论通过 Rust 统一推理入口 `janri_nn::InferenceEngine::forward_single` / `janri_nn::InferenceEngine::forward_batch` 调用，还是由第三方引擎直接加载 `.safetensors` 权重，推理接口严格遵循以下确定性张量与 `InferenceOutput` 契约：
+### 2.1 `Janri v2` 有状态推理契约 (`v2_forward_with_ring` / `v2_pool_forward_batch`)
 
-### 2.1 前向输入张量 (Inputs)
+- **前向输入**：
+  - `V2RingHistory`（或内部 `RingPool` 的 `slot_id`）：窗口容量 `W = 128`，每小局 `start_kyoku` 时调用 `reset()`，每发射一帧推进 1 步（`commit = true`）或通过 `V2RingHistory::probe` 零拷贝试算（`commit = false`）；
+  - `V2EntityObs`：`cells: [[i16; 76]; 39]`（离散词表槽）、`cont: [[f32; 16]; 39]`（有符号连续特征）与 `alpha: f32`（推理与评测默认固定 `V2_DEFAULT_EVAL_ALPHA = 0.003`）；
+  - `V2LegalMask([u64; 11])`：来自 `KyokuState::legal_v2_actions` 的 `684` 维合法动作掩码（至少 1 位为 `true`）；
+  - `RankWeights`：导出 5 维规则条件输入 $c_{\text{rule}} = [\Delta w_0, \Delta w_1, \Delta w_2, \Delta w_3, \lVert\Delta w\rVert_1]$，其中 $\Delta w = w - (2, 1, 0, -3)$。
+- **前向输出 (`V2InferenceOutput`)**：
+  - `policy_logits: [f32; 684]`、`masked_log_probs: [f32; 684]`、`probs: [f32; 684]`：`FP32` 掩码归一化后的 `684` 维原子动作分布（非法位 `probs[a] == 0.0`）；
+  - `v_dp: [f32; 4]` 与 `expected_utility: f32`：零和中心化四顺位价值向量（$\sum_{r=0}^3 v_{\text{dp}}[r] = 0$）及目标顺位权重下的标量期望效用 $\langle w, v_{\text{dp}}\rangle$；
+  - `opp_wait_probs: [[f32; 34]; 3]`、`opp_owns_probs: [[f32; 34]; 3]`、`opp_danger_probs: [[f32; 34]; 3]` 与 `ending_probs: [f32; 8]`：已执行对数赔率去偏校准至 `[0, 1]` 的三家对手待牌、持牌、放铳危险度及小局终局形态分布；
+  - 另可通过 `forward_table_values(&[table_obs], &[rank_weights])` 独立评估无手牌局首记分牌势函数 `TableValueHead`。
 
-| 输入名称 | 形状 (Shape) | 数据类型 | 取值与物理契约 |
-| :--- | :---: | :---: | :--- |
-| `public_spatial` & `v2_spatial` | `[B, 96, 34]` + `[B, 24, 34]` | `f32` | 由 `PublicObs::encode` 生成的 96 通道核心空间特征与 `v2` 24 通道赤五/副露鸣入几何特征 |
-| `public_global` & `v2_global` & `table_obs` | `[B, 64]` + `[B, 32]` + `[B, 48]` | `f32` | 64 维全局场况（`global[:, 62]` 为 `at_kan_select` 硬路由位）、32 维 `v2` 跨局风格/一发特征与 48 维无手牌记分牌向量 |
-| `events` & `event_len` (`v2` 专用) | `[B, 128]` (`u32`) + `[B]` (`u8`) | `u32` / `u8` | 本小局最多 `128` 步 4 字节打包公开原子事件流（驱动 $S_3$ 等变 `EventHistory` 注意力） |
-| `legal_mask` | `[B, 46]` (或 `[B]` `u64`) | `bool` / `u64` | 来自 `KyokuState::legal_actions` 的 46 维合法动作掩码（至少 1 位为 `true`，且严守单赤五排他规则） |
-| `rule_cond` (`v2` 专用) | `[B, 5]` (由 `RankWeights` 导出) | `f32` | 顺位效用偏移 $\Delta w = w - (2.0, 1.0, 0.0, -3.0)$ 及其 $L_1$ 范数 $\lVert\Delta w\rVert_1 = \sum_{r=0}^3 \lvert\Delta w_r\rvert$，即 $c_{\text{rule}} = [\Delta w_0, \Delta w_1, \Delta w_2, \Delta w_3, \lVert\Delta w\rVert_1]$（对于 `v1` 模型忽略此项，天凤规则下恒为全零） |
+### 2.2 `Janri v1` 无状态推理契约 (`forward_single` / `forward_batch`)
 
-### 2.2 `InferenceOutput` 输出字段与后处理不变量 (Outputs & Post-Processing Invariants)
-
-| `InferenceOutput` 字段 | 单样本形状 / 批形状 | 数据类型 | 数学不变量与调用方契约 |
-| :--- | :---: | :---: | :--- |
-| **`policy_logits`** | `[46]` / `[B, 46]` | `f32` | **未掩码原始策略 logits**：当 `public_global[b, 62] == 1.0` (`at_kan_select`) 时，槽位 `0..=33` 已由内部硬路由替换为 **`kan_select_head`** 输出。 |
-| **`masked_log_probs`** & **`probs`** | `[46]` / `[B, 46]` | `f32` | 经 `legal_mask` 合法掩码（非法位屏蔽为极小值）后在 `FP32` 下归一化计算的对数策略概率 $\ln \pi(a \mid s)$ 与概率分布 $\pi(a \mid s)$（非法动作 `probs[a] == 0.0`）。 |
-| **`v_dp`** & **`expected_utility`** | `[4]` & `f32` | `f32` | **严格零和中心化四顺位价值向量**（$\sum_{r=0}^3 v_{\text{dp}}[r] = 0$）及目标顺位权重 $w$ 下的标量期望效用 $\sum_r w_r v_{\text{dp}}[r]$。 |
-| **`table_v_dp`** & **`table_expected_utility`** | `[4]` & `f32` | `f32` | (`v2` 专用) 严格无手牌记分牌势函数 `TableValueHead` 的零和四顺位偏移与标量势效用（`v1` 模型恒为 `0`）。 |
-| **`kyoku_delta_ev`** | `f32` / `[B]` | `f32` | (`v2` 专用) `51`-bin `HL-Gauss` (`[-32000, +32000]`) 预测的本局期望净得失点数（`v1` 模型恒为 `0`）。 |
-| **`advantages`** | `[46]` / `[B, 46]` | `f32` | 经当前策略 $\pi(\cdot \mid s)$ 加权中心化（$\sum_a \pi(a \mid s) A(s,a) = 0$）及经验贝叶斯收缩（$\lambda_{\text{shrink}} = 4 \times 10^{-4}$）后的动作优势 $A(s, a)$；动作 Q 值为 $Q(s, a; w) = \text{expected\_utility} + \text{advantages}[a]$。 |
-| **`opp_wait_probs`** & **`opp_owns_probs`** | `[3][34]` / `[B, 3, 34]` | `f32` | 对手 `[0: 下家, 1: 对家, 2: 上家]` 在 `0..34` 种牌上**已校准至 `[0, 1]` 区间**的后验概率：`opp_wait_probs` 已在内部执行精确解析去偏 $\sigma(\ell_{\text{wait}} - \ln 6.0)$（消除训练期 `wait_pos_weight = 6.0` 先验偏移），`opp_owns_probs` 为 $\sigma(\ell_{\text{owns}})$ 暗手持牌后验概率。 |
+- **前向输入**：`PublicObs`（`spatial [96, 34]` + `global [64]`，其中 `global[62]` 为 `at_kan_select` 路由标志）、`LegalActionMask(u64)`（`46` 维合法掩码）与 `RankWeights`。
+- **前向输出 (`InferenceOutput`)**：`46` 维 `policy_logits / masked_log_probs / probs`（`at_kan_select == 1.0` 时 `0..=33` 自动替换为 `kan_select_head` 输出）、零和 `v_dp[4]`、策略中心化且经验贝叶斯收缩后的 `advantages[46]` 以及去偏校准后的 `opp_wait_probs[3][34]` 与 `opp_owns_probs[3][34]`。
 
 ---
 
-## 3. 模型规模与资源占用指标
+## 3. 参数量与存储体积对照
 
-- **精确参数量统计**：
-  - **`Janri v1`** (`janri_v1_offline.safetensors` / `janri_v1_ppo.safetensors`)：**`21,711,875`**（`21.71M`）参数；
-  - **`Janri v2` 纯推理部署版**（`janri_v2_rnad.safetensors` / `janri_v2_soup.safetensors`，已剥离 `v2.oracle_critic.*`）：**`25,136,131`**（`25.14M`）参数（在 `v1` 基础上新增 `V2ExtraStem`、2 层 `d_event = 192` $S_3$ 等变 `EventHistory` 注意力编码器、`AdaRMSNorm` 条件调制层 `v2.cond.*`、全动作等变残差头 `v2.act_eq.*`、`TableValueHead` 与 `51`-bin `HL-Gauss`）；
-  - **`Janri v2` 完整训练态检查点**（保留 `v2.oracle_critic.*` 零初始化残差双头 Critic + Oracle `HL-Gauss` 分支）：**`25,291,706`**（`25.29M`）参数（其中 `v2.oracle_critic.*` 仅占 `155,575` 参数，即 `0.62%`）。
-- **磁盘 `.safetensors` 文件体积**：
-  - **`Janri v1`**：**`86.9 MB (82.9 MiB)`**（默认无损 `FP32`） / **`43.4 MB (41.4 MiB)`**（`--save-bf16`）；
-  - **`Janri v2`（推理部署版）**：**`100.5 MB (95.9 MiB)`**（默认无损 `FP32`） / **`50.3 MB (47.9 MiB)`**（`--save-bf16`）。
-- **运行时内存 / 显存占用**：
-  - `--features pure-cpu` 单实例常驻物理内存（RSS，含 `janri-shanten` 静态五进制表 + 权重 + 零分配激活工作区）：**`< 140 MB`**；
-  - `--features libtorch` GPU 推理显存占用（`B = 1..64`）：**`< 450 MB`**。
+| 模型版本 | 张量数量 | 精确参数量 | `FP32` `.safetensors` 体积 | `BF16` `.safetensors` 体积 |
+| :--- | :---: | :---: | :---: | :---: |
+| **`Janri v1`** (`janri_v1_offline` / `janri_v1_ppo`) | `278` | **`21,711,875`** (`21.71M`) | `82.9 MiB` (`86.9 MB`) | `41.4 MiB` (`43.4 MB`) |
+| **`Janri v2` 部署版**（已剥离 `ftt.q_oracle.*`） | `197` | **`48,154,545`** (`48.15M`) | `183.7 MiB` (`192.6 MB`) | `91.8 MiB` (`96.3 MB`) |
+| **`Janri v2` 完整训练态**（含 2 层 `ftt.q_oracle.*`） | `230` | **`50,042,949`** (`50.04M`) | `190.9 MiB` (`200.2 MB`) | `95.5 MiB` (`100.1 MB`) |
 
 ---
 
-## 4. 开源许可与公平竞技声明 (License & Fair-Play Policy)
+## 4. 开源许可与公平竞技声明
 
-1. **开源许可**：`Janri` 的全部源代码、文档规范及模型权重均在 **`MIT` License** 下授权开源发布。
-2. **授权使用场景**：
-   - 学术界与工业界关于非完美信息多智能体强化学习（`R-NaD`、等变神经网络、非剧透价值估计、盲后验搜索）的科学研究；
-   - 明确允许并专为 AI 设立的自动化竞技平台（例如 **`riichi.dev`** 在线 AI 排位赛与本地 `mjai` 锦标赛）；
-   - 赛后离线个人牌谱复盘与战术教学分析（`janri review`）。
-3. **禁止违规代打（Strict Fair-Play Clause）**：严禁将 `Janri` 挂载于任何禁止 AI 辅助的人类在线麻将对局大厅进行实时作弊或自动化代打。请共同维护立直麻将社区与 AI 竞技生态的健康秩序。
+1. **开源协议**：`Janri` 的全部源代码、文档及模型权重均基于 **`MIT` License** 开源。
+2. **合规适用范围**：
+   - 非完美信息博弈强化学习、等变网络与博弈搜索算法研究；
+   - 明确允许 AI 接入的专用竞技平台（如 `riichi.dev` 在线 AI 排位赛与本地 `mjai` 对局评测）；
+   - 赛后离线牌谱复盘与战术分析（`janri review`）。
+3. **禁止违规代打**：请勿将本项目挂载于任何禁止 AI 辅助的人类在线麻将对局平台进行实时辅助或自动代打。

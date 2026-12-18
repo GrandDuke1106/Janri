@@ -943,6 +943,24 @@ impl KyokuState {
         is_reach_discard: bool,
         explicit_tsumogiri: Option<bool>,
     ) {
+        self.execute_discard_without_auto_resolve(
+            seat,
+            tile,
+            is_aka,
+            is_reach_discard,
+            explicit_tsumogiri,
+        );
+        self.open_claim_window(seat, tile, is_aka, false, false);
+    }
+
+    pub fn execute_discard_without_auto_resolve(
+        &mut self,
+        seat: u8,
+        tile: Tile34,
+        is_aka: bool,
+        is_reach_discard: bool,
+        explicit_tsumogiri: Option<bool>,
+    ) {
         let s = seat as usize;
         // If player in Riichi passed Tsumo on a winning tile, record permanent riichi furiten!
         if self.players[s].unknown_tiles == 0
@@ -1004,7 +1022,13 @@ impl KyokuState {
             }
         }
 
-        self.open_claim_window(seat, tile, is_aka, false, false);
+        self.phase = DecisionPhase::Claim {
+            discarder: seat,
+            tile,
+            is_aka,
+            is_kakan: false,
+            is_ankan: false,
+        };
     }
 
     pub(crate) fn execute_self_kan(
@@ -1013,6 +1037,27 @@ impl KyokuState {
         tile: Tile34,
         explicit_ankan_and_aka: Option<(bool, bool)>,
     ) {
+        let (is_ankan, claim_aka) = self.execute_self_kan_inner(seat, tile, explicit_ankan_and_aka);
+        self.open_claim_window(seat, tile, claim_aka, !is_ankan, is_ankan);
+    }
+
+    pub(crate) fn execute_self_kan_without_auto_resolve(&mut self, seat: u8, tile: Tile34) {
+        let (is_ankan, claim_aka) = self.execute_self_kan_inner(seat, tile, None);
+        self.phase = DecisionPhase::Claim {
+            discarder: seat,
+            tile,
+            is_aka: claim_aka,
+            is_kakan: !is_ankan,
+            is_ankan,
+        };
+    }
+
+    fn execute_self_kan_inner(
+        &mut self,
+        seat: u8,
+        tile: Tile34,
+        explicit_ankan_and_aka: Option<(bool, bool)>,
+    ) -> (bool, bool) {
         let s = seat as usize;
         // Note: `is_ippatsu` is NOT cleared yet because an opponent's `Chankan` on this Kakan/Ankan
         // legally combines with `Ippatsu` (`一発槍槓`)! `is_ippatsu` clears in `complete_self_kan_after_chankan`.
@@ -1049,7 +1094,7 @@ impl KyokuState {
                 .push(make_meld(MeldKind::Ankan, tile, aka_cnt, None));
             self.push_public_event(seat, PublicEventKind::Ankan, tile, aka_cnt > 0);
             self.players[s].last_drawn = None;
-            self.open_claim_window(seat, tile, false, false, true);
+            (true, false)
         } else {
             // Kakan
             let is_aka = match explicit_ankan_and_aka {
@@ -1073,7 +1118,7 @@ impl KyokuState {
             }
             self.push_public_event(seat, PublicEventKind::Kakan, tile, is_aka);
             self.players[s].last_drawn = None;
-            self.open_claim_window(seat, tile, is_aka, true, false);
+            (false, is_aka)
         }
     }
 
@@ -1252,6 +1297,14 @@ impl KyokuState {
         }
 
         // 4. Nobody claimed: advance to next player's `tsumo` or Exhaustive Draw!
+        self.advance_to_next_draw_or_exhaustive();
+    }
+
+    pub(crate) fn advance_to_next_draw_or_exhaustive(&mut self) {
+        let discarder = match self.phase {
+            DecisionPhase::Claim { discarder, .. } => discarder,
+            _ => return,
+        };
         if self.live_remaining == 0 {
             self.finish_exhaustive_draw();
         } else {
@@ -1267,7 +1320,7 @@ impl KyokuState {
         }
     }
 
-    fn complete_self_kan_after_chankan(&mut self, actor: u8, is_ankan: bool) {
+    pub(crate) fn complete_self_kan_after_chankan(&mut self, actor: u8, is_ankan: bool) {
         // Now that Chankan has passed, clear all players' `is_ippatsu`!
         for pl in &mut self.players {
             pl.is_ippatsu = false;
@@ -1454,6 +1507,17 @@ impl KyokuState {
         tile: Tile34,
         called_aka: bool,
     ) {
+        self.execute_daiminkan_declare_only(caller, target, tile, called_aka);
+        self.complete_daiminkan_rinshan_draw(caller);
+    }
+
+    pub(crate) fn execute_daiminkan_declare_only(
+        &mut self,
+        caller: u8,
+        target: u8,
+        tile: Tile34,
+        called_aka: bool,
+    ) {
         for pl in &mut self.players {
             pl.is_ippatsu = false;
         }
@@ -1500,7 +1564,12 @@ impl KyokuState {
         self.kan_owners_mask |= 1u8 << caller;
         self.pending_kan_dora += 1;
         self.is_rinshan_turn = true;
+        self.players[c].last_drawn = None;
+        self.phase = DecisionPhase::SelfTurn { actor: caller };
+    }
 
+    pub(crate) fn complete_daiminkan_rinshan_draw(&mut self, caller: u8) {
+        let c = caller as usize;
         if let Some(wall) = self.wall.as_mut() {
             let drawn = wall.draw_rinshan().expect("rinshan available");
             self.live_remaining = wall.live_remaining();
