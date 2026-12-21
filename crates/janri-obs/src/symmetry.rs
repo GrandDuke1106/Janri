@@ -7,6 +7,29 @@ use crate::spec::{
 };
 use janri_core::{MAX_PUBLIC_EVENTS, NUM_ACTIONS};
 
+/// All 6 suit permutations (`$S_3$`: Manzu, Pinzu, Souzu) valid in 4-player Riichi Mahjong.
+pub const S3_SUIT_PERMUTATIONS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+/// All 2 suit permutations (`$S_2$`: Manzu fixed at `0`, only Pinzu `1` `<->` Souzu `2`) valid in 3-player Sanma!
+pub const S2_SANMA_PERMUTATIONS: [[usize; 3]; 2] = [[0, 1, 2], [0, 2, 1]];
+
+/// Return the valid suit symmetry group (`$S_2$` for `num_players == 3`, `$S_3$` otherwise).
+#[inline]
+pub const fn suit_permutations_for_players(num_players: u8) -> &'static [[usize; 3]] {
+    if num_players == 3 {
+        &S2_SANMA_PERMUTATIONS
+    } else {
+        &S3_SUIT_PERMUTATIONS
+    }
+}
+
 /// Permute the 3 numbered suits (`perm`: permutation of `[0, 1, 2]`, e.g., `[1, 2, 0]`) for a single `Tile34` index.
 #[inline]
 pub const fn permute_tile34(tile_idx: usize, suit_perm: [usize; 3]) -> usize {

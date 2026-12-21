@@ -385,6 +385,7 @@ fn decode_single_embedded_action(elem: &Value, default_actor: u8) -> Option<Valu
             }))
         }
         "hora" | "ron" | "tsumo" | "agari" => Some(json!({ "type": "hora", "actor": actor })),
+        "kita" | "nuki" | "pei" => Some(json!({ "type": "kita", "actor": actor, "pai": "N" })),
         "ryukyoku" | "kyushukyuhai" | "nine_terminals" => {
             Some(json!({ "type": "ryukyoku", "actor": actor }))
         }
@@ -613,6 +614,26 @@ fn match_chosen_against_allowed(chosen_val: &Value, allowed: &[Value]) -> Option
     // 1b. `"hora" | "reach" | "ryukyoku" | "none"`: match by `"type"` (and `"actor"` if present on both),
     //     because `riichi.dev` server `"hora"` omits `"pai"` and `"ryukyoku"` uses server-specific `"reason"`.
     //     Guarantees `janri-search` `Hora`/`Pass`/`Reach` decisions are NEVER overridden by raw-policy fallback!
+    if matches!(chosen_type, "kita" | "nuki") {
+        let c_actor = chosen_clean.get("actor").and_then(Value::as_u64);
+        for cand in allowed {
+            if !cand
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| matches!(t, "kita" | "nuki"))
+            {
+                continue;
+            }
+            let cand_actor = cand.get("actor").and_then(Value::as_u64);
+            if let (Some(a1), Some(a2)) = (c_actor, cand_actor)
+                && a1 != a2
+            {
+                continue;
+            }
+            return Some(cand.clone());
+        }
+    }
+
     if matches!(chosen_type, "hora" | "reach" | "ryukyoku" | "none") {
         let c_actor = chosen_clean.get("actor").and_then(Value::as_u64);
         for cand in allowed {
@@ -870,8 +891,10 @@ fn mjai_value_to_v2_actions(
     match kind {
         "none" => vec![V2Action::PASS],
         "ryukyoku" => vec![V2Action::KYUUSHU],
+        "kita" | "nuki" => vec![V2Action::KITA],
         "reach" => {
             let mut out = Vec::new();
+            let is_sanma = kyoku.is_some_and(|ks| ks.rules.is_sanma());
             if let Some(ks) = kyoku {
                 let legal = ks.legal_v2_actions(hero_seat);
                 for act in legal.iter() {
@@ -890,6 +913,9 @@ fn mjai_value_to_v2_actions(
             }
             if out.is_empty() {
                 for t in 0..34u8 {
+                    if is_sanma && !Tile34(t).is_sanma_tile() {
+                        continue;
+                    }
                     out.push(V2Action::from_tile_family(
                         Tile34(t),
                         V2TileFamily::RiichiTedashi,
@@ -1020,7 +1046,9 @@ fn mjai_value_to_v2_actions(
                 if let Some((dt, _)) = ks.players[(hero_seat as usize) & 3].last_drawn {
                     vec![V2Action::from_tile_family(dt, V2TileFamily::Tsumo)]
                 } else {
+                    let is_sanma = ks.rules.is_sanma();
                     (0..34u8)
+                        .filter(|&t| !is_sanma || Tile34(t).is_sanma_tile())
                         .map(|t| V2Action::from_tile_family(Tile34(t), V2TileFamily::Tsumo))
                         .collect()
                 }
@@ -1093,16 +1121,32 @@ fn select_best_allowed_fallback_v2(
         .unwrap_or_else(|| json!({ "type": "none" }))
 }
 
-/// Compute hero's 1-based finish rank (`1..=4`) from final `scores`, breaking ties strictly by
+/// Compute hero's 1-based finish rank (`1..=num_players`) from final `scores`, breaking ties
+/// strictly by initial seat order and excluding dummy seat `3` in 3-player Sanma.
+pub fn compute_hero_final_rank_for_players(scores: [i32; 4], hero_seat: u8, num_players: u8) -> u8 {
+    if num_players == 3 {
+        let mut order: [usize; 3] = [0, 1, 2];
+        order.sort_by(|&a, &b| scores[b].cmp(&scores[a]).then_with(|| a.cmp(&b)));
+        order
+            .iter()
+            .position(|&s| s == hero_seat as usize)
+            .map(|pos| (pos + 1) as u8)
+            .unwrap_or(3)
+    } else {
+        let mut order: [usize; 4] = [0, 1, 2, 3];
+        order.sort_by(|&a, &b| scores[b].cmp(&scores[a]).then_with(|| a.cmp(&b)));
+        order
+            .iter()
+            .position(|&s| s == hero_seat as usize)
+            .map(|pos| (pos + 1) as u8)
+            .unwrap_or(4)
+    }
+}
+
+/// Compute hero's 1-based 4-player finish rank (`1..=4`) from final `scores`, breaking ties strictly by
 /// initial seat order (`0 < 1 < 2 < 3`).
 pub fn compute_hero_final_rank(scores: [i32; 4], hero_seat: u8) -> u8 {
-    let mut order: [usize; 4] = [0, 1, 2, 3];
-    order.sort_by(|&a, &b| scores[b].cmp(&scores[a]).then_with(|| a.cmp(&b)));
-    order
-        .iter()
-        .position(|&s| s == hero_seat as usize)
-        .map(|pos| (pos + 1) as u8)
-        .unwrap_or(4)
+    compute_hero_final_rank_for_players(scores, hero_seat, 4)
 }
 
 fn append_match_log_record(log_path: &Path, record: &MatchLogRecord) -> Result<()> {
@@ -1239,12 +1283,18 @@ fn drive_riichi_dev_socket(
     cfg: &RiichiDevConfig,
     engine: &InferenceEngine,
 ) -> Result<SessionExit> {
-    let active_rw = if cfg.explicit_ruleset_override {
-        cfg.rules.rank_weights
+    let (mut active_rules, active_rw) = if cfg.explicit_ruleset_override {
+        (cfg.rules, cfg.rules.rank_weights)
+    } else if engine.config().is_sanma() || cfg.rules.is_sanma() {
+        (
+            RulesetConfig::sanma_openskill(),
+            RankWeights::SANMA_OPENSKILL,
+        )
     } else {
-        RankWeights::OPENSKILL
+        let mut r = cfg.rules;
+        r.rank_weights = RankWeights::OPENSKILL;
+        (r, RankWeights::OPENSKILL)
     };
-    let mut active_rules = cfg.rules;
     active_rules.rank_weights = active_rw;
 
     let mut session = LiveMjaiSession::new(0, active_rules, active_rw, cfg.gating, cfg.search_cfg);
@@ -1369,7 +1419,16 @@ fn handle_downlink_json_frame(
                         .collect()
                 })
                 .unwrap_or_default();
-            session.reset_game(hero_id, names.clone(), Some(active_rw))?;
+            let mut start_rw = active_rw;
+            if !cfg.explicit_ruleset_override
+                && names.len() == 3
+                && engine.generation() == ModelGeneration::V2
+                && !session.rules.is_sanma()
+            {
+                session.rules = RulesetConfig::sanma_openskill();
+                start_rw = RankWeights::SANMA_OPENSKILL;
+            }
+            session.reset_game(hero_id, names.clone(), Some(start_rw))?;
             eprintln!(
                 "[riichi.dev] match started ({mode:?}): bot={} seat={} names={names:?}",
                 identity.bot_id, session.hero_seat
@@ -1444,7 +1503,11 @@ fn handle_downlink_json_frame(
         "end_game" => {
             let scores = parse_four_i32(val.get("scores")).unwrap_or(session.tracked_scores);
             let deltas = parse_optional_f64_vec(val.get("deltas"));
-            let rank = compute_hero_final_rank(scores, session.hero_seat);
+            let rank = compute_hero_final_rank_for_players(
+                scores,
+                session.hero_seat,
+                session.rules.num_players,
+            );
             let names = val
                 .get("names")
                 .and_then(Value::as_array)
@@ -1542,7 +1605,7 @@ fn handle_downlink_json_frame(
 
 fn parse_four_i32(v: Option<&Value>) -> Option<[i32; 4]> {
     let arr = v?.as_array()?;
-    if arr.len() != 4 {
+    if arr.len() != 3 && arr.len() != 4 {
         return None;
     }
     let mut out = [0i32; 4];

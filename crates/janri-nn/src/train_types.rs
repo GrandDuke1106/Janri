@@ -911,14 +911,45 @@ impl PureCpuSmokeTrainer {
         Ok(())
     }
 
-    fn update_smoke_ema(state: &mut PureCpuSmokeState, ema_decay: f32) {
-        if ema_decay > 0.0 && ema_decay < 1.0 {
-            let _ = state
-                .ema_weights
-                .update_ema_from(&state.engine.weights, ema_decay);
-        } else if ema_decay <= 0.0 {
-            state.ema_weights = state.engine.weights.clone();
+    fn update_smoke_ema_filtered(state: &mut PureCpuSmokeState, ema_decay: f32, skip_actor: bool) {
+        let is_critic_tensor = |name: &str| -> bool {
+            name.starts_with("ftt.q_oracle.")
+                || name.starts_with("ftt.pub_value.")
+                || name.starts_with("ftt.table_value.")
+                || name.starts_with("ftt.aux.")
+        };
+        if !skip_actor {
+            if ema_decay > 0.0 && ema_decay < 1.0 {
+                let _ = state
+                    .ema_weights
+                    .update_ema_from(&state.engine.weights, ema_decay);
+            } else if ema_decay <= 0.0 {
+                state.ema_weights = state.engine.weights.clone();
+            }
+            return;
         }
+        let one_minus = (1.0 - ema_decay).clamp(0.0, 1.0);
+        for (ema_t, src_t) in state
+            .ema_weights
+            .tensors
+            .iter_mut()
+            .zip(state.engine.weights.tensors.iter())
+        {
+            if !is_critic_tensor(&ema_t.name) {
+                continue;
+            }
+            if ema_decay > 0.0 && ema_decay < 1.0 {
+                for (d, &s) in ema_t.data.iter_mut().zip(src_t.data.iter()) {
+                    *d = ema_decay * (*d) + one_minus * s;
+                }
+            } else if ema_decay <= 0.0 {
+                ema_t.data.copy_from_slice(&src_t.data);
+            }
+        }
+    }
+
+    fn update_smoke_ema(state: &mut PureCpuSmokeState, ema_decay: f32) {
+        Self::update_smoke_ema_filtered(state, ema_decay, false);
     }
 
     fn unpack_item_obs(
@@ -1373,11 +1404,15 @@ fn apply_smoke_bias_step(
 // and Hybrid `Muon + AdamW` Optimizer Configuration
 // ============================================================================
 
-/// Hybrid `Muon` (5-step Newton-Schulz on internal 2D FTT matrices) + `AdamW`
-/// (embeddings, 1D norms/biases, conditioning, and all readout/critic/aux heads) configuration.
+/// Hybrid `Muon` (5-step Newton-Schulz on internal 2D FTT & Temporal `Q_oracle` block matrices) + `AdamW`
+/// (embeddings, 1D norms/biases, conditioning/stem projections, and all readout heads) configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct V2MuonAdamwConfig {
+    /// `Muon` learning rate for Actor FTT internal 2D matrices (`ftt.blocks.*`).
     pub muon_lr: f32,
+    /// `Muon` learning rate for Temporal Mini-FTT Critic internal 2D matrices (`ftt.q_oracle.blocks.*`).
+    #[serde(default)]
+    pub muon_critic_lr: f32,
     pub muon_momentum: f32,
     pub adamw_actor_lr: f32,
     pub adamw_critic_lr: f32,
@@ -1393,11 +1428,12 @@ impl V2MuonAdamwConfig {
     pub const fn distill_warmup() -> Self {
         Self {
             muon_lr: 2.0e-4,
+            muon_critic_lr: 3.0e-4,
             muon_momentum: 0.95,
             adamw_actor_lr: 3.0e-4,
             adamw_critic_lr: 4.0e-4,
             actor_weight_decay: 1.0e-2,
-            critic_weight_decay: 1.0e-4,
+            critic_weight_decay: 1.0e-2,
             max_grad_norm: 1.0,
             ema_decay: 0.995,
             freeze_actor: false,
@@ -1408,26 +1444,28 @@ impl V2MuonAdamwConfig {
     pub const fn critic_warmup() -> Self {
         Self {
             muon_lr: 0.0,
+            muon_critic_lr: 2.5e-4,
             muon_momentum: 0.95,
             adamw_actor_lr: 0.0,
             adamw_critic_lr: 2.5e-4,
             actor_weight_decay: 0.0,
-            critic_weight_decay: 1.0e-4,
+            critic_weight_decay: 1.0e-2,
             max_grad_norm: 1.0,
             ema_decay: 0.999,
             freeze_actor: true,
         }
     }
 
-    /// On-policy `Soft-VRPO + TableValueHead + Muon` schedule tuned so `clip_fraction` stays in `2% ~ 12%`.
+    /// On-policy `Soft-VRPO (Q-boosting) + Temporal Q_oracle + TableValueHead + Muon` schedule (`weight_decay = 0.01`).
     pub const fn soft_vrpo_rl() -> Self {
         Self {
-            muon_lr: 2.0e-5,
+            muon_lr: 1.0e-4,
+            muon_critic_lr: 2.0e-4,
             muon_momentum: 0.95,
-            adamw_actor_lr: 2.5e-5,
-            adamw_critic_lr: 1.5e-4,
-            actor_weight_decay: 0.0,
-            critic_weight_decay: 1.0e-4,
+            adamw_actor_lr: 6.0e-5,
+            adamw_critic_lr: 2.0e-4,
+            actor_weight_decay: 1.0e-2,
+            critic_weight_decay: 1.0e-2,
             max_grad_norm: 1.0,
             ema_decay: 0.999,
             freeze_actor: false,
@@ -1636,9 +1674,10 @@ impl PureCpuSmokeTrainer {
         let active_sum = batch
             .actor_active_mask
             .iter()
-            .copied()
+            .zip(batch.valid_frame_mask.iter())
+            .map(|(&a, &v)| if v > 0.5 { a.max(0.0) } else { 0.0 })
             .sum::<f32>()
-            .max(1.0);
+            .max(1e-6);
 
         let mut pol_loss = 0.0f32;
         let mut q_loss = 0.0f32;
@@ -1726,16 +1765,17 @@ impl PureCpuSmokeTrainer {
                 );
                 let act = (batch.executed_actions[idx] as usize).min(NUM_V2_ACTIONS - 1);
 
-                if batch.actor_active_mask[idx] > 0.5 {
-                    entropy_sum += inf.policy_entropy(mask) / active_sum;
+                let w_act = batch.actor_active_mask[idx];
+                if w_act > 0.0 {
+                    entropy_sum += w_act * inf.policy_entropy(mask) / active_sum;
                     if let Some(tp_all) = &batch.target_policy_probs {
                         let tp = &tp_all[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
                         let mut best_a = 0usize;
                         let mut best_p = -1.0f32;
                         for la in mask.iter() {
                             let a = la.index();
-                            pol_loss -= tp[a] * inf.masked_log_probs[a] / active_sum;
-                            let g = (inf.probs[a] - tp[a]) * micro_scale / active_sum;
+                            pol_loss -= w_act * tp[a] * inf.masked_log_probs[a] / active_sum;
+                            let g = w_act * (inf.probs[a] - tp[a]) * micro_scale / active_sum;
                             if a < 680 {
                                 guard.v2_g_tile20[a % 20] += g;
                             } else {
@@ -1747,7 +1787,22 @@ impl PureCpuSmokeTrainer {
                             }
                         }
                         if inf.greedy_action(mask).index() == best_a {
-                            top1_sum += 1.0 / active_sum;
+                            top1_sum += w_act / active_sum;
+                        }
+                    } else if batch.old_probs.is_empty() {
+                        pol_loss -= w_act * inf.masked_log_probs[act] / active_sum;
+                        for la in mask.iter() {
+                            let a = la.index();
+                            let ind = if a == act { 1.0 } else { 0.0 };
+                            let g = w_act * (inf.probs[a] - ind) * micro_scale / active_sum;
+                            if a < 680 {
+                                guard.v2_g_tile20[a % 20] += g;
+                            } else {
+                                guard.v2_g_glob4[a - 680] += g;
+                            }
+                        }
+                        if inf.greedy_action(mask).index() == act {
+                            top1_sum += w_act / active_sum;
                         }
                     } else {
                         let old_lp = batch.old_log_probs[idx];
@@ -1866,7 +1921,182 @@ impl PureCpuSmokeTrainer {
         }
         let prev = guard.engine.weights.clone();
         guard.engine = PureCpuEngine::new(prev);
-        Self::update_smoke_ema(&mut guard, cfg.ema_decay);
+        Self::update_smoke_ema_filtered(&mut guard, cfg.ema_decay, cfg.freeze_actor);
         sq.sqrt().max(1e-6)
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    pub fn v2_eval_seq_sl_no_grad(
+        &self,
+        batch: &V2SeqTrainMicroBatch,
+        use_ema: bool,
+    ) -> V2TrainMetrics {
+        let eval_eng = {
+            let guard = self.inner.lock();
+            if use_ema {
+                PureCpuEngine::new(guard.ema_weights.clone())
+            } else {
+                PureCpuEngine::new(guard.engine.weights.clone())
+            }
+        };
+        let b = batch.batch_seqs;
+        let t_max = batch.max_seq_len;
+        if b * t_max == 0 {
+            return V2TrainMetrics::default();
+        }
+        let mut ring = V2RingHistory::new(&eval_eng.weights.config);
+        let cells_stride = V2_NUM_ENTITIES * V2_MAX_SLOTS;
+        let cont_stride = V2_NUM_ENTITIES * V2_CONT_DIM;
+        let valid_sum = batch.valid_frame_mask.iter().copied().sum::<f32>().max(1.0);
+        let active_sum = batch
+            .actor_active_mask
+            .iter()
+            .zip(batch.valid_frame_mask.iter())
+            .map(|(&a, &v)| if v > 0.5 { a.max(0.0) } else { 0.0 })
+            .sum::<f32>()
+            .max(1e-6);
+
+        let mut pol_loss = 0.0f32;
+        let mut q_loss = 0.0f32;
+        let mut pv_loss = 0.0f32;
+        let mut tbl_loss = 0.0f32;
+        let mut aux_loss = 0.0f32;
+        let mut entropy_sum = 0.0f32;
+        let mut top1_sum = 0.0f32;
+
+        for bi in 0..b {
+            ring.reset();
+            let dw = &batch.delta_w_f32[bi * 4..(bi + 1) * 4];
+            let ten = RankWeights::TENHOU.0;
+            let rw = RankWeights([
+                ten[0] + dw[0],
+                ten[1] + dw[1],
+                ten[2] + dw[2],
+                ten[3] + dw[3],
+            ]);
+            if batch.table_obs_f32.len() >= (bi + 1) * TABLE_OBS_DIM
+                && batch.terminal_v_dp.len() >= (bi + 1) * 4
+            {
+                let mut tbl_arr = [0.0f32; TABLE_OBS_DIM];
+                tbl_arr.copy_from_slice(
+                    &batch.table_obs_f32[bi * TABLE_OBS_DIM..(bi + 1) * TABLE_OBS_DIM],
+                );
+                let tv = eval_eng.v2_forward_table_values(&[tbl_arr], &[rw])[0];
+                let term = &batch.terminal_v_dp[bi * 4..(bi + 1) * 4];
+                let inv_b = 1.0 / (b.max(1) as f32);
+                for r in 0..4 {
+                    let diff = tv[r] - term[r];
+                    tbl_loss += 0.5 * diff * diff * inv_b;
+                }
+            }
+            let slen = (batch.seq_lens[bi].max(0) as usize).min(t_max);
+            for ti in 0..slen {
+                let idx = bi * t_max + ti;
+                if batch.valid_frame_mask[idx] <= 0.5 {
+                    continue;
+                }
+                let mut obs = V2EntityObs {
+                    cells: [[-1; V2_MAX_SLOTS]; V2_NUM_ENTITIES],
+                    cont: [[0.0; V2_CONT_DIM]; V2_NUM_ENTITIES],
+                    alpha: batch.alphas_f32[idx],
+                };
+                for ent in 0..V2_NUM_ENTITIES {
+                    obs.cells[ent].copy_from_slice(
+                        &batch.cells_i16[idx * cells_stride + ent * V2_MAX_SLOTS
+                            ..idx * cells_stride + (ent + 1) * V2_MAX_SLOTS],
+                    );
+                    obs.cont[ent].copy_from_slice(
+                        &batch.cont_f32[idx * cont_stride + ent * V2_CONT_DIM
+                            ..idx * cont_stride + (ent + 1) * V2_CONT_DIM],
+                    );
+                }
+                let mut mask_words = [0u64; 11];
+                mask_words.copy_from_slice(&batch.legal_masks_u64[idx * 11..(idx + 1) * 11]);
+                let mask = V2LegalMask(mask_words);
+                let ora = if batch.ora_sp.len() >= (idx + 1) * ORACLE_SPATIAL_FLOATS {
+                    let mut spatial = [0.0f32; ORACLE_SPATIAL_FLOATS];
+                    let mut global = [0.0f32; ORACLE_GLOBAL_DIM];
+                    spatial.copy_from_slice(
+                        &batch.ora_sp
+                            [idx * ORACLE_SPATIAL_FLOATS..(idx + 1) * ORACLE_SPATIAL_FLOATS],
+                    );
+                    global.copy_from_slice(
+                        &batch.ora_gl[idx * ORACLE_GLOBAL_DIM..(idx + 1) * ORACLE_GLOBAL_DIM],
+                    );
+                    Some(HandsOnlyOracleObs { spatial, global })
+                } else {
+                    None
+                };
+                let inf =
+                    eval_eng.v2_forward_with_ring(&mut ring, &obs, ora.as_ref(), mask, rw, true);
+                let act = (batch.executed_actions[idx] as usize).min(NUM_V2_ACTIONS - 1);
+                let w_act = batch.actor_active_mask[idx];
+                if w_act > 0.0 {
+                    entropy_sum += w_act * inf.policy_entropy(mask) / active_sum;
+                    pol_loss -= w_act * inf.masked_log_probs[act] / active_sum;
+                    if inf.greedy_action(mask).index() == act {
+                        top1_sum += w_act / active_sum;
+                    }
+                }
+                let g4 = &batch.target_g4[idx * 4..(idx + 1) * 4];
+                for r in 0..4 {
+                    let diff_p = inf.v_dp[r] - g4[r];
+                    pv_loss += 0.5 * diff_p * diff_p / valid_sum;
+                }
+                if let Some(oq) = &inf.oracle_q {
+                    for r in 0..4 {
+                        let diff_q = oq.q_actions[act][r] - g4[r];
+                        q_loss += 0.5 * diff_q * diff_q / valid_sum;
+                    }
+                }
+                let end_cls = (batch.ending_targets[bi] as usize).min(V2_ENDING_CLASSES - 1);
+                aux_loss += -inf.ending_probs[end_cls].max(1e-6).ln() / valid_sum;
+            }
+        }
+        V2TrainMetrics {
+            policy_loss: pol_loss,
+            q_oracle_loss: q_loss,
+            pub_value_loss: pv_loss,
+            table_value_loss: tbl_loss,
+            aux_loss,
+            policy_entropy: entropy_sum,
+            clip_fraction: 0.0,
+            top1_acc: top1_sum,
+            grad_norm: 0.0,
+        }
+    }
+
+    pub fn v2_sync_weights_from(&self, src: &Self) {
+        if std::ptr::eq(self, src) {
+            return;
+        }
+        let w = src.export_weights();
+        let _ = self.import_weights(&w);
+    }
+
+    pub fn v2_add_grads_from(&self, src: &Self) {
+        if std::ptr::eq(self, src) {
+            return;
+        }
+        let src_g = {
+            let sg = src.inner.lock();
+            (
+                sg.v2_g_tile20,
+                sg.v2_g_glob4,
+                sg.v2_g_pubv4,
+                sg.v2_g_qv4,
+                sg.v2_g_tbl4,
+            )
+        };
+        let mut dg = self.inner.lock();
+        for i in 0..20 {
+            dg.v2_g_tile20[i] += src_g.0[i];
+        }
+        for i in 0..4 {
+            dg.v2_g_glob4[i] += src_g.1[i];
+            dg.v2_g_pubv4[i] += src_g.2[i];
+            dg.v2_g_qv4[i] += src_g.3[i];
+            dg.v2_g_tbl4[i] += src_g.4[i];
+        }
     }
 }

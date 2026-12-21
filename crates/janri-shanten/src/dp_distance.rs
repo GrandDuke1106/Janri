@@ -684,7 +684,26 @@ pub fn compute_private_distances_meld_only(
     seat_wind: u8,
     round_wind: u8,
 ) -> PrivateDistanceResult {
+    compute_private_distances_meld_only_for_players(hand34, melds, seat_wind, round_wind, 4, 0)
+}
+
+/// Compute 16-family yaku/yakuman distances deducting viewer's own melds, plus zeroing `2m..8m` capacity
+/// and deducting `total_kita` from `4z` capacity when `num_players == 3` (Sanma).
+pub fn compute_private_distances_meld_only_for_players(
+    hand34: &[u8; 34],
+    melds: &[MeldInfo],
+    seat_wind: u8,
+    round_wind: u8,
+    num_players: u8,
+    total_kita: u8,
+) -> PrivateDistanceResult {
     let mut self_exposed = [0u8; 34];
+    if num_players == 3 {
+        for t in 1..=7 {
+            self_exposed[t] = 4;
+        }
+        self_exposed[30] = self_exposed[30].saturating_add(total_kita).min(4);
+    }
     for m in melds {
         match m.kind {
             MeldKind::Chi => {

@@ -5,15 +5,15 @@
 
 #![allow(clippy::needless_range_loop, clippy::type_complexity)]
 
-use crate::buffer::compute_terminal_v_dp;
+use crate::buffer::compute_terminal_v_dp_with_score_bonus;
 use crate::league::{LeagueSamplingSpec, OpponentLeague};
 use crate::runner::{RulesetMixConfig, SelfPlayStats, sample_policy_action};
 use anyhow::{Result, bail};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use janri_core::{
     Action, DecisionPhase, GameState, KyokuOutcome, KyokuState, LegalActionMask, NUM_ACTIONS,
-    NUM_V2_ACTIONS, RankWeights, V2Action, V2DecodedAction, V2LegalMask, V2TableStepper,
-    V2TileFamily, v2_meld_capped_waits_mask,
+    NUM_V2_ACTIONS, RankWeights, RulesetConfig, SeatGameHistory, V2Action, V2DecodedAction,
+    V2LegalMask, V2TableStepper, V2TileFamily, Wall, v2_meld_capped_waits_mask_for_players,
 };
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, InferenceOutput, ModelGeneration,
@@ -53,6 +53,9 @@ pub struct V2SelfPlayConfig {
     pub collect_oracle_obs: bool,
     pub ruleset_mix: RulesetMixConfig,
     pub base_seed: u64,
+    /// Optional continuous zero-sum raw-score terminal reward shaping per `10,000` points above table mean (`0.0` default in Arena; `0.25` default in `train-v2-vrpo`).
+    #[serde(default)]
+    pub raw_score_bonus_per_10k: f32,
 }
 
 impl Default for V2SelfPlayConfig {
@@ -66,6 +69,7 @@ impl Default for V2SelfPlayConfig {
             collect_oracle_obs: true,
             ruleset_mix: RulesetMixConfig::v2_multi_ruleset(),
             base_seed: 20261218,
+            raw_score_bonus_per_10k: 0.0,
         }
     }
 }
@@ -179,7 +183,9 @@ pub fn classify_v2_kyoku_ending(outcome: &KyokuOutcome, hero_seat: u8) -> u8 {
 }
 
 /// Compute `AuxHidden` per-frame ground-truth targets `(wait[3][34], own[3][34], danger[3][34])`
-/// strictly from the 3 opponents' current closed hands & furiten status (zero future wall spoiler).
+/// strictly from the active opponents' current closed hands & furiten status (zero future wall spoiler).
+/// In 3-player Sanma, only `rel = 0, 1` (`(hero + 1) % 3` and `(hero + 2) % 3`) are populated while
+/// dummy opponent `rel = 2` remains strictly all `0.0`.
 pub fn extract_v2_aux_targets(
     kyoku: &KyokuState,
     hero_seat: u8,
@@ -192,15 +198,22 @@ pub fn extract_v2_aux_targets(
     let mut own = [[0.0f32; NUM_TILE_TOKENS]; 3];
     let mut danger = [[0.0f32; NUM_TILE_TOKENS]; 3];
 
-    for rel in 0..3usize {
-        let opp = ((hero_seat as usize) + 1 + rel) & 3;
+    let p_cnt = kyoku.rules.active_players();
+    let num_opps = p_cnt.saturating_sub(1);
+    for rel in 0..num_opps {
+        let opp = ((hero_seat as usize) + 1 + rel) % p_cnt;
         let pl = &kyoku.players[opp];
         for t in 0..NUM_TILE_TOKENS {
             if pl.hand.counts[t] > 0 {
                 own[rel][t] = 1.0;
             }
         }
-        let w_mask = v2_meld_capped_waits_mask(&pl.hand.counts, &pl.melds);
+        let w_mask = v2_meld_capped_waits_mask_for_players(
+            &pl.hand.counts,
+            &pl.melds,
+            kyoku.rules.num_players,
+            pl.kita_count,
+        );
         if w_mask != 0 {
             let can_ron = !pl.furiten.is_any_furiten(w_mask);
             let mut bits = w_mask;
@@ -617,12 +630,206 @@ impl CompactV2SelfPlayGame {
     }
 }
 
-pub(crate) struct CompletedV2GameOutcome {
-    pub(crate) episodes: Vec<V2PlayerEpisode>,
+/// Ultra-compact (`~580 B/table-kyoku`) shared kyoku state & action stream snapshot allowing
+/// any single learner seat's whole-kyoku [`V2KyokuRecord`] (`~435 KB`) to be reconstructed on the
+/// fly in `~120 µs` on Rayon worker threads during micro-batch packing (`> 900x` RAM reduction).
+#[derive(Clone, Debug)]
+pub struct V2CompactTableKyoku {
+    pub rules: RulesetConfig,
+    pub wall_seed: u64,
+    pub kyoku_counter: u64,
+    pub round_number: u8,
+    pub honba: u8,
+    pub kyotaku: u8,
+    pub scores: [i32; 4],
+    pub table_history: [SeatGameHistory; 4],
+    pub is_v2_seat: [bool; 4],
+    pub is_learner: [bool; 4],
+    pub collect_oracle_obs: bool,
+    pub non_forced_actions: Box<[u16]>,
+    pub learner_old_log_probs: Box<[f32]>,
+}
+
+/// Lightweight (`~480 B`) single-seat kyoku handle storing pre-computed boundary metadata and a
+/// shared [`V2CompactTableKyoku`] action stream for zero-RAM-bloat on-the-fly micro-batch replay.
+#[derive(Clone, Debug)]
+pub struct V2CompactSeatKyoku {
+    pub table: Arc<V2CompactTableKyoku>,
+    pub game_id: u64,
+    pub seat: u8,
+    pub kyoku_seq: u16,
+    pub frame_count: u16,
+    pub active_frame_count: u16,
+    pub alpha: f32,
+    pub rank_weights: RankWeights,
+    pub start_table_obs: [f32; TABLE_OBS_DIM],
+    pub post_kyoku_table_obs_4seat: Option<Box<[[f32; TABLE_OBS_DIM]; 4]>>,
+    pub terminal_v_dp: [f32; 4],
+    pub ending_class: u8,
+}
+
+impl V2CompactSeatKyoku {
+    /// Deterministically reconstruct this learner seat's full [`V2KyokuRecord`] (`V2EntityObs` +
+    /// `HandsOnlyOracleObs` + `AuxHidden` targets) on CPU without encoding non-target seats.
+    #[allow(clippy::needless_range_loop)]
+    pub fn materialize(&self) -> V2KyokuRecord {
+        let tbl = &*self.table;
+        let hero_seat = self.seat;
+        let p_u8 = tbl.rules.active_players() as u8;
+        let wall =
+            Wall::from_seed_for_players(tbl.wall_seed, tbl.kyoku_counter, tbl.rules.num_players);
+        let mut kyoku = KyokuState::new_with_wall(
+            tbl.rules,
+            tbl.round_number / p_u8,
+            tbl.round_number % p_u8,
+            tbl.honba,
+            tbl.kyotaku,
+            tbl.scores,
+            wall,
+        );
+        kyoku.table_history = tbl.table_history;
+        let mut stepper = V2TableStepper::new(&kyoku, tbl.is_v2_seat);
+
+        let mut act_cursor = 0usize;
+        let mut lp_cursor = 0usize;
+        let mut frames = Vec::with_capacity(self.frame_count as usize);
+
+        while kyoku.phase != DecisionPhase::Finished
+            || stepper.pending_v2_frames_mask() != 0
+            || stepper.pending_v1_actions_mask() != 0
+        {
+            let awaiting_dmk = stepper.is_awaiting_daiminkan_noop();
+            let mut chosen_v2: [Option<V2Action>; 4] = [None; 4];
+            let mut chosen_v1: [Option<Action>; 4] = [None; 4];
+
+            for seat in 0..4u8 {
+                let s = seat as usize;
+                if stepper.has_pending_v2_frame(seat) {
+                    let mask = stepper.pending_v2_legal_mask(&kyoku, seat);
+                    let is_forced = mask.is_forced();
+                    let (act, old_lp) = if is_forced {
+                        (mask.first_action().expect("forced V2 action"), 0.0)
+                    } else {
+                        let raw_u16 = tbl.non_forced_actions[act_cursor];
+                        act_cursor += 1;
+                        let a = V2Action::new(raw_u16).expect("verified V2Action in compact kyoku");
+                        let lp = if tbl.is_learner[s] {
+                            let v = tbl.learner_old_log_probs[lp_cursor];
+                            lp_cursor += 1;
+                            v
+                        } else {
+                            0.0
+                        };
+                        (a, lp)
+                    };
+
+                    if seat == hero_seat {
+                        let obs = V2EntityObs::encode(
+                            &kyoku,
+                            seat,
+                            self.rank_weights,
+                            self.alpha,
+                            awaiting_dmk,
+                        );
+                        let ora_obs = tbl.collect_oracle_obs.then(|| {
+                            HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(&kyoku, seat))
+                        });
+                        let (aux_wait, aux_own, aux_danger) = extract_v2_aux_targets(&kyoku, seat);
+                        frames.push(V2FrameRecord {
+                            obs,
+                            ora_obs,
+                            legal_mask: mask,
+                            executed_action: act,
+                            is_forced,
+                            worker_old_log_prob: old_lp,
+                            aux_wait,
+                            aux_own,
+                            aux_danger,
+                            teacher_policy_probs: None,
+                        });
+                    }
+                    chosen_v2[s] = Some(act);
+                } else if stepper.has_pending_v1_action(seat) {
+                    let mask = kyoku.legal_actions(seat);
+                    let act = if mask.is_forced() {
+                        mask.first_action().expect("forced V1 action")
+                    } else {
+                        let raw_u16 = tbl.non_forced_actions[act_cursor];
+                        act_cursor += 1;
+                        Action(raw_u16 as u8)
+                    };
+                    chosen_v1[s] = Some(act);
+                }
+            }
+
+            apply_stepper_tick_actions(&mut stepper, &mut kyoku, &chosen_v2, &chosen_v1)
+                .expect("verified V2CompactTableKyoku action stream");
+        }
+
+        debug_assert_eq!(act_cursor, tbl.non_forced_actions.len());
+        debug_assert_eq!(lp_cursor, tbl.learner_old_log_probs.len());
+        debug_assert_eq!(frames.len(), self.frame_count as usize);
+
+        V2KyokuRecord {
+            game_id: self.game_id,
+            seat: self.seat,
+            kyoku_seq: self.kyoku_seq,
+            alpha: self.alpha,
+            rank_weights: self.rank_weights,
+            start_table_obs: self.start_table_obs,
+            post_kyoku_table_obs_4seat: self.post_kyoku_table_obs_4seat.as_deref().copied(),
+            terminal_v_dp: self.terminal_v_dp,
+            ending_class: self.ending_class,
+            frames,
+        }
+    }
+}
+
+pub(crate) struct CompletedV2CompactSeatEpisode {
+    pub(crate) game_id: u64,
+    pub(crate) seat: u8,
+    pub(crate) rank_weights: RankWeights,
+    pub(crate) final_rank: u8,
+    pub(crate) final_utility: f32,
+    pub(crate) kyokus: Vec<V2CompactSeatKyoku>,
+}
+
+pub(crate) struct CompletedV2CompactGameOutcome {
+    pub(crate) episodes: Vec<CompletedV2CompactSeatEpisode>,
     pub(crate) kyokus_completed: usize,
     pub(crate) opp_indices: [Option<usize>; 4],
     pub(crate) is_learner: [bool; 4],
     pub(crate) final_ranks: [u8; 4],
+}
+
+impl CompletedV2CompactGameOutcome {
+    pub(crate) fn into_materialized(self) -> CompletedV2GameOutcome {
+        let episodes = self
+            .episodes
+            .into_iter()
+            .map(|ep| V2PlayerEpisode {
+                game_id: ep.game_id,
+                seat: ep.seat,
+                rank_weights: ep.rank_weights,
+                final_rank: ep.final_rank,
+                final_utility: ep.final_utility,
+                kyokus: ep
+                    .kyokus
+                    .iter()
+                    .map(V2CompactSeatKyoku::materialize)
+                    .collect(),
+            })
+            .collect();
+        CompletedV2GameOutcome {
+            episodes,
+            kyokus_completed: self.kyokus_completed,
+        }
+    }
+}
+
+pub(crate) struct CompletedV2GameOutcome {
+    pub(crate) episodes: Vec<V2PlayerEpisode>,
+    pub(crate) kyokus_completed: usize,
 }
 
 pub(crate) struct DeterministicV2TableSetup {
@@ -776,8 +983,9 @@ impl ActiveV2RolloutSlot {
         ring_pool: &mut V2MultiEngineRingPool,
     ) -> Self {
         let setup = setup_v2_table_deterministic(game_idx as usize, cfg, sample_opps);
+        let p_cnt = setup.game.rules.active_players();
         let seat_engines: [Arc<InferenceEngine>; 4] = std::array::from_fn(|s| {
-            if setup.is_learner[s] {
+            if s >= p_cnt || setup.is_learner[s] {
                 Arc::clone(learner_eng)
             } else {
                 setup.opp_indices[s]
@@ -785,10 +993,16 @@ impl ActiveV2RolloutSlot {
                     .unwrap_or_else(|| Arc::clone(learner_eng))
             }
         });
-        let is_v2_seat: [bool; 4] =
-            std::array::from_fn(|s| seat_engines[s].generation() == ModelGeneration::V2);
-        let ring_slots: [Option<u32>; 4] =
-            std::array::from_fn(|s| ring_pool.acquire_slot(&seat_engines[s]));
+        let is_v2_seat: [bool; 4] = std::array::from_fn(|s| {
+            s < p_cnt && seat_engines[s].generation() == ModelGeneration::V2
+        });
+        let ring_slots: [Option<u32>; 4] = std::array::from_fn(|s| {
+            if s < p_cnt {
+                ring_pool.acquire_slot(&seat_engines[s])
+            } else {
+                None
+            }
+        });
         let stepper = V2TableStepper::new(&setup.game.kyoku, is_v2_seat);
         let mut kyoku_seat_alphas = Vec::with_capacity(16);
         kyoku_seat_alphas.push(setup.first_kyoku_alphas);
@@ -1079,20 +1293,25 @@ pub(crate) fn step_active_v2_rollout_slots(
     Ok(finished)
 }
 
-/// Deterministically replay a `< 2 KB` [`CompactV2SelfPlayGame`] on CPU, reconstructing complete
-/// whole-kyoku [`V2KyokuRecord`] sequences (`V2EntityObs` + `HandsOnlyOracleObs` + `AuxHidden` targets
-/// + `TableValueHead` boundary observations) with **zero** GPU forward calls!
+/// Validate a `< 2 KB` [`CompactV2SelfPlayGame`] on CPU and split it into lightweight (`~480 B`)
+/// per-kyoku [`V2CompactSeatKyoku`] handles with **zero** eager observation tensor allocation!
 #[allow(clippy::needless_range_loop)]
-pub(crate) fn replay_compact_v2_self_play_game(
+pub(crate) fn replay_compact_v2_self_play_game_compact(
     pkt: &CompactV2SelfPlayGame,
     league_spec: Option<&LeagueSamplingSpec>,
     opp_is_v2: Option<&[bool]>,
     cfg: &V2SelfPlayConfig,
-) -> Result<CompletedV2GameOutcome> {
+) -> Result<CompletedV2CompactGameOutcome> {
+    let num_players = cfg.ruleset_mix.num_players();
+    let default_learners = if num_players == 3 {
+        [true, true, true, false]
+    } else {
+        [true; 4]
+    };
     let mut setup =
         setup_v2_table_deterministic(pkt.game_idx as usize, cfg, |rng| match league_spec {
-            Some(spec) => spec.sample_table_opponents(rng),
-            None => ([None; 4], [true; 4]),
+            Some(spec) => spec.sample_table_opponents_for_players(num_players, rng),
+            None => ([None; 4], default_learners),
         });
     if setup.wall_seed != pkt.wall_seed {
         bail!(
@@ -1103,8 +1322,12 @@ pub(crate) fn replay_compact_v2_self_play_game(
         );
     }
 
+    let p_cnt = setup.game.rules.active_players();
+    let p_u8 = setup.game.rules.num_players;
     let is_v2_seat: [bool; 4] = std::array::from_fn(|s| {
-        if setup.is_learner[s] {
+        if s >= p_cnt {
+            false
+        } else if setup.is_learner[s] {
             true
         } else if let (Some(flags), Some(e_idx)) = (opp_is_v2, setup.opp_indices[s]) {
             flags.get(e_idx).copied().unwrap_or(true)
@@ -1120,18 +1343,21 @@ pub(crate) fn replay_compact_v2_self_play_game(
     let mut lp_cursor = 0usize;
     let mut kyokus_completed = 0usize;
 
-    let mut seat_kyokus: [Vec<V2KyokuRecord>; 4] = Default::default();
-    let mut cur_frames: [Vec<V2FrameRecord>; 4] = Default::default();
+    let mut seat_kyokus: [Vec<V2CompactSeatKyoku>; 4] = Default::default();
     let mut cur_start_tbl: [[f32; TABLE_OBS_DIM]; 4] = std::array::from_fn(|s| {
-        encode_table_obs(
-            &game.rules,
-            game.round_number / 4,
-            game.round_number % 4,
-            game.honba,
-            game.kyotaku,
-            game.scores,
-            s as u8,
-        )
+        if s < p_cnt {
+            encode_table_obs(
+                &game.rules,
+                game.round_number / p_u8,
+                game.round_number % p_u8,
+                game.honba,
+                game.kyotaku,
+                game.scores,
+                s as u8,
+            )
+        } else {
+            [0.0; TABLE_OBS_DIM]
+        }
     });
     let mut cur_alphas = pkt
         .kyoku_seat_alphas
@@ -1141,6 +1367,17 @@ pub(crate) fn replay_compact_v2_self_play_game(
 
     let mut safety_ticks = 0usize;
     while !game.is_game_over {
+        let pre_kyoku_counter = game.kyoku_counter;
+        let pre_round_number = game.round_number;
+        let pre_honba = game.honba;
+        let pre_kyotaku = game.kyotaku;
+        let pre_scores = game.scores;
+        let pre_table_history = game.table_history;
+        let kyoku_act_start = act_cursor;
+        let kyoku_lp_start = lp_cursor;
+        let mut seat_frame_counts = [0u16; 4];
+        let mut seat_active_counts = [0u16; 4];
+
         while game.kyoku.phase != DecisionPhase::Finished
             || stepper.pending_v2_frames_mask() != 0
             || stepper.pending_v1_actions_mask() != 0
@@ -1150,7 +1387,6 @@ pub(crate) fn replay_compact_v2_self_play_game(
                 bail!("replay_compact_v2_self_play_game exceeded {MAX_TICKS_PER_V2_GAME} ticks");
             }
 
-            let awaiting_dmk = stepper.is_awaiting_daiminkan_noop();
             let mut chosen_v2: [Option<V2Action>; 4] = [None; 4];
             let mut chosen_v1: [Option<Action>; 4] = [None; 4];
 
@@ -1159,8 +1395,8 @@ pub(crate) fn replay_compact_v2_self_play_game(
                 if stepper.has_pending_v2_frame(seat) {
                     let mask = stepper.pending_v2_legal_mask(&game.kyoku, seat);
                     let is_forced = mask.is_forced();
-                    let (act, old_lp) = if is_forced {
-                        (mask.first_action().expect("forced V2 action"), 0.0)
+                    let act = if is_forced {
+                        mask.first_action().expect("forced V2 action")
                     } else {
                         if act_cursor >= pkt.non_forced_actions.len() {
                             bail!(
@@ -1180,49 +1416,22 @@ pub(crate) fn replay_compact_v2_self_play_game(
                                 game.kyoku.phase
                             );
                         }
-                        let lp = if setup.is_learner[s] {
+                        if setup.is_learner[s] {
                             if lp_cursor >= pkt.learner_old_log_probs.len() {
                                 bail!(
                                     "CompactV2SelfPlayGame truncated learner_old_log_probs at {lp_cursor}"
                                 );
                             }
-                            let v = pkt.learner_old_log_probs[lp_cursor];
                             lp_cursor += 1;
-                            v
-                        } else {
-                            0.0
-                        };
-                        (a, lp)
+                        }
+                        a
                     };
 
                     if setup.is_learner[s] {
-                        let obs = V2EntityObs::encode(
-                            &game.kyoku,
-                            seat,
-                            setup.rank_weights,
-                            cur_alphas[s],
-                            awaiting_dmk,
-                        );
-                        let ora_obs = cfg.collect_oracle_obs.then(|| {
-                            HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(
-                                &game.kyoku,
-                                seat,
-                            ))
-                        });
-                        let (aux_wait, aux_own, aux_danger) =
-                            extract_v2_aux_targets(&game.kyoku, seat);
-                        cur_frames[s].push(V2FrameRecord {
-                            obs,
-                            ora_obs,
-                            legal_mask: mask,
-                            executed_action: act,
-                            is_forced,
-                            worker_old_log_prob: old_lp,
-                            aux_wait,
-                            aux_own,
-                            aux_danger,
-                            teacher_policy_probs: None,
-                        });
+                        seat_frame_counts[s] = seat_frame_counts[s].saturating_add(1);
+                        if !is_forced {
+                            seat_active_counts[s] = seat_active_counts[s].saturating_add(1);
+                        }
                     }
                     chosen_v2[s] = Some(act);
                 } else if stepper.has_pending_v1_action(seat) {
@@ -1268,36 +1477,63 @@ pub(crate) fn replay_compact_v2_self_play_game(
 
         let next_tbl_4seat = if !game.is_game_over {
             Some(std::array::from_fn(|s| {
-                encode_table_obs(
-                    &game.rules,
-                    game.round_number / 4,
-                    game.round_number % 4,
-                    game.honba,
-                    game.kyotaku,
-                    game.scores,
-                    s as u8,
-                )
+                if s < p_cnt {
+                    encode_table_obs(
+                        &game.rules,
+                        game.round_number / p_u8,
+                        game.round_number % p_u8,
+                        game.honba,
+                        game.kyotaku,
+                        game.scores,
+                        s as u8,
+                    )
+                } else {
+                    [0.0; TABLE_OBS_DIM]
+                }
             }))
         } else {
             None
         };
 
-        for s in 0..4usize {
-            let frames = std::mem::take(&mut cur_frames[s]);
-            // Cleanly omit rare 0-frame kyokus (Turn-1 dealer Kyuushu / Tenhou before seat `s` saw a frame)!
-            if setup.is_learner[s] && !frames.is_empty() {
-                seat_kyokus[s].push(V2KyokuRecord {
-                    game_id: setup.game_id,
-                    seat: s as u8,
-                    kyoku_seq: finished_kyoku_seq,
-                    alpha: cur_alphas[s],
-                    rank_weights: setup.rank_weights,
-                    start_table_obs: cur_start_tbl[s],
-                    post_kyoku_table_obs_4seat: next_tbl_4seat,
-                    terminal_v_dp: [0.0; 4],
-                    ending_class: classify_v2_kyoku_ending(&outcome, s as u8),
-                    frames,
-                });
+        let any_learner_frames =
+            (0..p_cnt).any(|s| setup.is_learner[s] && seat_frame_counts[s] > 0);
+        if any_learner_frames {
+            let shared_table = Arc::new(V2CompactTableKyoku {
+                rules: game.rules,
+                wall_seed: game.seed,
+                kyoku_counter: pre_kyoku_counter,
+                round_number: pre_round_number,
+                honba: pre_honba,
+                kyotaku: pre_kyotaku,
+                scores: pre_scores,
+                table_history: pre_table_history,
+                is_v2_seat,
+                is_learner: setup.is_learner,
+                collect_oracle_obs: cfg.collect_oracle_obs,
+                non_forced_actions: pkt.non_forced_actions[kyoku_act_start..act_cursor]
+                    .to_vec()
+                    .into_boxed_slice(),
+                learner_old_log_probs: pkt.learner_old_log_probs[kyoku_lp_start..lp_cursor]
+                    .to_vec()
+                    .into_boxed_slice(),
+            });
+            for s in 0..p_cnt {
+                if setup.is_learner[s] && seat_frame_counts[s] > 0 {
+                    seat_kyokus[s].push(V2CompactSeatKyoku {
+                        table: Arc::clone(&shared_table),
+                        game_id: setup.game_id,
+                        seat: s as u8,
+                        kyoku_seq: finished_kyoku_seq,
+                        frame_count: seat_frame_counts[s],
+                        active_frame_count: seat_active_counts[s],
+                        alpha: cur_alphas[s],
+                        rank_weights: setup.rank_weights,
+                        start_table_obs: cur_start_tbl[s],
+                        post_kyoku_table_obs_4seat: next_tbl_4seat.map(Box::new),
+                        terminal_v_dp: [0.0; 4],
+                        ending_class: classify_v2_kyoku_ending(&outcome, s as u8),
+                    });
+                }
             }
         }
 
@@ -1328,20 +1564,24 @@ pub(crate) fn replay_compact_v2_self_play_game(
     let final_utilities = game
         .final_utilities
         .ok_or_else(|| anyhow::anyhow!("completed V2 game missing final_utilities"))?;
-    let term_v_dps = compute_terminal_v_dp(&game.rules, game.scores, game.kyotaku);
+    let term_v_dps = compute_terminal_v_dp_with_score_bonus(
+        &game.rules,
+        game.scores,
+        game.kyotaku,
+        cfg.raw_score_bonus_per_10k,
+    );
 
-    let mut episodes = Vec::with_capacity(4);
-    for s in 0..4usize {
+    let mut episodes = Vec::with_capacity(p_cnt);
+    for s in 0..p_cnt {
         if !setup.is_learner[s] {
             continue;
         }
         let mut kyokus = std::mem::take(&mut seat_kyokus[s]);
         for k in &mut kyokus {
             k.terminal_v_dp = term_v_dps[s];
-            k.frames.shrink_to_fit();
         }
         kyokus.shrink_to_fit();
-        episodes.push(V2PlayerEpisode {
+        episodes.push(CompletedV2CompactSeatEpisode {
             game_id: setup.game_id,
             seat: s as u8,
             rank_weights: setup.rank_weights,
@@ -1351,13 +1591,60 @@ pub(crate) fn replay_compact_v2_self_play_game(
         });
     }
 
-    Ok(CompletedV2GameOutcome {
+    Ok(CompletedV2CompactGameOutcome {
         episodes,
         kyokus_completed,
         opp_indices: setup.opp_indices,
         is_learner: setup.is_learner,
         final_ranks,
     })
+}
+
+pub(crate) fn aggregate_v2_compact_self_play_outcomes(
+    outcomes: Vec<CompletedV2CompactGameOutcome>,
+) -> (Vec<V2CompactSeatKyoku>, SelfPlayStats) {
+    let games_completed = outcomes.len();
+    let mut kyokus_completed = 0usize;
+    let mut total_steps = 0usize;
+    let mut active_steps = 0usize;
+    let mut learner_rank_counts = [0usize; 4];
+    let mut util_sum = 0.0f64;
+    let mut ep_count = 0usize;
+    let mut compact_kyokus = Vec::with_capacity(games_completed * 36);
+
+    for out in outcomes {
+        kyokus_completed += out.kyokus_completed;
+        for ep in out.episodes {
+            for ky in &ep.kyokus {
+                total_steps += ky.frame_count as usize;
+                active_steps += ky.active_frame_count as usize;
+            }
+            learner_rank_counts[(ep.final_rank as usize).min(3)] += 1;
+            util_sum += ep.final_utility as f64;
+            ep_count += 1;
+            compact_kyokus.extend(ep.kyokus);
+        }
+    }
+    let forced_steps = total_steps.saturating_sub(active_steps);
+    let mean_learner_utility = if ep_count == 0 {
+        0.0
+    } else {
+        (util_sum / (ep_count as f64)) as f32
+    };
+
+    (
+        compact_kyokus,
+        SelfPlayStats {
+            games_completed,
+            kyokus_completed,
+            total_steps,
+            active_steps,
+            micro_followup_steps: 0,
+            forced_steps,
+            mean_learner_utility,
+            learner_rank_counts,
+        },
+    )
 }
 
 pub(crate) fn aggregate_v2_self_play_outcomes(
@@ -1405,16 +1692,14 @@ pub(crate) fn aggregate_v2_self_play_outcomes(
     )
 }
 
-/// Run `cfg.num_games` local `Janri v2` self-play games using stateful `RingHistory` pool batching,
-/// updating `league` Elo/winrates if provided.
-pub fn run_v2_self_play_games_updating_league(
+pub(crate) fn collect_local_v2_compact_outcomes_updating_league(
     learner_eng: &Arc<InferenceEngine>,
     mut league: Option<&mut OpponentLeague>,
     cfg: &V2SelfPlayConfig,
-) -> Result<(Vec<V2PlayerEpisode>, SelfPlayStats)> {
+) -> Result<Vec<CompletedV2CompactGameOutcome>> {
     let total_games = cfg.num_games;
     if total_games == 0 {
-        return Ok((Vec::new(), SelfPlayStats::default()));
+        return Ok(Vec::new());
     }
 
     let league_spec = league
@@ -1434,6 +1719,12 @@ pub fn run_v2_self_play_games_updating_league(
         .map(|e| e.generation() == ModelGeneration::V2)
         .collect();
 
+    let num_players = cfg.ruleset_mix.num_players();
+    let default_learners = if num_players == 3 {
+        [true, true, true, false]
+    } else {
+        [true; 4]
+    };
     let max_slots = total_games.min(MAX_CONCURRENT_V2_SELF_PLAY_TABLES);
     let mut ring_pool = V2MultiEngineRingPool::new();
     let mut slots: Vec<Option<ActiveV2RolloutSlot>> = (0..max_slots).map(|_| None).collect();
@@ -1456,8 +1747,8 @@ pub fn run_v2_self_play_games_updating_league(
                     learner_eng,
                     |idx| opp_engines.get(idx).cloned(),
                     |rng| match league_spec.as_ref() {
-                        Some(spec) => spec.sample_table_opponents(rng),
-                        None => ([None; 4], [true; 4]),
+                        Some(spec) => spec.sample_table_opponents_for_players(num_players, rng),
+                        None => ([None; 4], default_learners),
                     },
                     &mut ring_pool,
                 ));
@@ -1475,19 +1766,56 @@ pub fn run_v2_self_play_games_updating_league(
     }
 
     compact_games.sort_by_key(|p| p.game_idx);
-    let outcomes: Vec<CompletedV2GameOutcome> = compact_games
+    let outcomes: Vec<CompletedV2CompactGameOutcome> = compact_games
         .par_iter()
         .map(|pkt| {
-            replay_compact_v2_self_play_game(pkt, league_spec.as_ref(), Some(&opp_is_v2), cfg)
+            replay_compact_v2_self_play_game_compact(
+                pkt,
+                league_spec.as_ref(),
+                Some(&opp_is_v2),
+                cfg,
+            )
         })
         .collect::<Result<Vec<_>>>()?;
 
     if let Some(lg) = league.as_mut() {
         for out in &outcomes {
-            lg.record_game_outcome(&out.opp_indices, &out.is_learner, out.final_ranks);
+            lg.record_game_outcome_for_players(
+                num_players,
+                &out.opp_indices,
+                &out.is_learner,
+                out.final_ranks,
+            );
         }
     }
 
+    Ok(outcomes)
+}
+
+/// Run `cfg.num_games` local `Janri v2` self-play games returning ultra-compact (`~480 B/kyoku`)
+/// [`V2CompactSeatKyoku`] handles for zero-RAM-bloat on-the-fly microbatch replay.
+pub fn run_v2_self_play_compact_kyokus_updating_league(
+    learner_eng: &Arc<InferenceEngine>,
+    league: Option<&mut OpponentLeague>,
+    cfg: &V2SelfPlayConfig,
+) -> Result<(Vec<V2CompactSeatKyoku>, SelfPlayStats)> {
+    let outcomes = collect_local_v2_compact_outcomes_updating_league(learner_eng, league, cfg)?;
+    Ok(aggregate_v2_compact_self_play_outcomes(outcomes))
+}
+
+/// Run `cfg.num_games` local `Janri v2` self-play games using stateful `RingHistory` pool batching,
+/// updating `league` Elo/winrates if provided.
+pub fn run_v2_self_play_games_updating_league(
+    learner_eng: &Arc<InferenceEngine>,
+    league: Option<&mut OpponentLeague>,
+    cfg: &V2SelfPlayConfig,
+) -> Result<(Vec<V2PlayerEpisode>, SelfPlayStats)> {
+    let compact_outcomes =
+        collect_local_v2_compact_outcomes_updating_league(learner_eng, league, cfg)?;
+    let outcomes: Vec<CompletedV2GameOutcome> = compact_outcomes
+        .into_par_iter()
+        .map(CompletedV2CompactGameOutcome::into_materialized)
+        .collect();
     Ok(aggregate_v2_self_play_outcomes(outcomes))
 }
 
@@ -1883,10 +2211,11 @@ pub fn generate_v1_teacher_distill_episodes(
                 active_count -= 1;
                 let final_ranks = done.setup.game.final_ranks.unwrap();
                 let final_utils = done.setup.game.final_utilities.unwrap();
-                let term_v = compute_terminal_v_dp(
+                let term_v = compute_terminal_v_dp_with_score_bonus(
                     &done.setup.game.rules,
                     done.setup.game.scores,
                     done.setup.game.kyotaku,
+                    cfg.raw_score_bonus_per_10k,
                 );
                 let mut eps = Vec::with_capacity(4);
                 for s in 0..4usize {
@@ -1908,9 +2237,6 @@ pub fn generate_v1_teacher_distill_episodes(
                 outcomes.push(CompletedV2GameOutcome {
                     episodes: eps,
                     kyokus_completed: done.kyokus_completed,
-                    opp_indices: [None; 4],
-                    is_learner: [true; 4],
-                    final_ranks,
                 });
             }
         }

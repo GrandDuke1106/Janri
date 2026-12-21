@@ -37,12 +37,13 @@ use janri_obs::{
     PUBLIC_SPATIAL_FLOATS, PublicObs, V2EntityObs, encode_oracle_obs_into, encode_public_obs_into,
 };
 use janri_shanten::{
-    AgariContext, HandCounts, MeldInfo, MeldKind, ScoringRules, Tile34, compute_shanten,
-    compute_shanten_and_ukeire, score_agari,
+    AgariContext, HandCounts, MeldInfo, MeldKind, ScoringRules, Tile34,
+    compute_shanten_and_ukeire_for_players, compute_shanten_for_players, score_agari,
 };
 use janri_train::{
     RlCooldownSchedule, ShardPackConfig, SoupConfig, V1MpoConfig, V1PpoConfig, V1SlConfig,
-    V2VrpoConfig, pack_mjson_to_jshards, run_greedy_model_soup, run_v1_mpo, run_v1_ppo, run_v1_sl,
+    V2ShardPackConfig, V2SlConfig, V2VrpoConfig, discover_soup_candidates, pack_mjson_to_jshards,
+    pack_tenhou_to_v2_shards, run_greedy_model_soup, run_v1_mpo, run_v1_ppo, run_v1_sl, run_v2_sl,
     run_v2_vrpo,
 };
 use rayon::prelude::*;
@@ -84,6 +85,12 @@ pub enum Commands {
     TrainV1Mpo(TrainV1MpoArgs),
     /// Run `Janri v1` Online Self-Play KL-Anchored PFSP PPO.
     TrainV1Ppo(TrainV1PpoArgs),
+    /// Clean, replay-verify, compute Empirical-Bayes player skill & era weights, and pack Tenhou `.zip`/`.mjson` logs into `.jv2shard` sequence shards.
+    #[command(name = "make-v2-shards", visible_aliases = ["shard-v2", "train-pack-v2-shards"])]
+    TrainPackV2Shards(TrainPackV2ShardsArgs),
+    /// Run `Janri v2` Multi-GPU Streaming `$S_3$` Sequence Foundation Supervised Learning (`FTT + Muon/AdamW`) on `.jv2shard` shards.
+    #[command(name = "train-v2-sl")]
+    TrainV2Sl(TrainV2SlArgs),
     /// Run `Janri v2` `$S_3$`-Equivariant `FTT + W=128 RingHistory` Online Sequence Distillation & Closed-Loop `Soft-VRPO + Muon` RL.
     #[command(name = "train-v2-vrpo", visible_aliases = ["train-v2", "train-v2-rnad"])]
     TrainV2Vrpo(TrainV2VrpoArgs),
@@ -112,6 +119,8 @@ impl Commands {
             Self::TrainV1Sl(a) => a.threads,
             Self::TrainV1Mpo(a) => a.threads,
             Self::TrainV1Ppo(a) => a.threads,
+            Self::TrainPackV2Shards(a) => a.threads,
+            Self::TrainV2Sl(a) => a.threads,
             Self::TrainV2Vrpo(a) => a.threads,
             Self::Soup(a) => a.threads,
             Self::Bench(a) => a.threads,
@@ -134,9 +143,12 @@ pub struct BotArgs {
         default_value = "models/janri_v2_soup.safetensors"
     )]
     pub weights: PathBuf,
-    /// Active ruleset (`tenhou-hanchan`, `tenhou-tonpu`, `mahjong-soul`, `riichi-dev-openskill`, `m-league`).
-    #[arg(long, default_value = "tenhou-hanchan")]
-    pub ruleset: String,
+    /// Active ruleset (auto-detects `tenhou-sanma-hanchan` vs `tenhou-hanchan` from checkpoint `num_players` when omitted).
+    #[arg(long)]
+    pub ruleset: Option<String>,
+    /// Explicitly run in 3-player Sanma mode (`tenhou-sanma-hanchan` default when `--ruleset` is omitted).
+    #[arg(long)]
+    pub sanma: bool,
     /// Initial player seat (`0..=3`, dynamically overridden if `start_game.id` is provided).
     #[arg(long, default_value_t = 0)]
     pub seat: u8,
@@ -195,9 +207,12 @@ pub struct RiichiDevArgs {
     /// Bearer JWT token from `riichi.dev` (prefer setting `RIICHI_DEV_TOKEN` in environment).
     #[arg(long, env = "RIICHI_DEV_TOKEN", default_value = "")]
     pub token: String,
-    /// Target ruleset (defaults to `riichi-dev-openskill` with OpenSkill weights `[1.5, 0.5, -0.5, -1.5]`).
+    /// Target ruleset (defaults to `riichi-dev-openskill` for 4P or `sanma-openskill` for 3P Sanma).
     #[arg(long)]
     pub ruleset: Option<String>,
+    /// Explicitly run in 3-player Sanma mode (`sanma-openskill` default).
+    #[arg(long)]
+    pub sanma: bool,
     /// Optional explicit WebSocket endpoint override (defaults to `wss://game.riichi.dev/ws/{validate,ranked}`).
     #[arg(long)]
     pub endpoint: Option<String>,
@@ -262,9 +277,12 @@ pub struct ReviewArgs {
     /// Player seat (`0..=3`) to review; omit to review all seats with known hands.
     #[arg(long)]
     pub seat: Option<u8>,
-    /// Ruleset used for `AdaRMSNorm` rank-weight conditioning and legal-action replay.
-    #[arg(long, default_value = "tenhou-hanchan")]
-    pub ruleset: String,
+    /// Ruleset used for `AdaRMSNorm` rank-weight conditioning and legal-action replay (auto-detected from checkpoint/log when omitted).
+    #[arg(long)]
+    pub ruleset: Option<String>,
+    /// Explicitly review under 3-player Sanma (`tenhou-sanma-hanchan` default).
+    #[arg(long)]
+    pub sanma: bool,
     /// Output report format (`text`, `json`, or `html`).
     #[arg(long, value_enum, default_value_t = ReviewFormat::Text)]
     pub format: ReviewFormat,
@@ -305,8 +323,11 @@ pub struct VerifyLogsArgs {
     #[arg(long)]
     pub dir: PathBuf,
     /// Ruleset against which every legal mask, point settlement, and kyoku transition is audited.
-    #[arg(long, default_value = "tenhou-hanchan")]
-    pub ruleset: String,
+    #[arg(long)]
+    pub ruleset: Option<String>,
+    /// Audit 3-player Sanma logs (`tenhou-sanma-hanchan` default when `--ruleset` is omitted).
+    #[arg(long)]
+    pub sanma: bool,
     /// Maximum number of complete games to verify.
     #[arg(long, default_value_t = 100_000)]
     pub limit: usize,
@@ -323,9 +344,12 @@ pub struct EvalDuplicateArgs {
     /// Baseline anchor `.safetensors` checkpoint path.
     #[arg(long, visible_alias = "baseline")]
     pub anchor: PathBuf,
-    /// Evaluation ruleset (`tenhou-hanchan`, `mahjong-soul`, `riichi-dev-openskill`, `m-league`).
-    #[arg(long, default_value = "tenhou-hanchan")]
-    pub ruleset: String,
+    /// Evaluation ruleset (auto-detects `tenhou-sanma-hanchan` vs `tenhou-hanchan` from Challenger checkpoint when omitted).
+    #[arg(long)]
+    pub ruleset: Option<String>,
+    /// Explicitly evaluate in 3-player Sanma mode (`3` cyclic games per wall seed).
+    #[arg(long)]
+    pub sanma: bool,
     /// Number of 4-seat symmetric duplicate wall seeds (`total_games = 4 * duplicate_seeds`).
     #[arg(long, visible_alias = "wall-sets", default_value_t = 64)]
     pub duplicate_seeds: usize,
@@ -726,6 +750,161 @@ pub struct TrainV1PpoArgs {
 }
 
 #[derive(Clone, Debug, Args)]
+pub struct TrainPackV2ShardsArgs {
+    /// Input `.zip` archives, `.mjson(.gz)` files, or directories (e.g. `/mnt/d/develop/project/majsoul/tenhou`).
+    #[arg(long, visible_alias = "input", required = true, num_args = 1..)]
+    pub mjson_dir: Vec<PathBuf>,
+    /// Root output directory (writes `<out_dir>/train/*.jv2shard`, `<out_dir>/val/*.jv2shard`, and `v2_cleaning_report.json`).
+    #[arg(long)]
+    pub out_dir: PathBuf,
+    /// Optional explicit validation output directory (defaults to `<out_dir>/val`).
+    #[arg(long)]
+    pub val_out_dir: Option<PathBuf>,
+    /// Verified 4-player Hanchan games packed per `.jv2shard` file.
+    #[arg(long, default_value_t = 16_384)]
+    pub games_per_shard: usize,
+    /// Filter strictly to 4-player Tenhou Phoenix Hanchan (`00a9`) filenames (`true` default).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub require_phoenix: bool,
+    /// Optional minimum Tenhou log year filter.
+    #[arg(long)]
+    pub min_year: Option<u16>,
+    /// Maximum training log year; games strictly newer than this (e.g. `2026` when `2025`) form the chronological validation set.
+    #[arg(long, default_value_t = 2025)]
+    pub max_train_year: u16,
+    /// Fallback validation split ratio if `0` games are newer than `--max-train-year`.
+    #[arg(long, default_value_t = 0.02)]
+    pub fallback_val_ratio: f32,
+    /// Optional cap on total verified games (`0` = pack all valid games).
+    #[arg(long, default_value_t = 0)]
+    pub max_games: usize,
+    /// Ruleset used during replay verification (`tenhou-hanchan` 4P default, or `tenhou-sanma-hanchan` with `--sanma`).
+    #[arg(long)]
+    pub ruleset: Option<String>,
+    /// Pack 3-player Sanma (`gm-00b9` `108`-tile) `.mjson` logs into `.jv2shard` shards.
+    #[arg(long)]
+    pub sanma: bool,
+    /// Deterministic RNG seed for global cross-year shuffling.
+    #[arg(long, default_value_t = 20261219)]
+    pub seed: u64,
+    /// Optional Rayon worker thread count.
+    #[arg(long)]
+    pub threads: Option<usize>,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct TrainV2SlArgs {
+    /// Training `.jv2shard` directory or file paths.
+    #[arg(long, visible_alias = "train-shards", required = true, num_args = 1..)]
+    pub shard_dir: Vec<PathBuf>,
+    /// Optional validation `.jv2shard` directory or file paths (e.g. `2026` held-out validation set).
+    #[arg(long, visible_alias = "val-shards", num_args = 0..)]
+    pub val_shard_dir: Vec<PathBuf>,
+    /// Optional existing `Janri v2` `.safetensors` weights to initialize from.
+    #[arg(long)]
+    pub init_weights: Option<PathBuf>,
+    /// Whole-kyoku sequences per GPU micro-batch forward/backward (`16` default on 24GB/32GB GPUs).
+    #[arg(long, default_value_t = 16)]
+    pub microbatch_kyokus: usize,
+    /// Micro-batches accumulated per GPU per optimizer step (`2` default => `64` kyokus/step across 2 GPUs).
+    #[arg(long, default_value_t = 2)]
+    pub grad_accum_per_gpu: usize,
+    #[arg(long, default_value_t = 60_000)]
+    pub max_steps: usize,
+    #[arg(long, default_value_t = 1_500)]
+    pub warmup_steps: usize,
+    #[arg(long, default_value_t = 1.2e-3)]
+    pub peak_muon_lr: f32,
+    #[arg(long, default_value_t = 5.0e-5)]
+    pub min_muon_lr: f32,
+    #[arg(long, default_value_t = 5.0e-4)]
+    pub peak_lr_actor: f32,
+    #[arg(long, default_value_t = 8.0e-4)]
+    pub peak_lr_critic: f32,
+    #[arg(long, default_value_t = 0.95)]
+    pub muon_momentum: f32,
+    #[arg(long, default_value_t = 1.0e-2)]
+    pub wd_actor: f32,
+    #[arg(long, default_value_t = 1.0e-4)]
+    pub wd_critic: f32,
+    #[arg(long, default_value_t = 0.5)]
+    pub q_loss_coef: f32,
+    #[arg(long, default_value_t = 0.35)]
+    pub aux_loss_coef: f32,
+    #[arg(long, default_value_t = 1.0)]
+    pub max_grad_norm: f32,
+    #[arg(long, default_value_t = 0.9992)]
+    pub ema_decay: f32,
+    #[arg(long, default_value_t = 0.9998)]
+    pub tail_ema_decay: f32,
+    /// Final fraction of `--max-steps` running Phase 2 Modern-Elite `70/30` annealing (`0.25` default).
+    #[arg(long, default_value_t = 0.25)]
+    pub elite_tail_fraction: f32,
+    #[arg(long, default_value_t = 0.70)]
+    pub elite_mix_prob: f32,
+    #[arg(long, default_value_t = 2019)]
+    pub elite_min_year: u16,
+    #[arg(long, default_value_t = 1.0)]
+    pub elite_min_eb_pt: f32,
+    /// Disable `$S_3$` suit permutation augmentation.
+    #[arg(long)]
+    pub no_suit_augment: bool,
+    #[arg(long, default_value_t = 0.002)]
+    pub alpha_min: f32,
+    #[arg(long, default_value_t = 0.005)]
+    pub alpha_max: f32,
+    #[arg(long, default_value_t = 1_500)]
+    pub val_interval: usize,
+    #[arg(long, default_value_t = 2_048)]
+    pub max_val_kyokus: usize,
+    /// Optional fixed `.safetensors` anchor (e.g. `models/janri_v1_ppo.safetensors`) for periodic duplicate evaluation.
+    #[arg(long)]
+    pub eval_anchor: Option<PathBuf>,
+    #[arg(long, default_value_t = 10_000)]
+    pub eval_interval: usize,
+    #[arg(long, default_value_t = 100)]
+    pub eval_wall_sets: usize,
+    #[arg(long, default_value_t = 50)]
+    pub log_interval: usize,
+    #[arg(long, default_value_t = 1_500)]
+    pub checkpoint_interval: usize,
+    #[arg(long)]
+    pub resume: bool,
+    #[arg(long)]
+    pub save_dir: Option<PathBuf>,
+    #[arg(long)]
+    pub cuda: bool,
+    #[arg(long, default_value_t = 0)]
+    pub cuda_device: usize,
+    /// Comma-separated CUDA device IDs (e.g. `0,1` for Dual `RTX 5090` data-parallel sequence SL).
+    #[arg(long)]
+    pub cuda_devices: Option<String>,
+    #[arg(long)]
+    pub bf16: bool,
+    #[arg(long)]
+    pub save_bf16: bool,
+    /// Strip `v2.oracle_critic.*` on exported output (leave false so `Q_oracle` transfers into `train-v2-vrpo`).
+    #[arg(long)]
+    pub strip_oracle_critic: bool,
+    /// Train 3-player Sanma `Janri v2` (`$S_2$` Pin/Sou augmentation, `num_players = 3`).
+    #[arg(long)]
+    pub sanma: bool,
+    /// Optional explicit ruleset override for sequence SL replay reconstruction.
+    #[arg(long)]
+    pub ruleset: Option<String>,
+    #[arg(long)]
+    pub tiny_smoke: bool,
+    #[arg(long)]
+    pub allow_pure_cpu_smoke: bool,
+    #[arg(long)]
+    pub threads: Option<usize>,
+    #[arg(long, default_value_t = 20261219)]
+    pub seed: u64,
+    #[arg(long)]
+    pub output: PathBuf,
+}
+
+#[derive(Clone, Debug, Args)]
 pub struct TrainV2VrpoArgs {
     /// Optional existing `Janri v2` `.safetensors` checkpoint to initialize FTT weights directly.
     #[arg(long)]
@@ -776,30 +955,49 @@ pub struct TrainV2VrpoArgs {
     pub gae_lambda: f32,
     #[arg(long, default_value_t = 0.18)]
     pub clip_eps: f32,
-    #[arg(long, default_value_t = 0.50)]
+    #[arg(long, default_value_t = 1.0)]
     pub q_loss_coef: f32,
-    #[arg(long, default_value_t = 0.20)]
+    #[arg(long, default_value_t = 0.25)]
     pub aux_loss_coef: f32,
-    /// Stage C `Muon` 5-step Newton-Schulz learning rate on FTT internal 2D matrices (`3.5e-5` default -> `2%~12%` clip fraction).
-    #[arg(long, default_value_t = 3.5e-5)]
-    pub muon_lr: f32,
+    /// Convex `Q-boosting` blend weight `\beta_q \in [0, 1]` between 0-step Temporal `Q_oracle - V_base` and multi-step `G_4 - V_base` (`0.50` default).
+    #[arg(long, default_value_t = 0.50)]
+    pub q_boost_mix: f32,
+    /// Host-RAM Cross-Epoch Critic Experience Replay Buffer capacity in whole kyokus (`4096` default, `0 MB` GPU VRAM).
+    #[arg(long, default_value_t = 4096)]
+    pub critic_replay_kyokus: usize,
+    /// Frozen-Actor Critic Replay passes per Stage C epoch (`2` default; `0` when `--tiny-smoke`).
+    #[arg(long)]
+    pub critic_epochs: Option<usize>,
+    /// Continuous zero-sum raw-score terminal reward shaping per `10,000` points above table mean (`0.25` default).
+    #[arg(long, default_value_t = 0.25)]
+    pub raw_score_bonus: f32,
+    /// Train 3-player Sanma `Janri v2` (`$S_2$` symmetry, `682: KITA` `+2.5` cross-mode transfer from 4P `--init-weights`, damped self-play defaults).
+    #[arg(long)]
+    pub sanma: bool,
+    /// Stage C `Muon` 5-step Newton-Schulz learning rate on FTT Actor internal 2D matrices (`1.0e-4` 4P default; `4.0e-5` 3P Sanma default).
+    #[arg(long)]
+    pub muon_lr: Option<f32>,
+    /// Stage C `Muon` 5-step Newton-Schulz learning rate on Temporal `Q_oracle` internal 2D matrices (`2.0e-4` 4P default; `1.2e-4` 3P Sanma default).
+    #[arg(long)]
+    pub muon_critic_lr: Option<f32>,
     /// Stage A Sequence Distillation `Muon` learning rate (`1.2e-3` default).
     #[arg(long, default_value_t = 1.2e-3)]
     pub distill_muon_lr: f32,
-    /// Stage C `AdamW` learning rate for Actor embeddings, 1D norms, conditioning, and Actor readout heads (`2.0e-5` default).
-    #[arg(long, visible_alias = "lr-policy", default_value_t = 2.0e-5)]
-    pub lr_actor: f32,
-    /// Stage C `AdamW` learning rate for `Q_oracle`, `TableValueHead`, `pub_value`, and `AuxHidden` (`1.5e-4` default).
-    #[arg(long, default_value_t = 1.5e-4)]
+    /// Stage C `AdamW` learning rate for Actor embeddings, 1D norms, conditioning, and Actor readout heads (`6.0e-5` 4P default; `2.2e-5` 3P Sanma default).
+    #[arg(long, visible_alias = "lr-policy")]
+    pub lr_actor: Option<f32>,
+    /// Stage C `AdamW` learning rate for `Q_oracle`, `TableValueHead`, `pub_value`, and `AuxHidden` (`2.0e-4` default).
+    #[arg(long, default_value_t = 2.0e-4)]
     pub lr_critic: f32,
-    #[arg(long, visible_alias = "wd-backbone", default_value_t = 0.0)]
+    #[arg(long, visible_alias = "wd-backbone", default_value_t = 1.0e-2)]
     pub wd_actor: f32,
-    #[arg(long, default_value_t = 1.0e-4)]
+    #[arg(long, default_value_t = 1.0e-2)]
     pub wd_critic: f32,
     #[arg(long, default_value_t = 1.0)]
     pub max_grad_norm: f32,
-    #[arg(long, default_value_t = 0.999)]
-    pub ema_decay: f32,
+    /// Base `EMA` decay rate (`0.999` 4P default; `0.9998` 3P Sanma damped default).
+    #[arg(long)]
+    pub ema_decay: Option<f32>,
     #[arg(long, default_value_t = 0.15)]
     pub tail_fraction: f32,
     #[arg(long, default_value_t = 0.20)]
@@ -812,9 +1010,9 @@ pub struct TrainV2VrpoArgs {
     /// Comma-separated sampling probabilities matching `--rulesets`.
     #[arg(long)]
     pub ruleset_probs: Option<String>,
-    /// Fraction of opponent seats assigned to historical PFSP league snapshots (`0.20` default -> `80%` active learner seats).
-    #[arg(long, default_value_t = 0.20)]
-    pub pfsp_ratio: f32,
+    /// Fraction of opponent seats assigned to historical PFSP league snapshots (`0.15` 4P default; `0.45` 3P Sanma damped default).
+    #[arg(long)]
+    pub pfsp_ratio: Option<f32>,
     #[arg(long, default_value_t = 2.0)]
     pub pfsp_power: f64,
     #[arg(long, default_value_t = 1)]
@@ -822,17 +1020,17 @@ pub struct TrainV2VrpoArgs {
     /// Optional fixed baseline examiner `.safetensors` placed in `OpponentLeague` (defaults to `--distill-teacher` if provided).
     #[arg(long)]
     pub examiner_weights: Option<PathBuf>,
-    #[arg(long, default_value_t = 0.25)]
+    #[arg(long, default_value_t = 0.20)]
     pub examiner_floor_prob: f64,
     #[arg(long, default_value_t = 80)]
     pub examiner_retire_epochs: usize,
     #[arg(long)]
     pub no_examiner_retire: bool,
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 2)]
     pub active_league_cohort: usize,
     #[arg(long, default_value_t = 10)]
     pub league_snapshot_interval: usize,
-    #[arg(long, default_value_t = 24)]
+    #[arg(long, default_value_t = 10)]
     pub max_league_snapshots: usize,
     /// Optional Rayon worker thread count.
     #[arg(long)]
@@ -847,14 +1045,17 @@ pub struct TrainV2VrpoArgs {
     /// Target CUDA device index (`0` default).
     #[arg(long, default_value_t = 0)]
     pub cuda_device: usize,
+    /// Comma-separated CUDA device IDs (e.g. `0,1` for Dual `RTX 5090` data-parallel VRPO Learner).
+    #[arg(long)]
+    pub cuda_devices: Option<String>,
     /// Optional WebSocket listener (`<HOST:PORT>`) accepting hot-pluggable `janri worker` GPUs (compact `< 12 KB/game` wire protocol).
     #[arg(long)]
     pub worker_listen: Option<String>,
     /// Optional shared authentication token required from connecting `janri worker` nodes (`JANRI_WORKER_TOKEN`).
     #[arg(long, env = "JANRI_WORKER_TOKEN")]
     pub worker_token: Option<String>,
-    #[arg(long, default_value_t = 1)]
-    pub worker_sync_every: usize,
+    #[arg(long)]
+    pub worker_sync_every: Option<usize>,
     #[arg(long)]
     pub tiny_smoke: bool,
     #[arg(long)]
@@ -907,12 +1108,12 @@ pub struct SoupArgs {
     /// Optional explicit baseline anchor `.safetensors` path.
     #[arg(long)]
     pub anchor: Option<PathBuf>,
-    /// Comma-separated evaluation rulesets (`tenhou-hanchan,riichi-dev-openskill,mahjong-soul,m-league`).
-    #[arg(
-        long,
-        default_value = "tenhou-hanchan,riichi-dev-openskill,mahjong-soul,m-league"
-    )]
-    pub eval_rulesets: String,
+    /// Comma-separated evaluation rulesets (auto-detects 4P vs 3P Sanma from candidate checkpoints when omitted).
+    #[arg(long)]
+    pub eval_rulesets: Option<String>,
+    /// Explicitly run 3-seat symmetric duplicate Greedy Model Soup for 3-player Sanma checkpoints.
+    #[arg(long)]
+    pub sanma: bool,
     /// Number of 4-seat duplicate wall sets evaluated per ruleset.
     #[arg(long, visible_alias = "wall-sets", default_value_t = 16)]
     pub duplicate_seeds: usize,
@@ -969,6 +1170,9 @@ pub struct InitWeightsArgs {
     /// Strip `V_oracle` critic tensors on export (`Janri v2` pure inference checkpoint).
     #[arg(long)]
     pub strip_oracle_critic: bool,
+    /// Initialize 3-player Sanma `Janri v2` metadata (`num_players = 3`).
+    #[arg(long)]
+    pub sanma: bool,
     /// Destination `.safetensors` file path.
     #[arg(long)]
     pub output: PathBuf,
@@ -985,9 +1189,12 @@ pub struct BenchArgs {
     /// Optional `.safetensors` weights to benchmark neural forward throughput (uses `tiny_smoke(V2)` if omitted).
     #[arg(long)]
     pub weights: Option<PathBuf>,
-    /// Ruleset for state-machine benchmark.
-    #[arg(long, default_value = "tenhou-hanchan")]
-    pub ruleset: String,
+    /// Ruleset for state-machine benchmark (auto-detects `tenhou-sanma-hanchan` when `--sanma` or 3P `--weights` is given).
+    #[arg(long)]
+    pub ruleset: Option<String>,
+    /// Benchmark 3-player Sanma (`108`-tile wall + `Kita`).
+    #[arg(long)]
+    pub sanma: bool,
     /// Number of forward steps (each of size `--batch-size`) to time.
     #[arg(long, default_value_t = 256)]
     pub infer_steps: usize,
@@ -1074,8 +1281,19 @@ pub fn parse_ruleset_name(s: &str) -> Result<RulesetConfig> {
             Ok(RulesetConfig::riichi_dev_openskill())
         }
         "m-league" | "mleague" => Ok(RulesetConfig::m_league()),
+        "tenhou-sanma-hanchan" | "tenhou-sanma" | "sanma" | "sanma-hanchan" | "00b9" => {
+            Ok(RulesetConfig::tenhou_sanma_hanchan())
+        }
+        "tenhou-sanma-tonpu" | "sanma-tonpu" | "00b1" => Ok(RulesetConfig::tenhou_sanma_tonpu()),
+        "mahjong-soul-sanma" | "majsoul-sanma" | "mahjong-soul-sanma-hanchan" => {
+            Ok(RulesetConfig::mahjong_soul_sanma_hanchan())
+        }
+        "sanma-openskill" | "riichi-dev-sanma" => Ok(RulesetConfig::sanma_openskill()),
+        "sanma-marudori" | "tenhou-sanma-marudori" => {
+            Ok(RulesetConfig::tenhou_sanma_hanchan().with_tsumo_loss(false))
+        }
         _ => bail!(
-            "unknown ruleset '{s}': expected one of `tenhou-hanchan` (`tenhou`), `tenhou-tonpu`, `mahjong-soul` (`majsoul`), `mahjong-soul-tournament`, `riichi-dev-openskill` (`riichi-dev`, `openskill`), or `m-league` (`mleague`)"
+            "unknown ruleset '{s}': expected 4P (`tenhou-hanchan`, `tenhou-tonpu`, `mahjong-soul`, `mahjong-soul-tournament`, `riichi-dev-openskill`, `m-league`) or 3P Sanma (`tenhou-sanma-hanchan`, `tenhou-sanma-tonpu`, `majsoul-sanma`, `sanma-openskill`, `sanma-marudori`)"
         ),
     }
 }
@@ -1137,9 +1355,14 @@ fn configure_rayon_threads(threads: Option<usize>) {
 fn parse_ruleset_mix(
     rulesets_csv: Option<&str>,
     probs_csv: Option<&str>,
+    default_sanma: bool,
 ) -> Result<RulesetMixConfig> {
     let Some(r_str) = rulesets_csv else {
-        return Ok(RulesetMixConfig::v2_multi_ruleset());
+        return Ok(if default_sanma {
+            RulesetMixConfig::v2_sanma_multi_ruleset()
+        } else {
+            RulesetMixConfig::v2_multi_ruleset()
+        });
     };
     let names: Vec<&str> = r_str
         .split(',')
@@ -1171,7 +1394,10 @@ fn parse_ruleset_mix(
         vec![1.0 / (names.len() as f32); names.len()]
     };
 
+    let mut saw_4p = false;
+    let mut saw_3p = default_sanma;
     let mut mix = RulesetMixConfig {
+        is_sanma: default_sanma,
         tenhou_prob: 0.0,
         tonpu_prob: 0.0,
         openskill_prob: 0.0,
@@ -1184,34 +1410,61 @@ fn parse_ruleset_mix(
             bail!("negative ruleset probability {w} for '{name}'");
         }
         let norm = name.to_ascii_lowercase().replace('_', "-");
-        if norm == "dirichlet" {
+        if norm == "dirichlet" || norm == "sanma-dirichlet" {
+            if norm == "sanma-dirichlet" {
+                saw_3p = true;
+            }
             mix.dirichlet_prob += w;
         } else {
-            let _ = parse_ruleset_name(&norm)?;
+            let rs = parse_ruleset_name(&norm)?;
+            if rs.is_sanma() {
+                saw_3p = true;
+            } else {
+                saw_4p = true;
+            }
             match norm.as_str() {
-                "tenhou-hanchan" | "tenhou" | "00a9" => {
+                "tenhou-hanchan"
+                | "tenhou"
+                | "00a9"
+                | "tenhou-sanma-hanchan"
+                | "tenhou-sanma"
+                | "sanma"
+                | "sanma-hanchan"
+                | "00b9" => {
                     mix.tenhou_prob += w;
                 }
-                "tenhou-tonpu" | "tonpu" | "00a1" => {
+                "tenhou-tonpu" | "tonpu" | "00a1" | "tenhou-sanma-tonpu" | "sanma-tonpu"
+                | "00b1" => {
                     mix.tonpu_prob += w;
                 }
-                "riichi-dev-openskill" | "riichi-dev" | "openskill" => {
+                "riichi-dev-openskill"
+                | "riichi-dev"
+                | "openskill"
+                | "sanma-openskill"
+                | "riichi-dev-sanma" => {
                     mix.openskill_prob += w;
                 }
                 "mahjong-soul"
                 | "majsoul"
                 | "mahjong-soul-hanchan"
                 | "mahjong-soul-tournament"
-                | "majsoul-tournament" => {
+                | "majsoul-tournament"
+                | "mahjong-soul-sanma"
+                | "majsoul-sanma"
+                | "mahjong-soul-sanma-hanchan" => {
                     mix.majsoul_prob += w;
                 }
-                "m-league" | "mleague" => {
+                "m-league" | "mleague" | "sanma-marudori" | "tenhou-sanma-marudori" => {
                     mix.m_league_prob += w;
                 }
                 _ => unreachable!(),
             }
         }
     }
+    if saw_3p && saw_4p {
+        bail!("cannot mix 3-player Sanma and 4-player rulesets in --rulesets");
+    }
+    mix.is_sanma = saw_3p;
     Ok(mix)
 }
 
@@ -1276,10 +1529,6 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
     configure_rayon_threads(cli.command.requested_threads());
     match cli.command {
         Commands::Bot(args) => {
-            if args.seat >= 4 {
-                bail!("--seat must be in 0..=3, got {}", args.seat);
-            }
-            let rules = parse_ruleset_name(&args.ruleset)?;
             let use_cuda = effective_use_cuda(args.cuda);
             let engine = Arc::new(InferenceEngine::load_safetensors_on_device(
                 &args.weights,
@@ -1287,6 +1536,28 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 args.cuda_device,
                 args.bf16,
             )?);
+            let rules = match args.ruleset.as_deref() {
+                Some(rs) => parse_ruleset_name(rs)?,
+                None if args.sanma || engine.config().is_sanma() => {
+                    RulesetConfig::tenhou_sanma_hanchan()
+                }
+                None => RulesetConfig::tenhou_hanchan(),
+            };
+            if rules.is_sanma() && engine.generation() == ModelGeneration::V1 {
+                bail!(
+                    "Janri v1 supports 4-player Riichi only; pass a Janri v2 checkpoint for 3-player Sanma"
+                );
+            }
+            if !rules.is_sanma() && engine.config().is_sanma() {
+                bail!(
+                    "checkpoint '{}' is a 3-player Sanma model (num_players=3), cannot run on 4-player ruleset",
+                    args.weights.display()
+                );
+            }
+            let max_seats = rules.active_players() as u8;
+            if args.seat >= max_seats {
+                bail!("--seat must be in 0..={}, got {}", max_seats - 1, args.seat);
+            }
             let transport = if let Some(listen_addr) = args.tcp_listen {
                 BotTransport::TcpListen(listen_addr)
             } else if let Some(connect_addr) = args.tcp {
@@ -1315,9 +1586,6 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
             run_bot(engine, opts)
         }
         Commands::RiichiDev(args) => {
-            let explicit_ruleset_override = args.ruleset.is_some();
-            let ruleset_str = args.ruleset.as_deref().unwrap_or("riichi-dev-openskill");
-            let rules = parse_ruleset_name(ruleset_str)?;
             let use_cuda = effective_use_cuda(args.cuda);
             let engine = Arc::new(InferenceEngine::load_safetensors_on_device(
                 &args.weights,
@@ -1325,6 +1593,25 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 args.cuda_device,
                 args.bf16,
             )?);
+            let explicit_ruleset_override = args.ruleset.is_some();
+            let rules = match args.ruleset.as_deref() {
+                Some(rs) => parse_ruleset_name(rs)?,
+                None if args.sanma || engine.config().is_sanma() => {
+                    RulesetConfig::sanma_openskill()
+                }
+                None => RulesetConfig::riichi_dev_openskill(),
+            };
+            if rules.is_sanma() && engine.generation() == ModelGeneration::V1 {
+                bail!(
+                    "Janri v1 supports 4-player Riichi only; pass a Janri v2 checkpoint for 3-player Sanma"
+                );
+            }
+            if !rules.is_sanma() && engine.config().is_sanma() {
+                bail!(
+                    "checkpoint '{}' is a 3-player Sanma model (num_players=3), cannot run on 4-player ruleset",
+                    args.weights.display()
+                );
+            }
             let token = if args.token.trim().is_empty() {
                 std::env::var("JANRI_RIICHI_TOKEN").unwrap_or_default()
             } else {
@@ -1358,7 +1645,6 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
             run_riichi_dev_daemon(engine, cfg)
         }
         Commands::Review(args) => {
-            let rules = parse_ruleset_name(&args.ruleset)?;
             let use_cuda = effective_use_cuda(args.cuda);
             let engine = InferenceEngine::load_safetensors_on_device(
                 &args.weights,
@@ -1379,11 +1665,36 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
 
             let raw_text = read_log_file_text(&args.input)?;
             let (source_format, events) = convert_log_to_mjai_events(&raw_text)?;
+            let log_looks_sanma = events.iter().any(|e| match e {
+                janri_core::MjaiEvent::Kita { .. } => true,
+                janri_core::MjaiEvent::StartGame { names, .. } => names.len() == 3,
+                janri_core::MjaiEvent::StartKyoku { tehais, .. } => {
+                    !tehais[0][0].is_empty() && tehais[3][0].is_empty()
+                }
+                _ => false,
+            });
+            let (ruleset_label, rules) = match args.ruleset.as_deref() {
+                Some(rs) => (rs.to_string(), parse_ruleset_name(rs)?),
+                None if args.sanma || engine.config().is_sanma() || log_looks_sanma => (
+                    "tenhou-sanma-hanchan".to_string(),
+                    RulesetConfig::tenhou_sanma_hanchan(),
+                ),
+                None => (
+                    "tenhou-hanchan".to_string(),
+                    RulesetConfig::tenhou_hanchan(),
+                ),
+            };
+            if !rules.is_sanma() && engine.config().is_sanma() {
+                bail!(
+                    "checkpoint '{}' is a 3-player Sanma model (num_players=3), cannot review a 4-player ruleset",
+                    args.weights.display()
+                );
+            }
             let report = evaluate_game_review(
                 source_format,
                 &events,
                 rules,
-                &args.ruleset,
+                &ruleset_label,
                 args.seat,
                 &engine,
                 gating,
@@ -1418,7 +1729,11 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
         }
         Commands::VerifyLogs(args) => {
             configure_rayon_threads(args.threads);
-            let rules = parse_ruleset_name(&args.ruleset)?;
+            let rules = match args.ruleset.as_deref() {
+                Some(rs) => parse_ruleset_name(rs)?,
+                None if args.sanma => RulesetConfig::tenhou_sanma_hanchan(),
+                None => RulesetConfig::tenhou_hanchan(),
+            };
             let t0 = Instant::now();
             let mut report = verify_tenhou_directory_with_rules(&args.dir, args.limit, rules)?;
             if report.games_verified == 0
@@ -1463,13 +1778,12 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
         }
         Commands::EvalDuplicate(args) => {
             configure_rayon_threads(args.threads);
-            if !matches!(args.mode.as_str(), "1v3" | "4seat") {
+            if !matches!(args.mode.as_str(), "1v3" | "4seat" | "1v2" | "3seat") {
                 bail!(
-                    "unsupported --mode '{}': expected `1v3` (4-seat symmetric duplicate)",
+                    "unsupported --mode '{}': expected `1v3`/`4seat` (4P) or `1v2`/`3seat` (3P Sanma)",
                     args.mode
                 );
             }
-            let ruleset = parse_ruleset_name(&args.ruleset)?;
             let use_cuda = effective_use_cuda(args.cuda);
             let coordinator = match &args.worker_listen {
                 Some(addr) => Some(WorkerCoordinator::bind(WorkerCoordinatorConfig {
@@ -1480,8 +1794,36 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 })?),
                 None => None,
             };
-            let cand_eng = Arc::new(InferenceEngine::load_safetensors_on_device(
-                &args.challenger,
+            let mut cand_w =
+                JanriWeights::load_safetensors(&args.challenger)?.strip_oracle_critic();
+            let auto_sanma = args.sanma
+                || cand_w.config.is_sanma()
+                || matches!(args.mode.as_str(), "1v2" | "3seat");
+            let (ruleset_label, ruleset) = match args.ruleset.as_deref() {
+                Some(rs) => (rs.to_string(), parse_ruleset_name(rs)?),
+                None if auto_sanma => (
+                    "tenhou-sanma-hanchan".to_string(),
+                    RulesetConfig::tenhou_sanma_hanchan(),
+                ),
+                None => (
+                    "tenhou-hanchan".to_string(),
+                    RulesetConfig::tenhou_hanchan(),
+                ),
+            };
+            if ruleset.is_sanma() {
+                if cand_w.config.generation != ModelGeneration::V2 {
+                    bail!("3-player Sanma eval-duplicate Challenger must be ModelGeneration::V2");
+                }
+                cand_w.adapt_4p_to_3p_sanma()?;
+            } else if cand_w.config.is_sanma() {
+                bail!(
+                    "Challenger '{}' is a 3-player Sanma model (num_players=3), cannot evaluate on 4-player ruleset '{}'",
+                    args.challenger.display(),
+                    ruleset_label
+                );
+            }
+            let cand_eng = Arc::new(InferenceEngine::from_weights_on_device(
+                cand_w,
                 use_cuda,
                 args.cuda_device,
                 args.bf16,
@@ -1489,8 +1831,22 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
             let base_eng = if args.challenger == args.anchor {
                 Arc::clone(&cand_eng)
             } else {
-                Arc::new(InferenceEngine::load_safetensors_on_device(
-                    &args.anchor,
+                let mut base_w =
+                    JanriWeights::load_safetensors(&args.anchor)?.strip_oracle_critic();
+                if ruleset.is_sanma() {
+                    if base_w.config.generation != ModelGeneration::V2 {
+                        bail!("3-player Sanma eval-duplicate Anchor must be ModelGeneration::V2");
+                    }
+                    base_w.adapt_4p_to_3p_sanma()?;
+                } else if base_w.config.is_sanma() {
+                    bail!(
+                        "Anchor '{}' is a 3-player Sanma model (num_players=3), cannot evaluate on 4-player ruleset '{}'",
+                        args.anchor.display(),
+                        ruleset_label
+                    );
+                }
+                Arc::new(InferenceEngine::from_weights_on_device(
+                    base_w,
                     use_cuda,
                     args.cuda_device,
                     args.bf16,
@@ -1506,7 +1862,10 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
             let _base_queue;
             let (cand_client, base_client): (BatchClient, BatchClient) =
                 if challenger_search.is_some() {
-                    let active_games = args.duplicate_seeds.max(1).saturating_mul(4);
+                    let active_games = args
+                        .duplicate_seeds
+                        .max(1)
+                        .saturating_mul(ruleset.active_players());
                     let worker_threads = rayon::current_num_threads().max(1);
                     let max_in_flight = args
                         .num_envs
@@ -1617,7 +1976,7 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 };
                 let cand_lbl = args.challenger_label.unwrap_or(default_cand_lbl);
                 let base_lbl = args.anchor_label.unwrap_or(default_base_lbl);
-                let md_text = report.render_markdown_details(&cand_lbl, &base_lbl, &args.ruleset);
+                let md_text = report.render_markdown_details(&cand_lbl, &base_lbl, &ruleset_label);
                 fs::write(&md_path, md_text)?;
             }
             Ok(())
@@ -1811,14 +2170,114 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
+        Commands::TrainPackV2Shards(args) => {
+            configure_rayon_threads(args.threads);
+            let rules = match args.ruleset.as_deref() {
+                Some(rs) => parse_ruleset_name(rs)?,
+                None if args.sanma => RulesetConfig::tenhou_sanma_hanchan(),
+                None => RulesetConfig::tenhou_hanchan(),
+            };
+            let train_out_dir = args.out_dir.join("train");
+            let val_out_dir = args.val_out_dir.unwrap_or_else(|| args.out_dir.join("val"));
+            let cfg = V2ShardPackConfig {
+                input_paths: args.mjson_dir,
+                train_out_dir,
+                val_out_dir,
+                games_per_shard: args.games_per_shard,
+                require_tenhou_phoenix: args.require_phoenix,
+                min_year: args.min_year,
+                max_train_year: Some(args.max_train_year),
+                fallback_val_ratio: args.fallback_val_ratio,
+                max_games: args.max_games,
+                rules,
+                seed: args.seed,
+            };
+            let report = pack_tenhou_to_v2_shards(&cfg)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        Commands::TrainV2Sl(args) => {
+            configure_rayon_threads(args.threads);
+            let rules = match args.ruleset.as_deref() {
+                Some(rs) => parse_ruleset_name(rs)?,
+                None if args.sanma => RulesetConfig::tenhou_sanma_hanchan(),
+                None => RulesetConfig::tenhou_hanchan(),
+            };
+            let is_sanma = args.sanma || rules.is_sanma();
+            let model_config = match (is_sanma, args.tiny_smoke) {
+                (true, true) => ModelConfig::tiny_sanma_smoke(),
+                (true, false) => ModelConfig::v2_sanma_default(),
+                (false, true) => ModelConfig::tiny_smoke(ModelGeneration::V2),
+                (false, false) => ModelConfig::v2_default(),
+            };
+            let cfg = V2SlConfig {
+                train_shard_paths: args.shard_dir,
+                val_shard_paths: args.val_shard_dir,
+                init_weights_path: args.init_weights,
+                model_config,
+                microbatch_kyokus: args.microbatch_kyokus,
+                grad_accum_per_gpu: args.grad_accum_per_gpu,
+                max_steps: args.max_steps,
+                warmup_steps: args.warmup_steps,
+                peak_muon_lr: args.peak_muon_lr,
+                min_muon_lr: args.min_muon_lr,
+                peak_adamw_actor_lr: args.peak_lr_actor,
+                peak_adamw_critic_lr: args.peak_lr_critic,
+                muon_momentum: args.muon_momentum,
+                actor_weight_decay: args.wd_actor,
+                critic_weight_decay: args.wd_critic,
+                q_loss_coef: args.q_loss_coef,
+                aux_loss_coef: args.aux_loss_coef,
+                max_grad_norm: args.max_grad_norm,
+                ema_decay: args.ema_decay,
+                tail_ema_decay: args.tail_ema_decay,
+                elite_tail_fraction: args.elite_tail_fraction,
+                elite_mix_prob: args.elite_mix_prob,
+                elite_min_year: args.elite_min_year,
+                elite_min_eb_pt: args.elite_min_eb_pt,
+                suit_augment: !args.no_suit_augment,
+                alpha_min: args.alpha_min,
+                alpha_max: args.alpha_max,
+                val_interval: args.val_interval,
+                max_val_kyokus: args.max_val_kyokus,
+                eval_anchor_path: args.eval_anchor,
+                eval_interval: args.eval_interval,
+                eval_wall_sets: args.eval_wall_sets,
+                log_interval: args.log_interval,
+                checkpoint_interval: args.checkpoint_interval,
+                resume: args.resume,
+                save_dir: args.save_dir,
+                use_cuda: effective_use_cuda(args.cuda),
+                cuda_devices: parse_cuda_devices(args.cuda_device, args.cuda_devices.as_deref())?,
+                use_bf16: args.bf16,
+                allow_pure_cpu_smoke: args.allow_pure_cpu_smoke || args.tiny_smoke,
+                rules,
+                seed: args.seed,
+                output_dtype: if args.save_bf16 {
+                    SafetensorsDtype::BF16
+                } else {
+                    SafetensorsDtype::F32
+                },
+                strip_oracle_critic_on_output: args.strip_oracle_critic,
+                output_path: args.output,
+            };
+            let report = run_v2_sl(&cfg)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
         Commands::TrainV2Vrpo(args) => {
             configure_rayon_threads(args.threads);
-            let ruleset_mix =
-                parse_ruleset_mix(args.rulesets.as_deref(), args.ruleset_probs.as_deref())?;
-            let model_config = if args.tiny_smoke {
-                ModelConfig::tiny_smoke(ModelGeneration::V2)
-            } else {
-                ModelConfig::v2_default()
+            let ruleset_mix = parse_ruleset_mix(
+                args.rulesets.as_deref(),
+                args.ruleset_probs.as_deref(),
+                args.sanma,
+            )?;
+            let is_sanma = args.sanma || ruleset_mix.is_sanma;
+            let model_config = match (is_sanma, args.tiny_smoke) {
+                (true, true) => ModelConfig::tiny_sanma_smoke(),
+                (true, false) => ModelConfig::v2_sanma_default(),
+                (false, true) => ModelConfig::tiny_smoke(ModelGeneration::V2),
+                (false, false) => ModelConfig::v2_default(),
             };
             let has_stage_a_source = args.distill_teacher.is_some() || !args.mjson_bc.is_empty();
             let distill_epochs = match args.distill_epochs {
@@ -1830,6 +2289,7 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
             let warmup_critic_epochs = match args.warmup_critic_epochs {
                 Some(n) => n,
                 None if args.tiny_smoke => 0,
+                None if is_sanma => 5,
                 None if has_stage_a_source || args.init_weights.is_some() => 2,
                 None => 1,
             };
@@ -1838,9 +2298,30 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 for item in rs_list.split(',') {
                     let t = item.trim();
                     if !t.is_empty() {
-                        eval_rulesets.push((t.to_string(), parse_ruleset_name(t)?));
+                        let rs = parse_ruleset_name(t)?;
+                        if rs.is_sanma() != is_sanma {
+                            bail!(
+                                "--eval-rulesets '{}' num_players ({}) mismatches train-v2-vrpo mode (is_sanma={is_sanma})",
+                                t,
+                                rs.num_players
+                            );
+                        }
+                        eval_rulesets.push((t.to_string(), rs));
                     }
                 }
+            } else if is_sanma {
+                eval_rulesets.push((
+                    "tenhou-sanma-hanchan".to_string(),
+                    RulesetConfig::tenhou_sanma_hanchan(),
+                ));
+                eval_rulesets.push((
+                    "sanma-openskill".to_string(),
+                    RulesetConfig::sanma_openskill(),
+                ));
+                eval_rulesets.push((
+                    "majsoul-sanma".to_string(),
+                    RulesetConfig::mahjong_soul_sanma_hanchan(),
+                ));
             } else {
                 eval_rulesets.push((
                     "tenhou-hanchan".to_string(),
@@ -1851,16 +2332,41 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                     RulesetConfig::riichi_dev_openskill(),
                 ));
             }
+            let pfsp_ratio = args
+                .pfsp_ratio
+                .unwrap_or(if is_sanma { 0.45 } else { 0.15 });
+            let muon_lr = args
+                .muon_lr
+                .unwrap_or(if is_sanma { 4.0e-5 } else { 1.0e-4 });
+            let muon_critic_lr =
+                args.muon_critic_lr
+                    .unwrap_or(if is_sanma { 1.2e-4 } else { 2.0e-4 });
+            let lr_actor = args
+                .lr_actor
+                .unwrap_or(if is_sanma { 2.2e-5 } else { 6.0e-5 });
+            let ema_decay = args
+                .ema_decay
+                .unwrap_or(if is_sanma { 0.9998 } else { 0.999 });
+            let worker_sync_every = args
+                .worker_sync_every
+                .unwrap_or(if is_sanma { 2 } else { 1 })
+                .max(1);
+            let critic_epochs_per_rollout =
+                args.critic_epochs
+                    .unwrap_or(if args.tiny_smoke { 0 } else { 2 });
+
+            let max_table_seats = if is_sanma { 3 } else { 4 };
             let seat_assignment = SeatAssignmentConfig {
-                self_play_seat_prob: (1.0 - args.pfsp_ratio).clamp(0.0, 1.0),
+                self_play_seat_prob: (1.0 - pfsp_ratio).clamp(0.0, 1.0),
                 pfsp_power: args.pfsp_power,
-                min_learner_seats: args.min_learner_seats.clamp(1, 4),
+                min_learner_seats: args.min_learner_seats.clamp(1, max_table_seats),
                 examiner_floor_prob: args.examiner_floor_prob.clamp(0.0, 1.0),
                 active_cohort_size: args.active_league_cohort,
             };
             let distill_optim = V2MuonAdamwConfig {
                 muon_lr: args.distill_muon_lr,
-                adamw_actor_lr: (args.distill_muon_lr * 0.25).max(args.lr_actor),
+                muon_critic_lr: args.distill_muon_lr.max(muon_critic_lr),
+                adamw_actor_lr: (args.distill_muon_lr * 0.25).max(lr_actor),
                 adamw_critic_lr: args.lr_critic.max(3.0e-4),
                 actor_weight_decay: 1.0e-2,
                 critic_weight_decay: args.wd_critic,
@@ -1871,30 +2377,32 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
             };
             let critic_optim = V2MuonAdamwConfig {
                 muon_lr: 0.0,
+                muon_critic_lr: muon_critic_lr.max(3.0e-4),
                 adamw_actor_lr: 0.0,
                 adamw_critic_lr: args.lr_critic.max(3.0e-4),
                 actor_weight_decay: 0.0,
                 critic_weight_decay: args.wd_critic,
                 max_grad_norm: args.max_grad_norm,
-                ema_decay: 0.0,
+                ema_decay,
                 freeze_actor: true,
                 ..V2MuonAdamwConfig::critic_warmup()
             };
             let rl_optim = V2MuonAdamwConfig {
-                muon_lr: args.muon_lr,
-                adamw_actor_lr: args.lr_actor,
+                muon_lr,
+                muon_critic_lr,
+                adamw_actor_lr: lr_actor,
                 adamw_critic_lr: args.lr_critic,
                 actor_weight_decay: args.wd_actor,
                 critic_weight_decay: args.wd_critic,
                 max_grad_norm: args.max_grad_norm,
-                ema_decay: args.ema_decay,
+                ema_decay,
                 freeze_actor: false,
                 ..V2MuonAdamwConfig::soft_vrpo_rl()
             };
             let cooldown = RlCooldownSchedule {
                 tail_fraction: args.tail_fraction.clamp(0.0, 1.0),
                 tail_lr_scale: args.tail_lr_scale,
-                ema_decay: args.ema_decay,
+                ema_decay,
                 tail_ema_decay: args.tail_ema_decay,
                 ..RlCooldownSchedule::default()
             };
@@ -1918,6 +2426,10 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 clip_eps: args.clip_eps,
                 q_loss_coef: args.q_loss_coef,
                 aux_loss_coef: args.aux_loss_coef,
+                q_boost_mix: args.q_boost_mix.clamp(0.0, 1.0),
+                critic_replay_kyokus: args.critic_replay_kyokus,
+                critic_epochs_per_rollout,
+                raw_score_bonus_per_10k: args.raw_score_bonus,
                 distill_optim,
                 critic_optim,
                 rl_optim,
@@ -1935,10 +2447,11 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 model_config,
                 use_cuda: effective_use_cuda(args.cuda),
                 cuda_device: args.cuda_device,
+                cuda_devices: parse_cuda_devices(args.cuda_device, args.cuda_devices.as_deref())?,
                 use_bf16: args.bf16,
                 worker_listen: args.worker_listen,
                 worker_token: args.worker_token,
-                worker_sync_every: args.worker_sync_every.max(1),
+                worker_sync_every,
                 allow_pure_cpu_smoke: args.allow_pure_cpu_smoke || args.tiny_smoke,
                 seed: args.seed,
                 eval_anchor_path: args.eval_anchor,
@@ -1966,15 +2479,47 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
         }
         Commands::Soup(args) => {
             configure_rayon_threads(args.threads);
+            let detected_sanma = if args.sanma {
+                true
+            } else if let Some(ref ap) = args.anchor {
+                JanriWeights::load_safetensors(ap)
+                    .map(|w| w.config.is_sanma())
+                    .unwrap_or(false)
+            } else if let Ok(cands) = discover_soup_candidates(&args.candidates_dir, &args.pattern)
+                && let Some(first) = cands.first()
+            {
+                JanriWeights::load_safetensors(first)
+                    .map(|w| w.config.is_sanma())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+
             let mut eval_rulesets = Vec::new();
-            for item in args.eval_rulesets.split(',') {
-                let t = item.trim();
-                if !t.is_empty() {
-                    eval_rulesets.push(parse_ruleset_name(t)?);
+            if let Some(ref rs_csv) = args.eval_rulesets {
+                for item in rs_csv.split(',') {
+                    let t = item.trim();
+                    if !t.is_empty() {
+                        eval_rulesets.push(parse_ruleset_name(t)?);
+                    }
                 }
-            }
-            if eval_rulesets.is_empty() {
-                bail!("--eval-rulesets must specify at least 1 ruleset");
+                if eval_rulesets.is_empty() {
+                    bail!("--eval-rulesets must specify at least 1 ruleset");
+                }
+            } else if detected_sanma {
+                eval_rulesets = vec![
+                    RulesetConfig::tenhou_sanma_hanchan(),
+                    RulesetConfig::sanma_openskill(),
+                    RulesetConfig::mahjong_soul_sanma_hanchan(),
+                    RulesetConfig::tenhou_sanma_hanchan().with_tsumo_loss(false),
+                ];
+            } else {
+                eval_rulesets = vec![
+                    RulesetConfig::tenhou_hanchan(),
+                    RulesetConfig::riichi_dev_openskill(),
+                    RulesetConfig::mahjong_soul_hanchan(),
+                    RulesetConfig::m_league(),
+                ];
             }
             let cfg = SoupConfig {
                 candidates_dir: args.candidates_dir,
@@ -2008,11 +2553,18 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
         }
         Commands::InitWeights(args) => {
             let generation = parse_generation_name(&args.generation)?;
-            let cfg = match (generation, args.tiny_smoke) {
-                (ModelGeneration::V1, true) => ModelConfig::tiny_smoke(ModelGeneration::V1),
-                (ModelGeneration::V2, true) => ModelConfig::tiny_smoke(ModelGeneration::V2),
-                (ModelGeneration::V1, false) => ModelConfig::v1_default(),
-                (ModelGeneration::V2, false) => ModelConfig::v2_default(),
+            if args.sanma && generation == ModelGeneration::V1 {
+                bail!(
+                    "Janri v1 supports 4-player Riichi only; use --generation v2 --sanma for 3-player Sanma"
+                );
+            }
+            let cfg = match (generation, args.sanma, args.tiny_smoke) {
+                (ModelGeneration::V1, _, true) => ModelConfig::tiny_smoke(ModelGeneration::V1),
+                (ModelGeneration::V1, _, false) => ModelConfig::v1_default(),
+                (ModelGeneration::V2, true, true) => ModelConfig::tiny_sanma_smoke(),
+                (ModelGeneration::V2, true, false) => ModelConfig::v2_sanma_default(),
+                (ModelGeneration::V2, false, true) => ModelConfig::tiny_smoke(ModelGeneration::V2),
+                (ModelGeneration::V2, false, false) => ModelConfig::v2_default(),
             };
             let weights = JanriWeights::init(cfg, args.seed);
             let total_params = if args.strip_oracle_critic && weights.config.has_oracle_critic {
@@ -2043,7 +2595,20 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
         }
         Commands::Bench(args) => {
             configure_rayon_threads(args.threads);
-            let rules = parse_ruleset_name(&args.ruleset)?;
+            let use_cuda = effective_use_cuda(args.cuda);
+            let devices = parse_cuda_devices(args.cuda_device, args.cuda_devices.as_deref())?;
+            let bsz = args.batch_size.max(1);
+            let loaded_weights = match args.weights {
+                Some(ref p) => Some(JanriWeights::load_safetensors(p)?),
+                None => None,
+            };
+            let weights_is_sanma = loaded_weights.as_ref().is_some_and(|w| w.config.is_sanma());
+            let rules = match args.ruleset.as_deref() {
+                Some(rs) => parse_ruleset_name(rs)?,
+                None if args.sanma || weights_is_sanma => RulesetConfig::tenhou_sanma_hanchan(),
+                None => RulesetConfig::tenhou_hanchan(),
+            };
+            let p_u8 = rules.active_players() as u8;
 
             // 1. Single-core primitive microbenchmarks (`ns/call` & `µs/call`).
             run_primitive_microbenchmarks(rules);
@@ -2063,7 +2628,7 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                     while !game.is_game_over {
                         kyokus += 1;
                         while game.kyoku.phase != DecisionPhase::Finished {
-                            for seat in 0..4u8 {
+                            for seat in 0..p_u8 {
                                 let m = game.kyoku.legal_actions(seat);
                                 if !m.is_empty() {
                                     decisions += 1;
@@ -2087,17 +2652,17 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
             let sm_secs = t_sm.elapsed().as_secs_f64().max(1e-6);
 
             // 3. Neural inference benchmark (`steps/sec` & `decisions/sec`).
-            let use_cuda = effective_use_cuda(args.cuda);
-            let devices = parse_cuda_devices(args.cuda_device, args.cuda_devices.as_deref())?;
-            let bsz = args.batch_size.max(1);
-            let engine = match args.weights {
-                Some(ref p) => {
-                    let loaded = JanriWeights::load_safetensors(p)?;
+            let engine = match loaded_weights {
+                Some(loaded) => {
                     InferenceEngine::from_weights_on_devices(loaded, use_cuda, &devices, args.bf16)?
                 }
                 None => {
-                    let init_w =
-                        JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 2026);
+                    let init_mc = if rules.is_sanma() {
+                        ModelConfig::tiny_sanma_smoke()
+                    } else {
+                        ModelConfig::tiny_smoke(ModelGeneration::V2)
+                    };
+                    let init_w = JanriWeights::init(init_mc, 2026);
                     InferenceEngine::from_weights_on_devices(init_w, use_cuda, &devices, args.bf16)?
                 }
             };
@@ -2265,12 +2830,13 @@ fn run_primitive_microbenchmarks(rules: RulesetConfig) {
         x
     };
 
+    let p_u8 = rules.active_players() as u8;
     for g_idx in 0..24_u64 {
         let mut game = GameState::new(rules, 0xCAFE_0000 + g_idx);
         let mut step_idx = 0usize;
         while !game.is_game_over && snapshots.len() < 512 {
             while game.kyoku.phase != DecisionPhase::Finished && snapshots.len() < 512 {
-                for seat in 0..4u8 {
+                for seat in 0..p_u8 {
                     let m = game.kyoku.legal_actions(seat);
                     if !m.is_empty() {
                         step_idx += 1;
@@ -2294,30 +2860,32 @@ fn run_primitive_microbenchmarks(rules: RulesetConfig) {
         }
     }
 
-    // 1. `compute_shanten(&counts, num_melds)`
+    // 1. `compute_shanten_for_players(&counts, num_melds, num_players)`
     let shanten_iters = 2_000_000usize;
     let mut shanten_sink = 0i64;
     let t_sh = Instant::now();
     for i in 0..shanten_iters {
         let sample = &hand_samples[i % hand_samples.len()];
-        let s = compute_shanten(
+        let s = compute_shanten_for_players(
             std::hint::black_box(&sample.0),
             std::hint::black_box(sample.1),
+            rules.num_players,
         );
         shanten_sink += i64::from(std::hint::black_box(s));
     }
     let shanten_ns = t_sh.elapsed().as_secs_f64() * 1e9 / (shanten_iters as f64);
     std::hint::black_box(shanten_sink);
 
-    // 2. `compute_shanten_and_ukeire(&counts, num_melds)`
+    // 2. `compute_shanten_and_ukeire_for_players(&counts, num_melds, num_players)`
     let ukeire_iters = 1_000_000usize;
     let mut ukeire_sink = 0u64;
     let t_uk = Instant::now();
     for i in 0..ukeire_iters {
         let sample = &hand_samples[i % hand_samples.len()];
-        let res = compute_shanten_and_ukeire(
+        let res = compute_shanten_and_ukeire_for_players(
             std::hint::black_box(&sample.0),
             std::hint::black_box(sample.1),
+            rules.num_players,
         );
         ukeire_sink ^= std::hint::black_box(res.ukeire_mask) ^ (res.shanten as u64);
     }
@@ -2393,6 +2961,7 @@ fn run_primitive_microbenchmarks(rules: RulesetConfig) {
             is_tenhou: false,
             is_chiihou: false,
             total_aka_count: 1,
+            kita_count: 0,
             dora_indicators: &dora_ind,
             ura_dora_indicators: &ura_ind,
             rules: scoring_rules,
@@ -2414,6 +2983,7 @@ fn run_primitive_microbenchmarks(rules: RulesetConfig) {
             is_tenhou: false,
             is_chiihou: false,
             total_aka_count: 2,
+            kita_count: 0,
             dora_indicators: &dora_ind,
             ura_dora_indicators: &ura_ind,
             rules: scoring_rules,
@@ -2435,6 +3005,7 @@ fn run_primitive_microbenchmarks(rules: RulesetConfig) {
             is_tenhou: false,
             is_chiihou: false,
             total_aka_count: 0,
+            kita_count: 0,
             dora_indicators: &dora_ind,
             ura_dora_indicators: &[],
             rules: scoring_rules,
@@ -2456,6 +3027,7 @@ fn run_primitive_microbenchmarks(rules: RulesetConfig) {
             is_tenhou: false,
             is_chiihou: false,
             total_aka_count: 1,
+            kita_count: 0,
             dora_indicators: &dora_ind,
             ura_dora_indicators: &[],
             rules: scoring_rules,
@@ -2477,6 +3049,7 @@ fn run_primitive_microbenchmarks(rules: RulesetConfig) {
             is_tenhou: false,
             is_chiihou: false,
             total_aka_count: 0,
+            kita_count: 0,
             dora_indicators: &dora_ind,
             ura_dora_indicators: &[],
             rules: scoring_rules,
@@ -2498,6 +3071,7 @@ fn run_primitive_microbenchmarks(rules: RulesetConfig) {
             is_tenhou: false,
             is_chiihou: false,
             total_aka_count: 0,
+            kita_count: 0,
             dora_indicators: &dora_ind,
             ura_dora_indicators: &ura_ind,
             rules: scoring_rules,
@@ -2519,6 +3093,7 @@ fn run_primitive_microbenchmarks(rules: RulesetConfig) {
             is_tenhou: false,
             is_chiihou: false,
             total_aka_count: 0,
+            kita_count: 0,
             dora_indicators: &dora_ind,
             ura_dora_indicators: &[],
             rules: scoring_rules,
@@ -2540,6 +3115,7 @@ fn run_primitive_microbenchmarks(rules: RulesetConfig) {
             is_tenhou: false,
             is_chiihou: false,
             total_aka_count: 0,
+            kita_count: 0,
             dora_indicators: &dora_ind,
             ura_dora_indicators: &ura_ind,
             rules: scoring_rules,
@@ -2572,7 +3148,7 @@ fn run_primitive_microbenchmarks(rules: RulesetConfig) {
         let mut game = GameState::new(rules, 0xABCD_0000 + g_idx);
         while !game.is_game_over {
             while game.kyoku.phase != DecisionPhase::Finished {
-                for seat in 0..4u8 {
+                for seat in 0..p_u8 {
                     let m = game.kyoku.legal_actions(seat);
                     if !m.is_empty() {
                         single_core_decisions += 1;
@@ -4647,6 +5223,624 @@ mod tests {
         )
         .unwrap();
         assert!(dup_out.is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_sanma_v2_cli_auto_routing_bot_kita_riichi_dev_review_and_train() {
+        use crate::riichi_dev::compute_hero_final_rank_for_players;
+
+        // 1) Sanma ruleset parser & 3P/4P mix guard
+        assert_eq!(
+            parse_ruleset_name("tenhou-sanma-hanchan").unwrap(),
+            RulesetConfig::tenhou_sanma_hanchan()
+        );
+        assert_eq!(
+            parse_ruleset_name("00b9").unwrap(),
+            RulesetConfig::tenhou_sanma_hanchan()
+        );
+        assert_eq!(
+            parse_ruleset_name("tenhou-sanma-tonpu").unwrap(),
+            RulesetConfig::tenhou_sanma_tonpu()
+        );
+        assert_eq!(
+            parse_ruleset_name("majsoul-sanma").unwrap(),
+            RulesetConfig::mahjong_soul_sanma_hanchan()
+        );
+        assert_eq!(
+            parse_ruleset_name("sanma-openskill").unwrap(),
+            RulesetConfig::sanma_openskill()
+        );
+        assert!(!parse_ruleset_name("sanma-marudori").unwrap().tsumo_loss);
+        assert!(
+            parse_ruleset_mix(Some("tenhou-hanchan,tenhou-sanma-hanchan"), None, false).is_err(),
+            "mixing 4P and 3P rulesets must be rejected"
+        );
+        assert_eq!(
+            compute_hero_final_rank_for_players([-3_000, 72_000, 36_000, 0], 0, 3),
+            3
+        );
+
+        let tmp = unique_cli_test_dir("sanma_v2_cli_e2e");
+
+        // 2) `init-weights --generation v1 --sanma` MUST fail (V1 is 4P-only); V2 4P & V2 3P succeed!
+        let bad_v1_sanma = execute_cli(
+            Cli::try_parse_from([
+                "janri",
+                "init-weights",
+                "--generation",
+                "v1",
+                "--sanma",
+                "--tiny-smoke",
+                "--output",
+                tmp.join("bad_v1.safetensors").to_str().unwrap(),
+            ])
+            .unwrap(),
+        );
+        assert!(bad_v1_sanma.is_err());
+
+        let four_p_v2 = tmp.join("four_p_v2.safetensors");
+        execute_cli(
+            Cli::try_parse_from([
+                "janri",
+                "init-weights",
+                "--generation",
+                "v2",
+                "--tiny-smoke",
+                "--strip-oracle-critic",
+                "--output",
+                four_p_v2.to_str().unwrap(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            JanriWeights::load_safetensors(&four_p_v2)
+                .unwrap()
+                .config
+                .num_players,
+            4
+        );
+
+        let sanma_init_v2 = tmp.join("sanma_init_v2.safetensors");
+        execute_cli(
+            Cli::try_parse_from([
+                "janri",
+                "init-weights",
+                "--generation",
+                "v2",
+                "--sanma",
+                "--tiny-smoke",
+                "--strip-oracle-critic",
+                "--output",
+                sanma_init_v2.to_str().unwrap(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let mut w_sanma_kita = JanriWeights::load_safetensors(&sanma_init_v2).unwrap();
+        assert_eq!(w_sanma_kita.config.num_players, 3);
+        // Bias global slot 2 (`682: KITA`) strongly positive to verify live bot `{"type":"kita"}` emission!
+        w_sanma_kita
+            .get_mut("ftt.readout.global.bias")
+            .expect("ftt.readout.global.bias")
+            .data[2] = 30.0;
+        w_sanma_kita
+            .save_safetensors(&sanma_init_v2, SafetensorsDtype::F32, true)
+            .unwrap();
+
+        // 3) Live 3-player Sanma `mjai` bot session (`"nuki"` ingestion + `"kita"` emission + `riichi.dev` alignment)!
+        let eng_sanma = InferenceEngine::load_safetensors(&sanma_init_v2, false, false).unwrap();
+        let mut sanma_sess = LiveMjaiSession::new(
+            1,
+            RulesetConfig::tenhou_sanma_hanchan(),
+            RankWeights::TENHOU_SANMA,
+            InferenceGatingConfig::default(),
+            None,
+        );
+        for line in [
+            r#"{"type":"start_game","id":1,"names":["East0","HeroSouth1","West2"]}"#,
+            r#"{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"dora_marker":"1m","scores":[35000,35000,35000],"tehais":[["?","?","?","?","?","?","?","?","?","?","?","?","?"],["1m","9m","1p","2p","3p","4p","5pr","6p","2s","3s","4s","E","E"],["?","?","?","?","?","?","?","?","?","?","?","?","?"]]}"#,
+            r#"{"type":"tsumo","actor":0,"pai":"?"}"#,
+            r#"{"type":"nuki","actor":0}"#,
+            r#"{"type":"tsumo","actor":0,"pai":"?"}"#,
+            r#"{"type":"dahai","actor":0,"pai":"9s","tsumogiri":true}"#,
+        ] {
+            let resp =
+                handle_mjai_json_line(&mut sanma_sess, &eng_sanma, line, "JanriSanma", "default")
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(resp, r#"{"type":"none"}"#);
+        }
+        assert_eq!(
+            sanma_sess.kyoku.as_ref().unwrap().players[0].kita_count,
+            1,
+            "opponent nuki without pai field must increment kita_count"
+        );
+
+        let hero_kita_resp = handle_mjai_json_line(
+            &mut sanma_sess,
+            &eng_sanma,
+            r#"{"type":"tsumo","actor":1,"pai":"N"}"#,
+            "JanriSanma",
+            "default",
+        )
+        .unwrap()
+        .unwrap();
+        let kita_json: Value = serde_json::from_str(&hero_kita_resp).unwrap();
+        assert_eq!(kita_json["type"], "kita");
+        assert_eq!(kita_json["actor"], 1);
+        assert_eq!(kita_json["pai"], "N");
+
+        // Verify `riichi.dev` zero-forfeit alignment between `"kita"` and server `"nuki"` + `V2RingHistory::probe` fallback!
+        let allowed_nuki = vec![
+            json!({"type": "nuki", "actor": 1}),
+            json!({"type": "dahai", "actor": 1, "pai": "N", "tsumogiri": true}),
+        ];
+        let aligned_nuki = build_riichi_dev_response_json(
+            &MjaiEvent::Kita {
+                actor: 1,
+                pai: "N".into(),
+            },
+            "req_sanma_kita",
+            Some(&allowed_nuki),
+            None,
+            &sanma_sess,
+            &eng_sanma,
+        )
+        .unwrap();
+        assert_eq!(aligned_nuki["type"], "nuki");
+        assert_eq!(aligned_nuki["request_id"], "req_sanma_kita");
+
+        let fb_kita = build_riichi_dev_response_json(
+            &MjaiEvent::Dahai {
+                actor: 1,
+                pai: "9p".into(),
+                tsumogiri: false,
+            },
+            "req_sanma_fb",
+            Some(&[
+                json!({"type": "kita", "actor": 1, "pai": "N"}),
+                json!({"type": "dahai", "actor": 1, "pai": "1m", "tsumogiri": false}),
+            ]),
+            None,
+            &sanma_sess,
+            &eng_sanma,
+        )
+        .unwrap();
+        assert_eq!(fb_kita["type"], "kita");
+        assert_eq!(fb_kita["request_id"], "req_sanma_fb");
+
+        // 4) Full CLI `train-v2-vrpo --sanma --init-weights <4p_v2>` -> auto-detected `eval-duplicate` -> `soup` -> `review` -> `bench`!
+        let ckpt_dir = tmp.join("vrpo_sanma_ckpt");
+        let vrpo_3p_out = tmp.join("vrpo_sanma_out.safetensors");
+        execute_cli(
+            Cli::try_parse_from([
+                "janri",
+                "train-v2-vrpo",
+                "--sanma",
+                "--tiny-smoke",
+                "--init-weights",
+                four_p_v2.to_str().unwrap(),
+                "--epochs",
+                "1",
+                "--games-per-epoch",
+                "2",
+                "--microbatch-kyokus",
+                "2",
+                "--grad-accum-steps",
+                "1",
+                "--ppo-epochs",
+                "1",
+                "--save-dir",
+                ckpt_dir.to_str().unwrap(),
+                "--tail-fraction",
+                "1.0",
+                "--output",
+                vrpo_3p_out.to_str().unwrap(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            JanriWeights::load_safetensors(&vrpo_3p_out)
+                .unwrap()
+                .config
+                .num_players,
+            3
+        );
+
+        // Evaluating a 3P Challenger on an explicit 4P `--ruleset` MUST be rejected!
+        assert!(
+            execute_cli(
+                Cli::try_parse_from([
+                    "janri",
+                    "eval-duplicate",
+                    "--challenger",
+                    vrpo_3p_out.to_str().unwrap(),
+                    "--anchor",
+                    vrpo_3p_out.to_str().unwrap(),
+                    "--ruleset",
+                    "tenhou-hanchan",
+                    "--duplicate-seeds",
+                    "1",
+                ])
+                .unwrap(),
+            )
+            .is_err()
+        );
+
+        // Omitting `--ruleset` and `--sanma` auto-detects 3-seat cyclic duplicate (`1 seed * 3 seats = 3 games`)!
+        let dup_json = tmp.join("sanma_dup.json");
+        let dup_md = tmp.join("sanma_dup.md");
+        execute_cli(
+            Cli::try_parse_from([
+                "janri",
+                "eval-duplicate",
+                "--challenger",
+                vrpo_3p_out.to_str().unwrap(),
+                "--anchor",
+                four_p_v2.to_str().unwrap(),
+                "--duplicate-seeds",
+                "1",
+                "--output",
+                dup_json.to_str().unwrap(),
+                "--markdown-out",
+                dup_md.to_str().unwrap(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let dup_val: Value = serde_json::from_str(&fs::read_to_string(&dup_json).unwrap()).unwrap();
+        assert_eq!(dup_val["total_games"], 3);
+        let dup_md_text = fs::read_to_string(&dup_md).unwrap();
+        assert!(dup_md_text.contains("三顺位分布") && dup_md_text.contains("x2"));
+
+        // `soup` auto-detects 3P Sanma from `ckpt_dir` tail checkpoints without `--sanma`!
+        let soup_3p = tmp.join("soup_sanma.safetensors");
+        execute_cli(
+            Cli::try_parse_from([
+                "janri",
+                "soup",
+                "--candidates-dir",
+                ckpt_dir.to_str().unwrap(),
+                "--duplicate-seeds",
+                "1",
+                "--output",
+                soup_3p.to_str().unwrap(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            JanriWeights::load_safetensors(&soup_3p)
+                .unwrap()
+                .config
+                .num_players,
+            3
+        );
+
+        // `review` auto-detects 3P Sanma `.mjson` with `"kita"` + `--search-worlds 2`!
+        let sanma_mjson = tmp.join("sample_sanma_review.mjson");
+        let sample_sanma_lines = [
+            r#"{"type":"start_game","names":["Alice","Bob","Carol"]}"#,
+            r#"{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"dora_marker":"1m","scores":[35000,35000,35000],"tehais":[["1m","9m","1p","2p","3p","4p","5pr","6p","2s","3s","4s","E","N"],["1m","9m","2p","3p","4p","6p","7p","8p","1s","2s","3s","S","S"],["1m","9m","1p","9p","1s","9s","E","S","W","P","F","C","C"]]}"#,
+            r#"{"type":"tsumo","actor":0,"pai":"E"}"#,
+            r#"{"type":"kita","actor":0,"pai":"N"}"#,
+            r#"{"type":"tsumo","actor":0,"pai":"E"}"#,
+            r#"{"type":"hora","actor":0,"target":0,"pai":"E","deltas":[8000,-4000,-4000]}"#,
+            r#"{"type":"end_kyoku"}"#,
+            r#"{"type":"end_game"}"#,
+        ]
+        .join("\n");
+        fs::write(&sanma_mjson, sample_sanma_lines).unwrap();
+        let review_html = tmp.join("sanma_review.html");
+        execute_cli(
+            Cli::try_parse_from([
+                "janri",
+                "review",
+                "--weights",
+                soup_3p.to_str().unwrap(),
+                "--input",
+                sanma_mjson.to_str().unwrap(),
+                "--seat",
+                "0",
+                "--search-worlds",
+                "2",
+                "--format",
+                "html",
+                "--output",
+                review_html.to_str().unwrap(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let html_str = fs::read_to_string(&review_html).unwrap();
+        assert!(html_str.contains("Kita(N)"));
+
+        // `bench --weights <soup_3p>` auto-detects 3P Sanma!
+        execute_cli(
+            Cli::try_parse_from([
+                "janri",
+                "bench",
+                "--games",
+                "4",
+                "--infer-steps",
+                "4",
+                "--weights",
+                soup_3p.to_str().unwrap(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Tenhou 3-player Sanma XML (`<GO type="185"/>`) with `who=0` Pon from Kamicha `seat 2` (`from_rel = 3`)
+        //    AND `who=2` Pon from Shimocha `seat 0` (`from_rel = 1`) + Kita (`bit 5 = 1`): must never produce `target = 3`!
+        let make_pon_m = |tile34: u16, called_pos: u16, unused_copy: u16, from_rel: u16| -> u16 {
+            ((tile34 * 3 + called_pos) << 9) | (unused_copy << 5) | (1 << 3) | (from_rel & 3)
+        };
+        let m_kita_120: u16 = (120u16 << 8) | (1 << 5); // Tile136(120) = 4z (`N`)
+        let m_pon_0_from_2 = make_pon_m(27, 0, 3, 3); // East (`27`), who=0 calling from Kamicha (`from_rel=3` -> seat 2!)
+        let m_pon_2_from_0 = make_pon_m(28, 0, 3, 1); // South (`28`), who=2 calling from Shimocha (`from_rel=1` -> seat 0!)
+        let sanma_xml = format!(
+            concat!(
+                r#"<mjloggm ver="2.3"><GO type="185"/><UN n0="A" n1="B" n2="C" n3=""/>"#,
+                r#"<INIT seed="0,0,0,0,0,0" ten="350,350,350" oya="0" "#,
+                r#"hai0="0,32,36,40,44,48,72,76,80,108,109,112,120" "#,
+                r#"hai1="1,33,37,41,45,49,73,77,81,116,117,124,128" "#,
+                r#"hai2="2,34,38,42,46,50,74,78,82,110,113,114,132"/>"#,
+                r#"<T121/><N who="0" m="{kita}"/><T84/><D112/>"#,
+                r#"<N who="2" m="{pon20}"/><F110/>"#,
+                r#"<N who="0" m="{pon02}"/><D84/>"#,
+                r#"<U85/><E85/><V86/><RYUUKYOKU sc="350,0,350,0,350,0"/></mjloggm>"#,
+            ),
+            kita = m_kita_120,
+            pon20 = m_pon_2_from_0,
+            pon02 = m_pon_0_from_2,
+        );
+        let sanma_xml_path = tmp.join("sanma_pon_kita.xml");
+        fs::write(&sanma_xml_path, sanma_xml).unwrap();
+        let xml_review_json = tmp.join("sanma_xml_review.json");
+        execute_cli(
+            Cli::try_parse_from([
+                "janri",
+                "review",
+                "--weights",
+                soup_3p.to_str().unwrap(),
+                "--input",
+                sanma_xml_path.to_str().unwrap(),
+                "--seat",
+                "0",
+                "--format",
+                "json",
+                "--output",
+                xml_review_json.to_str().unwrap(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2. 3-player Sanma `tenhou.net/6` JSON (`14`-element round array with `"n44"` Kita + cross-seat Pon)
+        //    AND 3-player Majsoul `RecordNewRound` JSON (`3` accounts -> 3-player `StartGame`)!
+        let sanma_net6 = serde_json::json!({
+            "name": ["Alice", "Bob", "Carol"],
+            "log": [[
+                [0, 0, 0],
+                [35000, 35000, 35000],
+                [11],
+                [],
+                [11, 19, 21, 22, 23, 24, 52, 26, 32, 33, 34, 41, 41],
+                [44, 41],
+                ["n44", 0],
+                [11, 19, 22, 23, 24, 26, 27, 28, 31, 32, 33, 42, 42],
+                [],
+                [],
+                [11, 19, 21, 29, 31, 39, 41, 42, 43, 45, 46, 47, 47],
+                [],
+                [],
+                ["和了", [8000, -4000, -4000], [0, 0, "満貫"]]
+            ]]
+        });
+        let sanma_net6_path = tmp.join("sanma_net6.json");
+        fs::write(
+            &sanma_net6_path,
+            serde_json::to_string(&sanma_net6).unwrap(),
+        )
+        .unwrap();
+        let net6_out = tmp.join("sanma_net6_review.json");
+        execute_cli(
+            Cli::try_parse_from([
+                "janri",
+                "review",
+                "--weights",
+                soup_3p.to_str().unwrap(),
+                "--input",
+                sanma_net6_path.to_str().unwrap(),
+                "--seat",
+                "0",
+                "--format",
+                "json",
+                "--output",
+                net6_out.to_str().unwrap(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+
+        let sanma_ms_json = serde_json::json!({
+            "accounts": [
+                {"seat": 0, "nickname": "A"},
+                {"seat": 1, "nickname": "B"},
+                {"seat": 2, "nickname": "C"}
+            ],
+            "records": [
+                {
+                    "name": "RecordNewRound",
+                    "data": {
+                        "chang": 0, "ju": 0, "ben": 0, "liqibang": 0, "dora": "1m",
+                        "scores": [35000, 35000, 35000],
+                        "tiles0": ["1m","9m","1p","2p","3p","4p","0p","6p","2s","3s","4s","1z","1z","4z"],
+                        "tiles1": ["1m","9m","2p","3p","4p","6p","7p","8p","1s","2s","3s","2z","2z"],
+                        "tiles2": ["1m","9m","1p","9p","1s","9s","1z","2z","3z","5z","6z","7z","7z"]
+                    }
+                },
+                {"name": "RecordBaBei", "data": {"seat": 0}},
+                {"name": "RecordDealTile", "data": {"seat": 0, "tile": "1z"}},
+                {
+                    "name": "RecordHule",
+                    "data": {
+                        "delta_scores": [8000, -4000, -4000],
+                        "scores": [43000, 31000, 31000],
+                        "hules": [{"seat": 0, "zimo": true, "hu_tile": "1z"}]
+                    }
+                }
+            ]
+        });
+        let (_, ms_evs) =
+            review::convert_log_to_mjai_events(&serde_json::to_string(&sanma_ms_json).unwrap())
+                .unwrap();
+        assert!(matches!(
+            &ms_evs[0],
+            MjaiEvent::StartGame { names, .. } if names.len() == 3
+        ));
+
+        // 3. Omniscient `LiveMjaiSession` V2 frame timing: Seat 0 in Riichi (`is_ippatsu = true`),
+        //    Seat 1 declares un-robbed `Kita` -> Seat 0's captured `Claim/NOOP` frame MUST preserve `is_ippatsu == 1`,
+        //    and `is_ippatsu` clears to `false` immediately after `ingest_event` resolves!
+        let mut omni_sess = LiveMjaiSession::new(
+            0,
+            RulesetConfig::tenhou_sanma_hanchan(),
+            janri_core::RankWeights::TENHOU_SANMA,
+            InferenceGatingConfig::default(),
+            None,
+        );
+        for line in [
+            r#"{"type":"start_game","names":["A","B","C"]}"#,
+            r#"{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"dora_marker":"1m","scores":[35000,35000,35000],"tehais":[["1p","2p","3p","4p","5pr","6p","2s","3s","4s","6s","7s","1z","1z"],["1m","9m","2p","3p","4p","6p","7p","8p","1s","2s","3s","2z","4z"],["1m","1m","1p","9p","1s","9s","1z","2z","3z","5z","6z","7z","7z"]]}"#,
+            r#"{"type":"tsumo","actor":0,"pai":"9m"}"#,
+            r#"{"type":"reach","actor":0}"#,
+            r#"{"type":"dahai","actor":0,"pai":"9m","tsumogiri":true}"#,
+            r#"{"type":"reach_accepted","actor":0,"scores":[34000,35000,35000]}"#,
+            r#"{"type":"tsumo","actor":1,"pai":"9p"}"#,
+        ] {
+            let ev: MjaiEvent = serde_json::from_str(line).unwrap();
+            omni_sess.ingest_event(&ev).unwrap();
+        }
+        assert!(omni_sess.kyoku.as_ref().unwrap().players[0].is_ippatsu);
+        let kita_ev: MjaiEvent =
+            serde_json::from_str(r#"{"type":"kita","actor":1,"pai":"N"}"#).unwrap();
+        omni_sess.ingest_event(&kita_ev).unwrap();
+        let captured = omni_sess.debug_v2_pending_frames();
+        let (last_obs, last_mask) = captured.last().unwrap();
+        assert_eq!(*last_mask, janri_core::V2LegalMask::NOOP_ONLY);
+        // Seat 0 (`entity 34`), slot 6 (`is_ippatsu`) must be `1` during the Kita claim frame!
+        assert_eq!(last_obs.cells[34][6], janri_obs::V2_SEAT_OFFSETS[6] + 1);
+        // And after `ingest_event` resolved the unclaimable Kita, `is_ippatsu` is cleared immediately!
+        assert!(!omni_sess.kyoku.as_ref().unwrap().players[0].is_ippatsu);
+
+        // 4. `select_v2_greedy_with_gating` All-Last `--minogashi-gate`:
+        //    - Last-place Dealer (`oya == hero_seat`) winning a cheap Ron triggers Renchan -> MUST NOT suppress Ron!
+        //    - Last-place Non-Dealer winning a cheap Ron that terminates game in 3rd -> MUST suppress Ron to `PASS`!
+        let build_south3_claim_ks =
+            |oya: u8, scores: [i32; 4], hero: u8| -> janri_core::KyokuState {
+                let mut pls: [janri_core::PlayerState; 4] = Default::default();
+                // Hero holds `234p 567p 234s 67s 11z` (Tanyao if `67s` wins on `5s`, wait: `11z` blocks Tanyao! Use `22s` pair -> Tanyao 1-han 30-fu = 1000/1500!)
+                pls[hero as usize].hand =
+                    janri_shanten::HandCounts::from_tenhou_str("234567p2223467s").unwrap();
+                for (s, pl) in pls.iter_mut().enumerate().take(3) {
+                    if s != hero as usize {
+                        pl.hand = janri_shanten::HandCounts::from_tenhou_str("19m19p19s1234567z")
+                            .unwrap();
+                    }
+                }
+                let mut ks = janri_core::KyokuState::new_from_stream(
+                    RulesetConfig::tenhou_sanma_hanchan(),
+                    1, // South
+                    2, // South-3 (All-Last in Sanma, `base_rounds = 6`)
+                    0,
+                    0,
+                    oya,
+                    scores,
+                    janri_shanten::Tile34(0),
+                    pls,
+                );
+                let discarder = (hero + 1) % 3;
+                ks.players[discarder as usize]
+                    .hand
+                    .add(janri_shanten::Tile34(22), false);
+                ks.execute_discard_without_auto_resolve(
+                    discarder,
+                    janri_shanten::Tile34(22), // 5s (ordinary) -> 1-han Tanyao 1000/1500 pts!
+                    false,
+                    false,
+                    Some(false),
+                );
+                ks
+            };
+        let ron_5s = janri_core::V2Action::from_tile_family(
+            janri_shanten::Tile34(22),
+            janri_core::V2TileFamily::Ron,
+        );
+        let mut fake_out = Box::new(janri_nn::V2InferenceOutput {
+            policy_logits: [-10.0; janri_core::NUM_V2_ACTIONS],
+            masked_log_probs: [f32::NEG_INFINITY; janri_core::NUM_V2_ACTIONS],
+            probs: [0.0; janri_core::NUM_V2_ACTIONS],
+            v_dp: [0.0; 4],
+            expected_utility: 0.0,
+            opp_wait_probs: [[0.0; 34]; 3],
+            opp_owns_probs: [[0.0; 34]; 3],
+            opp_danger_probs: [[0.0; 34]; 3],
+            ending_probs: [0.0; 8],
+            oracle_q: None,
+        });
+        fake_out.masked_log_probs[ron_5s.index()] = -0.1;
+        fake_out.masked_log_probs[janri_core::V2Action::PASS.index()] = -2.0;
+        let minogashi_gating = InferenceGatingConfig {
+            deal_in_risk_penalty: 0.0,
+            enable_all_last_minogashi_gate: true,
+        };
+        // Case A: Hero is `seat 2` = `oya` (last-place dealer with `20,000` vs `45,000 / 40,000`) -> Renchan, keep Ron!
+        let ks_dealer_last = build_south3_claim_ks(2, [45_000, 40_000, 20_000, 0], 2);
+        let mask_dl = ks_dealer_last.legal_v2_actions(2);
+        assert!(mask_dl.contains(ron_5s) && mask_dl.contains(janri_core::V2Action::PASS));
+        assert_eq!(
+            bot::select_v2_greedy_with_gating(
+                &ks_dealer_last,
+                2,
+                mask_dl,
+                &fake_out,
+                minogashi_gating
+            ),
+            ron_5s
+        );
+        // Case B: Hero is `seat 1` != `oya` (`oya = 2`), scores `[45_000, 20_000, 40_000, 0]` (game terminates & locks 3rd!) -> PASS!
+        let ks_nondealer_lock3 = build_south3_claim_ks(2, [45_000, 20_000, 40_000, 0], 1);
+        let mask_nd = ks_nondealer_lock3.legal_v2_actions(1);
+        assert!(mask_nd.contains(ron_5s) && mask_nd.contains(janri_core::V2Action::PASS));
+        assert_eq!(
+            bot::select_v2_greedy_with_gating(
+                &ks_nondealer_lock3,
+                1,
+                mask_nd,
+                &fake_out,
+                minogashi_gating
+            ),
+            janri_core::V2Action::PASS
+        );
+        // Case C: Hero is `seat 1` != `oya` (`oya = 2`), scores `[36_000, 33_000, 36_000, 0]` (`max < 40,000` -> enters West-1!) -> keep Ron!
+        let ks_west_ext = build_south3_claim_ks(2, [36_000, 33_000, 36_000, 0], 1);
+        let mask_we = ks_west_ext.legal_v2_actions(1);
+        assert_eq!(
+            bot::select_v2_greedy_with_gating(
+                &ks_west_ext,
+                1,
+                mask_we,
+                &fake_out,
+                minogashi_gating
+            ),
+            ron_5s
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

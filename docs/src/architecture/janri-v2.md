@@ -1,6 +1,6 @@
 # `Janri v2`：$S_3$ 等变二维 `FTT`、`RingHistory` 与 Dueling $Q_{\text{oracle}}$
 
-`Janri v2`（`ModelGeneration::V2`）采用围绕 `K = 39` 个持久化实体的二维 **Field-Time Transformer (`FTT`)** 主干与 **`W = 128` 时序环形缓存 `RingHistory`**，直接输出 `684` 维单步原子动作分布。完整训练态模型含 `230` 个张量共 **`50,042,949`**（`50.04M`）参数；剥离仅训练期使用的 `ftt.q_oracle.*` 后，线上部署模型含 `197` 个张量共 **`48,154,545`**（`48.15M`）参数。
+`Janri v2`（`ModelGeneration::V2`）采用围绕 `K = 39` 个持久化实体的二维 **Field-Time Transformer (`FTT`)** 主干与 **`W = 128` 时序环形缓存 `RingHistory`**，直接输出 `684` 维单步原子动作分布，并在同一张量形状下同时支持四人麻将（`num_players = 4`）与三人麻将（`num_players = 3`）。完整训练态模型含 `240` 个张量共 **`50,436,933`**（`50.44M`）参数；剥离仅训练期使用的 `ftt.q_oracle.*` 后，线上部署模型含 `197` 个张量共 **`48,154,545`**（`48.15M`）参数。
 
 ---
 
@@ -116,8 +116,8 @@ flowchart LR
         HandsOnlyOracleObs -> [B, 39, 256]"]
     ORA["OracleHandsView<'a>
         (无牌山 Wall 引用)"] --> CAT
-    CAT --> QBLK["2 层 S₃ 等变空间交互层
-        (D_ora = 256, QK-RMSNorm)"]
+    CAT --> QBLK["2 层等变空间 + 因果时序 GQA 交互层
+        (D_ora = 256, RoPE + QK-RMSNorm)"]
     QBLK --> DUEL["π_old 加权零均值 Dueling 合成
         Q_oracle(s, a) [684, 4] & V_base(s) [4]"]
 ```
@@ -125,14 +125,14 @@ flowchart LR
 ### 4.1 严格等变 `684` 维 Actor 读出头 (`ftt.readout.*`)
 末层经 `AdaRMSNorm` 后拆出 `34` 个牌实体表征 $H_{\text{tiles}} \in \mathbb{R}^{B \times 34 \times 512}$ 与全局寄存器表征 $h_{\text{reg}} \in \mathbb{R}^{B \times 512}$：
 - 对每个牌实体 $t \in \{0..33\}$，使用**同一组共享线性权重**作用于牌表征（融合全局寄存器上下文）直接输出该牌对应的 `20` 个动作族 logits（对应 `action_id = 20t + f`）；
-- 对全局寄存器 $h_{\text{reg}}$ 输出 `4` 个全局动作 logits（`680..=683`：`PASS / KYUUSHU / DUMMY / NOOP`）。
-在任意万/筒/索花色置换 $\sigma \in S_3$ 下，前 `27` 行牌实体表征按 $\sigma$ 置换，因此 `684` 维输出 logits 与动作空间严格共变。
+- 对全局寄存器 $h_{\text{reg}}$ 输出 `4` 个全局动作 logits（`680..=683`：`PASS / KYUUSHU / KITA / NOOP`，其中 `682: KITA` 仅在三人麻将下按规则开放，四人麻将下恒掩码禁用）。
+在任意万/筒/索花色置换 $\sigma \in S_3$（三人麻将下为保持万子 `1m/9m` 不动的筒/索置换 $\sigma \in S_2$）下，数牌实体表征按 $\sigma$ 置换，因此 `684` 维输出 logits 与动作空间严格共变。
 
 ### 4.2 `stop_gradient` 旁路辅助头 (`ftt.aux.*`)
 为给 `janri-search` 与 `janri review` 提供校准的暗手后验概率，同时避免辅助分类任务干扰策略主干梯度，`AuxHidden` 对末层实体特征执行 **`detach()`（`stop_gradient`）** 后解码四组预测：三家对手待牌 `wait[3, 34]`、暗手持牌 `own[3, 34]`、铳牌危险度 `danger[3, 34]` 以及本小局 `8` 类终局形态分布 `ending[8]`。
 
-### 4.3 轻量 2 层策略中心化 Dueling $Q_{\text{oracle}}$ (`ftt.q_oracle.*`)
-训练期为给多步无偏 `Soft-VRPO` 提供动作依赖控制变量，模型不重复运行第二颗 6 层时序 `FTT`，而是将 `detach(H_final) [39, 512]` 与三家当前暗手特征 `HandsOnlyOracleObs` 拼接投影至 `[39, 256]`，经过 **`2` 层 `D_ora = 256` 的轻量 $S_3$ 等变空间注意力交互块**，分别读出四顺位零和状态基线 $V_{\text{base}}(s_t) \in \mathbb{R}^4$ 与逐动作原始四顺位优势 $A_{\text{raw}}(s_t, a) \in \mathbb{R}^{684 \times 4}$，并以**当轮旧策略 $\pi_{\text{old}}(\cdot \mid I_t)$ 加权零均值中心化**合成动作价值：
+### 4.3 轻量 2 层时序 Mini-FTT Dueling $Q_{\text{oracle}}$ (`ftt.q_oracle.*`)
+训练期为给多步无偏 `Soft-VRPO` 与 `Q-boosting` 提供含历史出牌轨迹记忆的动作依赖控制变量，模型将 `detach(H_final) [39, 512]` 与三家当前暗手特征 `HandsOnlyOracleObs` 拼接投影至 `[39, 256]`，经过 **`2` 层 `D_ora = 256` 的轻量等变 Mini-FTT 交互块**（每层依次执行 `70` 类关系偏置空间 MHA $\to$ 带 `RoPE` 与 `QK-RMSNorm` 的因果时序 GQA `Q=4×64, KV=2×64` $\to$ `ReLU² FFN 256->768->256`），分别读出四顺位零和状态基线 $V_{\text{base}}(s_t) \in \mathbb{R}^4$ 与逐动作原始四顺位优势 $A_{\text{raw}}(s_t, a) \in \mathbb{R}^{684 \times 4}$，并以**当轮旧策略 $\pi_{\text{old}}(\cdot \mid I_t)$ 加权零均值中心化**合成动作价值：
 
 $$
 Q_{\text{oracle}}(s_t, a) = V_{\text{base}}(s_t) + \left(A_{\text{raw}}(s_t, a) - \sum_{a' \in \mathcal{A}_{\text{legal}}(s_t)} \pi_{\text{old}}(a' \mid I_t)\,A_{\text{raw}}(s_t, a')\right)
@@ -141,4 +141,4 @@ $$
 该合成形式在代数上严格保证：
 1. 对任意状态与任意顺位分量 $r \in \{0..3\}$，策略加权期望恒等式 $\sum_{a' \in \mathcal{A}_{\text{legal}}} \pi_{\text{old}}(a' \mid I_t)\,Q_{\text{oracle}}(s_t, a') \equiv V_{\text{base}}(s_t)$ 精确成立，使 VRPO 控制变量差项条件期望严格为零；
 2. 未被采样的低概率合法动作围绕 $V_{\text{base}}(s_t)$ 中心化，不会发生自由漂移；
-3. 导出部署权重时，`ftt.q_oracle.*`（共 `1,888,404` 参数）被整体移除，推理期仅保留纯公开模型。
+3. 导出部署权重时，`ftt.q_oracle.*`（`43` 个张量共 `2,282,388` 参数）被整体移除，推理期仅保留纯公开模型。

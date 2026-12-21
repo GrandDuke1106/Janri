@@ -55,6 +55,9 @@ janri bot \
 | `mahjong-soul-tournament` | `mahjong_soul_tournament()` | $(1.5, 0.5, -0.5, -1.5)$ | $(-0.5, -0.5, -0.5, +1.5)$ | 雀魂桌面规则 + 大会场对称马点 `+15/+5/-5/-15` |
 | `riichi-dev-openskill` | `riichi_dev_openskill()` | $(1.5, 0.5, -0.5, -1.5)$ | $(-0.5, -0.5, -0.5, +1.5)$ | 天凤半庄桌面规则 + OpenSkill 线性顺位权重 |
 | `m-league` | `m_league()` | $(2.5, 0.5, -0.5, -2.5)$ | $(+0.5, -0.5, -0.5, +0.5)$ | 25k/30k，头跳、切上满贯，无途中流局/西入/击飞，同分平分马点 |
+| `tenhou-sanma-hanchan` | `tenhou_sanma_hanchan()` | $(1.80, 0.45, -2.25, 0.0)$ | $(-0.20, -0.55, -2.25, +3.0)$ | 108 牌三麻（35k/40k，东 1~3+南 1~3，拔北宝牌，自摸损，2 赤五） |
+| `mahjong-soul-sanma` | `mahjong_soul_sanma_hanchan()` | $(1.65, 0.45, -2.10, 0.0)$ | $(-0.35, -0.55, -2.10, +3.0)$ | 雀魂三麻段位半庄（单牌型双倍役满，严苛立直暗杠，另有丸取 `mahjong-soul-sanma-marudori`） |
+| `sanma-openskill` | `sanma_openskill()` | $(1.50, 0.0, -1.50, 0.0)$ | $(-0.50, -1.0, -1.50, +3.0)$ | 对称顺位权重三麻基准规则 |
 
 ---
 

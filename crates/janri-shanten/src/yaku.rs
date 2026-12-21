@@ -24,6 +24,8 @@ pub enum Yaku {
     YakuhaiHaku,
     YakuhaiHatsu,
     YakuhaiChun,
+    /// Optional 3-player Sanma rule when un-extracted North (`4z`) counts as a Yakuhai wind.
+    YakuhaiNorth,
     // 2 Han (some kuisagari to 1 Han when open)
     DoubleRiichi,
     Chiitoitsu,
@@ -60,7 +62,7 @@ pub enum Yaku {
     Suukantsu,
 }
 
-/// Scoring rule switches matching Tenhou, Mahjong Soul, `riichi.dev`, and M-League.
+/// Scoring rule switches matching Tenhou, Mahjong Soul, `riichi.dev`, M-League, and 3-player Sanma.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScoringRules {
     /// Allow open Tanyao (喰断). True in Tenhou, Majsoul, M-League.
@@ -74,6 +76,17 @@ pub struct ScoringRules {
     pub single_pattern_double_yakuman: bool,
     /// Allow distinct yakuman patterns to stack additively (複合役満). True in Tenhou & Majsoul.
     pub composite_yakuman: bool,
+    /// True iff 3-player Sanma (`1m -> 9m` dora jump, `kita_count` bonus & `3z` stacked Kita dora).
+    #[serde(default)]
+    pub is_sanma: bool,
+    /// When `true` (optional Sanma variant), un-extracted North (`4z`) counts as a 1-han Yakuhai & 2-fu pair;
+    /// when `false` (Tenhou / Mahjong Soul Sanma standard), un-extracted `4z` is a guest wind (`客風牌`).
+    #[serde(default)]
+    pub north_is_yakuhai: bool,
+    /// In 3-player Sanma (`is_sanma == true`), when `true` (`ツモ損あり`), Tsumo only collects 2 shares;
+    /// when `false` (`ツモ損なし / 丸取り`), the missing 4th seat's Tsumo share is split across the 2 opponents.
+    #[serde(default)]
+    pub tsumo_loss: bool,
 }
 
 impl ScoringRules {
@@ -84,6 +97,22 @@ impl ScoringRules {
             kazoe_yakuman: true,
             single_pattern_double_yakuman: false,
             composite_yakuman: true,
+            is_sanma: false,
+            north_is_yakuhai: false,
+            tsumo_loss: false,
+        }
+    }
+
+    pub const fn tenhou_sanma() -> Self {
+        Self {
+            allow_kuitan: true,
+            kiriage_mangan: false,
+            kazoe_yakuman: true,
+            single_pattern_double_yakuman: false,
+            composite_yakuman: true,
+            is_sanma: true,
+            north_is_yakuhai: false,
+            tsumo_loss: true,
         }
     }
 
@@ -94,6 +123,22 @@ impl ScoringRules {
             kazoe_yakuman: true,
             single_pattern_double_yakuman: true,
             composite_yakuman: true,
+            is_sanma: false,
+            north_is_yakuhai: false,
+            tsumo_loss: false,
+        }
+    }
+
+    pub const fn mahjong_soul_sanma() -> Self {
+        Self {
+            allow_kuitan: true,
+            kiriage_mangan: false,
+            kazoe_yakuman: true,
+            single_pattern_double_yakuman: true,
+            composite_yakuman: true,
+            is_sanma: true,
+            north_is_yakuhai: false,
+            tsumo_loss: true,
         }
     }
 
@@ -104,6 +149,9 @@ impl ScoringRules {
             kazoe_yakuman: false,
             single_pattern_double_yakuman: false,
             composite_yakuman: false,
+            is_sanma: false,
+            north_is_yakuhai: false,
+            tsumo_loss: false,
         }
     }
 }
@@ -139,6 +187,8 @@ pub struct AgariContext<'a> {
     pub is_chiihou: bool,
     /// Total red fives (`5mr/5pr/5sr`) across closed hand (incl. `win_tile`) + all melds.
     pub total_aka_count: u8,
+    /// Number of extracted North (`4z` Kita) tiles owned by the winner (`0` in 4-player Riichi, `0..=4` in Sanma).
+    pub kita_count: u8,
     pub dora_indicators: &'a [Tile34],
     pub ura_dora_indicators: &'a [Tile34],
     pub rules: ScoringRules,
@@ -152,6 +202,7 @@ pub struct EvaluatedInterpretation {
     pub dora_han: u8,
     pub aka_han: u8,
     pub ura_han: u8,
+    pub kita_han: u8,
     /// `> 0` iff this hand qualifies for at least one Yakuman (`1` = single yakuman, `2` = double, etc.).
     pub yakuman_multiplier: u8,
     pub fu: u8,
@@ -326,6 +377,7 @@ pub fn evaluate_interpretation(
             dora_han: 0,
             aka_han: 0,
             ura_han: 0,
+            kita_han: 0,
             yakuman_multiplier: mult,
             fu: 20,
             is_pinfu: false,
@@ -407,7 +459,12 @@ pub fn evaluate_interpretation(
             wait,
         } => {
             let all_shuntsu = mentsu.iter().all(|m| m.is_shuntsu());
-            let jantou_fu = compute_jantou_fu(*jantou, seat_wind_tile, round_wind_tile);
+            let jantou_fu = compute_jantou_fu(
+                *jantou,
+                seat_wind_tile,
+                round_wind_tile,
+                ctx.rules.is_sanma && ctx.rules.north_is_yakuhai,
+            );
             let is_pinfu_hand =
                 ctx.melds.is_empty() && all_shuntsu && jantou_fu == 0 && *wait == WaitKind::Ryanmen;
 
@@ -446,6 +503,9 @@ pub fn evaluate_interpretation(
                     }
                     if t == round_wind_tile {
                         yaku.push((Yaku::YakuhaiRoundWind, 1));
+                    }
+                    if ctx.rules.is_sanma && ctx.rules.north_is_yakuhai && t == Tile34::N {
+                        yaku.push((Yaku::YakuhaiNorth, 1));
                     }
                     match t {
                         Tile34::P => yaku.push((Yaku::YakuhaiHaku, 1)),
@@ -558,23 +618,41 @@ pub fn evaluate_interpretation(
 
     let yaku_han: u8 = yaku.iter().map(|&(_, h)| h).sum();
 
-    // Dora / Aka / Ura apply ONLY if yaku_han >= 1
-    let (dora_han, aka_han, ura_han) = if yaku_han > 0 {
+    // Dora / Aka / Ura / Kita apply ONLY if yaku_han >= 1.
+    // In 3-player Sanma:
+    // - `1m` indicator jumps to `9m`;
+    // - Each extracted North (`ctx.kita_count`) scores `1` han of `kita_han`, AND when `3z` (West)
+    //   is an omote/kan dora indicator or (on Riichi wins) ura-dora indicator making `4z` (North) a dora,
+    //   every extracted North ALSO stacks the corresponding `4z` dora / ura-dora han!
+    let (dora_han, aka_han, ura_han, kita_han) = if yaku_han > 0 {
+        let num_p = if ctx.rules.is_sanma { 3 } else { 4 };
+        let kita_extra = if ctx.rules.is_sanma {
+            ctx.kita_count
+        } else {
+            0
+        };
         let mut dora = 0u8;
         for &ind in ctx.dora_indicators {
-            let dt = ind.dora_from_indicator();
-            dora = dora.saturating_add(all_counts[dt.index()]);
+            let dt = ind.dora_from_indicator_for_players(num_p);
+            let copies =
+                all_counts[dt.index()].saturating_add(if dt == Tile34::N { kita_extra } else { 0 });
+            dora = dora.saturating_add(copies);
         }
         let mut ura = 0u8;
         if ctx.is_riichi || ctx.is_double_riichi {
             for &ind in ctx.ura_dora_indicators {
-                let dt = ind.dora_from_indicator();
-                ura = ura.saturating_add(all_counts[dt.index()]);
+                let dt = ind.dora_from_indicator_for_players(num_p);
+                let copies = all_counts[dt.index()].saturating_add(if dt == Tile34::N {
+                    kita_extra
+                } else {
+                    0
+                });
+                ura = ura.saturating_add(copies);
             }
         }
-        (dora, ctx.total_aka_count, ura)
+        (dora, ctx.total_aka_count, ura, kita_extra)
     } else {
-        (0, 0, 0)
+        (0, 0, 0, 0)
     };
 
     EvaluatedInterpretation {
@@ -583,6 +661,7 @@ pub fn evaluate_interpretation(
         dora_han,
         aka_han,
         ura_han,
+        kita_han,
         yakuman_multiplier: 0,
         fu,
         is_pinfu,
@@ -590,7 +669,12 @@ pub fn evaluate_interpretation(
 }
 
 #[inline]
-fn compute_jantou_fu(jantou: Tile34, seat_wind: Tile34, round_wind: Tile34) -> u8 {
+fn compute_jantou_fu(
+    jantou: Tile34,
+    seat_wind: Tile34,
+    round_wind: Tile34,
+    north_is_yakuhai: bool,
+) -> u8 {
     if jantou.is_dragon() {
         return 2;
     }
@@ -600,6 +684,9 @@ fn compute_jantou_fu(jantou: Tile34, seat_wind: Tile34, round_wind: Tile34) -> u
         fu += 2;
     }
     if jantou == round_wind {
+        fu += 2;
+    }
+    if north_is_yakuhai && jantou == Tile34::N {
         fu += 2;
     }
     fu

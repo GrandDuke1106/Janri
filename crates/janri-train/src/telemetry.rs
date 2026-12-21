@@ -30,6 +30,19 @@ pub fn estimate_tenhou_phoenix_stable_dan(rank_rates: [f64; 4]) -> f64 {
     ((6.0 * p1 + 3.0 * p2) / p4 - 2.0).clamp(1.0, 15.0)
 }
 
+/// Compute Tenhou 3-player Sanma Phoenix estimated stable Dan (`7.0` = 7-dan neutral baseline at `[1/3, 1/3, 1/3, 0.0]`).
+///
+/// Using the zero-sum 7-dan balance `90 * p1 + 22.5 * p2 - (112.5 + 15 * (D - 7)) * p3 = 0`:
+/// `D = 7.0 + (90 * p1 + 22.5 * p2 - 112.5 * p3) / (15 * p3) = (6 * p1 + 1.5 * p2) / p3 - 0.5`.
+/// At `p1 = p2 = p3 = 1/3`: `(2.0 + 0.5) / (1/3) - 0.5 = 7.5 - 0.5 = 7.0` (exact 7-dan!).
+#[inline]
+pub fn estimate_tenhou_sanma_phoenix_stable_dan(rank_rates: [f64; 4]) -> f64 {
+    let p1 = rank_rates[0].clamp(0.0, 1.0);
+    let p2 = rank_rates[1].clamp(0.0, 1.0);
+    let p3 = rank_rates[2].max(0.02);
+    ((6.0 * p1 + 1.5 * p2) / p3 - 0.5).clamp(1.0, 15.0)
+}
+
 /// Structured time-series telemetry record appended one JSON object per line to `metrics.jsonl`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -161,7 +174,13 @@ impl TelemetryRecord {
             ci95_tenhou_7dan_pt: rep.ci95_tenhou_7dan_pt,
             aivat_tenhou_7dan_pt_ev: Some(rep.aivat_tenhou_7dan_pt_ev),
             ci95_aivat_tenhou_7dan_pt: Some(rep.ci95_aivat_tenhou_7dan_pt),
-            tenhou_phoenix_stable_dan: estimate_tenhou_phoenix_stable_dan(rep.rank_rates),
+            tenhou_phoenix_stable_dan: if rep.num_wall_sets > 0
+                && rep.total_games == rep.num_wall_sets * 3
+            {
+                estimate_tenhou_sanma_phoenix_stable_dan(rep.rank_rates)
+            } else {
+                estimate_tenhou_phoenix_stable_dan(rep.rank_rates)
+            },
             majsoul_pt_ev: rep.majsoul_pt_ev,
             ci95_majsoul_pt: rep.ci95_majsoul_pt,
             m_league_pt_ev: rep.m_league_pt_ev,

@@ -8,17 +8,22 @@ use janri_core::{DecisionPhase, KyokuState};
 /// 2. If `target_seat` is in Riichi: every tile discarded by ANY player *after* `target_seat`'s
 ///    riichi declaration discard (excluding any currently open unresolved `DecisionPhase::Claim` tile!).
 pub fn compute_genbutsu_mask(kyoku: &KyokuState, target_seat: u8) -> u64 {
+    let p_cnt = kyoku.rules.active_players();
+    if (target_seat as usize) >= p_cnt {
+        return 0;
+    }
     let tp = &kyoku.players[target_seat as usize];
     let mut safe_mask = tp.furiten.discarded_mask;
 
     if (tp.is_riichi || tp.reach_declared)
         && let Some(riichi_d) = tp.discards.iter().find(|d| d.is_riichi_declare)
     {
-        let pending_claim = match kyoku.phase {
+        let pending_claim_discard = match kyoku.phase {
             DecisionPhase::Claim {
                 discarder,
                 is_kakan: false,
                 is_ankan: false,
+                is_kita: false,
                 ..
             } => kyoku.players[discarder as usize]
                 .discards
@@ -26,16 +31,34 @@ pub fn compute_genbutsu_mask(kyoku: &KyokuState, target_seat: u8) -> u64 {
                 .map(|d| (discarder as usize, d.turn_idx)),
             _ => None,
         };
+        let pending_claim_kita = match kyoku.phase {
+            DecisionPhase::Claim {
+                discarder,
+                is_kita: true,
+                ..
+            } => kyoku.players[discarder as usize]
+                .kita_turns
+                .last()
+                .map(|&kt| (discarder as usize, kt)),
+            _ => None,
+        };
 
         let riichi_turn = riichi_d.turn_idx;
-        for (s, pl) in kyoku.players.iter().enumerate() {
+        for (s, pl) in kyoku.players.iter().take(p_cnt).enumerate() {
             if s == target_seat as usize {
                 continue;
             }
             for d in &pl.discards {
                 // Any un-Ron'd discard strictly after `riichi_turn` (excluding the active unresolved claim tile!)
-                if d.turn_idx > riichi_turn && Some((s, d.turn_idx)) != pending_claim {
+                if d.turn_idx > riichi_turn && Some((s, d.turn_idx)) != pending_claim_discard {
                     safe_mask |= 1u64 << d.tile.0;
+                }
+            }
+            // In 3-player Sanma, any un-Ron'd public `Kita` (`4z`, `Tile34(30)`) after `riichi_turn`
+            // makes `4z` 100% Genbutsu against `target_seat`!
+            for &kt in &pl.kita_turns {
+                if kt > riichi_turn && Some((s, kt)) != pending_claim_kita {
+                    safe_mask |= 1u64 << 30;
                 }
             }
         }

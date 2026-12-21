@@ -7,7 +7,7 @@
 ## 1. 显式选卡与离线单机多卡数据并行 (`--cuda-device` & `--cuda-devices`)
 
 - **单卡绑定 (`--cuda-device <ID>`)**：所有支持 `--cuda` 的 CLI 子命令均接受 `--cuda-device <ID>`（默认 `0`），可将主训练进程与本地采样 Worker 分别绑定到同一台主机的不同物理显卡（如 `CUDA:0` 跑主训练、`CUDA:1` 跑同机采样 Worker）。
-- **离线监督与 MPO 单机多卡并行 (`--cuda-devices 0,1,...`)**：`train-v1-sl`、`train-v1-mpo` 与 `janri bench` 支持在不依赖外部 `NCCL` 的前提下由 C++20 `libtorch_bridge` 多线程切分 sub-batch 并行计算前向与反向梯度，汇总至主卡更新后广播参数：
+- **单机多卡数据并行 (`--cuda-devices 0,1,...`)**：`train-v2-vrpo`、`train-v2-sl`、`train-v1-sl`、`train-v1-mpo` 与 `janri bench` 支持在不依赖外部 `NCCL` 的前提下由 C++20 `libtorch_bridge` 多线程切分微批并行计算前向与反向梯度，汇总至主卡更新后同步参数：
 
 ```bash
 ./target/release/janri train-v1-sl \
@@ -59,7 +59,7 @@ flowchart LR
 1. **零张量紧凑轨迹回传协议（`< 12 KB/半庄`，实测 `< 2 KB/半庄`）**：
    - 在 `Janri v2` 中，采样 Worker 在本地 GPU 上维护有状态 `RingHistory` 池执行单步（`T = 1`）批量增量前向打牌；
    - **跨网回传严禁传输展开后的帧观测张量**：每打完一场半庄，Worker 仅回传经过压缩的 `CompactV2SelfPlayGame`（包含确定性牌山种子、规则集配置、各小局四席位采样的温度 `alpha`、已执行 `u16` 原子动作 ID 流与采样期 `old_log_prob`）；
-   - 主节点收到紧凑包后，由多核 `Rayon` CPU 在本地确定性重放状态机，毫秒级精确还原整小局 `V2EntityObs` 序列与防剧透 `HandsOnlyOracleObs`（双端逐动作、逐掩码一致性由单测严格验证）。
+   - 主节点收到紧凑包后，仅在主机内存中构建 `264 B/小局` 的紧凑句柄 `V2CompactSeatKyoku`（不预先在内存中铺开全部 `FP32` 观测张量，即使单轮采样 `2,500` 场半庄与 `16,384` 跨轮经验回放池也仅占用数百 MB 内存），并在优化阶段由多核 `Rayon` CPU 结合有界当轮缓存与流式微批窗口确定性重放还原 `V2EntityObs` 与防剧透 `HandsOnlyOracleObs`（双端逐位一致性由单测严格验证）。
 2. **`BF16` 高低字节平面 `XOR` 无损增量权重同步**：
    - 首次连接下发完整压缩权重后，后续轮次协调器将相邻轮次 `BF16` 权重按位 `XOR` 拆分为高/低字节平面再经 `flate2` 压缩传输（`48.15M` 参数的 `Janri v2` 每轮增量包仅约 **`2.3 MiB`**），Worker 解压后执行 `SHA-256` 校验确保逐比特一致；历史 PFSP 联盟快照自动落盘缓存于 `--cache-dir`。
 3. **按活跃席位按需分配与 `v2_pool_clear()` 动态显存回收**：

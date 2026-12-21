@@ -21,15 +21,15 @@ pub use spec::{
     V2_EXTRA_GLOBAL_DIM, V2_EXTRA_SPATIAL_CHANNELS, V2_EXTRA_SPATIAL_FLOATS,
 };
 pub use symmetry::{
-    permute_action_logits, permute_packed_event, permute_public_obs, permute_spatial_tensor,
-    permute_tile34,
+    S2_SANMA_PERMUTATIONS, S3_SUIT_PERMUTATIONS, permute_action_logits, permute_packed_event,
+    permute_public_obs, permute_spatial_tensor, permute_tile34, suit_permutations_for_players,
 };
 pub use v2_obs::{
     REVERSAL_BASE_POINTS, V2_ABSENT_CELL, V2_CELL_VOCAB, V2_CONT_DIM, V2_MAX_SLOTS,
     V2_NUM_ENTITIES, V2_REG_ENTITY, V2_REG_OFFSETS, V2_REG_SLOT_SIZES, V2_REG_SLOTS,
     V2_SEAT_ENTITIES, V2_SEAT_OFFSETS, V2_SEAT_SLOT_SIZES, V2_SEAT_SLOTS, V2_TILE_ENTITIES,
     V2_TILE_OFFSETS, V2_TILE_SLOT_SIZES, V2_TILE_SLOTS, V2EntityObs, compute_reversal_classes,
-    encode_v2_entity_obs_into, permute_v2_entity_obs,
+    compute_reversal_classes_for_rules, encode_v2_entity_obs_into, permute_v2_entity_obs,
 };
 
 #[cfg(test)]
@@ -190,5 +190,236 @@ mod tests {
         assert_eq!(obs_ks.global[62], 1.0); // at_kan_select!
         assert_eq!(obs_ks.spatial[94 * 34 + 1], 1.0); // 2m kan candidate highlighted
         assert_eq!(obs_ks.spatial[94 * 34 + 15], 1.0); // 7p kan candidate highlighted
+    }
+
+    #[test]
+    fn test_sanma_v2_obs_isomorphism_s2_equivariance_oracle_table_and_defense() {
+        use janri_core::{DiscardRecord, RankWeights, meld};
+        use janri_shanten::MeldKind;
+
+        // 1. Strict tensor-shape isomorphism assertions (zero vocab/slot/cont expansion!)
+        assert_eq!(V2_NUM_ENTITIES, 39);
+        assert_eq!(V2_MAX_SLOTS, 76);
+        assert_eq!(V2_CONT_DIM, 16);
+        assert_eq!(TABLE_OBS_DIM, 48);
+        assert_eq!(S2_SANMA_PERMUTATIONS, [[0, 1, 2], [0, 2, 1]]);
+        assert_eq!(suit_permutations_for_players(3).len(), 2);
+        assert_eq!(suit_permutations_for_players(4).len(), 6);
+
+        // 2. Construct a rich 3-player Sanma kyoku (`S3` All-Last, `round_wind = 1, kyoku_idx = 2, oya = 2`,
+        //    Seat 1 in Riichi at turn 1, Seat 2 extracted 2 Kitas at turns 0 & 2 -> turn 2 > riichi_turn 1 makes `4z` Genbutsu against Seat 1!,
+        //    `dora_indicator = 3z` West -> `4z` is Dora so Seat 2's 2 Kitas yield `2 * (1 + 1) = 4` public dora han!,
+        //    negative score `-1500` on Seat 1 while dummy `scores[3] == 0` must NEVER distort `min_score` or `places`!)
+        let mk_sanma_state = |swap_pin_sou: bool| -> KyokuState {
+            let perm = if swap_pin_sou { [0, 2, 1] } else { [0, 1, 2] };
+            let pt = |t: Tile34| Tile34(permute_tile34(t.index(), perm) as u8);
+            let ph = |s: &str| {
+                let h = HandCounts::from_tenhou_str(s).unwrap();
+                let mut out = HandCounts::default();
+                for t in 0..34 {
+                    out.counts[permute_tile34(t, perm)] = h.counts[t];
+                }
+                for su in 0..3 {
+                    out.aka[perm[su]] = h.aka[su];
+                }
+                out
+            };
+
+            let mut p0 = PlayerState {
+                hand: ph("19m23406p4567s114z"),
+                last_drawn: Some((pt(Tile34(13)), true)), // 5pr (or 5sr when swapped)
+                kita_count: 1,
+                ..Default::default()
+            };
+            p0.kita_turns.push(0);
+            p0.discards.push(DiscardRecord {
+                tile: pt(Tile34(9 + 3)), // 4p (or 4s)
+                is_aka: false,
+                tsumogiri: false,
+                is_riichi_declare: false,
+                was_called: false,
+                turn_idx: 0,
+                meld_count_at_discard: 0,
+            });
+
+            // Seat 1: in Riichi at `turn_idx = 1`, tenpai on `11m 234567p 23456s`
+            let mut p1 = PlayerState {
+                hand: ph("11m234567p23456s"),
+                is_riichi: true,
+                ..Default::default()
+            };
+            p1.discards.push(DiscardRecord {
+                tile: pt(Tile34(18 + 3)), // 4s (or 4p) Riichi declaration discard
+                is_aka: false,
+                tsumogiri: true,
+                is_riichi_declare: true,
+                was_called: false,
+                turn_idx: 1,
+                meld_count_at_discard: 0,
+            });
+            p1.furiten.record_own_discard(pt(Tile34(18 + 3)));
+
+            // Seat 2: open flush Pon in Pinzu (or Souzu), 2 Kitas (`turn_idx = 0, 2`, where `2 > 1` is after Seat 1's Riichi!)
+            let mut p2 = PlayerState {
+                hand: ph("1199p223355z"),
+                kita_count: 2,
+                ..Default::default()
+            };
+            p2.kita_turns.push(0);
+            p2.kita_turns.push(2);
+            p2.melds.push(meld::make_meld(
+                MeldKind::Pon,
+                pt(Tile34(9 + 7)), // 888p (or 888s)
+                0,
+                Some(0),
+            ));
+
+            let mut ks = KyokuState::new_from_stream(
+                RulesetConfig::tenhou_sanma_hanchan(),
+                1, // South
+                2, // South-3 (All-Last in 6-round Sanma!)
+                2, // 2 honba (400 pts Ron / 200 each Tsumo)
+                1, // 1 kyotaku
+                2, // Oya = Seat 2
+                [48_500, -1_500, 57_000, 0],
+                Tile34::W, // 3z indicator -> 4z (North) is Dora!
+                [p0, p1, p2, PlayerState::default()],
+            );
+            ks.global_turn_counter = 3;
+            ks.live_remaining = 38;
+            ks
+        };
+
+        let ks_a = mk_sanma_state(false);
+        let ks_b = mk_sanma_state(true);
+
+        // Verify Defense: Seat 2's un-Ron'd Kita at turn 2 (> Seat 1's riichi_turn 1) makes `4z` (`Tile34(30)`) Genbutsu against Seat 1!
+        let gm1 = defense::compute_genbutsu_mask(&ks_a, 1);
+        assert_ne!(
+            gm1 & (1u64 << 30),
+            0,
+            "un-Ron'd Kita after Riichi must mark 4z as Genbutsu"
+        );
+        assert_eq!(defense::compute_genbutsu_mask(&ks_a, 3), 0);
+
+        // Verify `V2EntityObs` from all 3 active perspectives (`viewer = 0, 1, 2`) under `$S_2$` (`perm = [0, 2, 1]`):
+        for viewer in 0..3u8 {
+            let obs_a = V2EntityObs::encode(&ks_a, viewer, RankWeights::TENHOU_SANMA, 0.01, false);
+            let obs_b = V2EntityObs::encode(&ks_b, viewer, RankWeights::TENHOU_SANMA, 0.01, false);
+            let perm_a = permute_v2_entity_obs(&obs_a, [0, 2, 1]);
+            assert_eq!(
+                perm_a.cells, obs_b.cells,
+                "Sanma V2EntityObs discrete cells must commute 100% strictly with S_2 [0,2,1] (viewer={viewer})"
+            );
+            for row in 0..V2_NUM_ENTITIES {
+                for c in 0..V2_CONT_DIM {
+                    assert!(
+                        (perm_a.cont[row][c] - obs_b.cont[row][c]).abs() < 1e-6,
+                        "Sanma V2EntityObs cont[{row}][{c}] mismatch under S_2 (viewer={viewer})"
+                    );
+                }
+            }
+
+            // Dummy 4th relative seat (`entity 37`) MUST be 100% absent `-1` and `0.0`!
+            assert_eq!(obs_a.cells[37], [V2_ABSENT_CELL; V2_MAX_SLOTS]);
+            assert_eq!(obs_a.cont[37], [0.0; V2_CONT_DIM]);
+
+            // Check `4z` (`row 30`) `slots 53..57` (`revealed_at_end`) encode relative `[k0, k1, k2, -1]`:
+            let exp_kitas = [
+                ks_a.players[viewer as usize].kita_count as i16,
+                ks_a.players[((viewer + 1) % 3) as usize].kita_count as i16,
+                ks_a.players[((viewer + 2) % 3) as usize].kita_count as i16,
+            ];
+            for r in 0..3 {
+                assert_eq!(
+                    obs_a.cells[30][53 + r],
+                    V2_TILE_OFFSETS[53 + r] + exp_kitas[r]
+                );
+            }
+            assert_eq!(obs_a.cells[30][56], V2_ABSENT_CELL);
+
+            // Global register `rc[15]`: `-1.0` for `tsumo_loss = true`
+            assert_eq!(obs_a.cont[V2_REG_ENTITY][15], -1.0);
+            // Global register `rc[12]` (`min_score`): must reflect `-1_500` (`(-1500 - 35000)/25000 = -1.46`), NOT `0`!
+            assert!((obs_a.cont[V2_REG_ENTITY][12] - (-36_500.0 / 25_000.0)).abs() < 1e-6);
+
+            // Check `OracleHandsView` & `AuxHiddenTargets`: dummy `opp_idx = 2` (`ora_sp[16..24]`, `ora_gl[16..24]`, `aux[2]`) strictly `0.0`!
+            let view_a = OracleHandsView::from_kyoku(&ks_a, viewer);
+            let ora_a = HandsOnlyOracleObs::encode(view_a);
+            let aux_a = AuxHiddenTargets::extract(view_a);
+            assert!(ora_a.spatial[16 * 34..24 * 34].iter().all(|&x| x == 0.0));
+            assert_eq!(&ora_a.global[16..24], &[0.0; 8]);
+            assert_eq!(aux_a.opp_owns_tile[2], [0.0; 34]);
+            assert_eq!(aux_a.opp_active_wait[2], [0.0; 34]);
+
+            // Check `encode_table_obs` for `TableValueHead`: All-Last (`table_obs[42] == 1.0`), `min_sc` reflects `-1_500` (`-0.15`), 4th seat slots `0.0`!
+            let tbl = encode_table_obs(
+                &ks_a.rules,
+                ks_a.round_wind,
+                ks_a.kyoku_idx,
+                ks_a.honba,
+                ks_a.kyotaku,
+                ks_a.scores,
+                viewer,
+            );
+            assert_eq!(tbl[17 + 3], 0.0);
+            assert_eq!(tbl[21 + 3], 0.0);
+            assert_eq!(&tbl[31..34], &[0.0, 0.0, 0.0]);
+            assert_eq!(tbl[37], 0.0);
+            assert_eq!(tbl[40], 0.0);
+            assert_eq!(tbl[42], 1.0); // South-3 is All-Last (`round_num = 5`, `base_rounds = 6`)
+            assert!((tbl[47] - (-0.15)).abs() < 1e-6);
+        }
+
+        // Check `rc[15] == 0.0` for Marudori (`tsumo_loss = false`) and `rc[15] == 1.0` for 4P!
+        let mut ks_marudori = ks_a.clone();
+        ks_marudori.rules = RulesetConfig::mahjong_soul_sanma_marudori();
+        let obs_maru = V2EntityObs::encode(
+            &ks_marudori,
+            0,
+            RankWeights::MAHJONG_SOUL_SANMA,
+            0.01,
+            false,
+        );
+        assert_eq!(obs_maru.cont[V2_REG_ENTITY][15], 0.0);
+
+        let g4 = GameState::new(RulesetConfig::tenhou_hanchan(), 42);
+        let obs_4p = V2EntityObs::encode(&g4.kyoku, 0, RankWeights::TENHOU, 0.01, false);
+        assert_eq!(obs_4p.cont[V2_REG_ENTITY][15], 1.0);
+
+        // Check 0-aka Sanma (`with_red_fives(0)`): an Ankan on `5p` (`aka_count = 0`) adds 0 phantom red dora!
+        let rules_0aka = RulesetConfig::tenhou_sanma_hanchan().with_red_fives(0);
+        let mut p_0aka: [PlayerState; 4] = Default::default();
+        p_0aka[0].hand = HandCounts::from_tenhou_str("19m123p234s11z").unwrap();
+        p_0aka[0].melds.push(janri_shanten::MeldInfo {
+            kind: janri_shanten::MeldKind::Ankan,
+            base_tile: Tile34(13), // 5p
+            aka_count: 0,
+            from_who: None,
+            called_tile: None,
+            called_is_aka: false,
+        });
+        p_0aka[1].hand = HandCounts::from_tenhou_str("19m1234678p1234s").unwrap();
+        p_0aka[2].hand = HandCounts::from_tenhou_str("19m2346789p6789s").unwrap();
+        let ks_0aka = KyokuState::new_from_stream(
+            rules_0aka,
+            0,
+            0,
+            0,
+            0,
+            0,
+            [35_000, 35_000, 35_000, 0],
+            Tile34(0), // 1m indicator -> 9m dora (so 5p is NOT dora)
+            p_0aka,
+        );
+        let obs_0aka = V2EntityObs::encode(&ks_0aka, 0, RankWeights::TENHOU_SANMA, 0.01, false);
+        // Seat 0 (`entity 34`), slot 16 (`seat_m_dora`) must be strictly `0` (not `1`!)
+        assert_eq!(obs_0aka.cells[34][16], janri_obs_seat_offset_16());
+        // Tile `5p` (`entity 13`), slot 60 (`not_public`) must be `0` (`V2_TILE_OFFSETS[60] + 0`)
+        assert_eq!(obs_0aka.cells[13][60], V2_TILE_OFFSETS[60]);
+    }
+
+    fn janri_obs_seat_offset_16() -> i16 {
+        crate::v2_obs::V2_SEAT_OFFSETS[16]
     }
 }

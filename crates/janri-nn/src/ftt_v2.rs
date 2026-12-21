@@ -64,6 +64,11 @@ pub struct V2RingHistory {
     pub head_dim: usize,
     pub k_cache: Vec<f32>,
     pub v_cache: Vec<f32>,
+    pub ora_layers: usize,
+    pub ora_kv_heads: usize,
+    pub ora_head_dim: usize,
+    pub ora_k_cache: Vec<f32>,
+    pub ora_v_cache: Vec<f32>,
     pub total_steps: usize,
 }
 
@@ -75,6 +80,13 @@ impl V2RingHistory {
         let window = config.ftt_window.max(1);
         let head_dim = config.temporal_head_dim();
         let numel = num_layers * V2_NUM_ENTITIES * kv_heads * window * head_dim;
+        let ora_layers = if config.has_oracle_critic {
+            config.oracle_layers
+        } else {
+            0
+        };
+        let ora_kv_heads = config.oracle_temporal_kv_heads.max(1);
+        let ora_head_dim = config.oracle_head_dim();
         Self {
             num_layers,
             kv_heads,
@@ -82,7 +94,43 @@ impl V2RingHistory {
             head_dim,
             k_cache: vec![0.0f32; numel],
             v_cache: vec![0.0f32; numel],
+            ora_layers,
+            ora_kv_heads,
+            ora_head_dim,
+            ora_k_cache: Vec::new(),
+            ora_v_cache: Vec::new(),
             total_steps: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn empty_placeholder() -> Self {
+        Self {
+            num_layers: 0,
+            kv_heads: 0,
+            window: 1,
+            head_dim: 0,
+            k_cache: Vec::new(),
+            v_cache: Vec::new(),
+            ora_layers: 0,
+            ora_kv_heads: 0,
+            ora_head_dim: 0,
+            ora_k_cache: Vec::new(),
+            ora_v_cache: Vec::new(),
+            total_steps: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ensure_ora_cache(&mut self) {
+        if self.ora_layers > 0 && self.ora_k_cache.is_empty() {
+            let ora_numel = self.ora_layers
+                * V2_NUM_ENTITIES
+                * self.ora_kv_heads
+                * self.window
+                * self.ora_head_dim;
+            self.ora_k_cache.resize(ora_numel, 0.0);
+            self.ora_v_cache.resize(ora_numel, 0.0);
         }
     }
 
@@ -115,6 +163,8 @@ impl V2RingHistory {
             parent: self,
             overlay_k: Vec::new(),
             overlay_v: Vec::new(),
+            overlay_ora_k: Vec::new(),
+            overlay_ora_v: Vec::new(),
             delta_steps: 0,
         }
     }
@@ -130,6 +180,18 @@ impl V2RingHistory {
         (((layer * V2_NUM_ENTITIES + entity) * self.kv_heads + hkv) * self.window + slot)
             * self.head_dim
     }
+
+    #[inline]
+    pub(crate) fn ora_slot_offset(
+        &self,
+        ol: usize,
+        entity: usize,
+        hkv: usize,
+        slot: usize,
+    ) -> usize {
+        (((ol * V2_NUM_ENTITIES + entity) * self.ora_kv_heads + hkv) * self.window + slot)
+            * self.ora_head_dim
+    }
 }
 
 /// Zero-copy read-only speculative overlay over a parent [`V2RingHistory`] (used by `janri-search`
@@ -140,6 +202,8 @@ pub struct V2RingProbe<'a> {
     /// Sparse appended frames `[delta_steps, num_layers, K=39, kv_heads, head_dim]`.
     overlay_k: Vec<f32>,
     overlay_v: Vec<f32>,
+    overlay_ora_k: Vec<f32>,
+    overlay_ora_v: Vec<f32>,
     delta_steps: usize,
 }
 
@@ -161,6 +225,8 @@ impl<'a> V2RingProbe<'a> {
             parent: self.parent,
             overlay_k: self.overlay_k.clone(),
             overlay_v: self.overlay_v.clone(),
+            overlay_ora_k: self.overlay_ora_k.clone(),
+            overlay_ora_v: self.overlay_ora_v.clone(),
             delta_steps: self.delta_steps,
         }
     }
@@ -170,6 +236,8 @@ impl<'a> V2RingProbe<'a> {
     pub fn rewind_to_parent(&mut self) {
         self.overlay_k.clear();
         self.overlay_v.clear();
+        self.overlay_ora_k.clear();
+        self.overlay_ora_v.clear();
         self.delta_steps = 0;
     }
 
@@ -187,6 +255,29 @@ impl<'a> V2RingProbe<'a> {
                         let src = self.overlay_offset(d_idx, l, ent, hkv);
                         ring.k_cache[dst..dst + hd].copy_from_slice(&self.overlay_k[src..src + hd]);
                         ring.v_cache[dst..dst + hd].copy_from_slice(&self.overlay_v[src..src + hd]);
+                    }
+                }
+            }
+        }
+        if !self.overlay_ora_k.is_empty() && ring.ora_layers > 0 {
+            ring.ensure_ora_cache();
+            let ohd = ring.ora_head_dim;
+            let ora_stride = self.ora_frame_stride();
+            for d_idx in 0..self.delta_steps {
+                if (d_idx + 1) * ora_stride > self.overlay_ora_k.len() {
+                    break;
+                }
+                let slot = (self.parent.total_steps + d_idx) % win;
+                for ol in 0..ring.ora_layers {
+                    for ent in 0..V2_NUM_ENTITIES {
+                        for hkv in 0..ring.ora_kv_heads {
+                            let dst = ring.ora_slot_offset(ol, ent, hkv, slot);
+                            let src = self.ora_overlay_offset(d_idx, ol, ent, hkv);
+                            ring.ora_k_cache[dst..dst + ohd]
+                                .copy_from_slice(&self.overlay_ora_k[src..src + ohd]);
+                            ring.ora_v_cache[dst..dst + ohd]
+                                .copy_from_slice(&self.overlay_ora_v[src..src + ohd]);
+                        }
                     }
                 }
             }
@@ -214,6 +305,24 @@ impl<'a> V2RingProbe<'a> {
                 }
             }
         }
+        if !updated.ora_k_cache.is_empty() && updated.ora_layers > 0 {
+            let ohd = updated.ora_head_dim;
+            let ora_stride = self.ora_frame_stride();
+            self.overlay_ora_k.resize((cur_delta + 1) * ora_stride, 0.0);
+            self.overlay_ora_v.resize((cur_delta + 1) * ora_stride, 0.0);
+            for ol in 0..updated.ora_layers {
+                for ent in 0..V2_NUM_ENTITIES {
+                    for hkv in 0..updated.ora_kv_heads {
+                        let src = updated.ora_slot_offset(ol, ent, hkv, slot);
+                        let dst = self.ora_overlay_offset(cur_delta, ol, ent, hkv);
+                        self.overlay_ora_k[dst..dst + ohd]
+                            .copy_from_slice(&updated.ora_k_cache[src..src + ohd]);
+                        self.overlay_ora_v[dst..dst + ohd]
+                            .copy_from_slice(&updated.ora_v_cache[src..src + ohd]);
+                    }
+                }
+            }
+        }
         self.delta_steps += 1;
     }
 
@@ -228,6 +337,34 @@ impl<'a> V2RingProbe<'a> {
             + ((layer * V2_NUM_ENTITIES + entity) * self.parent.kv_heads + hkv)
                 * self.parent.head_dim
     }
+
+    #[inline]
+    fn ora_frame_stride(&self) -> usize {
+        self.parent.ora_layers
+            * V2_NUM_ENTITIES
+            * self.parent.ora_kv_heads
+            * self.parent.ora_head_dim
+    }
+
+    #[inline]
+    fn ora_overlay_offset(&self, step_idx: usize, ol: usize, entity: usize, hkv: usize) -> usize {
+        step_idx * self.ora_frame_stride()
+            + ((ol * V2_NUM_ENTITIES + entity) * self.parent.ora_kv_heads + hkv)
+                * self.parent.ora_head_dim
+    }
+}
+
+enum OracleTemporalCtx<'a, 'p> {
+    Ring {
+        ring: &'a mut V2RingHistory,
+        pos: usize,
+        commit: bool,
+    },
+    Probe {
+        probe: &'a mut V2RingProbe<'p>,
+        pos: usize,
+        cur_delta: usize,
+    },
 }
 
 #[inline]
@@ -622,6 +759,7 @@ impl PureCpuEngine {
         x_seq: &[f32],
         e_cond: &[f32],
         ora_obs: Option<&HandsOnlyOracleObs>,
+        ora_ctx: Option<OracleTemporalCtx<'_, '_>>,
         legal_mask: V2LegalMask,
         old_probs_override: Option<&[f32; NUM_V2_ACTIONS]>,
         rank_weights: RankWeights,
@@ -760,12 +898,17 @@ impl PureCpuEngine {
         );
         softmax_inplace(&mut ending_probs);
 
-        // 4. Optional Non-Spoiler 2-Layer $S_3$-Equivariant Dueling `Q_oracle`
+        // 4. Optional Non-Spoiler 2-Layer $S_3$-Equivariant Temporal Mini-FTT Dueling `Q_oracle`
         let oracle_q = if cfg.has_oracle_critic {
-            ora_obs.map(|ora| {
-                let pi_old = old_probs_override.unwrap_or(&probs);
-                Box::new(self.v2_forward_q_oracle(&h_final, e_cond, ora, legal_mask, pi_old))
-            })
+            match (ora_obs, ora_ctx) {
+                (Some(ora), Some(ctx)) => {
+                    let pi_old = old_probs_override.unwrap_or(&probs);
+                    Some(Box::new(self.v2_forward_q_oracle(
+                        &h_final, e_cond, ora, ctx, legal_mask, pi_old,
+                    )))
+                }
+                _ => None,
+            }
         } else {
             None
         };
@@ -790,6 +933,7 @@ impl PureCpuEngine {
         h_final: &[f32],
         e_cond: &[f32],
         ora: &HandsOnlyOracleObs,
+        mut ora_ctx: OracleTemporalCtx<'_, '_>,
         legal_mask: V2LegalMask,
         pi_old: &[f32; NUM_V2_ACTIONS],
     ) -> V2OracleQOutput {
@@ -799,8 +943,30 @@ impl PureCpuEngine {
         let od = cfg.oracle_dim;
         let oh = cfg.oracle_heads;
         let ohd = cfg.oracle_head_dim();
+        let okv = cfg.oracle_temporal_kv_heads.max(1);
+        let ot_q = cfg.oracle_temporal_q_dim();
+        let ot_kv = cfg.oracle_temporal_kv_dim();
+        let gqa_group = (oh / okv).max(1);
         let offn = cfg.oracle_ffn_dim;
         let eps = cfg.rms_eps;
+        let ot_scale = 1.0 / (ohd as f32).sqrt();
+
+        match &mut ora_ctx {
+            OracleTemporalCtx::Ring { ring, .. } => {
+                ring.ensure_ora_cache();
+            }
+            OracleTemporalCtx::Probe {
+                probe, cur_delta, ..
+            } => {
+                let ora_stride = probe.ora_frame_stride();
+                probe
+                    .overlay_ora_k
+                    .resize((*cur_delta + 1) * ora_stride, 0.0);
+                probe
+                    .overlay_ora_v
+                    .resize((*cur_delta + 1) * ora_stride, 0.0);
+            }
+        }
 
         let mut z = vec![0.0f32; V2_NUM_ENTITIES * od];
 
@@ -840,8 +1006,17 @@ impl PureCpuEngine {
             &mut z[38 * od..39 * od],
         );
 
+        let mut u_ora = vec![0.0f32; V2_NUM_ENTITIES * od];
+        let mut ot_qkv = vec![0.0f32; V2_NUM_ENTITIES * (ot_q + 2 * ot_kv)];
+        let mut q_rot = vec![0.0f32; ohd];
+        let mut k_cur = vec![0.0f32; okv * ohd];
+        let zero_hd = vec![0.0f32; ohd];
+        let mut ot_ctx = vec![0.0f32; V2_NUM_ENTITIES * ot_q];
+        let mut ot_proj = vec![0.0f32; V2_NUM_ENTITIES * od];
+
         for ol in 0..cfg.oracle_layers {
             let pfx = format!("ftt.q_oracle.blocks.{ol}");
+            // 1. Spatial MHA (`4 x 64`)
             self.v2_spatial_mha_39_inplace(
                 &mut z,
                 od,
@@ -857,6 +1032,199 @@ impl PureCpuEngine {
                 self.p(&format!("{pfx}.spatial.output.weight")),
                 eps,
             );
+
+            // 2. Causal Temporal GQA (`Q = 4 x 64, KV = 2 x 64`, QK-RMSNorm + RoPE)
+            let otn_w = self.p(&format!("{pfx}.temporal.norm.weight"));
+            for k in 0..V2_NUM_ENTITIES {
+                rmsnorm_into(
+                    &z[k * od..(k + 1) * od],
+                    otn_w,
+                    None,
+                    None,
+                    eps,
+                    &mut u_ora[k * od..(k + 1) * od],
+                );
+            }
+            linear_seq_into(
+                self.p(&format!("{pfx}.temporal.qkv.weight")),
+                None,
+                &u_ora,
+                V2_NUM_ENTITIES,
+                od,
+                ot_q + 2 * ot_kv,
+                &mut ot_qkv,
+            );
+            let otqn_w = self.p(&format!("{pfx}.temporal.q_norm.weight"));
+            let otkn_w = self.p(&format!("{pfx}.temporal.k_norm.weight"));
+
+            ot_ctx.fill(0.0);
+            match &mut ora_ctx {
+                OracleTemporalCtx::Ring { ring, pos, commit } => {
+                    let pos = *pos;
+                    let commit = *commit;
+                    let start_pos = (pos + 1).saturating_sub(ring.window);
+                    let hist_len = pos + 1 - start_pos;
+                    let write_slot = pos % ring.window;
+                    let mut scores = vec![0.0f32; hist_len];
+
+                    for ent in 0..V2_NUM_ENTITIES {
+                        let row = &ot_qkv[ent * (ot_q + 2 * ot_kv)..(ent + 1) * (ot_q + 2 * ot_kv)];
+                        let v_row = &row[ot_q + ot_kv..ot_q + 2 * ot_kv];
+                        for hkv in 0..okv {
+                            let ks = &row[ot_q + hkv * ohd..ot_q + (hkv + 1) * ohd];
+                            let kd = &mut k_cur[hkv * ohd..(hkv + 1) * ohd];
+                            rmsnorm_into(ks, otkn_w, None, None, eps, kd);
+                            apply_rope_inplace(kd, pos, cfg.rope_base);
+                            if commit {
+                                let off = ring.ora_slot_offset(ol, ent, hkv, write_slot);
+                                ring.ora_k_cache[off..off + ohd].copy_from_slice(kd);
+                                ring.ora_v_cache[off..off + ohd]
+                                    .copy_from_slice(&v_row[hkv * ohd..(hkv + 1) * ohd]);
+                            }
+                        }
+
+                        for hq in 0..oh {
+                            let hkv = hq / gqa_group;
+                            let qs = &row[hq * ohd..(hq + 1) * ohd];
+                            rmsnorm_into(qs, otqn_w, None, None, eps, &mut q_rot);
+                            apply_rope_inplace(&mut q_rot, pos, cfg.rope_base);
+
+                            for (idx_s, s_pos) in (start_pos..=pos).enumerate() {
+                                let kj = if s_pos == pos && !commit {
+                                    &k_cur[hkv * ohd..(hkv + 1) * ohd]
+                                } else {
+                                    let off =
+                                        ring.ora_slot_offset(ol, ent, hkv, s_pos % ring.window);
+                                    &ring.ora_k_cache[off..off + ohd]
+                                };
+                                scores[idx_s] = dot_f32(&q_rot, kj) * ot_scale;
+                            }
+                            softmax_inplace(&mut scores);
+
+                            let out_h =
+                                &mut ot_ctx[ent * ot_q + hq * ohd..ent * ot_q + (hq + 1) * ohd];
+                            for (idx_s, s_pos) in (start_pos..=pos).enumerate() {
+                                let w = scores[idx_s];
+                                let vj = if s_pos == pos && !commit {
+                                    &v_row[hkv * ohd..(hkv + 1) * ohd]
+                                } else {
+                                    let off =
+                                        ring.ora_slot_offset(ol, ent, hkv, s_pos % ring.window);
+                                    &ring.ora_v_cache[off..off + ohd]
+                                };
+                                for c in 0..ohd {
+                                    out_h[c] += w * vj[c];
+                                }
+                            }
+                        }
+                    }
+                }
+                OracleTemporalCtx::Probe {
+                    probe,
+                    pos,
+                    cur_delta,
+                } => {
+                    let pos = *pos;
+                    let cur_delta = *cur_delta;
+                    let parent_steps = probe.parent.total_steps;
+                    let window = probe.parent.window;
+                    let start_pos = (pos + 1).saturating_sub(window);
+                    let hist_len = pos + 1 - start_pos;
+                    let mut scores = vec![0.0f32; hist_len];
+
+                    for ent in 0..V2_NUM_ENTITIES {
+                        let row = &ot_qkv[ent * (ot_q + 2 * ot_kv)..(ent + 1) * (ot_q + 2 * ot_kv)];
+                        let v_row = &row[ot_q + ot_kv..ot_q + 2 * ot_kv];
+                        for hkv in 0..okv {
+                            let ks = &row[ot_q + hkv * ohd..ot_q + (hkv + 1) * ohd];
+                            let kd = &mut k_cur[hkv * ohd..(hkv + 1) * ohd];
+                            rmsnorm_into(ks, otkn_w, None, None, eps, kd);
+                            apply_rope_inplace(kd, pos, cfg.rope_base);
+                            let ov_off = probe.ora_overlay_offset(cur_delta, ol, ent, hkv);
+                            probe.overlay_ora_k[ov_off..ov_off + ohd].copy_from_slice(kd);
+                            probe.overlay_ora_v[ov_off..ov_off + ohd]
+                                .copy_from_slice(&v_row[hkv * ohd..(hkv + 1) * ohd]);
+                        }
+
+                        for hq in 0..oh {
+                            let hkv = hq / gqa_group;
+                            let qs = &row[hq * ohd..(hq + 1) * ohd];
+                            rmsnorm_into(qs, otqn_w, None, None, eps, &mut q_rot);
+                            apply_rope_inplace(&mut q_rot, pos, cfg.rope_base);
+
+                            for (idx_s, s_pos) in (start_pos..=pos).enumerate() {
+                                let kj = if s_pos < parent_steps {
+                                    if probe.parent.ora_k_cache.is_empty() {
+                                        &zero_hd[..]
+                                    } else {
+                                        let off = probe.parent.ora_slot_offset(
+                                            ol,
+                                            ent,
+                                            hkv,
+                                            s_pos % window,
+                                        );
+                                        &probe.parent.ora_k_cache[off..off + ohd]
+                                    }
+                                } else {
+                                    let ov_off = probe.ora_overlay_offset(
+                                        s_pos - parent_steps,
+                                        ol,
+                                        ent,
+                                        hkv,
+                                    );
+                                    &probe.overlay_ora_k[ov_off..ov_off + ohd]
+                                };
+                                scores[idx_s] = dot_f32(&q_rot, kj) * ot_scale;
+                            }
+                            softmax_inplace(&mut scores);
+
+                            let out_h =
+                                &mut ot_ctx[ent * ot_q + hq * ohd..ent * ot_q + (hq + 1) * ohd];
+                            for (idx_s, s_pos) in (start_pos..=pos).enumerate() {
+                                let w = scores[idx_s];
+                                let vj = if s_pos < parent_steps {
+                                    if probe.parent.ora_v_cache.is_empty() {
+                                        &zero_hd[..]
+                                    } else {
+                                        let off = probe.parent.ora_slot_offset(
+                                            ol,
+                                            ent,
+                                            hkv,
+                                            s_pos % window,
+                                        );
+                                        &probe.parent.ora_v_cache[off..off + ohd]
+                                    }
+                                } else {
+                                    let ov_off = probe.ora_overlay_offset(
+                                        s_pos - parent_steps,
+                                        ol,
+                                        ent,
+                                        hkv,
+                                    );
+                                    &probe.overlay_ora_v[ov_off..ov_off + ohd]
+                                };
+                                for c in 0..ohd {
+                                    out_h[c] += w * vj[c];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            linear_seq_into(
+                self.p(&format!("{pfx}.temporal.output.weight")),
+                None,
+                &ot_ctx,
+                V2_NUM_ENTITIES,
+                ot_q,
+                od,
+                &mut ot_proj,
+            );
+            for idx in 0..(V2_NUM_ENTITIES * od) {
+                z[idx] += ot_proj[idx];
+            }
+
+            // 3. ReLU^2 FFN (`256 -> 768 -> 256`)
             self.v2_relu2_ffn_39_inplace(
                 &mut z,
                 od,
@@ -1164,11 +1532,19 @@ impl PureCpuEngine {
             );
         }
 
+        let out = self.v2_readout_heads(
+            &seq,
+            &e_cond,
+            ora_obs,
+            Some(OracleTemporalCtx::Ring { ring, pos, commit }),
+            legal_mask,
+            None,
+            rank_weights,
+        );
         if commit {
             ring.total_steps += 1;
         }
-
-        self.v2_readout_heads(&seq, &e_cond, ora_obs, legal_mask, None, rank_weights)
+        out
     }
 
     /// Speculative `T = 1` step on a zero-copy [`V2RingProbe`] overlay (appends onto `probe` without
@@ -1383,8 +1759,21 @@ impl PureCpuEngine {
             );
         }
 
+        let out = self.v2_readout_heads(
+            &seq,
+            &e_cond,
+            ora_obs,
+            Some(OracleTemporalCtx::Probe {
+                probe,
+                pos,
+                cur_delta,
+            }),
+            legal_mask,
+            None,
+            rank_weights,
+        );
         probe.delta_steps += 1;
-        self.v2_readout_heads(&seq, &e_cond, ora_obs, legal_mask, None, rank_weights)
+        out
     }
 
     /// Whole-kyoku causal sequence forward pass (`[T, K=39]`) producing identical outputs to `T`
@@ -1501,15 +1890,7 @@ impl PureCpuEngine {
                 let mut ring_tmp = if commit {
                     std::mem::replace(
                         &mut self.v2_ring_pool[sid],
-                        V2RingHistory {
-                            num_layers: 0,
-                            kv_heads: 0,
-                            window: 1,
-                            head_dim: 0,
-                            k_cache: Vec::new(),
-                            v_cache: Vec::new(),
-                            total_steps: 0,
-                        },
+                        V2RingHistory::empty_placeholder(),
                     )
                 } else {
                     self.v2_ring_pool[sid].clone()
@@ -1541,15 +1922,7 @@ impl PureCpuEngine {
             }
             extracted.push(Some(std::mem::replace(
                 &mut self.v2_ring_pool[sid],
-                V2RingHistory {
-                    num_layers: 0,
-                    kv_heads: 0,
-                    window: 1,
-                    head_dim: 0,
-                    k_cache: Vec::new(),
-                    v_cache: Vec::new(),
-                    total_steps: 0,
-                },
+                V2RingHistory::empty_placeholder(),
             )));
         }
         if !all_distinct {

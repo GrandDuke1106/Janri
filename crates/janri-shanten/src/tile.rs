@@ -115,9 +115,25 @@ impl Tile34 {
         matches!(self.0, 19 | 20 | 21 | 23 | 25 | 32)
     }
 
-    /// Maps a flipped dora indicator tile to the actual dora [`Tile34`].
+    /// True iff this tile exists in 108-tile 3-player Sanma (excludes `2m..8m`, i.e., `1..=7`).
+    #[inline]
+    pub const fn is_sanma_tile(self) -> bool {
+        self.0 == 0 || self.0 >= 8
+    }
+
+    /// Maps a flipped dora indicator tile to the actual dora [`Tile34`] (4-player standard).
     #[inline]
     pub const fn dora_from_indicator(self) -> Self {
+        self.dora_from_indicator_for_players(4)
+    }
+
+    /// Maps a flipped dora indicator tile to the actual dora [`Tile34`] for `num_players` (`4` or `3`).
+    /// In 3-player Sanma (`num_players == 3`), `1m` (`Tile34(0)`) jumps directly to `9m` (`Tile34(8)`).
+    #[inline]
+    pub const fn dora_from_indicator_for_players(self, num_players: u8) -> Self {
+        if num_players == 3 && self.0 == 0 {
+            return Self(8);
+        }
         if self.0 < 27 {
             let suit = self.0 / 9;
             let rank = self.0 % 9;

@@ -112,13 +112,15 @@ pub enum DecisionPhase {
     /// Micro-followup (`is_micro_followup = true`) after `42: Kan` when `>= 2` Ankan/Kakan candidates exist.
     /// `PolicyHead` routes `0..=33` through dedicated `kan_select_head` when this phase is active!
     KanSelect { actor: u8 },
-    /// Simultaneous reaction window after `discarder` discarded `(tile, is_aka)` or declared `Kakan`/`Ankan` (`is_chankan_window`).
+    /// Simultaneous reaction window after `discarder` discarded `(tile, is_aka)` or declared `Kakan`/`Ankan`/`Kita`.
     Claim {
         discarder: u8,
         tile: Tile34,
         is_aka: bool,
         is_kakan: bool,
         is_ankan: bool,
+        #[serde(default)]
+        is_kita: bool,
     },
     /// Kyoku has terminated (`Hora` or `Ryukyoku`).
     Finished,

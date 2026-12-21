@@ -15,14 +15,19 @@ pub use decomp::{
 };
 pub use dp_distance::{
     DIST_INF, DISTANCE_ABSENT, DISTANCE_UNREACHABLE, NUM_DISTANCE_FAMILIES, PrivateDistanceResult,
-    compute_private_distances_meld_only, compute_private_distances_public_capped,
-    compute_zero_table_wait_mask,
+    compute_private_distances_meld_only, compute_private_distances_meld_only_for_players,
+    compute_private_distances_public_capped, compute_zero_table_wait_mask,
 };
-pub use score::{AgariScore, PaoLiability, ceil100, score_agari, settle_hora_deltas};
+pub use score::{
+    AgariScore, PaoLiability, ceil100, compute_hand_points, compute_hand_points_for_rules,
+    score_agari, settle_hora_deltas, settle_hora_deltas_for_table,
+};
 pub use shanten::{
     ShantenAndUkeire, ShantenBreakdown, chiitoitsu_shanten, compute_shanten,
-    compute_shanten_and_ukeire, compute_shanten_breakdown, kokushi_shanten, normal_shanten,
-    tenpai_discards_mask, tenpai_waits_mask,
+    compute_shanten_and_ukeire, compute_shanten_and_ukeire_for_players, compute_shanten_breakdown,
+    compute_shanten_breakdown_for_players, compute_shanten_for_players, kokushi_shanten,
+    normal_shanten, normal_shanten_for_players, tenpai_discards_mask,
+    tenpai_discards_mask_for_players, tenpai_waits_mask, tenpai_waits_mask_for_players,
 };
 pub use tile::{HandCounts, MjaiTile, Tile34, Tile136};
 pub use yaku::{AgariContext, ScoringRules, Yaku};
@@ -234,6 +239,7 @@ mod tests {
             is_tenhou: false,
             is_chiihou: false,
             total_aka_count: 0,
+            kita_count: 0,
             dora_indicators: &[],
             ura_dora_indicators: &[],
             rules: ScoringRules::tenhou(),
@@ -264,6 +270,7 @@ mod tests {
             is_tenhou: false,
             is_chiihou: false,
             total_aka_count: 0,
+            kita_count: 0,
             dora_indicators: &[],
             ura_dora_indicators: &[],
             rules: ScoringRules::tenhou(),
@@ -302,6 +309,7 @@ mod tests {
             is_tenhou: false,
             is_chiihou: false,
             total_aka_count: 1, // 5pr for dora, need 1 yaku -> Tsumo? Open hand has no Tsumo yaku, give Hatsu ankou instead of 222s!
+            kita_count: 0,
             dora_indicators: &[],
             ura_dora_indicators: &[],
             rules: ScoringRules::tenhou(),
@@ -326,6 +334,7 @@ mod tests {
             is_tenhou: false,
             is_chiihou: false,
             total_aka_count: 0,
+            kita_count: 0,
             dora_indicators: &[],
             ura_dora_indicators: &[],
             rules: ScoringRules::tenhou(),
@@ -355,6 +364,7 @@ mod tests {
             is_tenhou: false,
             is_chiihou: false,
             total_aka_count: 0,
+            kita_count: 0,
             dora_indicators: &[],
             ura_dora_indicators: &[],
             rules: ScoringRules::tenhou(),
@@ -378,6 +388,7 @@ mod tests {
             dora_han: 0,
             aka_han: 0,
             ura_han: 0,
+            kita_han: 0,
             total_han: 0,
             fu: 20,
             yakuman_multiplier: 1,
@@ -420,6 +431,7 @@ mod tests {
             is_tenhou: false,
             is_chiihou: false,
             total_aka_count: 0,
+            kita_count: 0,
             dora_indicators: &[],
             ura_dora_indicators: &[],
             rules: ScoringRules::tenhou(),
@@ -456,6 +468,7 @@ mod tests {
             is_tenhou: false,
             is_chiihou: false,
             total_aka_count: 3, // +3 aka -> 4 han 30 fu!
+            kita_count: 0,
             dora_indicators: &[],
             ura_dora_indicators: &[],
             rules: ScoringRules::tenhou(),
@@ -488,6 +501,7 @@ mod tests {
             is_tenhou: false,
             is_chiihou: false,
             total_aka_count: 0,
+            kita_count: 0,
             dora_indicators: &[],
             ura_dora_indicators: &[],
             rules: ScoringRules::tenhou(),
@@ -495,5 +509,120 @@ mod tests {
         let s_green = score_agari(&ctx_green).unwrap();
         assert_eq!(s_green.yakuman_multiplier, 1);
         assert_eq!(s_green.hand_points, 48_000); // Dealer Ron Yakuman
+    }
+
+    #[test]
+    fn test_sanma_shanten_dp_dora_jump_kita_stacking_and_tsumo_loss() {
+        // 1. 1m -> 9m Sanma dora jump (vs 4P 1m -> 2m)
+        assert_eq!(Tile34(0).dora_from_indicator_for_players(4), Tile34(1));
+        assert_eq!(Tile34(0).dora_from_indicator_for_players(3), Tile34(8));
+        assert_eq!(Tile34(8).dora_from_indicator_for_players(3), Tile34(0));
+        assert_eq!(Tile34::W.dora_from_indicator_for_players(3), Tile34::N);
+
+        // 2. Sanma Manzu shanten & ukeire: 2m..8m strictly excluded from ukeire/waits!
+        let h_sanma = HandCounts::from_tenhou_str("19m234567p234s11z").unwrap();
+        let res3 = compute_shanten_and_ukeire_for_players(&h_sanma.counts, 0, 3);
+        assert_eq!(res3.shanten, 1);
+        for forbidden_m in 1..=7 {
+            assert_eq!(
+                res3.ukeire_mask & (1u64 << forbidden_m),
+                0,
+                "Sanma ukeire must never include 2m..8m (tile {forbidden_m})"
+            );
+        }
+        // Tenpai hand `11m 234p 567p 234s 56s` waiting on 3-way Sanmenchan `1s / 4s / 7s`:
+        let h_tenpai = HandCounts::from_tenhou_str("11m234567p23456s").unwrap();
+        let waits3 = tenpai_waits_mask_for_players(&h_tenpai.counts, 0, 3);
+        assert_eq!(
+            waits3,
+            (1u64 << 18) | (1u64 << (18 + 3)) | (1u64 << (18 + 6))
+        );
+
+        // 3. 16-family DP capacity zeroing for 2m..8m + total_kita deduction + S_2 (Pinzu <-> Souzu) equivariance
+        let d_a = compute_private_distances_meld_only_for_players(&h_sanma.counts, &[], 0, 0, 3, 2);
+        // Permute Pinzu <-> Souzu (`[0, 2, 1]`)
+        let mut h_swapped = [0u8; 34];
+        h_swapped[..9].copy_from_slice(&h_sanma.counts[..9]);
+        h_swapped[9..18].copy_from_slice(&h_sanma.counts[18..27]);
+        h_swapped[18..27].copy_from_slice(&h_sanma.counts[9..18]);
+        h_swapped[27..34].copy_from_slice(&h_sanma.counts[27..34]);
+        let d_b = compute_private_distances_meld_only_for_players(&h_swapped, &[], 0, 0, 3, 2);
+        assert_eq!(d_a.seat_yaku, d_b.seat_yaku);
+        assert_eq!(d_a.tile_struct[..9], d_b.tile_struct[..9]);
+        assert_eq!(d_a.tile_struct[9..18], d_b.tile_struct[18..27]);
+        assert_eq!(d_a.tile_struct[18..27], d_b.tile_struct[9..18]);
+        assert_eq!(d_a.tile_struct[27..34], d_b.tile_struct[27..34]);
+        for m in 1..=7 {
+            assert_eq!(d_a.tile_struct[m], [DISTANCE_ABSENT; NUM_DISTANCE_FAMILIES]);
+            assert_eq!(d_a.waits_after_discard[m], 0);
+            assert_eq!(d_a.waits_current & (1u64 << m), 0);
+        }
+
+        // 4. `3z` (West) dora & ura-dora indicator stacking on extracted `Kita` (`4z`)
+        // Hand: Riichi + Menzen Tsumo on `11m 234567p 234567s` (win_tile = 7s, Pinfu + Tsumo + Riichi = 3 han)
+        // With `kita_count = 3`, `dora_indicators = [3z]`, `ura_dora_indicators = [3z]`:
+        // Each extracted North yields 1 (Kita) + 1 (Dora) + 1 (Ura) = 3 han -> 9 bonus han -> 12 han Sanbaiman!
+        let h_win = HandCounts::from_tenhou_str("11m234567p234567s").unwrap();
+        let dora_ind = [Tile34::W];
+        let ura_ind = [Tile34::W];
+        let mut ctx_kita = AgariContext {
+            closed_counts: &h_win.counts,
+            melds: &[],
+            win_tile: Tile34(18 + 6), // 7s
+            is_tsumo: true,
+            seat_wind: 1, // South non-dealer
+            round_wind: 0,
+            is_riichi: true,
+            is_double_riichi: false,
+            is_ippatsu: false,
+            is_rinshan: false,
+            is_chankan: false,
+            is_haitei: false,
+            is_houtei: false,
+            is_tenhou: false,
+            is_chiihou: false,
+            total_aka_count: 0,
+            kita_count: 3,
+            dora_indicators: &dora_ind,
+            ura_dora_indicators: &ura_ind,
+            rules: ScoringRules::tenhou_sanma(),
+        };
+        let s_tsumo_loss = score_agari(&ctx_kita).unwrap();
+        assert_eq!(s_tsumo_loss.kita_han, 3);
+        assert_eq!(s_tsumo_loss.dora_han, 3);
+        assert_eq!(s_tsumo_loss.ura_han, 3);
+        assert_eq!(s_tsumo_loss.total_han, 12); // 3 yaku + 9 dora/kita/ura = Sanbaiman (base 6000)
+        // Non-dealer Sanbaiman Tsumo:
+        // Under Tsumo-Loss (`tsumo_loss = true`): dealer pays 12,000 + other ko pays 6,000 = 18,000!
+        assert_eq!(s_tsumo_loss.hand_points, 18_000);
+        let deltas_loss = settle_hora_deltas_for_table(
+            &s_tsumo_loss,
+            0, // dealer = 0
+            1, // winner = 1 (non-dealer)
+            1, // tsumo
+            2, // 2 honba (200 pts/honba -> +200 from each of 2 opponents = +400 total!)
+            1, // 1 kyotaku (+1000)
+            None,
+            3,    // 3 players
+            200,  // honba_points = 200
+            true, // tsumo_loss = true
+        );
+        assert_eq!(deltas_loss, [-12_200, 19_400, -6_200, 0]);
+
+        // Under Marudori (`tsumo_loss = false`): full 4P total 24,000 split evenly in non-dealer Tsumo?
+        // Wait: in Marudori non-dealer Tsumo, missing ko's 6,000 is split 3,000 each -> dealer pays 15,000, ko pays 9,000 = 24,000!
+        ctx_kita.rules.tsumo_loss = false;
+        let s_marudori = score_agari(&ctx_kita).unwrap();
+        assert_eq!(s_marudori.hand_points, 24_000);
+        let deltas_marudori =
+            settle_hora_deltas_for_table(&s_marudori, 0, 1, 1, 2, 1, None, 3, 200, false);
+        assert_eq!(deltas_marudori, [-15_200, 25_400, -9_200, 0]);
+
+        // Sanma Ron honba = +200 * honba paid entirely by discarder, seat 3 delta == 0:
+        ctx_kita.is_tsumo = false;
+        let s_ron = score_agari(&ctx_kita).unwrap();
+        assert_eq!(s_ron.hand_points, 24_000);
+        let deltas_ron = settle_hora_deltas_for_table(&s_ron, 0, 1, 2, 2, 0, None, 3, 200, true);
+        assert_eq!(deltas_ron, [0, 24_400, -24_400, 0]);
     }
 }

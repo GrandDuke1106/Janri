@@ -14,13 +14,16 @@ pub use batcher::{
     BatchClient, BatchInferenceQueue, DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_WAIT_MICROS,
     MultiModelBatchQueue,
 };
-pub use buffer::{PlayerEpisode, StepRecord, TrajectoryRingBuffer, compute_terminal_v_dp};
+pub use buffer::{
+    PlayerEpisode, StepRecord, TrajectoryRingBuffer, compute_terminal_v_dp,
+    compute_terminal_v_dp_with_score_bonus,
+};
 pub use distributed::{
     ActiveJobSpec, DISTRIBUTED_PROTOCOL_VERSION, WEIGHT_CHUNK_BYTES, WorkerClientConfig,
     WorkerCoordinator, WorkerCoordinatorConfig, decode_safetensors_xor_delta_gz,
     encode_safetensors_xor_delta_gz, evaluate_duplicate_4seat_distributed, hash_janri_weights,
-    run_self_play_games_distributed, run_v2_self_play_games_distributed, run_worker, sha256_hex,
-    split_safetensors_header_and_data,
+    run_self_play_games_distributed, run_v2_self_play_compact_kyokus_distributed,
+    run_v2_self_play_games_distributed, run_worker, sha256_hex, split_safetensors_header_and_data,
 };
 pub use duplicate::{DuplicateConfig, DuplicateReport, TacticalStats, evaluate_duplicate_4seat};
 pub use league::{LeagueEntry, LeagueSamplingSpec, OpponentLeague, SeatAssignmentConfig};
@@ -30,11 +33,13 @@ pub use runner::{
     sample_policy_action,
 };
 pub use v2_runner::{
-    CompactV2SelfPlayGame, MAX_CONCURRENT_V2_SELF_PLAY_TABLES, V2FrameRecord, V2KyokuRecord,
-    V2PlayerEpisode, V2SelfPlayConfig, apply_stepper_tick_actions, classify_v2_kyoku_ending,
-    extract_v2_aux_targets, generate_v1_teacher_distill_episodes, map_v1_teacher_probs_to_v2_684,
-    permute_aux_tile3_s3, permute_oracle_obs_s3, permute_v2_entity_obs_s3,
-    run_v2_self_play_games_updating_league, sample_v2_policy_action,
+    CompactV2SelfPlayGame, MAX_CONCURRENT_V2_SELF_PLAY_TABLES, V2CompactSeatKyoku,
+    V2CompactTableKyoku, V2FrameRecord, V2KyokuRecord, V2PlayerEpisode, V2SelfPlayConfig,
+    apply_stepper_tick_actions, classify_v2_kyoku_ending, extract_v2_aux_targets,
+    generate_v1_teacher_distill_episodes, map_v1_teacher_probs_to_v2_684, permute_aux_tile3_s3,
+    permute_oracle_obs_s3, permute_v2_entity_obs_s3,
+    run_v2_self_play_compact_kyokus_updating_league, run_v2_self_play_games_updating_league,
+    sample_v2_policy_action,
 };
 
 #[cfg(test)]
@@ -1839,6 +1844,7 @@ mod tests {
             collect_oracle_obs: true,
             ruleset_mix: RulesetMixConfig::v2_multi_ruleset(),
             base_seed: 555_000,
+            raw_score_bonus_per_10k: 0.0,
         };
 
         let (mut dist_eps, dist_stats) = run_v2_self_play_games_distributed(
@@ -2010,5 +2016,139 @@ mod tests {
             checked_symmetric_tedashi_tsumogiri,
             "expected at least one turn with simultaneous legal Tedashi & Tsumogiri of the same tile"
         );
+    }
+
+    #[test]
+    fn test_sanma_3seat_duplicate_zero_bias_aivat_and_v2_self_play_league() {
+        // 1. Verify `compute_terminal_v_dp` never ranks dummy `abs_seat = 3` (`0` score) even when an active seat busts negative!
+        let sanma_rules = RulesetConfig::tenhou_sanma_hanchan();
+        let term_v = compute_terminal_v_dp(&sanma_rules, [-4_200, 44_200, 65_000, 0], 1);
+        assert_eq!(term_v[3], [0.0; 4]);
+        for (s, row) in term_v.iter().enumerate().take(3) {
+            assert_eq!(row[3], 0.0);
+            let sum4: f32 = row.iter().sum();
+            assert!(
+                sum4.abs() < 1e-6,
+                "Sanma terminal_v_dp[{s}] must be 4D zero-sum, got {sum4}"
+            );
+        }
+        // Seat 2 (65k) = 1st (`+2/3`), Seat 1 (44.2k) = 2nd, Seat 0 (-4.2k) = 3rd (NOT 4th!)
+        assert!((term_v[2][0] - 2.0 / 3.0).abs() < 1e-6);
+        assert!((term_v[1][1] - 2.0 / 3.0).abs() < 1e-6);
+        assert!((term_v[0][2] - 2.0 / 3.0).abs() < 1e-6);
+
+        // 2. Build two 3P Sanma V2 engines (via `adapt_4p_to_3p_sanma()` from 4P tiny weights!)
+        let mut w_a = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 301);
+        assert!(w_a.adapt_4p_to_3p_sanma().unwrap());
+        let eng_a = Arc::new(InferenceEngine::new_pure_cpu(w_a));
+
+        let mut w_b = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 302);
+        assert!(w_b.adapt_4p_to_3p_sanma().unwrap());
+        let eng_b = Arc::new(InferenceEngine::new_pure_cpu(w_b));
+
+        // 3. Run 3P Sanma V2 self-play with historical `OpponentLeague`
+        let mut league = OpponentLeague::new(
+            8,
+            SeatAssignmentConfig {
+                self_play_seat_prob: 0.60,
+                pfsp_power: 2.0,
+                min_learner_seats: 1,
+                examiner_floor_prob: 0.0,
+                active_cohort_size: 4,
+            },
+        );
+        league.add_snapshot("sanma_snap_0", Arc::clone(&eng_b));
+
+        let sp_cfg = V2SelfPlayConfig {
+            num_games: 6,
+            alpha_min: 0.002,
+            alpha_max: 0.030,
+            fixed_alpha: None,
+            temperature: 1.0,
+            collect_oracle_obs: true,
+            ruleset_mix: RulesetMixConfig::v2_sanma_multi_ruleset(),
+            base_seed: 20261221,
+            raw_score_bonus_per_10k: 0.0,
+        };
+        let (eps, stats) =
+            run_v2_self_play_games_updating_league(&eng_a, Some(&mut league), &sp_cfg)
+                .expect("3P Sanma V2 self-play failed");
+        assert_eq!(stats.games_completed, 6);
+        assert_eq!(
+            stats.learner_rank_counts[3], 0,
+            "Sanma learner must never finish in 4th place"
+        );
+        assert!(!eps.is_empty());
+        for ep in &eps {
+            assert!(
+                ep.seat < 3,
+                "dummy seat 3 must never produce V2PlayerEpisode"
+            );
+            assert!(ep.final_rank < 3);
+            for ky in &ep.kyokus {
+                assert_eq!(ky.terminal_v_dp[3], 0.0);
+                // Verify S2 Pin<->Sou permutation `[0, 2, 1]` preserves action legality & dummy opp slot 2 stays all 0.0!
+                let ky_s2 = ky.permute_s3(&[0, 2, 1]);
+                for (f, fs2) in ky.frames.iter().zip(ky_s2.frames.iter()) {
+                    assert!(fs2.legal_mask.contains(fs2.executed_action));
+                    assert_eq!(f.aux_wait[2], [0.0; 34]);
+                    assert_eq!(f.aux_own[2], [0.0; 34]);
+                    assert_eq!(f.aux_danger[2], [0.0; 34]);
+                }
+            }
+        }
+
+        // 4. Verify 3-seat cyclic symmetric `evaluate_duplicate_4seat` (`candidate == baseline` exact zero-bias AIVAT!)
+        let cli_a = BatchClient::direct(Arc::clone(&eng_a));
+        let cli_b = BatchClient::direct(Arc::clone(&eng_b));
+        let dup_cfg = DuplicateConfig {
+            num_wall_sets: 4, // 4 wall clusters × 3 cyclic seats = 12 Sanma Hanchans
+            ruleset: sanma_rules,
+            base_seed: 9090,
+            ..Default::default()
+        };
+        let self_rep = evaluate_duplicate_4seat(&cli_a, &cli_a, &dup_cfg);
+        assert_eq!(self_rep.num_wall_sets, 4);
+        assert_eq!(self_rep.total_games, 12);
+        assert_eq!(self_rep.challenger_stats.games, 12);
+        assert_eq!(self_rep.anchor_stats.games, 24);
+        assert!(
+            self_rep.mean_utility.abs() < 1e-5,
+            "mean_utility={}",
+            self_rep.mean_utility
+        );
+        assert!(
+            self_rep.aivat_utility.abs() < 1e-5,
+            "aivat_utility={}",
+            self_rep.aivat_utility
+        );
+        assert!(
+            (self_rep.mean_rank - 2.0).abs() < 1e-5,
+            "mean_rank={}",
+            self_rep.mean_rank
+        );
+        assert!((self_rep.rank_rates[0] - 1.0 / 3.0).abs() < 1e-5);
+        assert!((self_rep.rank_rates[1] - 1.0 / 3.0).abs() < 1e-5);
+        assert!((self_rep.rank_rates[2] - 1.0 / 3.0).abs() < 1e-5);
+        assert_eq!(self_rep.rank_rates[3], 0.0);
+        assert!(self_rep.tenhou_7dan_pt_ev.abs() < 1e-4);
+        assert!(self_rep.aivat_tenhou_7dan_pt_ev.abs() < 1e-4);
+        let md =
+            self_rep.render_markdown_details("sanma_v2_a", "sanma_v2_a", "tenhou-sanma-hanchan");
+        assert!(md.contains("三顺位分布"));
+        assert!(md.contains("x2"));
+
+        // Also run cross-checkpoint `eng_a` vs `eng_b` to verify finite AIVAT & stats
+        let cross_rep = evaluate_duplicate_4seat(
+            &cli_a,
+            &cli_b,
+            &DuplicateConfig {
+                num_wall_sets: 2,
+                ..dup_cfg
+            },
+        );
+        assert_eq!(cross_rep.total_games, 6);
+        assert!(cross_rep.aivat_utility.is_finite());
+        assert_eq!(cross_rep.rank_rates[3], 0.0);
     }
 }

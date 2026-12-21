@@ -233,12 +233,15 @@ void build_ftt_static_indices(
     torch::Device dev,
     int d_model,
     int t_hd,
+    int o_hd,
     float rope_base,
     torch::Tensor& out_key_roles_39,
     torch::Tensor& out_spatial_rel_1521,
     torch::Tensor& out_alpha_omega,
     torch::Tensor& out_rope_cos,
-    torch::Tensor& out_rope_sin
+    torch::Tensor& out_rope_sin,
+    torch::Tensor& out_ora_rope_cos,
+    torch::Tensor& out_ora_rope_sin
 ) {
     int64_t roles[kV2Entities];
     for (int k = 0; k < kV2Entities; ++k) {
@@ -265,19 +268,23 @@ void build_ftt_static_indices(
     }
     out_alpha_omega = torch::from_blob(alpha_om.data(), {1, 1, half_d}, torch::kFloat32).clone().to(dev);
 
-    const int half_hd = t_hd / 2;
-    std::vector<float> r_cos(static_cast<size_t>(kMaxRopePos * half_hd));
-    std::vector<float> r_sin(static_cast<size_t>(kMaxRopePos * half_hd));
-    for (int pos = 0; pos < kMaxRopePos; ++pos) {
-        for (int i = 0; i < half_hd; ++i) {
-            float inv_f = std::pow(rope_base, -static_cast<float>(2 * i) / static_cast<float>(t_hd));
-            float theta = static_cast<float>(pos) * inv_f;
-            r_cos[static_cast<size_t>(pos * half_hd + i)] = std::cos(theta);
-            r_sin[static_cast<size_t>(pos * half_hd + i)] = std::sin(theta);
+    auto make_rope = [&](int hd_cur, torch::Tensor& dst_cos, torch::Tensor& dst_sin) {
+        const int half_hd = std::max(1, hd_cur / 2);
+        std::vector<float> r_cos(static_cast<size_t>(kMaxRopePos * half_hd));
+        std::vector<float> r_sin(static_cast<size_t>(kMaxRopePos * half_hd));
+        for (int pos = 0; pos < kMaxRopePos; ++pos) {
+            for (int i = 0; i < half_hd; ++i) {
+                float inv_f = std::pow(rope_base, -static_cast<float>(2 * i) / static_cast<float>(hd_cur));
+                float theta = static_cast<float>(pos) * inv_f;
+                r_cos[static_cast<size_t>(pos * half_hd + i)] = std::cos(theta);
+                r_sin[static_cast<size_t>(pos * half_hd + i)] = std::sin(theta);
+            }
         }
-    }
-    out_rope_cos = torch::from_blob(r_cos.data(), {kMaxRopePos, half_hd}, torch::kFloat32).clone().to(dev);
-    out_rope_sin = torch::from_blob(r_sin.data(), {kMaxRopePos, half_hd}, torch::kFloat32).clone().to(dev);
+        dst_cos = torch::from_blob(r_cos.data(), {kMaxRopePos, half_hd}, torch::kFloat32).clone().to(dev);
+        dst_sin = torch::from_blob(r_sin.data(), {kMaxRopePos, half_hd}, torch::kFloat32).clone().to(dev);
+    };
+    make_rope(t_hd, out_rope_cos, out_rope_sin);
+    make_rope(std::max(2, o_hd), out_ora_rope_cos, out_ora_rope_sin);
 }
 
 inline torch::Tensor rmsnorm_fp32(
@@ -333,6 +340,7 @@ struct FttBlockHandles {
 
 struct FttOracleBlockHandles {
     FttSpatialHandles spatial;
+    FttTemporalHandles temporal;
     FttFfnHandles ffn;
 };
 
@@ -362,6 +370,7 @@ struct TorchEngineImpl {
     float rope_base = 10000.0f;
     int oracle_layers = 2;
     int oracle_heads = 4;
+    int oracle_temporal_kv_heads = 2;
     int oracle_ffn_dim = 768;
     double rms_eps;
     double eb_lambda_shrink;
@@ -395,11 +404,16 @@ struct TorchEngineImpl {
     torch::Tensor ftt_alpha_omega;
     torch::Tensor ftt_rope_cos;
     torch::Tensor ftt_rope_sin;
+    torch::Tensor ftt_ora_rope_cos;
+    torch::Tensor ftt_ora_rope_sin;
 
     int32_t ring_pool_max_slots = 0;
+    int32_t ring_pool_ora_max_slots = 0;
     std::vector<int32_t> ring_pool_steps;
     std::vector<torch::Tensor> ring_pool_k; // [num_layers] of [max_slots, 39, H_kv, W, t_hd] in compute_dtype
     std::vector<torch::Tensor> ring_pool_v;
+    std::vector<torch::Tensor> ring_pool_ora_k; // Lazy [oracle_layers] of [max_slots, 39, ora_H_kv, W, ohd]
+    std::vector<torch::Tensor> ring_pool_ora_v;
 
 #ifdef JANRI_HAS_CUDA_GRAPH
     struct SlCudaGraphState {
@@ -765,8 +779,14 @@ struct TorchEngineImpl {
             ftt_qo_blocks.resize(oracle_layers);
             for (int ol = 0; ol < oracle_layers; ++ol) {
                 std::string op = "ftt.q_oracle.blocks." + std::to_string(ol);
-                bind_sp(op + ".spatial", ftt_qo_blocks[static_cast<size_t>(ol)].spatial);
-                bind_ffn(op + ".ffn", ftt_qo_blocks[static_cast<size_t>(ol)].ffn);
+                auto& ob = ftt_qo_blocks[static_cast<size_t>(ol)];
+                bind_sp(op + ".spatial", ob.spatial);
+                ob.temporal.norm_w = idx(op + ".temporal.norm.weight");
+                ob.temporal.qkv_w = idx(op + ".temporal.qkv.weight");
+                ob.temporal.qn_w = idx(op + ".temporal.q_norm.weight");
+                ob.temporal.kn_w = idx(op + ".temporal.k_norm.weight");
+                ob.temporal.out_w = idx(op + ".temporal.output.weight");
+                bind_ffn(op + ".ffn", ob.ffn);
             }
             ftt_qo_onw = idx("ftt.q_oracle.out_norm.weight");
             ftt_qo_vw1 = idx("ftt.q_oracle.v_fc1.weight");
@@ -779,12 +799,16 @@ struct TorchEngineImpl {
             ftt_qo_agb = idx("ftt.q_oracle.a_global.bias");
         }
 
-        // Classify parameters strictly into Muon (internal 2D FTT block matrices ONLY) vs AdamW
+        // Classify parameters strictly into Muon (internal 2D FTT & Temporal Q_oracle block matrices ONLY) vs AdamW
         const size_t n_p = master_params.size();
         ftt_optim_meta.assign(n_p, FttParamOptimMeta{});
         const int64_t s_dim = static_cast<int64_t>(num_heads) * static_cast<int64_t>(head_dim);
         const int64_t t_q = static_cast<int64_t>(ftt_temporal_heads) * static_cast<int64_t>(head_dim);
         const int64_t t_kv = static_cast<int64_t>(ftt_temporal_kv_heads) * static_cast<int64_t>(head_dim);
+        const int64_t o_dim = static_cast<int64_t>(oracle_dim);
+        const int64_t o_hd = o_dim / std::max<int64_t>(1, static_cast<int64_t>(oracle_heads));
+        const int64_t ot_q = static_cast<int64_t>(oracle_heads) * o_hd;
+        const int64_t ot_kv = static_cast<int64_t>(oracle_temporal_kv_heads) * o_hd;
 
         for (const auto& kv : name_map) {
             const std::string& nm = kv.first;
@@ -830,6 +854,29 @@ struct TorchEngineImpl {
                         sub == "mid_ffn.down.weight" ||
                         sub == "post_ffn.up.weight" ||
                         sub == "post_ffn.down.weight"
+                    ) {
+                        meta.is_muon = true;
+                    }
+                }
+            } else if (nm.rfind("ftt.q_oracle.blocks.", 0) == 0) {
+                auto dot = nm.find('.', 20);
+                if (dot != std::string::npos) {
+                    std::string sub = nm.substr(dot + 1);
+                    if (sub == "spatial.qkv.weight") {
+                        meta.is_muon = true;
+                        meta.q_rows = o_dim;
+                        meta.k_rows = o_dim;
+                        meta.v_rows = o_dim;
+                    } else if (sub == "temporal.qkv.weight") {
+                        meta.is_muon = true;
+                        meta.q_rows = ot_q;
+                        meta.k_rows = ot_kv;
+                        meta.v_rows = ot_kv;
+                    } else if (
+                        sub == "spatial.output.weight" ||
+                        sub == "temporal.output.weight" ||
+                        sub == "ffn.up.weight" ||
+                        sub == "ffn.down.weight"
                     ) {
                         meta.is_muon = true;
                     }
@@ -885,18 +932,57 @@ struct TorchEngineImpl {
         }
         ring_pool_steps.resize(static_cast<size_t>(min_slots), 0);
         ring_pool_max_slots = min_slots;
+        if (ring_pool_ora_max_slots > 0 && ring_pool_ora_max_slots < min_slots) {
+            ftt_ensure_ora_ring_pool(min_slots);
+        }
+    }
+
+    void ftt_ensure_ora_ring_pool(int32_t min_slots) {
+        TORCH_CHECK(is_v2 && has_oracle_critic, "ftt_ensure_ora_ring_pool requires Janri v2 with Q_oracle");
+        const int32_t target_slots = std::max(min_slots, ring_pool_max_slots);
+        if (target_slots <= ring_pool_ora_max_slots) {
+            return;
+        }
+        torch::NoGradGuard no_grad;
+        c10::OptionalDeviceGuard dev_guard(device);
+        const int64_t new_cap = static_cast<int64_t>(target_slots);
+        const int64_t oh_kv = static_cast<int64_t>(oracle_temporal_kv_heads);
+        const int64_t w_cap = static_cast<int64_t>(ftt_window);
+        const int64_t ohd = static_cast<int64_t>(oracle_dim / oracle_heads);
+        auto opts = torch::TensorOptions().dtype(compute_dtype).device(device);
+
+        ring_pool_ora_k.resize(static_cast<size_t>(oracle_layers));
+        ring_pool_ora_v.resize(static_cast<size_t>(oracle_layers));
+        for (int ol = 0; ol < oracle_layers; ++ol) {
+            const size_t uol = static_cast<size_t>(ol);
+            auto nk = torch::zeros({new_cap, kV2Entities, oh_kv, w_cap, ohd}, opts);
+            if (ring_pool_ora_max_slots > 0 && ring_pool_ora_k[uol].defined()) {
+                nk.slice(0, 0, ring_pool_ora_max_slots).copy_(ring_pool_ora_k[uol]);
+            }
+            ring_pool_ora_k[uol] = std::move(nk);
+
+            auto nv = torch::zeros({new_cap, kV2Entities, oh_kv, w_cap, ohd}, opts);
+            if (ring_pool_ora_max_slots > 0 && ring_pool_ora_v[uol].defined()) {
+                nv.slice(0, 0, ring_pool_ora_max_slots).copy_(ring_pool_ora_v[uol]);
+            }
+            ring_pool_ora_v[uol] = std::move(nv);
+        }
+        ring_pool_ora_max_slots = target_slots;
     }
 
     void ftt_clear_ring_pool() {
-        if (ring_pool_max_slots <= 0 && ring_pool_k.empty() && ring_pool_v.empty()) {
+        if (ring_pool_max_slots <= 0 && ring_pool_k.empty() && ring_pool_v.empty() && ring_pool_ora_k.empty()) {
             return;
         }
         torch::NoGradGuard no_grad;
         c10::OptionalDeviceGuard dev_guard(device);
         ring_pool_k.clear();
         ring_pool_v.clear();
+        ring_pool_ora_k.clear();
+        ring_pool_ora_v.clear();
         ring_pool_steps.clear();
         ring_pool_max_slots = 0;
+        ring_pool_ora_max_slots = 0;
 #ifdef JANRI_HAS_CUDA_GRAPH
         if (device.is_cuda()) {
             c10::cuda::CUDACachingAllocator::emptyCache();
@@ -1237,11 +1323,6 @@ struct TorchEngineImpl {
             x = ftt_relu2_ffn(x, blk.post_ffn, gb_c[10], gb_c[11]);
         }
 
-        if (commit) {
-            for (int64_t b = 0; b < B; ++b) {
-                ring_pool_steps[static_cast<size_t>(slot_ids[b])] += 1;
-            }
-        }
         return x;
     }
 
@@ -1322,38 +1403,34 @@ struct TorchEngineImpl {
         torch::Tensor a_raw32;    // [N, 684, 4] FP32 zero-sum raw advantages (for zero-drift L2 anchor)
     };
 
-    FttOracleQTensors ftt_forward_q_oracle(
+    torch::Tensor ftt_embed_q_oracle_inputs(
         const torch::Tensor& h_final_n39d,  // [N, 39, D] (detached internally!)
         const torch::Tensor& e_cond_n_fp32, // [N, cd]
         const torch::Tensor& ora_sp_n24_34, // [N, 24, 34] FP32
-        const torch::Tensor& ora_gl_n24,    // [N, 24] FP32
-        const torch::Tensor& pi_old_n684    // [N, 684] FP32 (0 on illegal actions, sums to 1)
+        const torch::Tensor& ora_gl_n24     // [N, 24] FP32
     ) const {
         const int64_t N = h_final_n39d.size(0);
-        const int64_t OD = oracle_dim;
-        const int64_t OH = oracle_heads;
-        const int64_t OHD = OD / OH;
-
         auto h_det = h_final_n39d.detach();
         auto ec_det = e_cond_n_fp32.detach().to(compute_dtype);
 
         auto ora_t = ora_sp_n24_34.transpose(1, 2).contiguous().to(compute_dtype); // [N, 34, 24]
-        auto z_tiles = F::linear(torch::cat({h_det.slice(1, 0, 34), ora_t}, -1), pc(ftt_qo_tw), pc(ftt_qo_tb)); // [N, 34, OD]
+        auto z_tiles = F::linear(torch::cat({h_det.slice(1, 0, 34), ora_t}, -1), pc(ftt_qo_tw), pc(ftt_qo_tb));
 
         auto zero_s0 = torch::zeros({N, 1, 8}, torch::TensorOptions().dtype(compute_dtype).device(device));
         auto opp_s123 = ora_gl_n24.view({N, 3, 8}).to(compute_dtype);
         auto ora_s4 = torch::cat({zero_s0, opp_s123}, 1); // [N, 4, 8]
-        auto z_seats = F::linear(torch::cat({h_det.slice(1, 34, 38), ora_s4}, -1), pc(ftt_qo_sw), pc(ftt_qo_sb)); // [N, 4, OD]
+        auto z_seats = F::linear(torch::cat({h_det.slice(1, 34, 38), ora_s4}, -1), pc(ftt_qo_sw), pc(ftt_qo_sb));
 
-        auto z_reg = F::linear(torch::cat({h_det.select(1, 38), ec_det}, -1), pc(ftt_qo_rw), pc(ftt_qo_rb)).unsqueeze(1); // [N, 1, OD]
-        auto z = torch::cat({z_tiles, z_seats, z_reg}, 1); // [N, 39, OD]
+        auto z_reg = F::linear(torch::cat({h_det.select(1, 38), ec_det}, -1), pc(ftt_qo_rw), pc(ftt_qo_rb)).unsqueeze(1);
+        return torch::cat({z_tiles, z_seats, z_reg}, 1); // [N, 39, OD]
+    }
 
-        for (int ol = 0; ol < oracle_layers; ++ol) {
-            const auto& ob = ftt_qo_blocks[static_cast<size_t>(ol)];
-            z = ftt_spatial_mha_39(z, ob.spatial, OH, OHD, c10::nullopt, c10::nullopt);
-            z = ftt_relu2_ffn(z, ob.ffn, c10::nullopt, c10::nullopt);
-        }
-        auto z_out = rmsnorm_fp32(z, pf(ftt_qo_onw), c10::nullopt, c10::nullopt, rms_eps, compute_dtype);
+    FttOracleQTensors ftt_readout_q_oracle(
+        const torch::Tensor& z_n39od,    // [N, 39, OD]
+        const torch::Tensor& pi_old_n684 // [N, 684] FP32 (0 on illegal actions, sums to 1)
+    ) const {
+        const int64_t N = z_n39od.size(0);
+        auto z_out = rmsnorm_fp32(z_n39od, pf(ftt_qo_onw), c10::nullopt, c10::nullopt, rms_eps, compute_dtype);
 
         auto v_in = torch::cat({z_out.select(1, 34), z_out.select(1, 38)}, -1);
         auto v_h = torch::silu(F::linear(v_in, pc(ftt_qo_vw1), pc(ftt_qo_vb1)));
@@ -1370,6 +1447,203 @@ struct TorchEngineImpl {
         auto a_mean = (pi_det * a_raw32).sum(1, /*keepdim=*/true); // [N, 1, 4]
         auto q_all32 = v_base32.unsqueeze(1) + (a_raw32 - a_mean);
         return FttOracleQTensors{v_base32, q_all32, a_raw32};
+    }
+
+    // Whole-kyoku causal sequence Temporal Mini-FTT `Q_oracle` (`[B, T]`, `BT = B * T`).
+    FttOracleQTensors ftt_forward_q_oracle_seq(
+        int64_t B,
+        int64_t T,
+        const torch::Tensor& h_final_bt39d,  // [BT, 39, D]
+        const torch::Tensor& e_cond_bt_fp32, // [BT, cd]
+        const torch::Tensor& ora_sp_bt24_34, // [BT, 24, 34] FP32
+        const torch::Tensor& ora_gl_bt24,    // [BT, 24] FP32
+        const torch::Tensor& pi_old_bt684    // [BT, 684] FP32
+    ) const {
+        const int64_t BT = B * T;
+        const int64_t OD = oracle_dim;
+        const int64_t OH = oracle_heads;
+        const int64_t OH_kv = oracle_temporal_kv_heads;
+        const int64_t OHD = OD / OH;
+        const int64_t OT_q = OH * OHD;
+        const int64_t OT_kv = OH_kv * OHD;
+        const int64_t half_ohd = OHD / 2;
+        const int64_t t_clamped = std::min<int64_t>(T, kMaxRopePos);
+        const double ot_sc = 1.0 / std::sqrt(static_cast<double>(OHD));
+
+        auto r_cos = ftt_ora_rope_cos.slice(0, 0, t_clamped).view({1, t_clamped, 1, 1, half_ohd});
+        auto r_sin = ftt_ora_rope_sin.slice(0, 0, t_clamped).view({1, t_clamped, 1, 1, half_ohd});
+        auto apply_seq_rope = [&](const torch::Tensor& z_in) -> torch::Tensor {
+            auto z0 = z_in.slice(-1, 0, half_ohd);
+            auto z1 = z_in.slice(-1, half_ohd, OHD);
+            return torch::cat({z0 * r_cos - z1 * r_sin, z0 * r_sin + z1 * r_cos}, -1).to(compute_dtype);
+        };
+
+        auto z = ftt_embed_q_oracle_inputs(h_final_bt39d, e_cond_bt_fp32, ora_sp_bt24_34, ora_gl_bt24)
+                     .view({B, T, kV2Entities, OD});
+
+        for (int ol = 0; ol < oracle_layers; ++ol) {
+            const auto& ob = ftt_qo_blocks[static_cast<size_t>(ol)];
+            z = ftt_spatial_mha_39(
+                z.reshape({BT, kV2Entities, OD}),
+                ob.spatial,
+                OH,
+                OHD,
+                c10::nullopt,
+                c10::nullopt
+            ).view({B, T, kV2Entities, OD});
+
+            auto ut = rmsnorm_fp32(z, pf(ob.temporal.norm_w), c10::nullopt, c10::nullopt, rms_eps, compute_dtype);
+            auto t_qkv = F::linear(ut, pc(ob.temporal.qkv_w)); // [B, T, 39, OT_q + 2*OT_kv]
+            auto q_raw = t_qkv.slice(-1, 0, OT_q).view({B, T, kV2Entities, OH, OHD});
+            auto k_raw = t_qkv.slice(-1, OT_q, OT_q + OT_kv).view({B, T, kV2Entities, OH_kv, OHD});
+            auto v_cur = t_qkv.slice(-1, OT_q + OT_kv, OT_q + 2 * OT_kv).view({B, T, kV2Entities, OH_kv, OHD});
+
+            auto q_norm = rmsnorm_fp32(q_raw, pf(ob.temporal.qn_w), c10::nullopt, c10::nullopt, rms_eps, torch::kFloat32);
+            auto k_norm = rmsnorm_fp32(k_raw, pf(ob.temporal.kn_w), c10::nullopt, c10::nullopt, rms_eps, torch::kFloat32);
+
+            auto q_rot = apply_seq_rope(q_norm).permute({0, 2, 3, 1, 4}).contiguous().view({B * kV2Entities, OH, T, OHD});
+            auto k_rot = apply_seq_rope(k_norm).permute({0, 2, 3, 1, 4}).contiguous().view({B * kV2Entities, OH_kv, T, OHD});
+            auto v_4d  = v_cur.permute({0, 2, 3, 1, 4}).contiguous().view({B * kV2Entities, OH_kv, T, OHD});
+
+            auto t_attn = at::scaled_dot_product_attention(
+                q_rot, k_rot, v_4d,
+                /*attn_mask=*/std::nullopt,
+                /*dropout_p=*/0.0,
+                /*is_causal=*/true,
+                /*scale=*/ot_sc,
+                /*enable_gqa=*/true
+            ).view({B, kV2Entities, OH, T, OHD}).permute({0, 3, 1, 2, 4}).contiguous().view({B, T, kV2Entities, OT_q});
+            z = z + F::linear(t_attn, pc(ob.temporal.out_w));
+
+            z = ftt_relu2_ffn(z, ob.ffn, c10::nullopt, c10::nullopt);
+        }
+
+        return ftt_readout_q_oracle(z.reshape({BT, kV2Entities, OD}), pi_old_bt684);
+    }
+
+    // Stateful `T = 1` batched RingPool Temporal Mini-FTT `Q_oracle` (used when `eval_ora == true` on `RingPool`).
+    FttOracleQTensors ftt_forward_q_oracle_ring(
+        const torch::Tensor& h_final_b39d,  // [B, 39, D]
+        const torch::Tensor& e_cond_b_fp32, // [B, cd]
+        const torch::Tensor& ora_sp_b24_34, // [B, 24, 34] FP32
+        const torch::Tensor& ora_gl_b24,    // [B, 24] FP32
+        const torch::Tensor& pi_old_b684,   // [B, 684] FP32
+        const int32_t* slot_ids,
+        int64_t B,
+        bool commit
+    ) {
+        const int64_t OD = oracle_dim;
+        const int64_t OH = oracle_heads;
+        const int64_t OH_kv = oracle_temporal_kv_heads;
+        const int64_t OHD = OD / OH;
+        const int64_t OT_q = OH * OHD;
+        const int64_t OT_kv = OH_kv * OHD;
+        const int64_t W = ftt_window;
+        const int64_t half_ohd = OHD / 2;
+        const double ot_sc = 1.0 / std::sqrt(static_cast<double>(OHD));
+
+        int32_t max_sid = 0;
+        for (int64_t b = 0; b < B; ++b) {
+            if (slot_ids[b] > max_sid) max_sid = slot_ids[b];
+        }
+        ftt_ensure_ora_ring_pool(max_sid + 1);
+
+        std::vector<int64_t> h_slots(static_cast<size_t>(B));
+        std::vector<int64_t> h_pos_rope(static_cast<size_t>(B));
+        std::vector<int64_t> h_write(static_cast<size_t>(B));
+        std::vector<int64_t> h_start(static_cast<size_t>(B));
+        std::vector<int64_t> h_len(static_cast<size_t>(B));
+        int64_t max_len = 1;
+        bool uniform_len = true;
+
+        for (int64_t b = 0; b < B; ++b) {
+            const int32_t sid = slot_ids[b];
+            const int64_t pos = static_cast<int64_t>(ring_pool_steps[static_cast<size_t>(sid)]);
+            const int64_t st = std::max<int64_t>(0, pos + 1 - W);
+            const int64_t ln = pos + 1 - st;
+            h_slots[static_cast<size_t>(b)] = sid;
+            h_pos_rope[static_cast<size_t>(b)] = std::min<int64_t>(pos, kMaxRopePos - 1);
+            h_write[static_cast<size_t>(b)] = pos % W;
+            h_start[static_cast<size_t>(b)] = st;
+            h_len[static_cast<size_t>(b)] = ln;
+            if (ln > max_len) max_len = ln;
+            if (b > 0 && ln != h_len[0]) uniform_len = false;
+        }
+        if (uniform_len && h_len[0] != max_len) uniform_len = false;
+
+        auto i64_cpu = torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU);
+        auto t_slots = torch::from_blob(h_slots.data(), {B}, i64_cpu).clone().to(device);
+        auto t_pos_rope = torch::from_blob(h_pos_rope.data(), {B}, i64_cpu).clone().to(device);
+        auto t_write = torch::from_blob(h_write.data(), {B}, i64_cpu).clone().to(device);
+        auto t_start = torch::from_blob(h_start.data(), {B}, i64_cpu).clone().to(device);
+        auto t_len = torch::from_blob(h_len.data(), {B}, i64_cpu).clone().to(device);
+
+        auto r_cos = ftt_ora_rope_cos.index_select(0, t_pos_rope).view({B, 1, 1, half_ohd});
+        auto r_sin = ftt_ora_rope_sin.index_select(0, t_pos_rope).view({B, 1, 1, half_ohd});
+
+        auto j_grid = torch::arange(max_len, torch::TensorOptions().dtype(torch::kInt64).device(device)).unsqueeze(0);
+        auto ring_idx = (t_start.unsqueeze(1) + j_grid).remainder(W);
+        auto gather_idx = ring_idx.view({B, 1, 1, max_len, 1}).expand({B, kV2Entities, OH_kv, max_len, OHD});
+        auto w_idx = t_write.view({B, 1, 1, 1, 1}).expand({B, kV2Entities, OH_kv, 1, OHD});
+
+        std::optional<torch::Tensor> attn_mask_opt = std::nullopt;
+        if (!uniform_len) {
+            auto valid_bool = (j_grid < t_len.unsqueeze(1)).view({B, 1, 1, 1, max_len});
+            auto z_bias = torch::zeros({1}, torch::TensorOptions().dtype(compute_dtype).device(device));
+            auto neg_bias = torch::full({1}, static_cast<float>(-1e9f), torch::TensorOptions().dtype(compute_dtype).device(device));
+            attn_mask_opt = torch::where(valid_bool, z_bias, neg_bias).expand({B, kV2Entities, 1, 1, max_len}).reshape({B * kV2Entities, 1, 1, max_len});
+        }
+
+        auto z = ftt_embed_q_oracle_inputs(h_final_b39d, e_cond_b_fp32, ora_sp_b24_34, ora_gl_b24);
+
+        for (int ol = 0; ol < oracle_layers; ++ol) {
+            const auto& ob = ftt_qo_blocks[static_cast<size_t>(ol)];
+            z = ftt_spatial_mha_39(z, ob.spatial, OH, OHD, c10::nullopt, c10::nullopt);
+
+            auto ut = rmsnorm_fp32(z, pf(ob.temporal.norm_w), c10::nullopt, c10::nullopt, rms_eps, compute_dtype);
+            auto t_qkv = F::linear(ut, pc(ob.temporal.qkv_w)); // [B, 39, OT_q + 2*OT_kv]
+            auto q_raw = t_qkv.slice(-1, 0, OT_q).view({B, kV2Entities, OH, OHD});
+            auto k_raw = t_qkv.slice(-1, OT_q, OT_q + OT_kv).view({B, kV2Entities, OH_kv, OHD});
+            auto v_cur = t_qkv.slice(-1, OT_q + OT_kv, OT_q + 2 * OT_kv).view({B, kV2Entities, OH_kv, OHD});
+
+            auto q_norm = rmsnorm_fp32(q_raw, pf(ob.temporal.qn_w), c10::nullopt, c10::nullopt, rms_eps, torch::kFloat32);
+            auto k_norm = rmsnorm_fp32(k_raw, pf(ob.temporal.kn_w), c10::nullopt, c10::nullopt, rms_eps, torch::kFloat32);
+
+            auto rot_fn = [&](const torch::Tensor& z_in) -> torch::Tensor {
+                auto z0 = z_in.slice(-1, 0, half_ohd);
+                auto z1 = z_in.slice(-1, half_ohd, OHD);
+                return torch::cat({z0 * r_cos - z1 * r_sin, z0 * r_sin + z1 * r_cos}, -1).to(compute_dtype);
+            };
+            auto q_rot = rot_fn(q_norm).unsqueeze(3).reshape({B * kV2Entities, OH, 1, OHD});
+            auto k_rot = rot_fn(k_norm);
+
+            const size_t uol = static_cast<size_t>(ol);
+            auto sub_k = ring_pool_ora_k[uol].index_select(0, t_slots);
+            auto sub_v = ring_pool_ora_v[uol].index_select(0, t_slots);
+            sub_k.scatter_(3, w_idx, k_rot.unsqueeze(3));
+            sub_v.scatter_(3, w_idx, v_cur.unsqueeze(3));
+            if (commit) {
+                ring_pool_ora_k[uol].index_copy_(0, t_slots, sub_k);
+                ring_pool_ora_v[uol].index_copy_(0, t_slots, sub_v);
+            }
+
+            auto k_hist = sub_k.gather(3, gather_idx).reshape({B * kV2Entities, OH_kv, max_len, OHD});
+            auto v_hist = sub_v.gather(3, gather_idx).reshape({B * kV2Entities, OH_kv, max_len, OHD});
+
+            auto t_attn = at::scaled_dot_product_attention(
+                q_rot, k_hist, v_hist,
+                attn_mask_opt,
+                0.0,
+                /*is_causal=*/false,
+                /*scale=*/ot_sc,
+                /*enable_gqa=*/true
+            ).view({B, kV2Entities, OT_q});
+            z = z + F::linear(t_attn, pc(ob.temporal.out_w));
+
+            z = ftt_relu2_ffn(z, ob.ffn, c10::nullopt, c10::nullopt);
+        }
+
+        return ftt_readout_q_oracle(z, pi_old_b684);
     }
 
     torch::Tensor newton_schulz_5_ortho(const torch::Tensor& g_2d_fp32) const {
@@ -1395,6 +1669,7 @@ struct TorchEngineImpl {
 
     float step_v2_muon_adamw(
         float muon_lr,
+        float muon_critic_lr,
         float muon_momentum,
         float adamw_actor_lr,
         float adamw_critic_lr,
@@ -1420,7 +1695,7 @@ struct TorchEngineImpl {
             const auto& meta = ftt_optim_meta[i];
             const float eff_lr = meta.is_actor
                 ? (freeze_actor ? 0.0f : (meta.is_muon ? muon_lr : adamw_actor_lr))
-                : adamw_critic_lr;
+                : (meta.is_muon ? muon_critic_lr : adamw_critic_lr);
             if (eff_lr <= 0.0f) {
                 p.mutable_grad().reset();
                 continue;
@@ -1460,6 +1735,8 @@ struct TorchEngineImpl {
 
                 if (meta.is_muon) {
                     // 5-step Newton-Schulz Muon with Nesterov momentum & independent Q/K/V orthogonalization!
+                    const float m_lr = meta.is_actor ? muon_lr : muon_critic_lr;
+                    const float m_wd = meta.is_actor ? actor_wd : critic_wd;
                     auto& mom = exp_avg[idx];
                     mom.mul_(muon_momentum).add_(g, 1.0f - muon_momentum);
                     auto g_nest = g.lerp(mom, muon_momentum);
@@ -1474,12 +1751,12 @@ struct TorchEngineImpl {
                     } else {
                         u_ortho = newton_schulz_5_ortho(g_nest);
                     }
-                    if (meta.use_wd && actor_wd > 0.0f) {
-                        p.mul_(1.0f - muon_lr * actor_wd);
+                    if (meta.use_wd && m_wd > 0.0f) {
+                        p.mul_(1.0f - m_lr * m_wd);
                     }
-                    p.add_(u_ortho, -muon_lr);
+                    p.add_(u_ortho, -m_lr);
                 } else {
-                    // Decoupled bias-corrected AdamW for embeddings, 1D norms/biases, conditioning, and ALL heads!
+                    // Decoupled bias-corrected AdamW for embeddings, 1D norms/biases, conditioning/stems, and ALL readout heads!
                     const double lr_i = static_cast<double>(meta.is_actor ? adamw_actor_lr : adamw_critic_lr);
                     const double wd_i = meta.use_wd ? static_cast<double>(meta.is_actor ? actor_wd : critic_wd) : 0.0;
                     auto& m1 = exp_avg[idx];
@@ -1500,7 +1777,19 @@ struct TorchEngineImpl {
         }
 
         if (!ema_params.empty()) {
-            if (ema_decay > 0.0f && ema_decay < 1.0f) {
+            if (freeze_actor) {
+                // Keep Actor EMA shadow parameters 100% frozen during Critic-only updates!
+                for (size_t i = 0; i < n_total; ++i) {
+                    if (!ftt_optim_meta[i].is_actor) {
+                        if (ema_decay > 0.0f && ema_decay < 1.0f) {
+                            ema_params[i].mul_(static_cast<double>(ema_decay));
+                            ema_params[i].add_(master_params[i], 1.0 - static_cast<double>(ema_decay));
+                        } else if (ema_decay <= 0.0f) {
+                            ema_params[i].copy_(master_params[i]);
+                        }
+                    }
+                }
+            } else if (ema_decay > 0.0f && ema_decay < 1.0f) {
                 torch::_foreach_mul_(ema_params, static_cast<double>(ema_decay));
                 torch::_foreach_add_(ema_params, master_params, 1.0 - static_cast<double>(ema_decay));
             } else if (ema_decay <= 0.0f) {
@@ -1935,6 +2224,7 @@ std::unique_ptr<TorchEngineImpl> create_single_device_impl(
     float rope_base,
     int32_t oracle_layers,
     int32_t oracle_heads,
+    int32_t oracle_temporal_kv_heads,
     int32_t oracle_ffn_dim,
     float rms_eps,
     float eb_lambda_shrink,
@@ -1967,6 +2257,7 @@ std::unique_ptr<TorchEngineImpl> create_single_device_impl(
     eng->rope_base = (rope_base > 0.0f) ? rope_base : 10000.0f;
     eng->oracle_layers = (oracle_layers > 0) ? oracle_layers : 2;
     eng->oracle_heads = (oracle_heads > 0) ? oracle_heads : 4;
+    eng->oracle_temporal_kv_heads = (oracle_temporal_kv_heads > 0) ? oracle_temporal_kv_heads : 2;
     eng->oracle_ffn_dim = (oracle_ffn_dim > 0) ? oracle_ffn_dim : 768;
     eng->rms_eps = rms_eps;
     eng->eb_lambda_shrink = eb_lambda_shrink;
@@ -1979,16 +2270,20 @@ std::unique_ptr<TorchEngineImpl> create_single_device_impl(
     eng->compute_dtype = (use_bf16_compute && target_device.is_cuda()) ? torch::kBFloat16 : torch::kFloat32;
 
     if (eng->is_v2) {
+        const int o_hd = std::max(2, eng->oracle_dim / std::max(1, eng->oracle_heads));
         build_ftt_static_indices(
             eng->device,
             eng->d_model,
             eng->head_dim,
+            o_hd,
             eng->rope_base,
             eng->ftt_key_roles_39,
             eng->ftt_spatial_rel_1521,
             eng->ftt_alpha_omega,
             eng->ftt_rope_cos,
-            eng->ftt_rope_sin
+            eng->ftt_rope_sin,
+            eng->ftt_ora_rope_cos,
+            eng->ftt_ora_rope_sin
         );
     } else {
         build_static_indices(
@@ -2188,6 +2483,7 @@ void* janri_torch_create(
     float rope_base,
     int32_t oracle_layers,
     int32_t oracle_heads,
+    int32_t oracle_temporal_kv_heads,
     int32_t oracle_ffn_dim,
     float rms_eps,
     float eb_lambda_shrink,
@@ -2260,6 +2556,7 @@ void* janri_torch_create(
             rope_base,
             oracle_layers,
             oracle_heads,
+            oracle_temporal_kv_heads,
             oracle_ffn_dim,
             rms_eps,
             eb_lambda_shrink,
@@ -2298,6 +2595,7 @@ void* janri_torch_create(
                     rope_base,
                     oracle_layers,
                     oracle_heads,
+                    oracle_temporal_kv_heads,
                     oracle_ffn_dim,
                     rms_eps,
                     eb_lambda_shrink,
@@ -3330,6 +3628,15 @@ void janri_torch_v2_pool_clone_slots(
         eng->ring_pool_k[ul].index_copy_(0, t_dst, src_k);
         eng->ring_pool_v[ul].index_copy_(0, t_dst, src_v);
     }
+    if (eng->ring_pool_ora_max_slots > 0) {
+        for (int ol = 0; ol < eng->oracle_layers; ++ol) {
+            const size_t uol = static_cast<size_t>(ol);
+            auto src_ok = eng->ring_pool_ora_k[uol].index_select(0, t_src);
+            auto src_ov = eng->ring_pool_ora_v[uol].index_select(0, t_src);
+            eng->ring_pool_ora_k[uol].index_copy_(0, t_dst, src_ok);
+            eng->ring_pool_ora_v[uol].index_copy_(0, t_dst, src_ov);
+        }
+    }
 }
 
 void janri_torch_v2_pool_import_slot(
@@ -3337,7 +3644,9 @@ void janri_torch_v2_pool_import_slot(
     int32_t slot_id,
     int32_t total_steps,
     const float* in_k_f32,
-    const float* in_v_f32
+    const float* in_v_f32,
+    const float* in_ora_k_f32_nullable,
+    const float* in_ora_v_f32_nullable
 ) {
     torch::NoGradGuard no_grad;
     auto* eng = static_cast<TorchEngineImpl*>(handle);
@@ -3358,13 +3667,28 @@ void janri_torch_v2_pool_import_slot(
         eng->ring_pool_k[ul].select(0, slot_id).copy_(k_cpu.to(eng->device, eng->compute_dtype));
         eng->ring_pool_v[ul].select(0, slot_id).copy_(v_cpu.to(eng->device, eng->compute_dtype));
     }
+    if (eng->has_oracle_critic && in_ora_k_f32_nullable != nullptr && in_ora_v_f32_nullable != nullptr) {
+        eng->ftt_ensure_ora_ring_pool(slot_id + 1);
+        const int64_t oh_kv = eng->oracle_temporal_kv_heads;
+        const int64_t ohd = eng->oracle_dim / eng->oracle_heads;
+        const int64_t ora_layer_numel = kV2Entities * oh_kv * w_cap * ohd;
+        for (int ol = 0; ol < eng->oracle_layers; ++ol) {
+            const size_t uol = static_cast<size_t>(ol);
+            auto ok_cpu = torch::from_blob(const_cast<float*>(in_ora_k_f32_nullable + ol * ora_layer_numel), {kV2Entities, oh_kv, w_cap, ohd}, torch::kFloat32);
+            auto ov_cpu = torch::from_blob(const_cast<float*>(in_ora_v_f32_nullable + ol * ora_layer_numel), {kV2Entities, oh_kv, w_cap, ohd}, torch::kFloat32);
+            eng->ring_pool_ora_k[uol].select(0, slot_id).copy_(ok_cpu.to(eng->device, eng->compute_dtype));
+            eng->ring_pool_ora_v[uol].select(0, slot_id).copy_(ov_cpu.to(eng->device, eng->compute_dtype));
+        }
+    }
 }
 
 int32_t janri_torch_v2_pool_export_slot(
     void* handle,
     int32_t slot_id,
     float* out_k_f32,
-    float* out_v_f32
+    float* out_v_f32,
+    float* out_ora_k_f32_nullable,
+    float* out_ora_v_f32_nullable
 ) {
     torch::NoGradGuard no_grad;
     auto* eng = static_cast<TorchEngineImpl*>(handle);
@@ -3381,6 +3705,19 @@ int32_t janri_torch_v2_pool_export_slot(
         auto v_cpu = eng->ring_pool_v[ul].select(0, slot_id).to(torch::kCPU, torch::kFloat32).contiguous();
         std::memcpy(out_k_f32 + l * layer_numel, k_cpu.data_ptr<float>(), static_cast<size_t>(layer_numel) * sizeof(float));
         std::memcpy(out_v_f32 + l * layer_numel, v_cpu.data_ptr<float>(), static_cast<size_t>(layer_numel) * sizeof(float));
+    }
+    if (eng->has_oracle_critic && eng->ring_pool_ora_max_slots > slot_id
+        && out_ora_k_f32_nullable != nullptr && out_ora_v_f32_nullable != nullptr) {
+        const int64_t oh_kv = eng->oracle_temporal_kv_heads;
+        const int64_t ohd = eng->oracle_dim / eng->oracle_heads;
+        const int64_t ora_layer_numel = kV2Entities * oh_kv * w_cap * ohd;
+        for (int ol = 0; ol < eng->oracle_layers; ++ol) {
+            const size_t uol = static_cast<size_t>(ol);
+            auto ok_cpu = eng->ring_pool_ora_k[uol].select(0, slot_id).to(torch::kCPU, torch::kFloat32).contiguous();
+            auto ov_cpu = eng->ring_pool_ora_v[uol].select(0, slot_id).to(torch::kCPU, torch::kFloat32).contiguous();
+            std::memcpy(out_ora_k_f32_nullable + ol * ora_layer_numel, ok_cpu.data_ptr<float>(), static_cast<size_t>(ora_layer_numel) * sizeof(float));
+            std::memcpy(out_ora_v_f32_nullable + ol * ora_layer_numel, ov_cpu.data_ptr<float>(), static_cast<size_t>(ora_layer_numel) * sizeof(float));
+        }
     }
     return steps;
 }
@@ -3457,9 +3794,14 @@ void janri_torch_v2_pool_forward_batch(
     if (eval_ora) {
         auto t_osp = torch::from_blob(const_cast<float*>(ora_sp_nullable), {B, 24, 34}, torch::kFloat32).to(dev);
         auto t_ogl = torch::from_blob(const_cast<float*>(ora_gl_nullable), {B, 24}, torch::kFloat32).to(dev);
-        auto qo = eng->ftt_forward_q_oracle(ro.h_final, e_cond, t_osp, t_ogl, ro.probs32);
+        auto qo = eng->ftt_forward_q_oracle_ring(ro.h_final, e_cond, t_osp, t_ogl, ro.probs32, slot_ids, B, commit != 0);
         pack_list.push_back(qo.v_base32);
         pack_list.push_back(qo.q_all32.reshape({B, kNumV2Actions * 4}));
+    }
+    if (commit != 0) {
+        for (int64_t b = 0; b < B; ++b) {
+            eng->ring_pool_steps[static_cast<size_t>(slot_ids[b])] += 1;
+        }
     }
 
     auto cpu_pack = torch::cat(pack_list, /*dim=*/1).to(torch::kCPU, torch::kFloat32).contiguous();
@@ -3536,7 +3878,7 @@ void janri_torch_v2_eval_sequences_no_grad(
     if (eng->has_oracle_critic && ora_sp_nullable != nullptr && ora_gl_nullable != nullptr) {
         auto t_osp = torch::from_blob(const_cast<float*>(ora_sp_nullable), {BT, 24, 34}, torch::kFloat32).to(dev);
         auto t_ogl = torch::from_blob(const_cast<float*>(ora_gl_nullable), {BT, 24}, torch::kFloat32).to(dev);
-        auto qo = eng->ftt_forward_q_oracle(ro.h_final, e_cond_bt, t_osp, t_ogl, ro.probs32);
+        auto qo = eng->ftt_forward_q_oracle_seq(B, T, ro.h_final, e_cond_bt, t_osp, t_ogl, ro.probs32);
         v_base_bt = qo.v_base32;
         auto act_idx3 = t_act.unsqueeze(-1).expand({BT, 1, 4});
         q_exec_bt = qo.q_all32.gather(1, act_idx3).squeeze(1); // [BT, 4]
@@ -3689,6 +4031,17 @@ void janri_torch_v2_accum_seq_microbatch(
         auto t_top1 = torch::where(t_mask, t_tp, neg_inf).argmax(-1);
         auto s_top1 = torch::where(t_mask, ro.log_probs32.detach(), neg_inf).argmax(-1);
         top1_acc = ((s_top1 == t_top1).to(torch::kFloat32) * t_active).sum() / active_denom;
+    } else if (old_probs_nullable == nullptr) {
+        // Sparse 1-hot Human Sequence SL (`executed_actions` NLL weighted by `actor_active_mask`,
+        // with `Q_oracle` Dueling centered under live `ro.probs32.detach()`)
+        pi_old_for_q = ro.probs32.detach();
+        if (!actor_frozen) {
+            auto ce_per_frame = -safe_lp.gather(1, t_act).squeeze(1);
+            pol_loss = (ce_per_frame * t_active).sum() / active_denom;
+        }
+        auto neg_inf = torch::full_like(ro.log_probs32, -1e9f);
+        auto s_top1 = torch::where(t_mask, ro.log_probs32.detach(), neg_inf).argmax(-1);
+        top1_acc = ((s_top1 == t_act.squeeze(1)).to(torch::kFloat32) * t_active).sum() / active_denom;
     } else {
         // Closed-loop Soft-VRPO Clipped PPO
         TORCH_CHECK(old_probs_nullable != nullptr && old_log_probs_nullable != nullptr && soft_advantages_nullable != nullptr,
@@ -3724,7 +4077,7 @@ void janri_torch_v2_accum_seq_microbatch(
     if (eng->has_oracle_critic && ora_sp_nullable != nullptr && ora_gl_nullable != nullptr) {
         auto t_osp = torch::from_blob(const_cast<float*>(ora_sp_nullable), {BT, 24, 34}, torch::kFloat32).to(dev);
         auto t_ogl = torch::from_blob(const_cast<float*>(ora_gl_nullable), {BT, 24}, torch::kFloat32).to(dev);
-        auto qo = eng->ftt_forward_q_oracle(ro.h_final, e_cond_bt, t_osp, t_ogl, pi_old_for_q);
+        auto qo = eng->ftt_forward_q_oracle_seq(B, T, ro.h_final, e_cond_bt, t_osp, t_ogl, pi_old_for_q);
         auto act_idx3 = t_act.unsqueeze(-1).expand({BT, 1, 4});
         auto q_taken = qo.q_all32.gather(1, act_idx3).squeeze(1); // [BT, 4]
         auto q_mse = 0.5f * (q_taken - t_g4).pow(2).sum(-1);
@@ -3796,6 +4149,7 @@ void janri_torch_v2_accum_seq_microbatch(
 float janri_torch_v2_step_muon_adamw(
     void* handle,
     float muon_lr,
+    float muon_critic_lr,
     float muon_momentum,
     float adamw_actor_lr,
     float adamw_critic_lr,
@@ -3809,6 +4163,7 @@ float janri_torch_v2_step_muon_adamw(
     c10::OptionalDeviceGuard dev_guard(eng->device);
     return eng->step_v2_muon_adamw(
         muon_lr,
+        muon_critic_lr,
         muon_momentum,
         adamw_actor_lr,
         adamw_critic_lr,
@@ -3818,6 +4173,180 @@ float janri_torch_v2_step_muon_adamw(
         ema_decay,
         freeze_actor != 0
     );
+}
+
+void janri_torch_v2_eval_seq_sl_no_grad(
+    void* handle,
+    int64_t B,
+    int64_t T,
+    const int16_t* cells_i16,
+    const float* cont_f32,
+    const float* alphas_f32,
+    const float* delta_w_f32,
+    const float* table_obs_f32,
+    const float* terminal_v_dp_f32,
+    const uint64_t* legal_masks_u64,
+    const int64_t* executed_actions,
+    const float* valid_frame_mask,
+    const float* actor_active_mask,
+    const float* target_g4,
+    const float* ora_sp_nullable,
+    const float* ora_gl_nullable,
+    const float* aux_wait_targets,
+    const float* aux_own_targets,
+    const float* aux_danger_targets,
+    const int64_t* ending_targets,
+    int32_t use_ema,
+    float* out_metrics8
+) {
+    if (B <= 0 || T <= 0) return;
+    auto* eng = static_cast<TorchEngineImpl*>(handle);
+    TORCH_CHECK(eng->is_v2, "janri_torch_v2_eval_seq_sl_no_grad requires Janri v2 FTT engine");
+    torch::NoGradGuard no_grad;
+    auto dev = eng->device;
+    c10::OptionalDeviceGuard dev_guard(dev);
+    ScopedExactFp32Guard fp32_guard(eng->compute_dtype == torch::kFloat32 && dev.is_cuda());
+
+    struct EmaParamSwapGuard {
+        TorchEngineImpl* e;
+        bool swapped;
+        EmaParamSwapGuard(TorchEngineImpl* ptr, bool do_swap) : e(ptr), swapped(false) {
+            if (do_swap && !e->ema_params.empty() && e->ema_params.size() == e->master_params.size()) {
+                std::swap(e->master_params, e->ema_params);
+                e->bind_handles();
+                swapped = true;
+            }
+        }
+        ~EmaParamSwapGuard() {
+            if (swapped) {
+                std::swap(e->master_params, e->ema_params);
+                e->bind_handles();
+            }
+        }
+    } swap_guard(eng, use_ema != 0);
+
+    const int64_t BT = B * T;
+    const int64_t D = eng->d_model;
+    auto t_cells  = torch::from_blob(const_cast<int16_t*>(cells_i16), {BT, kV2Entities, kV2MaxSlots}, torch::kInt16).to(dev);
+    auto t_cont   = torch::from_blob(const_cast<float*>(cont_f32), {BT, kV2Entities, kV2ContDim}, torch::kFloat32).to(dev);
+    auto t_alpha  = torch::from_blob(const_cast<float*>(alphas_f32), {BT}, torch::kFloat32).to(dev);
+    auto t_dw     = torch::from_blob(const_cast<float*>(delta_w_f32), {B, 4}, torch::kFloat32).to(dev);
+    auto t_tbl    = torch::from_blob(const_cast<float*>(table_obs_f32), {B, 48}, torch::kFloat32).to(dev);
+    auto t_term_v = torch::from_blob(const_cast<float*>(terminal_v_dp_f32), {B, 4}, torch::kFloat32).to(dev);
+    auto t_mask   = v2_masks_u64_to_bool(legal_masks_u64, BT, dev);
+    auto t_act    = torch::from_blob(const_cast<int64_t*>(executed_actions), {BT, 1}, torch::kInt64).to(dev).clamp(0, kNumV2Actions - 1);
+    auto t_valid  = torch::from_blob(const_cast<float*>(valid_frame_mask), {BT}, torch::kFloat32).to(dev);
+    auto t_active = torch::from_blob(const_cast<float*>(actor_active_mask), {BT}, torch::kFloat32).to(dev) * t_valid;
+    auto t_g4     = torch::from_blob(const_cast<float*>(target_g4), {BT, 4}, torch::kFloat32).to(dev);
+    auto t_wait   = torch::from_blob(const_cast<float*>(aux_wait_targets), {BT, 3, 34}, torch::kFloat32).to(dev);
+    auto t_own    = torch::from_blob(const_cast<float*>(aux_own_targets), {BT, 3, 34}, torch::kFloat32).to(dev);
+    auto t_danger = torch::from_blob(const_cast<float*>(aux_danger_targets), {BT, 3, 34}, torch::kFloat32).to(dev);
+    auto t_end_b  = torch::from_blob(const_cast<int64_t*>(ending_targets), {B, 1}, torch::kInt64).to(dev).clamp(0, kV2EndingClasses - 1);
+    auto t_end_bt = t_end_b.expand({B, T}).reshape({BT});
+
+    auto e_cond_0 = eng->ftt_compute_e_cond(t_dw);
+    auto cur = eng->ftt_embed_frames(t_cells, t_cont, t_alpha).view({B, T, kV2Entities, D});
+    for (int l = 0; l < eng->num_layers; ++l) {
+        cur = eng->ftt_forward_block_seq(l, cur, e_cond_0);
+    }
+    auto e_cond_bt = e_cond_0.unsqueeze(1).expand({B, T, eng->cond_dim}).reshape({BT, eng->cond_dim});
+    auto ro = eng->ftt_forward_readouts(cur.reshape({BT, kV2Entities, D}), e_cond_bt, t_mask);
+
+    auto valid_denom = t_valid.sum().clamp_min(1.0f);
+    auto active_denom = t_active.sum().clamp_min(1.0f);
+    auto zero_f32 = torch::zeros({}, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+
+    auto safe_lp = torch::where(t_mask, ro.log_probs32, torch::zeros_like(ro.log_probs32));
+    auto ent_per_frame = -(ro.probs32 * safe_lp).sum(-1);
+    auto pol_entropy = (ent_per_frame * t_active).sum() / active_denom;
+
+    auto ce_per_frame = -safe_lp.gather(1, t_act).squeeze(1);
+    auto pol_loss = (ce_per_frame * t_active).sum() / active_denom;
+
+    auto neg_inf = torch::full_like(ro.log_probs32, -1e9f);
+    auto s_top1 = torch::where(t_mask, ro.log_probs32, neg_inf).argmax(-1);
+    auto top1_acc = ((s_top1 == t_act.squeeze(1)).to(torch::kFloat32) * t_active).sum() / active_denom;
+
+    auto pub_v_loss = (0.5f * (ro.pub_v_dp32 - t_g4).pow(2).sum(-1) * t_valid).sum() / valid_denom;
+    auto pred_tbl_v = eng->forward_table_value(t_tbl, e_cond_0);
+    auto tbl_v_loss = 0.5f * (pred_tbl_v - t_term_v).pow(2).sum(-1).mean();
+
+    torch::Tensor q_loss = zero_f32;
+    if (eng->has_oracle_critic && ora_sp_nullable != nullptr && ora_gl_nullable != nullptr) {
+        auto t_osp = torch::from_blob(const_cast<float*>(ora_sp_nullable), {BT, 24, 34}, torch::kFloat32).to(dev);
+        auto t_ogl = torch::from_blob(const_cast<float*>(ora_gl_nullable), {BT, 24}, torch::kFloat32).to(dev);
+        auto qo = eng->ftt_forward_q_oracle_seq(B, T, ro.h_final, e_cond_bt, t_osp, t_ogl, ro.probs32);
+        auto act_idx3 = t_act.unsqueeze(-1).expand({BT, 1, 4});
+        auto q_taken = qo.q_all32.gather(1, act_idx3).squeeze(1);
+        auto q_mse = 0.5f * (q_taken - t_g4).pow(2).sum(-1);
+        q_loss = (q_mse * t_valid).sum() / valid_denom;
+    }
+
+    auto aux_tile_denom = valid_denom * static_cast<float>(3 * kNumTiles);
+    auto v_mask3 = t_valid.view({BT, 1, 1});
+    auto wait_bce = (F::binary_cross_entropy_with_logits(
+        ro.wait_logits32, t_wait,
+        F::BinaryCrossEntropyWithLogitsFuncOptions().pos_weight(eng->wait_pw_tensor).reduction(torch::kNone)
+    ) * v_mask3).sum() / aux_tile_denom;
+    auto own_bce = (F::binary_cross_entropy_with_logits(
+        ro.own_logits32, t_own,
+        F::BinaryCrossEntropyWithLogitsFuncOptions().reduction(torch::kNone)
+    ) * v_mask3).sum() / aux_tile_denom;
+    auto danger_bce = (F::binary_cross_entropy_with_logits(
+        ro.danger_logits32, t_danger,
+        F::BinaryCrossEntropyWithLogitsFuncOptions().pos_weight(eng->wait_pw_tensor).reduction(torch::kNone)
+    ) * v_mask3).sum() / aux_tile_denom;
+    auto end_ce = (F::cross_entropy(
+        ro.ending_logits32, t_end_bt,
+        F::CrossEntropyFuncOptions().reduction(torch::kNone)
+    ) * t_valid).sum() / valid_denom;
+    auto aux_loss = wait_bce + 0.5f * own_bce + 0.5f * danger_bce + 0.25f * end_ce;
+
+    auto m8 = torch::stack({
+        pol_loss,
+        q_loss,
+        pub_v_loss,
+        tbl_v_loss,
+        aux_loss,
+        pol_entropy,
+        zero_f32,
+        top1_acc
+    }).to(torch::kCPU);
+    std::memcpy(out_metrics8, m8.data_ptr<float>(), 8 * sizeof(float));
+}
+
+void janri_torch_v2_sync_weights_from(void* dst_handle, void* src_handle) {
+    if (dst_handle == src_handle) return;
+    auto* dst = static_cast<TorchEngineImpl*>(dst_handle);
+    auto* src = static_cast<TorchEngineImpl*>(src_handle);
+    TORCH_CHECK(dst->master_params.size() == src->master_params.size(), "v2_sync_weights_from parameter count mismatch");
+    torch::NoGradGuard no_grad;
+    c10::OptionalDeviceGuard dev_guard(dst->device);
+    for (size_t i = 0; i < dst->master_params.size(); ++i) {
+        dst->master_params[i].data().copy_(src->master_params[i].data());
+    }
+}
+
+void janri_torch_v2_add_grads_from(void* dst_handle, void* src_handle) {
+    if (dst_handle == src_handle) return;
+    auto* dst = static_cast<TorchEngineImpl*>(dst_handle);
+    auto* src = static_cast<TorchEngineImpl*>(src_handle);
+    TORCH_CHECK(dst->master_params.size() == src->master_params.size(), "v2_add_grads_from parameter count mismatch");
+    torch::NoGradGuard no_grad;
+    c10::OptionalDeviceGuard dev_guard(dst->device);
+    for (size_t i = 0; i < dst->master_params.size(); ++i) {
+        const auto& src_g = src->master_params[i].grad();
+        if (!src_g.defined()) continue;
+        auto g_on_dst = (src_g.device() == dst->device && src_g.scalar_type() == torch::kFloat32)
+            ? src_g
+            : src_g.to(dst->device, torch::kFloat32);
+        auto& dst_g = dst->master_params[i].mutable_grad();
+        if (dst_g.defined()) {
+            dst_g.add_(g_on_dst);
+        } else {
+            dst_g = g_on_dst.clone();
+        }
+    }
 }
 
 } // extern "C"

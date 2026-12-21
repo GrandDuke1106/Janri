@@ -1,12 +1,21 @@
 //! Standalone 100,000-game Tenhou `.mjson` zero-error replay audit runner.
 
 use anyhow::Result;
-use janri_core::verify_tenhou_directory;
+use janri_core::{RulesetConfig, verify_tenhou_directory_with_rules};
 use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
+    let mut is_sanma = false;
+    let mut pos_args = Vec::new();
+    for arg in std::env::args().skip(1) {
+        if arg == "--sanma" {
+            is_sanma = true;
+        } else {
+            pos_args.push(arg);
+        }
+    }
+    let mut args = pos_args.into_iter();
     let root = PathBuf::from(args.next().unwrap_or_else(|| "data/tenhou".to_string()));
     let target_games: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(100_000);
     let num_threads: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(8);
@@ -15,13 +24,20 @@ fn main() -> Result<()> {
         .stack_size(16 * 1024 * 1024)
         .build_global();
 
+    let rules = if is_sanma {
+        RulesetConfig::tenhou_sanma_hanchan()
+    } else {
+        RulesetConfig::tenhou_hanchan()
+    };
     println!(
-        "[Janri Replay Audit] Scanning 4-player Phoenix Hanchan (00a9) logs in {} (target={} games)...",
+        "[Janri Replay Audit] Scanning {}-player Phoenix Hanchan ({}) logs in {} (target={} games)...",
+        rules.num_players,
+        if is_sanma { "00b9" } else { "00a9" },
         root.display(),
         target_games
     );
     let t0 = Instant::now();
-    let report = verify_tenhou_directory(&root, target_games)?;
+    let report = verify_tenhou_directory_with_rules(&root, target_games, rules)?;
     let elapsed = t0.elapsed().as_secs_f64();
 
     println!("=== Janri Zero-Error Replay Verification Report ===");

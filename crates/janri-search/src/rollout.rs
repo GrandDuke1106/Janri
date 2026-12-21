@@ -152,6 +152,7 @@ fn derive_public_rng_seed(base_seed: u64, kyoku: &KyokuState, observer_seat: u8)
 /// Never reads `kyoku.players[opp].furiten.{temp_furiten, riichi_furiten}`, preventing any subtle
 /// omniscient state leakage while enforcing exact furiten rules in the simulated world.
 fn recompute_sampled_opponent_furiten(sim: &KyokuState, opp: u8) -> FuritenState {
+    let p_cnt = sim.rules.active_players();
     let opp_idx = opp as usize;
     let pl = &sim.players[opp_idx];
 
@@ -160,7 +161,7 @@ fn recompute_sampled_opponent_furiten(sim: &KyokuState, opp: u8) -> FuritenState
         discarded_mask |= 1u64 << d.tile.0;
     }
 
-    let waits = pl.current_waits_mask();
+    let waits = pl.current_waits_mask_for_players(sim.rules.num_players);
     if waits == 0 {
         return FuritenState {
             discarded_mask,
@@ -174,11 +175,24 @@ fn recompute_sampled_opponent_furiten(sim: &KyokuState, opp: u8) -> FuritenState
             discarder,
             is_kakan: false,
             is_ankan: false,
+            is_kita: false,
             ..
         } => sim.players[discarder as usize]
             .discards
             .last()
             .map(|d| (discarder as usize, d.turn_idx)),
+        _ => None,
+    };
+    let pending_kita = match sim.phase {
+        DecisionPhase::Claim {
+            discarder,
+            is_kita: true,
+            ..
+        } => sim.players[discarder as usize]
+            .kita_turns
+            .last()
+            .copied()
+            .map(|kt| (discarder as usize, kt)),
         _ => None,
     };
 
@@ -187,7 +201,7 @@ fn recompute_sampled_opponent_furiten(sim: &KyokuState, opp: u8) -> FuritenState
         && let Some(riichi_d) = pl.discards.iter().find(|d| d.is_riichi_declare)
     {
         let r_turn = riichi_d.turn_idx;
-        'riichi_scan: for (s, other) in sim.players.iter().enumerate() {
+        'riichi_scan: for (s, other) in sim.players[..p_cnt].iter().enumerate() {
             for d in &other.discards {
                 if d.turn_idx > r_turn
                     && Some((s, d.turn_idx)) != pending_claim
@@ -197,12 +211,23 @@ fn recompute_sampled_opponent_furiten(sim: &KyokuState, opp: u8) -> FuritenState
                     break 'riichi_scan;
                 }
             }
+            if s != opp_idx {
+                for &kt in &other.kita_turns {
+                    if kt > r_turn
+                        && Some((s, kt)) != pending_kita
+                        && (waits & (1u64 << Tile34::N.0)) != 0
+                    {
+                        riichi_furiten = true;
+                        break 'riichi_scan;
+                    }
+                }
+            }
         }
     }
 
     let mut temp_furiten = false;
     let last_own_turn = pl.discards.last().map(|d| d.turn_idx);
-    'temp_scan: for (s, other) in sim.players.iter().enumerate() {
+    'temp_scan: for (s, other) in sim.players[..p_cnt].iter().enumerate() {
         if s == opp_idx {
             continue;
         }
@@ -234,6 +259,7 @@ fn build_sanitized_world_sim(
     observer_seat: u8,
     world: &SampledWorld,
 ) -> KyokuState {
+    let p_u8 = kyoku.rules.num_players;
     let mut sim = kyoku.clone();
     sim.install_sampled_wall_for_search(
         observer_seat,
@@ -241,7 +267,7 @@ fn build_sanitized_world_sim(
         world.sampled_wall.clone(),
     );
 
-    for s in 0..4u8 {
+    for s in 0..p_u8 {
         if s != observer_seat {
             sim.players[s as usize].furiten = recompute_sampled_opponent_furiten(&sim, s);
         }
@@ -273,13 +299,16 @@ fn build_sanitized_world_sim(
     {
         sim.claim_responses = [None; 4];
         sim.claim_responses[discarder as usize] = Some(Action::PASS);
-        for s in 0..4u8 {
+        for s in p_u8..4u8 {
+            sim.claim_responses[s as usize] = Some(Action::PASS);
+        }
+        for s in 0..p_u8 {
             if s == discarder || s == observer_seat {
                 continue;
             }
             if sim.legal_actions(s).is_empty() {
                 if !is_ankan {
-                    let waits = sim.players[s as usize].current_waits_mask();
+                    let waits = sim.players[s as usize].current_waits_mask_for_players(p_u8);
                     let in_r = sim.players[s as usize].is_riichi;
                     sim.players[s as usize]
                         .furiten
@@ -766,10 +795,12 @@ impl PosteriorSearchEngine {
         );
         let greedy_fallback = base_out.greedy_action(legal_mask);
 
+        let p_u8 = kyoku.rules.num_players;
+        let p_cnt = kyoku.rules.active_players();
         if kyoku.phase == DecisionPhase::Finished
             || awaiting_daiminkan_noop
             || legal_mask.count() < 2
-            || observer_seat >= 4
+            || observer_seat >= p_u8
         {
             return V2SearchResult {
                 chosen_action: greedy_fallback,
@@ -825,16 +856,21 @@ impl PosteriorSearchEngine {
         let total_trajs = num_cands * num_worlds;
 
         // 1. Initialize `(a_root, world)` sanitized trajectories with zero-copy `parent_ring.probe()`
-        //    for `observer_seat` and lightweight local blind `V2RingHistory`s for the 3 opponents.
+        //    for `observer_seat` and lightweight local blind `V2RingHistory`s for the active opponents.
         let mut sims: Vec<KyokuState> = Vec::with_capacity(total_trajs);
         let mut steppers: Vec<V2TableStepper> = Vec::with_capacity(total_trajs);
         let mut hero_probes: Vec<V2RingProbe<'_>> = Vec::with_capacity(total_trajs);
         let mut opp_rings: Vec<[V2RingHistory; 3]> = Vec::with_capacity(total_trajs);
+        let active_v2_seats = if p_cnt == 3 {
+            [true, true, true, false]
+        } else {
+            [true; 4]
+        };
 
         for &a_root in &root_actions {
             for world in &worlds {
                 let mut sim = build_sanitized_world_sim(kyoku, observer_seat, world);
-                let mut stepper = V2TableStepper::new(&sim, [true; 4]);
+                let mut stepper = V2TableStepper::new(&sim, active_v2_seats);
                 let ok = stepper.submit_v2_action(&mut sim, observer_seat, a_root);
                 debug_assert!(ok, "V2 root candidate action must be legal");
                 sims.push(sim);
@@ -869,7 +905,7 @@ impl PosteriorSearchEngine {
                 let awaiting_dmk = stepper.is_awaiting_daiminkan_noop();
                 let mut chosen: [Option<V2Action>; 4] = [None; 4];
 
-                for seat in 0..4u8 {
+                for seat in 0..p_u8 {
                     if !stepper.has_pending_v2_frame(seat) {
                         continue;
                     }
@@ -890,7 +926,7 @@ impl PosteriorSearchEngine {
                             rank_weights,
                         )
                     } else {
-                        let rel = (((seat + 4 - observer_seat) as usize) - 1) & 3;
+                        let rel = (((seat + p_u8 - observer_seat) % p_u8) as usize) - 1;
                         engine.v2_forward_with_ring(
                             &mut opp_rings[idx][rel],
                             &obs,
@@ -913,7 +949,7 @@ impl PosteriorSearchEngine {
 
         // 3. Leaf Utility Evaluation for `observer_seat`:
         //    - Game Over (`None`): exact `settle_final_game` utility!
-        //    - Kyoku boundary (`Some(...)`): 4-seat doubly-zero-sum `TableValueHead`!
+        //    - Kyoku boundary (`Some(...)`): active-seat doubly-zero-sum `TableValueHead`!
         //    - Mid-kyoku cutoff: `observer_seat`'s zero-copy `V2RingProbe` (`commit = false`)!
         let mut traj_utilities = vec![0.0f32; total_trajs];
         let mut table_leaf_indices: Vec<usize> = Vec::new();
@@ -926,7 +962,7 @@ impl PosteriorSearchEngine {
                 && stepper.pending_v2_frames_mask() == 0
                 && let Some(ref outcome) = sim.outcome
             {
-                let round_num = sim.round_wind * 4 + sim.kyoku_idx;
+                let round_num = sim.round_wind * p_u8 + sim.kyoku_idx;
                 match GameState::compute_next_kyoku_params(
                     &sim.rules,
                     round_num,
@@ -943,11 +979,11 @@ impl PosteriorSearchEngine {
                     }
                     Some((nr, nh, nk, next_scores)) => {
                         table_leaf_indices.push(idx);
-                        for seat in 0..4u8 {
+                        for seat in 0..p_u8 {
                             table_leaf_obs.push(encode_table_obs(
                                 &sim.rules,
-                                nr / 4,
-                                nr % 4,
+                                nr / p_u8,
+                                nr % p_u8,
                                 nh,
                                 nk,
                                 next_scores,
@@ -979,28 +1015,54 @@ impl PosteriorSearchEngine {
             let tbl_rws = vec![rank_weights; table_leaf_obs.len()];
             let tbl_vs = engine.forward_table_values(&table_leaf_obs, &tbl_rws);
             let w = rank_weights.0;
-            let obs_s = (observer_seat as usize) & 3;
-            for (&idx, quad_tv) in table_leaf_indices.iter().zip(tbl_vs.as_chunks::<4>().0) {
-                let mut col_mean = [0.0f32; 4];
-                for row in quad_tv {
-                    for (cm, &val) in col_mean.iter_mut().zip(row.iter()) {
-                        *cm += 0.25 * val;
+            let obs_s = (observer_seat as usize) % p_cnt;
+            if p_cnt == 3 {
+                let (tri_chunks, _) = tbl_vs.as_chunks::<3>();
+                for (&idx, tri_tv) in table_leaf_indices.iter().zip(tri_chunks) {
+                    let mut rows = [[0.0f32; 4]; 3];
+                    for (s, raw_row) in rows.iter_mut().zip(tri_tv.iter()) {
+                        let r_mean = (raw_row[0] + raw_row[1] + raw_row[2]) / 3.0;
+                        s[0] = raw_row[0] - r_mean;
+                        s[1] = raw_row[1] - r_mean;
+                        s[2] = raw_row[2] - r_mean;
+                        s[3] = 0.0;
                     }
+                    let mut col_mean = [0.0f32; 3];
+                    for r in 0..3 {
+                        col_mean[r] = (rows[0][r] + rows[1][r] + rows[2][r]) / 3.0;
+                    }
+                    let centered = [
+                        rows[obs_s][0] - col_mean[0],
+                        rows[obs_s][1] - col_mean[1],
+                        rows[obs_s][2] - col_mean[2],
+                        0.0,
+                    ];
+                    traj_utilities[idx] =
+                        w[0] * centered[0] + w[1] * centered[1] + w[2] * centered[2];
                 }
-                let mut centered = [
-                    quad_tv[obs_s][0] - col_mean[0],
-                    quad_tv[obs_s][1] - col_mean[1],
-                    quad_tv[obs_s][2] - col_mean[2],
-                    quad_tv[obs_s][3] - col_mean[3],
-                ];
-                let row_mean = 0.25 * (centered[0] + centered[1] + centered[2] + centered[3]);
-                for v in &mut centered {
-                    *v -= row_mean;
+            } else {
+                for (&idx, quad_tv) in table_leaf_indices.iter().zip(tbl_vs.as_chunks::<4>().0) {
+                    let mut col_mean = [0.0f32; 4];
+                    for row in quad_tv {
+                        for (cm, &val) in col_mean.iter_mut().zip(row.iter()) {
+                            *cm += 0.25 * val;
+                        }
+                    }
+                    let mut centered = [
+                        quad_tv[obs_s][0] - col_mean[0],
+                        quad_tv[obs_s][1] - col_mean[1],
+                        quad_tv[obs_s][2] - col_mean[2],
+                        quad_tv[obs_s][3] - col_mean[3],
+                    ];
+                    let row_mean = 0.25 * (centered[0] + centered[1] + centered[2] + centered[3]);
+                    for v in &mut centered {
+                        *v -= row_mean;
+                    }
+                    traj_utilities[idx] = w[0] * centered[0]
+                        + w[1] * centered[1]
+                        + w[2] * centered[2]
+                        + w[3] * centered[3];
                 }
-                traj_utilities[idx] = w[0] * centered[0]
-                    + w[1] * centered[1]
-                    + w[2] * centered[2]
-                    + w[3] * centered[3];
             }
         }
 
@@ -1076,6 +1138,9 @@ fn select_v2_root_candidates(
 
     if legal_mask.contains(V2Action::PASS) && !cands.contains(&V2Action::PASS) {
         cands.push(V2Action::PASS);
+    }
+    if legal_mask.contains(V2Action::KITA) && !cands.contains(&V2Action::KITA) {
+        cands.push(V2Action::KITA);
     }
     for act in legal_mask.iter() {
         if matches!(

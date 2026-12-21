@@ -1,8 +1,21 @@
 //! Multi-ruleset configuration (`Tenhou`, `MahjongSoul`, `RiichiDevOpenSkill`, `MLeague`)
 //! and terminal rank/point utility settlement.
 
-use janri_shanten::ScoringRules;
+use janri_shanten::{ScoringRules, Tile136};
 use serde::{Deserialize, Serialize};
+
+const fn default_num_players_4() -> u8 {
+    4
+}
+const fn default_honba_points_300() -> i32 {
+    300
+}
+const fn default_noten_bappu_3000() -> i32 {
+    3000
+}
+const fn default_aka_fives_all() -> [bool; 3] {
+    [true, true, true]
+}
 
 /// Multi-winner Ron resolution policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +49,12 @@ impl RankWeights {
     pub const MAHJONG_SOUL: Self = Self([1.80, 0.95, 0.15, -2.90]);
     pub const OPENSKILL: Self = Self([1.5, 0.5, -0.5, -1.5]);
     pub const M_LEAGUE: Self = Self([2.5, 0.5, -0.5, -2.5]);
+    /// Tenhou 3-player Sanma 7-dan / Phoenix 3rd-place-avoidant (`ラス回避`) zero-sum placement weights (`sum == 0.0`, 4th slot `0.0`).
+    pub const TENHOU_SANMA: Self = Self([1.80, 0.45, -2.25, 0.0]);
+    /// Mahjong Soul 3-player Sanma Jade / Throne Room zero-sum placement weights (`sum == 0.0`, 4th slot `0.0`).
+    pub const MAHJONG_SOUL_SANMA: Self = Self([1.65, 0.45, -2.10, 0.0]);
+    /// Symmetric 3-player Sanma OpenSkill / Tournament placement weights (`[+1.50, 0.0, -1.50, 0.0]`).
+    pub const SANMA_OPENSKILL: Self = Self([1.50, 0.0, -1.50, 0.0]);
 
     /// Returns conditioning offset `Δw = w - w_tenhou` for `Janri v2` Zero-Init `AdaRMSNorm`.
     #[inline]
@@ -48,13 +67,29 @@ impl RankWeights {
         ]
     }
 
-    /// Deterministic physical root-mean-square utility scale `rms(w) = sqrt(0.25 * sum_{r=0}^3 w_r^2)`
-    /// (`1.8708` Tenhou, `1.7731` Mahjong Soul, `1.8028` M-League, `1.1180` OpenSkill),
-    /// used by `Janri v2` `R-NaD` to align cross-ruleset physical advantages without dynamic residual `std` amplification.
+    /// True iff this weight vector represents a 3-player Sanma zero-sum vector (`w_4 == 0`, `w_3 < 0`, `w_1 + w_2 + w_3 == 0`).
+    #[inline]
+    pub fn is_sanma_weights(self) -> bool {
+        let [w0, w1, w2, w3] = self.0;
+        w3.abs() <= 1e-6 && w2 < -1e-5 && (w0 + w1 + w2).abs() <= 1e-4
+    }
+
+    /// Deterministic physical root-mean-square utility scale for `num_players` (`4` divides by `4.0`; `3` divides by `3.0`).
+    #[inline]
+    pub fn rms_for_players(self, num_players: u8) -> f32 {
+        let [w0, w1, w2, w3] = self.0;
+        if num_players == 3 {
+            ((w0 * w0 + w1 * w1 + w2 * w2) / 3.0).sqrt()
+        } else {
+            ((w0 * w0 + w1 * w1 + w2 * w2 + w3 * w3) * 0.25).sqrt()
+        }
+    }
+
+    /// Deterministic physical root-mean-square utility scale (`sqrt(1/P * sum_{r=0}^{P-1} w_r^2)`),
+    /// automatically dividing by `3.0` for 3-player Sanma zero-sum weights (`w_4 == 0`) and `4.0` for 4-player weights.
     #[inline]
     pub fn rms(self) -> f32 {
-        let [w0, w1, w2, w3] = self.0;
-        ((w0 * w0 + w1 * w1 + w2 * w2 + w3 * w3) * 0.25).sqrt()
+        self.rms_for_players(if self.is_sanma_weights() { 3 } else { 4 })
     }
 }
 
@@ -64,14 +99,29 @@ impl Default for RankWeights {
     }
 }
 
-/// Complete game ruleset parameters.
+/// Complete game ruleset parameters (4-player Riichi and 3-player Sanma).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RulesetConfig {
+    /// Active player count: `4` (standard 4-player Riichi) or `3` (3-player Sanma, active seats `0..3`, dummy `3`).
+    #[serde(default = "default_num_players_4")]
+    pub num_players: u8,
     pub start_score: i32,
-    /// First-place game-completion threshold (`1位必要点数`, e.g. `30,000` in Tenhou / Mahjong Soul / M-League).
+    /// First-place game-completion threshold (`1位必要点数`, e.g. `30,000` in 4P, `40,000` in 3P Sanma).
     pub return_score: i32,
-    /// Number of base rounds (`8` for Hanchan East+South, `4` for Tonpu East-only).
+    /// Number of base rounds (`8`/`4` in 4P Hanchan/Tonpu; `6`/`3` in 3P Sanma Hanchan/Tonpu).
     pub base_rounds: u8,
+    /// Total points per `honba` stick on Ron (`300` in 4P -> `100` each Tsumo; `200` in 3P Sanma -> `100` each Tsumo).
+    #[serde(default = "default_honba_points_300")]
+    pub honba_points: i32,
+    /// Total exhaustive-draw Noten Bappu pool (`3,000` in 4P; `2,000` in 3P Sanma).
+    #[serde(default = "default_noten_bappu_3000")]
+    pub noten_bappu_total: i32,
+    /// In 3-player Sanma, `true` (`ツモ損あり`) vs `false` (`ツモ損なし / 丸取り`).
+    #[serde(default)]
+    pub tsumo_loss: bool,
+    /// Enabled red-five suits `[5mr, 5pr, 5sr]` (`[true; 3]` in 4P; `[false, true, true]` 2-red default in 3P Sanma).
+    #[serde(default = "default_aka_fives_all")]
+    pub aka_fives: [bool; 3],
     pub west_extension: bool,
     pub bust_ends_game: bool,
     pub agariyame: bool,
@@ -79,8 +129,8 @@ pub struct RulesetConfig {
     pub abortive_draws: bool,
     pub nagashi_mangan: bool,
     pub multi_ron: MultiRonPolicy,
-    /// When Double/Triple Ron occurs, if `true` only the head-bump closest winner receives `300*honba` (Tenhou).
-    /// If `false`, every winner receives `300*honba` from the discarder (Mahjong Soul).
+    /// When Double/Triple Ron occurs, if `true` only the head-bump closest winner receives `honba_points*honba` (Tenhou).
+    /// If `false`, every winner receives `honba_points*honba` from the discarder (Mahjong Soul).
     pub double_ron_honba_atamahane: bool,
     pub allow_kokushi_ankan_chankan: bool,
     /// When `true` (Mahjong Soul / M-League), Riichi Ankan also forbids altering any alternative mentsu decomposition.
@@ -98,12 +148,58 @@ pub struct RulesetConfig {
 }
 
 impl RulesetConfig {
+    #[inline]
+    pub const fn is_sanma(&self) -> bool {
+        self.num_players == 3
+    }
+
+    #[inline]
+    pub const fn active_players(&self) -> usize {
+        if self.num_players == 3 { 3 } else { 4 }
+    }
+
+    #[inline]
+    pub const fn card_is_aka(&self, card: Tile136) -> bool {
+        if !card.is_aka() {
+            return false;
+        }
+        match card.tile34().aka_slot() {
+            Some(slot) => self.aka_fives[slot],
+            None => false,
+        }
+    }
+
+    /// Configure `tsumo_loss` (`true` = ツモ損あり, `false` = ツモ損なし / 丸取り), keeping `scoring.tsumo_loss` in sync.
+    #[inline]
+    pub const fn with_tsumo_loss(mut self, tsumo_loss: bool) -> Self {
+        self.tsumo_loss = tsumo_loss;
+        self.scoring.tsumo_loss = tsumo_loss;
+        self
+    }
+
+    /// Configure red-five count (`0` -> none, `2` -> `5pr + 5sr`, `3` -> `5mr + 5pr + 5sr`).
+    #[inline]
+    pub const fn with_red_fives(mut self, count: u8) -> Self {
+        self.aka_fives = match count {
+            0 => [false, false, false],
+            1 => [false, true, false],
+            2 => [false, true, true],
+            _ => [true, true, true],
+        };
+        self
+    }
+
     /// Tenhou 4-player Phoenix Hanchan (`四麻鳳凰卓東南戦喰アリ赤`, `00a9`).
     pub const fn tenhou_hanchan() -> Self {
         Self {
+            num_players: 4,
             start_score: 25_000,
             return_score: 30_000,
             base_rounds: 8,
+            honba_points: 300,
+            noten_bappu_total: 3000,
+            tsumo_loss: false,
+            aka_fives: [true, true, true],
             west_extension: true,
             bust_ends_game: true,
             agariyame: true,
@@ -135,9 +231,14 @@ impl RulesetConfig {
     /// South-4 Oya agariyame requires `return_score = 30_000`.
     pub const fn mahjong_soul_hanchan() -> Self {
         Self {
+            num_players: 4,
             start_score: 25_000,
             return_score: 30_000,
             base_rounds: 8,
+            honba_points: 300,
+            noten_bappu_total: 3000,
+            tsumo_loss: false,
+            aka_fives: [true, true, true],
             west_extension: true,
             bust_ends_game: true,
             agariyame: true,
@@ -174,9 +275,14 @@ impl RulesetConfig {
     /// Official M-League ruleset (`25000/30000`, Atamahane, Kiriage Mangan, no abortive draws, no West, no bust, split ties).
     pub const fn m_league() -> Self {
         Self {
+            num_players: 4,
             start_score: 25_000,
             return_score: 30_000,
             base_rounds: 8,
+            honba_points: 300,
+            noten_bappu_total: 3000,
+            tsumo_loss: false,
+            aka_fives: [true, true, true],
             west_extension: false,
             bust_ends_game: false,
             agariyame: false,
@@ -196,18 +302,99 @@ impl RulesetConfig {
         }
     }
 
-    /// Settles final game rankings (`0..4` per seat) and 4-player normalized reward utilities `[f32; 4]`,
-    /// including awarding any leftover `kyotaku` sticks on table to the 1st-place player.
+    /// Tenhou 3-player Sanma Phoenix Hanchan (`三麻鳳凰卓東南戦喰アリ赤`, `00b9`: `35,000` start / `40,000` return,
+    /// `6` base rounds, `200`-pt honba, `2,000`-pt noten bappu, `5pr + 5sr` 2 reds, `tsumo_loss = true`, 3rd-avoidance weights).
+    pub const fn tenhou_sanma_hanchan() -> Self {
+        Self {
+            num_players: 3,
+            start_score: 35_000,
+            return_score: 40_000,
+            base_rounds: 6,
+            honba_points: 200,
+            noten_bappu_total: 2000,
+            tsumo_loss: true,
+            aka_fives: [false, true, true],
+            west_extension: true,
+            bust_ends_game: true,
+            agariyame: true,
+            tenpaiyame: true,
+            abortive_draws: true,
+            nagashi_mangan: true,
+            multi_ron: MultiRonPolicy::AllowTripleRon,
+            double_ron_honba_atamahane: true,
+            allow_kokushi_ankan_chankan: true,
+            strict_riichi_ankan_mentsu: false,
+            daiminkan_rinshan_pao: false,
+            suukantsu_pao: true,
+            tie_break: TieBreakPolicy::InitialSeatOrder,
+            rank_weights: RankWeights::TENHOU_SANMA,
+            point_bonus_per_10k: 0.0,
+            scoring: ScoringRules::tenhou_sanma(),
+        }
+    }
+
+    /// Tenhou 3-player Sanma Phoenix Tonpu (`三麻鳳凰卓東風戦`, `00b1`).
+    pub const fn tenhou_sanma_tonpu() -> Self {
+        let mut cfg = Self::tenhou_sanma_hanchan();
+        cfg.base_rounds = 3;
+        cfg
+    }
+
+    /// Mahjong Soul 3-player Sanma Ranked Hanchan (`雀魂三麻玉/王座段位戦半荘`).
+    pub const fn mahjong_soul_sanma_hanchan() -> Self {
+        Self {
+            num_players: 3,
+            start_score: 35_000,
+            return_score: 40_000,
+            base_rounds: 6,
+            honba_points: 200,
+            noten_bappu_total: 2000,
+            tsumo_loss: true,
+            aka_fives: [false, true, true],
+            west_extension: true,
+            bust_ends_game: true,
+            agariyame: true,
+            tenpaiyame: true,
+            abortive_draws: true,
+            nagashi_mangan: true,
+            multi_ron: MultiRonPolicy::AllowTripleRon,
+            double_ron_honba_atamahane: false,
+            allow_kokushi_ankan_chankan: true,
+            strict_riichi_ankan_mentsu: true,
+            daiminkan_rinshan_pao: false,
+            suukantsu_pao: true,
+            tie_break: TieBreakPolicy::InitialSeatOrder,
+            rank_weights: RankWeights::MAHJONG_SOUL_SANMA,
+            point_bonus_per_10k: 0.0,
+            scoring: ScoringRules::mahjong_soul_sanma(),
+        }
+    }
+
+    /// Mahjong Soul / Kansai 3-player Sanma Marudori (`ツモ損なし / 丸取り`) Hanchan.
+    pub const fn mahjong_soul_sanma_marudori() -> Self {
+        Self::mahjong_soul_sanma_hanchan().with_tsumo_loss(false)
+    }
+
+    /// Symmetric 3-player Sanma OpenSkill tournament ruleset (`[+1.50, 0.0, -1.50, 0.0]`).
+    pub const fn sanma_openskill() -> Self {
+        let mut cfg = Self::tenhou_sanma_hanchan();
+        cfg.rank_weights = RankWeights::SANMA_OPENSKILL;
+        cfg
+    }
+
+    /// Settles final game rankings (`0..P` per active seat; dummy seat `3` in 3P receives rank `3` and utility `0.0`)
+    /// and normalized reward utilities `[f32; 4]`, awarding any leftover `kyotaku` sticks to 1st place.
     pub fn settle_final_game(
         &self,
         raw_scores: [i32; 4],
         leftover_kyotaku: u8,
     ) -> ([u8; 4], [f32; 4]) {
+        let p_cnt = self.active_players();
         let mut final_scores = raw_scores;
 
-        // Sort seats by `(score DESC, initial_seat ASC)`
+        // Sort ONLY active seats `0..p_cnt` by `(score DESC, initial_seat ASC)`!
         let mut order: [usize; 4] = [0, 1, 2, 3];
-        order.sort_by(|&a, &b| {
+        order[..p_cnt].sort_by(|&a, &b| {
             final_scores[b]
                 .cmp(&final_scores[a])
                 .then_with(|| a.cmp(&b))
@@ -228,7 +415,7 @@ impl RulesetConfig {
                 }
                 TieBreakPolicy::SplitRankWeights => {
                     let top_score = raw_scores[order[0]];
-                    let tied_top: Vec<usize> = order
+                    let tied_top: Vec<usize> = order[..p_cnt]
                         .iter()
                         .copied()
                         .filter(|&s| raw_scores[s] == top_score)
@@ -244,27 +431,26 @@ impl RulesetConfig {
             }
         }
 
-        let mut ranks = [0u8; 4];
+        let mut ranks = [3u8; 4];
         let mut utilities = [0.0f32; 4];
         match self.tie_break {
             TieBreakPolicy::InitialSeatOrder => {
-                order.sort_by(|&a, &b| {
+                order[..p_cnt].sort_by(|&a, &b| {
                     final_scores[b]
                         .cmp(&final_scores[a])
                         .then_with(|| a.cmp(&b))
                 });
-                for (r, &seat) in order.iter().enumerate() {
+                for (r, &seat) in order[..p_cnt].iter().enumerate() {
                     ranks[seat] = r as u8;
                     utilities[seat] = self.rank_weights.0[r];
                 }
             }
             TieBreakPolicy::SplitRankWeights => {
-                // Group strictly by pre-remainder `raw_scores` so 3-way 1st-place ties with `1000 % 3 != 0`
-                // leftover kyotaku remain 100% symmetric across all tied seats!
+                // Group strictly by pre-remainder `raw_scores` over `0..p_cnt`!
                 let mut i = 0usize;
-                while i < 4 {
+                while i < p_cnt {
                     let mut j = i + 1;
-                    while j < 4 && raw_scores[order[j]] == raw_scores[order[i]] {
+                    while j < p_cnt && raw_scores[order[j]] == raw_scores[order[i]] {
                         j += 1;
                     }
                     let sum_w: f32 = (i..j).map(|r| self.rank_weights.0[r]).sum();
@@ -279,9 +465,9 @@ impl RulesetConfig {
         }
 
         if self.point_bonus_per_10k != 0.0 {
-            let mean_score =
-                0.25 * (exact_scores[0] + exact_scores[1] + exact_scores[2] + exact_scores[3]);
-            for seat in 0..4 {
+            let sum_sc: f32 = exact_scores[..p_cnt].iter().sum();
+            let mean_score = sum_sc / (p_cnt as f32);
+            for seat in 0..p_cnt {
                 let pt_diff = (exact_scores[seat] - mean_score) / 10_000.0;
                 utilities[seat] += self.point_bonus_per_10k * pt_diff;
             }

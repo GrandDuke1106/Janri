@@ -571,30 +571,34 @@ pub fn encode_table_obs_into(
     table_obs: &mut [f32; TABLE_OBS_DIM],
 ) {
     table_obs.fill(0.0);
-    let h_idx = (hero_seat as usize) % 4;
-    let oya = kyoku_idx % 4;
-    let hero_sw = ((hero_seat % 4) + 4 - oya) % 4;
+    let is_sanma = rules.is_sanma();
+    let p_cnt = rules.active_players();
+    let p_u8 = p_cnt as u8;
+    let h_idx = (hero_seat as usize) % p_cnt;
+    let oya = kyoku_idx % p_u8;
+    let hero_sw = ((hero_seat % p_u8) + p_u8 - oya) % p_u8;
 
     if (round_wind as usize) < 3 {
         table_obs[round_wind as usize] = 1.0; // 0..3
     }
-    table_obs[3 + (kyoku_idx as usize % 4)] = 1.0; // 3..7
-    table_obs[7 + (hero_sw as usize % 4)] = 1.0; // 7..11
+    table_obs[3 + (kyoku_idx as usize % p_cnt)] = 1.0; // 3..7
+    table_obs[7 + (hero_sw as usize % p_cnt)] = 1.0; // 7..11
     table_obs[11 + h_idx] = 1.0; // 11..15: initial East-1 seat
     table_obs[15] = (honba as f32 / 5.0).min(2.0);
     table_obs[16] = (kyotaku as f32 / 4.0).min(2.0);
 
     let hero_score = scores[h_idx] as f32;
-    for r in 0..4usize {
-        let sc = scores[(h_idx + r) % 4];
-        table_obs[17 + r] = (sc - 25_000) as f32 / 25_000.0; // 17..21
+    let start_center = if is_sanma { rules.start_score } else { 25_000 };
+    for r in 0..p_cnt {
+        let sc = scores[(h_idx + r) % p_cnt];
+        table_obs[17 + r] = (sc - start_center) as f32 / 25_000.0; // 17..21 (`r=3` stays `0.0` in Sanma)
         table_obs[21 + r] = ((sc - rules.return_score) as f32 / 15_000.0).clamp(-2.0, 2.0); // 21..25
     }
 
-    for opp_r in 1..=3usize {
-        let opp_sc = scores[(h_idx + opp_r) % 4] as f32;
+    for opp_r in 1..p_cnt {
+        let opp_sc = scores[(h_idx + opp_r) % p_cnt] as f32;
         let diff = hero_score - opp_sc;
-        let base_g = 25 + (opp_r - 1) * 3; // 25..34
+        let base_g = 25 + (opp_r - 1) * 3; // 25..34 (`opp_r=3` stays `0.0` in Sanma)
         table_obs[base_g] = (diff / 2_000.0).tanh();
         table_obs[base_g + 1] = (diff / 8_000.0).tanh();
         table_obs[base_g + 2] = (diff / 20_000.0).tanh();
@@ -604,7 +608,7 @@ pub fn encode_table_obs_into(
     if is_split {
         let mut strictly_higher = 0usize;
         let mut tied_total = 1usize;
-        for s in 0..4usize {
+        for s in 0..p_cnt {
             if s == h_idx {
                 continue;
             }
@@ -615,12 +619,12 @@ pub fn encode_table_obs_into(
             }
         }
         let share = 1.0 / (tied_total as f32);
-        for r in strictly_higher..(strictly_higher + tied_total).min(4) {
-            table_obs[34 + r] = share; // 34..38
+        for r in strictly_higher..(strictly_higher + tied_total).min(p_cnt) {
+            table_obs[34 + r] = share; // 34..38 (`37` stays `0.0` in Sanma)
         }
     } else {
         let mut hero_rank = 0usize;
-        for s in 0..4usize {
+        for s in 0..p_cnt {
             if s == h_idx {
                 continue;
             }
@@ -632,8 +636,8 @@ pub fn encode_table_obs_into(
         table_obs[34 + hero_rank] = 1.0; // 34..38
     }
 
-    for opp_r in 1..=3usize {
-        let opp_seat = (h_idx + opp_r) % 4;
+    for opp_r in 1..p_cnt {
+        let opp_seat = (h_idx + opp_r) % p_cnt;
         table_obs[38 + (opp_r - 1)] = if is_split {
             0.5
         } else if h_idx < opp_seat {
@@ -644,7 +648,7 @@ pub fn encode_table_obs_into(
     }
     table_obs[41] = if is_split { 1.0 } else { 0.0 };
 
-    let round_num = round_wind * 4 + (kyoku_idx % 4);
+    let round_num = round_wind * p_u8 + (kyoku_idx % p_u8);
     if round_num + 1 >= rules.base_rounds {
         table_obs[42] = 1.0;
     }
@@ -652,7 +656,7 @@ pub fn encode_table_obs_into(
         table_obs[43] = 1.0;
     }
     let oya_idx = oya as usize;
-    let oya_top = (0..4usize).all(|j| {
+    let oya_top = (0..p_cnt).all(|j| {
         j == oya_idx || scores[oya_idx] > scores[j] || (scores[oya_idx] == scores[j] && oya_idx < j)
     });
     if round_num + 1 >= rules.base_rounds
@@ -662,13 +666,13 @@ pub fn encode_table_obs_into(
     {
         table_obs[44] = 1.0;
     }
-    if rules.base_rounds <= 4 {
+    if (rules.base_rounds as usize) <= p_cnt {
         table_obs[45] = 1.0;
     }
     if rules.bust_ends_game {
         table_obs[46] = 1.0;
     }
-    let min_sc = scores.into_iter().min().unwrap_or(0);
+    let min_sc = scores[..p_cnt].iter().copied().min().unwrap_or(0);
     table_obs[47] = ((min_sc as f32) / 10_000.0).clamp(-1.0, 3.0);
 }
 

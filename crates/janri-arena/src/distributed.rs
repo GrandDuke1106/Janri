@@ -29,7 +29,7 @@ use crate::duplicate::{
     MAX_CONCURRENT_DUPLICATE_GAMES, PendingDupDecision, SingleDuplicateGameResult,
     advance_duplicate_table_to_neural, aggregate_duplicate_outcomes, finalize_duplicate_table,
     forward_dup_chunked, init_duplicate_table, play_duplicate_game,
-    play_duplicate_v2_or_crossgen_indices, score_aivat_quad_outputs,
+    play_duplicate_v2_or_crossgen_indices, score_aivat_tuple_outputs,
 };
 use crate::league::{LeagueSamplingSpec, OpponentLeague};
 use crate::runner::{
@@ -41,9 +41,11 @@ use crate::runner::{
     sample_policy_action,
 };
 use crate::v2_runner::{
-    ActiveV2RolloutSlot, CompactV2SelfPlayGame, CompletedV2GameOutcome,
-    MAX_CONCURRENT_V2_SELF_PLAY_TABLES, V2MultiEngineRingPool, V2PlayerEpisode, V2SelfPlayConfig,
-    aggregate_v2_self_play_outcomes, replay_compact_v2_self_play_game,
+    ActiveV2RolloutSlot, CompactV2SelfPlayGame, CompletedV2CompactGameOutcome,
+    CompletedV2GameOutcome, MAX_CONCURRENT_V2_SELF_PLAY_TABLES, V2CompactSeatKyoku,
+    V2MultiEngineRingPool, V2PlayerEpisode, V2SelfPlayConfig,
+    aggregate_v2_compact_self_play_outcomes, aggregate_v2_self_play_outcomes,
+    replay_compact_v2_self_play_game_compact, run_v2_self_play_compact_kyokus_updating_league,
     run_v2_self_play_games_updating_league, step_active_v2_rollout_slots,
 };
 use anyhow::{Context, Result, bail};
@@ -265,6 +267,9 @@ pub fn hash_janri_weights(weights: &JanriWeights, wire_dtype: SafetensorsDtype) 
     let mut root = Sha256::new();
     root.update(weights.config.generation.as_str().as_bytes());
     root.update(&[u8::from(weights.config.has_oracle_critic)]);
+    if weights.config.num_players != 4 {
+        root.update(&[weights.config.num_players]);
+    }
     root.update(&[match wire_dtype {
         SafetensorsDtype::F32 => 32,
         SafetensorsDtype::BF16 => 16,
@@ -720,15 +725,15 @@ fn decode_v2_self_play_batch_frame(frame: &[u8]) -> Result<Vec<CompactV2SelfPlay
 fn encode_duplicate_batch_frame(
     job_id: u64,
     lease_id: u64,
-    items: &[(u32, [SingleDuplicateGameResult; 4])],
+    items: &[(u32, Vec<SingleDuplicateGameResult>)],
 ) -> Result<Vec<u8>> {
     let mut raw = Vec::with_capacity(items.len() * 2048 + 32);
     raw.write_u64::<LittleEndian>(job_id)?;
     raw.write_u64::<LittleEndian>(lease_id)?;
     raw.write_u32::<LittleEndian>(items.len() as u32)?;
-    for (ws_idx, quad) in items {
+    for (ws_idx, cluster) in items {
         raw.write_u32::<LittleEndian>(*ws_idx)?;
-        for g in quad {
+        for g in cluster {
             g.write_binary(&mut raw)?;
         }
     }
@@ -742,7 +747,8 @@ fn encode_duplicate_batch_frame(
 #[allow(clippy::type_complexity)]
 fn decode_duplicate_batch_frame(
     frame: &[u8],
-) -> Result<(u64, u64, Vec<(u32, [SingleDuplicateGameResult; 4])>)> {
+    games_per_ws: usize,
+) -> Result<(u64, u64, Vec<(u32, Vec<SingleDuplicateGameResult>)>)> {
     if frame.first().copied() != Some(BIN_TAG_DUPLICATE_BATCH) {
         bail!("invalid BIN_TAG_DUPLICATE_BATCH header");
     }
@@ -754,14 +760,15 @@ fn decode_duplicate_batch_frame(
     if count > 65_536 {
         bail!("duplicate batch count {count} exceeds sanity bound");
     }
+    let p_cnt = games_per_ws.clamp(3, 4);
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let ws_idx = cur.read_u32::<LittleEndian>()?;
-        let g0 = SingleDuplicateGameResult::read_binary(&mut cur)?;
-        let g1 = SingleDuplicateGameResult::read_binary(&mut cur)?;
-        let g2 = SingleDuplicateGameResult::read_binary(&mut cur)?;
-        let g3 = SingleDuplicateGameResult::read_binary(&mut cur)?;
-        out.push((ws_idx, [g0, g1, g2, g3]));
+        let mut cluster = Vec::with_capacity(p_cnt);
+        for _ in 0..p_cnt {
+            cluster.push(SingleDuplicateGameResult::read_binary(&mut cur)?);
+        }
+        out.push((ws_idx, cluster));
     }
     Ok((job_id, lease_id, out))
 }
@@ -963,7 +970,7 @@ struct CoordSharedState {
     dup_total_wall_sets: usize,
     dup_pending_wall_sets: VecDeque<u32>,
     dup_leases: HashMap<u64, DupLeaseRecord>,
-    dup_completed: Vec<Option<[SingleDuplicateGameResult; 4]>>,
+    dup_completed: Vec<Option<Vec<SingleDuplicateGameResult>>>,
     dup_completed_count: usize,
 }
 
@@ -2097,7 +2104,16 @@ fn handle_worker_binary_frame(
             Ok(())
         }
         BIN_TAG_DUPLICATE_BATCH => {
-            let (job_id, lease_id, items) = decode_duplicate_batch_frame(bin)?;
+            let games_per_ws = {
+                let st = shared.0.lock();
+                match &st.active_job {
+                    ActiveJobSpec::DuplicateEval { dup_cfg, .. } => {
+                        dup_cfg.ruleset.active_players()
+                    }
+                    _ => 4,
+                }
+            };
+            let (job_id, lease_id, items) = decode_duplicate_batch_frame(bin, games_per_ws)?;
             let (lock, cvar) = &**shared;
             let mut st = lock.lock();
             if job_id != st.dup_job_id {
@@ -2112,10 +2128,13 @@ fn handle_worker_binary_frame(
                 }
             }
             let mut newly_completed = false;
-            for (ws_idx, quad) in items {
+            for (ws_idx, cluster) in items {
                 let idx = ws_idx as usize;
-                if idx < st.dup_completed.len() && st.dup_completed[idx].is_none() {
-                    st.dup_completed[idx] = Some(quad);
+                if cluster.len() == games_per_ws
+                    && idx < st.dup_completed.len()
+                    && st.dup_completed[idx].is_none()
+                {
+                    st.dup_completed[idx] = Some(cluster);
                     st.dup_completed_count += 1;
                     newly_completed = true;
                 }
@@ -2895,21 +2914,17 @@ pub fn run_self_play_games_distributed(
 /// Remote Workers transmit ONLY ultra-compact `< 2 KB/game` [`CompactV2SelfPlayGame`] replay packets
 /// (zero expanded observation tensors), which Master's multi-core Rayon CPU deterministically
 /// reconstructs into full whole-kyoku [`V2KyokuRecord`] sequences!
-pub fn run_v2_self_play_games_distributed(
+fn collect_v2_compact_self_play_outcomes_distributed(
     learner_eng: &Arc<InferenceEngine>,
     mut league: Option<&mut OpponentLeague>,
     cfg: &V2SelfPlayConfig,
     epoch_rev: u64,
     generation_id: u64,
-    coordinator: Option<&WorkerCoordinator>,
-) -> Result<(Vec<V2PlayerEpisode>, SelfPlayStats)> {
-    let Some(coord) = coordinator else {
-        return run_v2_self_play_games_updating_league(learner_eng, league, cfg);
-    };
-
+    coord: &WorkerCoordinator,
+) -> Result<Vec<CompletedV2CompactGameOutcome>> {
     let target_games = cfg.num_games;
     if target_games == 0 {
-        return Ok((Vec::new(), SelfPlayStats::default()));
+        return Ok(Vec::new());
     }
 
     let sync_every = coord.cfg.worker_sync_every.max(1) as u64;
@@ -3072,14 +3087,14 @@ pub fn run_v2_self_play_games_distributed(
 
     let replay_v2_batch =
         |pkts: Vec<(CompactV2SelfPlayGame, Arc<V2SelfPlayEpochContext>)>|
-         -> Vec<(CompletedV2GameOutcome, Arc<V2SelfPlayEpochContext>)> {
+         -> Vec<(CompletedV2CompactGameOutcome, Arc<V2SelfPlayEpochContext>)> {
             if pkts.is_empty() {
                 return Vec::new();
             }
             let results: Vec<_> = pkts
                 .into_par_iter()
                 .map(|(pkt, ctx)| {
-                    match replay_compact_v2_self_play_game(
+                    match replay_compact_v2_self_play_game_compact(
                         &pkt,
                         ctx.league_spec.as_ref(),
                         Some(&ctx.opp_is_v2),
@@ -3123,7 +3138,7 @@ pub fn run_v2_self_play_games_distributed(
             ok_outcomes
         };
 
-    let mut completed_outcomes: Vec<(CompletedV2GameOutcome, Arc<V2SelfPlayEpochContext>)> =
+    let mut completed_outcomes: Vec<(CompletedV2CompactGameOutcome, Arc<V2SelfPlayEpochContext>)> =
         Vec::with_capacity(target_games + 16);
     if !ready_packets.is_empty() {
         completed_outcomes.extend(replay_v2_batch(ready_packets));
@@ -3197,7 +3212,7 @@ pub fn run_v2_self_play_games_distributed(
         const MAX_LEFTOVER_DRAIN_STEPS: usize = 64;
 
         let drain_remote_into =
-            |completed: &mut Vec<(CompletedV2GameOutcome, Arc<V2SelfPlayEpochContext>)>| {
+            |completed: &mut Vec<(CompletedV2CompactGameOutcome, Arc<V2SelfPlayEpochContext>)>| {
                 let mut batch_pkts: Vec<(CompactV2SelfPlayGame, Arc<V2SelfPlayEpochContext>)> =
                     Vec::new();
                 {
@@ -3274,6 +3289,12 @@ pub fn run_v2_self_play_games_distributed(
                             st.claim_sp_seeds_locked(empty_slot_indices.len(), cap_total)
                         };
                         for (slot_idx, g_idx) in empty_slot_indices.into_iter().zip(claimed_seeds) {
+                            let num_p = cfg.ruleset_mix.num_players();
+                            let def_lrn = if num_p == 3 {
+                                [true, true, true, false]
+                            } else {
+                                [true; 4]
+                            };
                             let sl = ActiveV2RolloutSlot::new(
                                 0,
                                 epoch_rev,
@@ -3284,8 +3305,10 @@ pub fn run_v2_self_play_games_distributed(
                                 learner_eng,
                                 |idx| opp_engines_local.get(idx).cloned(),
                                 |rng| match cur_ctx.league_spec.as_ref() {
-                                    Some(spec) => spec.sample_table_opponents(rng),
-                                    None => ([None; 4], [true; 4]),
+                                    Some(spec) => {
+                                        spec.sample_table_opponents_for_players(num_p, rng)
+                                    }
+                                    None => ([None; 4], def_lrn),
                                 },
                                 &mut local_pool.ring_pool,
                             );
@@ -3344,6 +3367,7 @@ pub fn run_v2_self_play_games_distributed(
 
     if let Some(lg) = league.as_mut() {
         for (out, ctx) in &completed_outcomes {
+            let ctx_np = ctx.v2_sp_cfg.ruleset_mix.num_players();
             if ctx.epoch_rev != epoch_rev {
                 let mut opp_ids: [Option<&str>; 4] = [None; 4];
                 if let Some(ref spec) = ctx.league_spec {
@@ -3356,15 +3380,73 @@ pub fn run_v2_self_play_games_distributed(
                         }
                     }
                 }
-                lg.record_game_outcome_by_ids(&opp_ids, &out.is_learner, out.final_ranks);
+                lg.record_game_outcome_by_ids_for_players(
+                    ctx_np,
+                    &opp_ids,
+                    &out.is_learner,
+                    out.final_ranks,
+                );
             } else {
-                lg.record_game_outcome(&out.opp_indices, &out.is_learner, out.final_ranks);
+                lg.record_game_outcome_for_players(
+                    ctx_np,
+                    &out.opp_indices,
+                    &out.is_learner,
+                    out.final_ranks,
+                );
             }
         }
     }
 
-    let raw_outcomes: Vec<CompletedV2GameOutcome> =
-        completed_outcomes.into_iter().map(|(o, _)| o).collect();
+    Ok(completed_outcomes.into_iter().map(|(o, _)| o).collect())
+}
+
+/// Run `cfg.num_games` `Janri v2` distributed self-play games returning ultra-compact (`~480 B/kyoku`)
+/// [`V2CompactSeatKyoku`] handles with **zero** eager observation tensor expansion in RAM!
+pub fn run_v2_self_play_compact_kyokus_distributed(
+    learner_eng: &Arc<InferenceEngine>,
+    league: Option<&mut OpponentLeague>,
+    cfg: &V2SelfPlayConfig,
+    epoch_rev: u64,
+    generation_id: u64,
+    coordinator: Option<&WorkerCoordinator>,
+) -> Result<(Vec<V2CompactSeatKyoku>, SelfPlayStats)> {
+    let Some(coord) = coordinator else {
+        return run_v2_self_play_compact_kyokus_updating_league(learner_eng, league, cfg);
+    };
+    let outcomes = collect_v2_compact_self_play_outcomes_distributed(
+        learner_eng,
+        league,
+        cfg,
+        epoch_rev,
+        generation_id,
+        coord,
+    )?;
+    Ok(aggregate_v2_compact_self_play_outcomes(outcomes))
+}
+
+pub fn run_v2_self_play_games_distributed(
+    learner_eng: &Arc<InferenceEngine>,
+    league: Option<&mut OpponentLeague>,
+    cfg: &V2SelfPlayConfig,
+    epoch_rev: u64,
+    generation_id: u64,
+    coordinator: Option<&WorkerCoordinator>,
+) -> Result<(Vec<V2PlayerEpisode>, SelfPlayStats)> {
+    let Some(coord) = coordinator else {
+        return run_v2_self_play_games_updating_league(learner_eng, league, cfg);
+    };
+    let compact_outcomes = collect_v2_compact_self_play_outcomes_distributed(
+        learner_eng,
+        league,
+        cfg,
+        epoch_rev,
+        generation_id,
+        coord,
+    )?;
+    let raw_outcomes: Vec<CompletedV2GameOutcome> = compact_outcomes
+        .into_par_iter()
+        .map(CompletedV2CompactGameOutcome::into_materialized)
+        .collect();
     Ok(aggregate_v2_self_play_outcomes(raw_outcomes))
 }
 
@@ -3382,19 +3464,21 @@ fn flush_dist_dup_aivat(
         return Vec::new();
     }
     awaiting.sort_unstable_by_key(|t| t.orig_flat_idx);
+    let is_sanma = awaiting[0].game.rules.is_sanma();
+    let p_cnt = awaiting[0].game.rules.active_players();
     let total_obs: usize = awaiting.iter().map(|t| t.aivat_obs.len()).sum();
     if total_obs > 0 {
-        let total_quads = total_obs / 4;
-        let mut quad_slots = Vec::with_capacity(total_quads);
+        let total_tuples = total_obs / p_cnt;
+        let mut tuple_slots = Vec::with_capacity(total_tuples);
         let mut flat_obs = Vec::with_capacity(total_obs);
         for (idx, tbl) in awaiting.iter().enumerate() {
-            let tbl_quads = tbl.aivat_obs.len() / 4;
-            for _ in 0..tbl_quads {
-                quad_slots.push((idx, tbl.cand_seat));
+            let tbl_tuples = tbl.aivat_obs.len() / p_cnt;
+            for _ in 0..tbl_tuples {
+                tuple_slots.push((idx, tbl.cand_seat));
             }
             flat_obs.extend_from_slice(&tbl.aivat_obs);
         }
-        const AIVAT_CHUNK: usize = 512;
+        const AIVAT_CHUNK: usize = 480;
         let empty_masks = [LegalActionMask::EMPTY; AIVAT_CHUNK];
         let rws = [cand_rw; AIVAT_CHUNK];
         let mut start = 0usize;
@@ -3409,10 +3493,10 @@ fn flush_dist_dup_aivat(
                 &rws[..len],
                 anchor_gating,
             );
-            for chunk in outs.as_chunks::<4>().0 {
-                let (idx, c_seat) = quad_slots[q_cursor];
+            for chunk in outs.chunks_exact(p_cnt) {
+                let (idx, c_seat) = tuple_slots[q_cursor];
                 q_cursor += 1;
-                let (du, dth) = score_aivat_quad_outputs(chunk, c_seat);
+                let (du, dth) = score_aivat_tuple_outputs(chunk, c_seat, is_sanma);
                 awaiting[idx].cand_aivat_u_corr += du;
                 awaiting[idx].cand_aivat_th_corr += dth;
             }
@@ -3483,6 +3567,7 @@ pub fn evaluate_duplicate_4seat_distributed(
         jid
     };
 
+    let p_cnt = cfg.ruleset.active_players();
     let use_search = cfg
         .challenger_search
         .as_ref()
@@ -3491,8 +3576,8 @@ pub fn evaluate_duplicate_4seat_distributed(
         || base_eng.generation() == ModelGeneration::V2;
     let master_participates = coord.cfg.master_participates;
 
-    if any_v2_dup && !use_search {
-        // Stateful `RingHistory` V2 / Cross-Generation (`V2 vs V2`, `V2 vs V1`, `V1 vs V2`) vectorized path
+    if any_v2_dup {
+        // Stateful `RingHistory` V2 / Cross-Generation (`V2 vs V2`, `V2 vs V1`, `V1 vs V2`, including optional V2 search) vectorized path
         loop {
             let (done_cnt, batch_ws) = {
                 let mut st = coord.shared.0.lock();
@@ -3529,20 +3614,20 @@ pub fn evaluate_duplicate_4seat_distributed(
                 }
                 continue;
             }
-            let mut flat_indices = Vec::with_capacity(batch_ws.len() * 4);
+            let mut flat_indices = Vec::with_capacity(batch_ws.len() * p_cnt);
             for &ws_idx in &batch_ws {
-                let base_f = (ws_idx as usize) * 4;
-                for s in 0..4 {
+                let base_f = (ws_idx as usize) * p_cnt;
+                for s in 0..p_cnt {
                     flat_indices.push(base_f + s);
                 }
             }
             let flat_results =
                 play_duplicate_v2_or_crossgen_indices(&flat_indices, cand_eng, base_eng, cfg);
-            let mut by_ws: HashMap<u32, [Option<SingleDuplicateGameResult>; 4]> = HashMap::new();
+            let mut by_ws: HashMap<u32, Vec<Option<SingleDuplicateGameResult>>> = HashMap::new();
             for (f_idx, res) in flat_results {
-                let ws_idx = (f_idx / 4) as u32;
-                let seat = f_idx % 4;
-                by_ws.entry(ws_idx).or_insert_with(|| [None; 4])[seat] = Some(res);
+                let ws_idx = (f_idx / p_cnt) as u32;
+                let seat = f_idx % p_cnt;
+                by_ws.entry(ws_idx).or_insert_with(|| vec![None; p_cnt])[seat] = Some(res);
             }
             let mut st = coord.shared.0.lock();
             if st.dup_job_id == job_id {
@@ -3550,12 +3635,8 @@ pub fn evaluate_duplicate_4seat_distributed(
                     if arr.iter().all(Option::is_some) {
                         let idx = ws_idx as usize;
                         if idx < st.dup_completed.len() && st.dup_completed[idx].is_none() {
-                            st.dup_completed[idx] = Some([
-                                arr[0].unwrap(),
-                                arr[1].unwrap(),
-                                arr[2].unwrap(),
-                                arr[3].unwrap(),
-                            ]);
+                            st.dup_completed[idx] =
+                                Some(arr.into_iter().map(Option::unwrap).collect());
                             st.dup_completed_count += 1;
                         }
                     }
@@ -3563,7 +3644,7 @@ pub fn evaluate_duplicate_4seat_distributed(
             }
         }
     } else if use_search {
-        // Selective posterior search path: claim small batches of wall sets and evaluate via `play_duplicate_game`
+        // Selective posterior search path (V1): claim small batches of wall sets and evaluate via `play_duplicate_game`
         loop {
             let (done_cnt, batch_ws) = {
                 let mut st = coord.shared.0.lock();
@@ -3601,25 +3682,25 @@ pub fn evaluate_duplicate_4seat_distributed(
                 }
                 continue;
             }
-            let computed: Vec<(u32, [SingleDuplicateGameResult; 4])> = batch_ws
+            let computed: Vec<(u32, Vec<SingleDuplicateGameResult>)> = batch_ws
                 .into_par_iter()
                 .map(|ws_idx| {
                     let wall_seed = cfg
                         .base_seed
                         .wrapping_add((ws_idx as u64).wrapping_mul(GOLDEN_GAMMA));
-                    let g0 = play_duplicate_game(wall_seed, 0, candidate, baseline, cfg);
-                    let g1 = play_duplicate_game(wall_seed, 1, candidate, baseline, cfg);
-                    let g2 = play_duplicate_game(wall_seed, 2, candidate, baseline, cfg);
-                    let g3 = play_duplicate_game(wall_seed, 3, candidate, baseline, cfg);
-                    (ws_idx, [g0, g1, g2, g3])
+                    let mut cluster = Vec::with_capacity(p_cnt);
+                    for s in 0..(p_cnt as u8) {
+                        cluster.push(play_duplicate_game(wall_seed, s, candidate, baseline, cfg));
+                    }
+                    (ws_idx, cluster)
                 })
                 .collect();
             let mut st = coord.shared.0.lock();
             if st.dup_job_id == job_id {
-                for (ws_idx, quad) in computed {
+                for (ws_idx, cluster) in computed {
                     let idx = ws_idx as usize;
                     if idx < st.dup_completed.len() && st.dup_completed[idx].is_none() {
-                        st.dup_completed[idx] = Some(quad);
+                        st.dup_completed[idx] = Some(cluster);
                         st.dup_completed_count += 1;
                     }
                 }
@@ -3630,19 +3711,23 @@ pub fn evaluate_duplicate_4seat_distributed(
         let same_engine = same_ptr && !cfg.anchor_zero_cond && cfg.gating == cfg.anchor_gating;
         let cand_rw = cfg.ruleset.rank_weights;
         let base_rw = if cfg.anchor_zero_cond {
-            RankWeights::TENHOU
+            if cfg.ruleset.is_sanma() {
+                RankWeights::TENHOU_SANMA
+            } else {
+                RankWeights::TENHOU
+            }
         } else {
             cfg.ruleset.rank_weights
         };
         let max_slots = if !master_participates {
             0
         } else {
-            (4 * n).min(MAX_CONCURRENT_DUPLICATE_GAMES)
+            (p_cnt * n).min(MAX_CONCURRENT_DUPLICATE_GAMES)
         };
         let mut slots: Vec<Option<ActiveDuplicateTable>> = (0..max_slots).map(|_| None).collect();
         let mut active_slots = 0usize;
         let mut local_flat_queue: VecDeque<usize> = VecDeque::new();
-        let mut local_partial_quads: HashMap<usize, [Option<SingleDuplicateGameResult>; 4]> =
+        let mut local_partial_quads: HashMap<usize, Vec<Option<SingleDuplicateGameResult>>> =
             HashMap::new();
         let mut awaiting_aivat: Vec<ActiveDuplicateTable> =
             Vec::with_capacity(AIVAT_FLUSH_THRESHOLD_TABLES + 32);
@@ -3651,38 +3736,31 @@ pub fn evaluate_duplicate_4seat_distributed(
         let store_flushed_local = |flushed: Vec<(usize, SingleDuplicateGameResult)>,
                                    partials: &mut HashMap<
             usize,
-            [Option<SingleDuplicateGameResult>; 4],
+            Vec<Option<SingleDuplicateGameResult>>,
         >| {
             if flushed.is_empty() {
                 return;
             }
-            let mut completed_quads = Vec::new();
+            let mut completed_clusters = Vec::new();
             for (flat_idx, res) in flushed {
-                let set_idx = flat_idx / 4;
-                let seat = flat_idx % 4;
-                let entry = partials
-                    .entry(set_idx)
-                    .or_insert_with(|| [None, None, None, None]);
+                let set_idx = flat_idx / p_cnt;
+                let seat = flat_idx % p_cnt;
+                let entry = partials.entry(set_idx).or_insert_with(|| vec![None; p_cnt]);
                 entry[seat] = Some(res);
                 if entry.iter().all(Option::is_some) {
                     let full = partials.remove(&set_idx).unwrap();
-                    completed_quads.push((
+                    completed_clusters.push((
                         set_idx,
-                        [
-                            full[0].unwrap(),
-                            full[1].unwrap(),
-                            full[2].unwrap(),
-                            full[3].unwrap(),
-                        ],
+                        full.into_iter().map(Option::unwrap).collect::<Vec<_>>(),
                     ));
                 }
             }
-            if !completed_quads.is_empty() {
+            if !completed_clusters.is_empty() {
                 let mut st = coord.shared.0.lock();
                 if st.dup_job_id == job_id {
-                    for (set_idx, quad) in completed_quads {
+                    for (set_idx, cluster) in completed_clusters {
                         if set_idx < st.dup_completed.len() && st.dup_completed[set_idx].is_none() {
-                            st.dup_completed[set_idx] = Some(quad);
+                            st.dup_completed[set_idx] = Some(cluster);
                             st.dup_completed_count += 1;
                         }
                     }
@@ -3706,7 +3784,8 @@ pub fn evaluate_duplicate_4seat_distributed(
                     max_slots
                 };
                 if active_slots + local_flat_queue.len() < target_active {
-                    let need_ws = ((target_active - (active_slots + local_flat_queue.len())) / 4)
+                    let need_ws = ((target_active - (active_slots + local_flat_queue.len()))
+                        / p_cnt)
                         .clamp(1, 32);
                     let claimed_ws = {
                         let mut st = coord.shared.0.lock();
@@ -3735,8 +3814,8 @@ pub fn evaluate_duplicate_4seat_distributed(
                         c
                     };
                     for ws in claimed_ws {
-                        let base_flat = (ws as usize) * 4;
-                        for s in 0..4 {
+                        let base_flat = (ws as usize) * p_cnt;
+                        for s in 0..p_cnt {
                             local_flat_queue.push_back(base_flat + s);
                         }
                     }
@@ -3884,15 +3963,15 @@ pub fn evaluate_duplicate_4seat_distributed(
         }
     }
 
-    // Collect `0..n` completed wall-set quads in exact deterministic order
+    // Collect `0..n` completed wall-set clusters in exact deterministic order
     let raw_outcomes: Vec<SingleDuplicateGameResult> = {
         let mut st = coord.shared.0.lock();
-        let mut flat = Vec::with_capacity(4 * n);
+        let mut flat = Vec::with_capacity(p_cnt * n);
         for (ws_idx, slot) in st.dup_completed.iter_mut().enumerate().take(n) {
-            let quad = slot
+            let cluster = slot
                 .take()
                 .unwrap_or_else(|| panic!("duplicate wall_set {ws_idx} missing at finalize"));
-            flat.extend(quad);
+            flat.extend(cluster);
         }
         st.active_job = ActiveJobSpec::Idle;
         st.broadcast_active_job();
@@ -4285,7 +4364,7 @@ enum ComputeResultMsg {
     DuplicateWallSets {
         job_id: u64,
         lease_id: u64,
-        items: Vec<(u32, [SingleDuplicateGameResult; 4])>,
+        items: Vec<(u32, Vec<SingleDuplicateGameResult>)>,
     },
     Status {
         active_tables: usize,
@@ -5209,7 +5288,7 @@ fn run_worker_compute_loop(
     )> = VecDeque::new();
     let mut dup_slots: Vec<Option<WorkerDupSlotMeta>> = (0..max_slots).map(|_| None).collect();
     let mut active_dup_count = 0usize;
-    let mut dup_partials: HashMap<(u64, u32), [Option<SingleDuplicateGameResult>; 4]> =
+    let mut dup_partials: HashMap<(u64, u32), Vec<Option<SingleDuplicateGameResult>>> =
         HashMap::new();
 
     let mut completed_games_total = 0u64;
@@ -5402,10 +5481,13 @@ fn run_worker_compute_loop(
                     lease_id,
                     wall_sets,
                 } => {
-                    if cur_dup_spec.as_ref().is_some_and(|dp| dp.job_id == job_id) {
+                    if let Some(ref dp) = cur_dup_spec
+                        && dp.job_id == job_id
+                    {
+                        let p_u8 = dp.dup_cfg.ruleset.num_players;
                         for ws_idx in wall_sets {
                             dup_ws_queue.push_back((lease_id, ws_idx));
-                            for seat in 0..4u8 {
+                            for seat in 0..p_u8 {
                                 dup_flat_queue.push_back((lease_id, ws_idx, seat));
                             }
                         }
@@ -5694,6 +5776,12 @@ fn run_worker_compute_loop(
                         let Some((lid, g_idx)) = v2_sp_seed_queue.pop_front() else {
                             break;
                         };
+                        let num_p = v2_spec.v2_sp_cfg.ruleset_mix.num_players();
+                        let def_lrn = if num_p == 3 {
+                            [true, true, true, false]
+                        } else {
+                            [true; 4]
+                        };
                         *slot_opt = Some(ActiveV2RolloutSlot::new(
                             v2_spec.job_id,
                             v2_spec.epoch_rev,
@@ -5704,8 +5792,8 @@ fn run_worker_compute_loop(
                             &v2_spec.learner_eng,
                             |e_idx| v2_spec.opp_engines.get(e_idx).and_then(|o| o.clone()),
                             |rng| match v2_spec.league_spec.as_ref() {
-                                Some(spec) => spec.sample_table_opponents(rng),
-                                None => ([None; 4], [true; 4]),
+                                Some(spec) => spec.sample_table_opponents_for_players(num_p, rng),
+                                None => ([None; 4], def_lrn),
                             },
                             &mut v2_ring_pool,
                         ));
@@ -5754,6 +5842,8 @@ fn run_worker_compute_loop(
         }
         // 3. Drive Duplicate Evaluation mode if active
         else if let Some(ref dspec) = cur_dup_spec {
+            let p_cnt = dspec.dup_cfg.ruleset.active_players();
+            let p_u8 = dspec.dup_cfg.ruleset.num_players;
             let use_search = dspec
                 .dup_cfg
                 .challenger_search
@@ -5761,8 +5851,8 @@ fn run_worker_compute_loop(
                 .is_some_and(|s| s.sampler.num_worlds > 0);
             let any_v2_dup = dspec.challenger_eng.generation() == ModelGeneration::V2
                 || dspec.anchor_eng.generation() == ModelGeneration::V2;
-            if any_v2_dup && !use_search {
-                let batch_ws_cap = (max_v2_slots / 4).clamp(1, 16);
+            if any_v2_dup {
+                let batch_ws_cap = (max_v2_slots / p_cnt).clamp(1, 16);
                 if dup_ws_queue.len() < batch_ws_cap {
                     let _ = res_tx.send(ComputeResultMsg::NeedMoreLeases {
                         job_id: dspec.job_id,
@@ -5778,12 +5868,12 @@ fn run_worker_compute_loop(
                             break;
                         }
                     }
-                    let mut flat_indices = Vec::with_capacity(batch_ws.len() * 4);
+                    let mut flat_indices = Vec::with_capacity(batch_ws.len() * p_cnt);
                     let mut lid_by_ws: HashMap<u32, u64> = HashMap::with_capacity(batch_ws.len());
                     for &(lid, ws_idx) in &batch_ws {
                         lid_by_ws.insert(ws_idx, lid);
-                        let base_f = (ws_idx as usize) * 4;
-                        for s in 0..4 {
+                        let base_f = (ws_idx as usize) * p_cnt;
+                        for s in 0..p_cnt {
                             flat_indices.push(base_f + s);
                         }
                     }
@@ -5793,29 +5883,26 @@ fn run_worker_compute_loop(
                         &dspec.anchor_eng,
                         &dspec.dup_cfg,
                     );
-                    let mut quads_by_ws: HashMap<u32, [Option<SingleDuplicateGameResult>; 4]> =
+                    let mut clusters_by_ws: HashMap<u32, Vec<Option<SingleDuplicateGameResult>>> =
                         HashMap::new();
                     for (f_idx, res) in flat_res {
-                        let ws_idx = (f_idx / 4) as u32;
-                        let seat = f_idx % 4;
-                        quads_by_ws.entry(ws_idx).or_insert_with(|| [None; 4])[seat] = Some(res);
+                        let ws_idx = (f_idx / p_cnt) as u32;
+                        let seat = f_idx % p_cnt;
+                        clusters_by_ws
+                            .entry(ws_idx)
+                            .or_insert_with(|| vec![None; p_cnt])[seat] = Some(res);
                     }
-                    let mut by_lease: HashMap<u64, Vec<(u32, [SingleDuplicateGameResult; 4])>> =
+                    let mut by_lease: HashMap<u64, Vec<(u32, Vec<SingleDuplicateGameResult>)>> =
                         HashMap::new();
-                    for (ws_idx, arr) in quads_by_ws {
+                    for (ws_idx, arr) in clusters_by_ws {
                         if arr.iter().all(Option::is_some)
                             && let Some(&lid) = lid_by_ws.get(&ws_idx)
                         {
-                            completed_games_total += 4;
-                            by_lease.entry(lid).or_default().push((
-                                ws_idx,
-                                [
-                                    arr[0].unwrap(),
-                                    arr[1].unwrap(),
-                                    arr[2].unwrap(),
-                                    arr[3].unwrap(),
-                                ],
-                            ));
+                            completed_games_total += p_cnt as u64;
+                            by_lease
+                                .entry(lid)
+                                .or_default()
+                                .push((ws_idx, arr.into_iter().map(Option::unwrap).collect()));
                         }
                     }
                     for (lid, items) in by_lease {
@@ -5842,7 +5929,7 @@ fn run_worker_compute_loop(
                         .dup_cfg
                         .base_seed
                         .wrapping_add((ws_idx as u64).wrapping_mul(GOLDEN_GAMMA));
-                    let quad_vec: Vec<SingleDuplicateGameResult> = (0..4u8)
+                    let cluster_vec: Vec<SingleDuplicateGameResult> = (0..p_u8)
                         .into_par_iter()
                         .map(|seat| {
                             play_duplicate_game(
@@ -5854,11 +5941,11 @@ fn run_worker_compute_loop(
                             )
                         })
                         .collect();
-                    completed_games_total += 4;
+                    completed_games_total += p_cnt as u64;
                     let _ = res_tx.send(ComputeResultMsg::DuplicateWallSets {
                         job_id: dspec.job_id,
                         lease_id: lid,
-                        items: vec![(ws_idx, [quad_vec[0], quad_vec[1], quad_vec[2], quad_vec[3]])],
+                        items: vec![(ws_idx, cluster_vec)],
                     });
                 } else {
                     thread::sleep(Duration::from_millis(5));
@@ -5868,7 +5955,7 @@ fn run_worker_compute_loop(
                 if dup_flat_queue.len() < low_flat {
                     let _ = res_tx.send(ComputeResultMsg::NeedMoreLeases {
                         job_id: dspec.job_id,
-                        max_items: 8, // 8 wall sets = 32 games per async lease renewal
+                        max_items: 8,
                     });
                 }
                 if !dup_flat_queue.is_empty() && active_dup_count < max_slots {
@@ -5885,7 +5972,7 @@ fn run_worker_compute_loop(
                     let inited: Vec<(usize, WorkerDupSlotMeta)> = to_init
                         .into_par_iter()
                         .map(|(s_idx, lid, ws_idx, seat)| {
-                            let flat_idx = (ws_idx as usize) * 4 + (seat as usize);
+                            let flat_idx = (ws_idx as usize) * p_cnt + (seat as usize);
                             (
                                 s_idx,
                                 WorkerDupSlotMeta {
@@ -5945,25 +6032,20 @@ fn run_worker_compute_loop(
                             cand_rw,
                             dspec.dup_cfg.anchor_gating,
                         );
-                        let mut by_lease: HashMap<u64, Vec<(u32, [SingleDuplicateGameResult; 4])>> =
+                        let mut by_lease: HashMap<u64, Vec<(u32, Vec<SingleDuplicateGameResult>)>> =
                             HashMap::new();
                         for (tag_idx, res) in flushed {
                             let (lid, ws_idx, seat) = meta_tags[tag_idx];
                             let entry = dup_partials
                                 .entry((lid, ws_idx))
-                                .or_insert_with(|| [None, None, None, None]);
+                                .or_insert_with(|| vec![None; p_cnt]);
                             entry[seat as usize] = Some(res);
                             if entry.iter().all(Option::is_some) {
                                 let full = dup_partials.remove(&(lid, ws_idx)).unwrap();
-                                by_lease.entry(lid).or_default().push((
-                                    ws_idx,
-                                    [
-                                        full[0].unwrap(),
-                                        full[1].unwrap(),
-                                        full[2].unwrap(),
-                                        full[3].unwrap(),
-                                    ],
-                                ));
+                                by_lease
+                                    .entry(lid)
+                                    .or_default()
+                                    .push((ws_idx, full.into_iter().map(Option::unwrap).collect()));
                             }
                         }
                         for (lid, items) in by_lease {
@@ -5978,7 +6060,11 @@ fn run_worker_compute_loop(
                     if !pending.is_empty() {
                         let cand_rw = dspec.dup_cfg.ruleset.rank_weights;
                         let base_rw = if dspec.dup_cfg.anchor_zero_cond {
-                            RankWeights::TENHOU
+                            if dspec.dup_cfg.ruleset.is_sanma() {
+                                RankWeights::TENHOU_SANMA
+                            } else {
+                                RankWeights::TENHOU
+                            }
                         } else {
                             dspec.dup_cfg.ruleset.rank_weights
                         };

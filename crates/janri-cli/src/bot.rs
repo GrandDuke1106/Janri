@@ -173,13 +173,17 @@ impl LiveMjaiSession {
         gating: InferenceGatingConfig,
         search_cfg: Option<SearchConfig>,
     ) -> Self {
+        let mut tracked_scores = [rules.start_score; 4];
+        if rules.is_sanma() {
+            tracked_scores[3] = 0;
+        }
         Self {
             hero_seat,
             rules,
             rank_weights,
             gating,
             search_cfg,
-            tracked_scores: [rules.start_score; 4],
+            tracked_scores,
             table_history: [janri_core::SeatGameHistory::default(); 4],
             kyoku: None,
             player_names: Vec::new(),
@@ -208,9 +212,13 @@ impl LiveMjaiSession {
         names: Vec<String>,
         rank_weights_override: Option<RankWeights>,
     ) -> Result<()> {
+        let max_seats = self.rules.active_players() as u8;
         if let Some(seat) = hero_seat {
-            if seat >= 4 {
-                bail!("invalid hero seat id {seat} in start_game (expected 0..=3)");
+            if seat >= max_seats {
+                bail!(
+                    "invalid hero seat id {seat} in start_game (expected 0..={})",
+                    max_seats - 1
+                );
             }
             self.hero_seat = seat;
         }
@@ -222,6 +230,9 @@ impl LiveMjaiSession {
             self.player_names = names;
         }
         self.tracked_scores = [self.rules.start_score; 4];
+        if self.rules.is_sanma() {
+            self.tracked_scores[3] = 0;
+        }
         self.table_history = [janri_core::SeatGameHistory::default(); 4];
         self.kyoku = None;
         self.responded_current_prompt.set(false);
@@ -303,12 +314,9 @@ impl LiveMjaiSession {
                 self.responded_current_prompt.set(false);
             }
             MjaiEvent::Tsumo { .. }
-            | MjaiEvent::Dahai { .. }
             | MjaiEvent::Chi { .. }
             | MjaiEvent::Pon { .. }
-            | MjaiEvent::Daiminkan { .. }
-            | MjaiEvent::Ankan { .. }
-            | MjaiEvent::Kakan { .. } => {
+            | MjaiEvent::Daiminkan { .. } => {
                 self.pending_hero_reach_echo.set(false);
                 *self.v2_pending_riichi_dahai.borrow_mut() = None;
                 if let Some(ks) = self.kyoku.as_mut() {
@@ -317,6 +325,107 @@ impl LiveMjaiSession {
                 }
                 self.responded_current_prompt.set(false);
                 self.capture_v2_emitted_frame_if_needed(ev);
+            }
+            MjaiEvent::Dahai { .. }
+            | MjaiEvent::Ankan { .. }
+            | MjaiEvent::Kakan { .. }
+            | MjaiEvent::Kita { .. } => {
+                self.pending_hero_reach_echo.set(false);
+                *self.v2_pending_riichi_dahai.borrow_mut() = None;
+                let mut deferred_omniscient_claim = false;
+                if let Some(ks) = self.kyoku.as_mut() {
+                    let p_cnt = ks.rules.active_players();
+                    let p_u8 = p_cnt as u8;
+                    let all_known = (0..p_cnt).all(|s| ks.players[s].unknown_tiles == 0);
+                    if all_known {
+                        match ev {
+                            MjaiEvent::Dahai {
+                                actor,
+                                pai,
+                                tsumogiri,
+                            } if *actor < p_u8 => {
+                                ks.resolve_pending_claims_as_all_pass();
+                                let (tile, is_aka) = parse_known_tile(pai)?;
+                                let is_reach_discard =
+                                    matches!(ks.phase, DecisionPhase::ReachDiscard { .. })
+                                        || (ks.players[*actor as usize].reach_declared
+                                            && !ks.players[*actor as usize].is_riichi);
+                                ks.kuikae_forbidden = 0;
+                                ks.execute_discard_without_auto_resolve(
+                                    *actor,
+                                    tile,
+                                    is_aka,
+                                    is_reach_discard,
+                                    Some(*tsumogiri),
+                                );
+                                deferred_omniscient_claim = true;
+                            }
+                            MjaiEvent::Ankan { actor, consumed } if *actor < p_u8 => {
+                                ks.resolve_pending_claims_as_all_pass();
+                                let (kt, a0) = parse_known_tile(&consumed[0])?;
+                                let (_, a1) = parse_known_tile(&consumed[1])?;
+                                let (_, a2) = parse_known_tile(&consumed[2])?;
+                                let (_, a3) = parse_known_tile(&consumed[3])?;
+                                ks.execute_self_kan_without_auto_resolve_ext(
+                                    *actor,
+                                    kt,
+                                    Some((true, a0 || a1 || a2 || a3)),
+                                );
+                                deferred_omniscient_claim = true;
+                            }
+                            MjaiEvent::Kakan { actor, pai, .. } if *actor < p_u8 => {
+                                ks.resolve_pending_claims_as_all_pass();
+                                let (kt, add_aka) = parse_known_tile(pai)?;
+                                ks.execute_self_kan_without_auto_resolve_ext(
+                                    *actor,
+                                    kt,
+                                    Some((false, add_aka)),
+                                );
+                                deferred_omniscient_claim = true;
+                            }
+                            MjaiEvent::Kita { actor, pai }
+                                if ks.rules.is_sanma() && *actor < p_u8 =>
+                            {
+                                if !pai.is_empty() && pai != "N" && pai != "4z" {
+                                    ks.apply_live_mjai_event(ev)?;
+                                } else {
+                                    ks.resolve_pending_claims_as_all_pass();
+                                    ks.execute_kita_without_auto_resolve(*actor);
+                                    deferred_omniscient_claim = true;
+                                }
+                            }
+                            _ => {
+                                ks.apply_live_mjai_event(ev)?;
+                            }
+                        }
+                    } else {
+                        ks.apply_live_mjai_event(ev)?;
+                    }
+                    self.tracked_scores = ks.scores;
+                }
+                self.responded_current_prompt.set(false);
+                self.capture_v2_emitted_frame_if_needed(ev);
+                if deferred_omniscient_claim
+                    && let Some(ks) = self.kyoku.as_mut()
+                    && let DecisionPhase::Claim { discarder, .. } = ks.phase
+                {
+                    let p_u8 = ks.rules.active_players() as u8;
+                    let mut any_open = false;
+                    for opp in 0..p_u8 {
+                        if opp == discarder {
+                            continue;
+                        }
+                        if ks.legal_actions(opp).is_empty() {
+                            ks.claim_responses[opp as usize] = Some(Action::PASS);
+                        } else {
+                            any_open = true;
+                        }
+                    }
+                    if !any_open {
+                        ks.resolve_pending_claims_as_all_pass();
+                    }
+                    self.tracked_scores = ks.scores;
+                }
             }
             MjaiEvent::ReachAccepted { scores, deltas, .. }
             | MjaiEvent::Hora { scores, deltas, .. }
@@ -329,8 +438,16 @@ impl LiveMjaiSession {
                     self.tracked_scores = ks.scores;
                 } else if let Some(sc) = scores {
                     self.tracked_scores = *sc;
+                    if self.rules.is_sanma() {
+                        self.tracked_scores[3] = 0;
+                    }
                 } else if let Some(d) = deltas {
-                    for (dst, &dv) in self.tracked_scores.iter_mut().zip(d.iter()) {
+                    for (dst, &dv) in self
+                        .tracked_scores
+                        .iter_mut()
+                        .take(self.rules.active_players())
+                        .zip(d.iter())
+                    {
                         *dst += dv;
                     }
                 }
@@ -374,7 +491,7 @@ impl LiveMjaiSession {
     /// Capture a `K = 39` [`V2EntityObs`] frame whenever `ev` satisfies `classify_v2_mjai_frame_emission`
     /// (`<= 96` frames per kyoku, matching `V2TableStepper` bit-for-bit).
     fn capture_v2_emitted_frame_if_needed(&mut self, ev: &MjaiEvent) {
-        if self.hero_seat >= 4 {
+        if self.hero_seat >= self.rules.active_players() as u8 {
             return;
         }
         if classify_v2_mjai_frame_emission(self.hero_seat, ev) != V2MjaiFrameDisposition::EmitFrame
@@ -420,6 +537,7 @@ impl LiveMjaiSession {
                         is_aka,
                         is_kakan: false,
                         is_ankan: false,
+                        is_kita: false,
                     })
             }
             MjaiEvent::Ankan { actor, consumed }
@@ -434,6 +552,7 @@ impl LiveMjaiSession {
                         is_aka: false,
                         is_kakan: false,
                         is_ankan: true,
+                        is_kita: false,
                     })
             }
             MjaiEvent::Kakan { actor, pai, .. }
@@ -448,7 +567,21 @@ impl LiveMjaiSession {
                         is_aka,
                         is_kakan: true,
                         is_ankan: false,
+                        is_kita: false,
                     })
+            }
+            MjaiEvent::Kita { actor, .. }
+                if *actor != self.hero_seat
+                    && !matches!(saved_phase, DecisionPhase::Claim { .. }) =>
+            {
+                Some(DecisionPhase::Claim {
+                    discarder: *actor,
+                    tile: Tile34(30),
+                    is_aka: false,
+                    is_kakan: false,
+                    is_ankan: false,
+                    is_kita: true,
+                })
             }
             _ => None,
         };
@@ -485,7 +618,8 @@ impl LiveMjaiSession {
 
     /// True iff `hero_seat` currently holds an actionable turn or open claim window.
     fn is_hero_actionable(&self, ks: &KyokuState) -> bool {
-        if self.hero_seat >= 4 || self.responded_current_prompt.get() {
+        if self.hero_seat >= ks.rules.active_players() as u8 || self.responded_current_prompt.get()
+        {
             return false;
         }
         let hero_player = &ks.players[self.hero_seat as usize];
@@ -643,6 +777,11 @@ impl LiveMjaiSession {
         self.pending_hero_reach_echo.set(true);
     }
 
+    #[cfg(test)]
+    pub(crate) fn debug_v2_pending_frames(&self) -> Vec<(V2EntityObs, V2LegalMask)> {
+        self.v2_pending_frames.borrow().clone()
+    }
+
     fn decide_v2_response(&self, engine: &InferenceEngine) -> Result<MjaiEvent> {
         let Some(ks) = &self.kyoku else {
             self.v2_pending_frames.borrow_mut().clear();
@@ -783,7 +922,7 @@ impl LiveMjaiSession {
     }
 }
 
-fn select_v2_greedy_with_gating(
+pub(crate) fn select_v2_greedy_with_gating(
     ks: &KyokuState,
     hero_seat: u8,
     legal: V2LegalMask,
@@ -793,11 +932,12 @@ fn select_v2_greedy_with_gating(
     if gating.deal_in_risk_penalty <= 0.0 && !gating.enable_all_last_minogashi_gate {
         return out.greedy_action(legal);
     }
-    let is_all_last = ks.round_wind >= ks.rules.base_rounds.saturating_sub(1) && ks.kyoku_idx == 3;
-    let is_fourth = (0..4usize)
-        .filter(|&s| s != hero_seat as usize && ks.scores[s] >= ks.scores[hero_seat as usize])
-        .count()
-        == 3;
+    let p_cnt = ks.rules.active_players();
+    let p_u8 = p_cnt as u8;
+    let round_num = ks.round_wind * p_u8 + ks.kyoku_idx;
+    let is_all_last = round_num >= ks.rules.base_rounds.saturating_sub(1);
+    let (cur_ranks, _) = ks.rules.settle_final_game(ks.scores, ks.kyotaku);
+    let is_last_place = (hero_seat as usize) < p_cnt && cur_ranks[hero_seat as usize] == p_u8 - 1;
 
     let mut best_act = legal.first_action().unwrap_or(V2Action::NOOP);
     let mut best_score = f32::NEG_INFINITY;
@@ -817,7 +957,7 @@ fn select_v2_greedy_with_gating(
             ) && gating.deal_in_risk_penalty > 0.0
             {
                 let mut p_safe = 1.0f32;
-                for opp_d in &out.opp_danger_probs {
+                for opp_d in &out.opp_danger_probs[..p_cnt - 1] {
                     p_safe *= 1.0 - opp_d[tile.index()].clamp(0.0, 1.0);
                 }
                 let risk = (1.0 - p_safe).clamp(0.0, 1.0);
@@ -825,31 +965,34 @@ fn select_v2_greedy_with_gating(
             } else if family == V2TileFamily::Ron
                 && gating.enable_all_last_minogashi_gate
                 && is_all_last
-                && is_fourth
+                && is_last_place
                 && legal.contains(V2Action::PASS)
             {
-                // All-Last 4th-place Minogashi safety gate: check if Ron locks 4th place!
+                // All-Last last-place Minogashi safety gate: ONLY suppress Ron if winning actually
+                // terminates the game (non-renchan & no West extension) AND locks `hero_seat` in last place!
                 let mut sim = ks.clone();
-                if sim.apply_action(hero_seat, Action::HORA)
-                    && let Some(janri_core::KyokuOutcome::Hora { ref wins, .. }) = sim.outcome
-                {
-                    let mut post_scores = ks.scores;
-                    for &(_, _, _, deltas) in wins {
-                        for s in 0..4 {
-                            post_scores[s] += deltas[s];
-                        }
+                for opp in 0..p_u8 {
+                    if opp != hero_seat && sim.claim_responses[opp as usize].is_none() {
+                        sim.claim_responses[opp as usize] = Some(Action::PASS);
                     }
-                    let still_fourth = (0..4usize)
-                        .filter(|&s| {
-                            s != hero_seat as usize
-                                && (post_scores[s] > post_scores[hero_seat as usize]
-                                    || (post_scores[s] == post_scores[hero_seat as usize]
-                                        && s < hero_seat as usize))
-                        })
-                        .count()
-                        == 3;
-                    if still_fourth {
-                        score -= 100.0;
+                }
+                if sim.apply_action(hero_seat, Action::HORA)
+                    && let Some(ref outcome) = sim.outcome
+                {
+                    let terminates_game = janri_core::GameState::compute_next_kyoku_params(
+                        &ks.rules,
+                        round_num,
+                        ks.honba,
+                        sim.kyotaku,
+                        sim.scores,
+                        outcome,
+                    )
+                    .is_none();
+                    if terminates_game {
+                        let (post_ranks, _) = ks.rules.settle_final_game(sim.scores, sim.kyotaku);
+                        if post_ranks[hero_seat as usize] == p_u8 - 1 {
+                            score -= 100.0;
+                        }
                     }
                 }
             }
@@ -913,7 +1056,7 @@ pub fn handle_mjai_json_line(
     Ok(Some(serde_json::to_string(&resp_ev)?))
 }
 
-/// True iff `kind` is one of the 17 standard `mjai` game event types.
+/// True iff `kind` is one of the standard `mjai` game event types (including 3-player Sanma `"kita"` / `"nuki"`).
 pub fn is_known_mjai_event_type(kind: &str) -> bool {
     matches!(
         kind,
@@ -928,6 +1071,8 @@ pub fn is_known_mjai_event_type(kind: &str) -> bool {
             | "daiminkan"
             | "ankan"
             | "kakan"
+            | "kita"
+            | "nuki"
             | "dora"
             | "hora"
             | "ryukyoku"

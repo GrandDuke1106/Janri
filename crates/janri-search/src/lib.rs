@@ -414,6 +414,7 @@ mod tests {
                 is_aka: false,
                 is_kakan: false,
                 is_ankan: false,
+                is_kita: false,
             };
             ks.claim_responses = [None, hidden_claim, Some(Action::PASS), Some(Action::PASS)];
             ks.attach_search_wall(Wall::from_seed(wall_seed, 99));
@@ -569,6 +570,7 @@ mod tests {
                 is_aka: false,
                 is_kakan: false,
                 is_ankan: false,
+                is_kita: false,
             };
             ks
         };
@@ -979,6 +981,7 @@ mod tests {
                 is_aka: false,
                 is_kakan: false,
                 is_ankan: false,
+                is_kita: false,
             };
             ks.attach_search_wall(Wall::from_seed(hidden_wall_seed, 77));
             ks
@@ -1119,5 +1122,248 @@ mod tests {
             &cfg,
         );
         assert_eq!(res_clinch.chosen_action, ron_4p);
+    }
+
+    #[test]
+    fn test_sanma_108_tile_and_kita_physical_conservation_plus_v2_probe_search() {
+        use crate::sampler::sample_consistent_worlds_v2_with_audit;
+        use janri_core::{NUM_V2_ACTIONS, V2Action};
+        use janri_nn::V2_DEFAULT_EVAL_ALPHA;
+        use janri_obs::V2EntityObs;
+        use janri_shanten::{compute_shanten_for_players, tenpai_waits_mask_for_players};
+
+        let weights = JanriWeights::init(ModelConfig::tiny_sanma_smoke(), 20261221);
+        assert_eq!(weights.config.num_players, 3);
+        let engine = InferenceEngine::new_pure_cpu(weights);
+
+        let mut p0 = PlayerState {
+            hand: HandCounts::from_tenhou_str("19m234p2340s34z").unwrap(),
+            last_drawn: Some((Tile34::N, false)),
+            kita_count: 1,
+            kita_turns: smallvec![1],
+            ..Default::default()
+        };
+        p0.melds.push(MeldInfo {
+            kind: MeldKind::Pon,
+            base_tile: Tile34::E,
+            aka_count: 0,
+            from_who: Some(2),
+            called_tile: Some(Tile34::E),
+            called_is_aka: false,
+        });
+
+        let mut p1 = PlayerState {
+            unknown_tiles: 13,
+            is_riichi: true,
+            has_discarded: true,
+            kita_count: 1,
+            kita_turns: smallvec![2],
+            ..Default::default()
+        };
+        p1.discards = smallvec![
+            mk_discard(Tile34(8), false, false, false, 2), // 9m
+            mk_discard(Tile34(13), true, false, true, 5),  // 5pr (Riichi declare at turn 5)
+        ];
+        for d in &p1.discards {
+            p1.furiten.record_own_discard(d.tile);
+        }
+
+        let mut p2 = PlayerState {
+            unknown_tiles: 7,
+            has_discarded: true,
+            any_discard_called: true,
+            kita_count: 1,
+            kita_turns: smallvec![7],
+            ..Default::default()
+        };
+        p2.melds.push(MeldInfo {
+            kind: MeldKind::Ankan,
+            base_tile: Tile34::F,
+            aka_count: 0,
+            from_who: None,
+            called_tile: None,
+            called_is_aka: false,
+        });
+        p2.melds.push(MeldInfo {
+            kind: MeldKind::Ankan,
+            base_tile: Tile34::C,
+            aka_count: 0,
+            from_who: None,
+            called_tile: None,
+            called_is_aka: false,
+        });
+        p2.discards = smallvec![
+            mk_discard(Tile34::E, false, true, false, 3), // E (called by Seat 0 Pon)
+            mk_discard(Tile34::W, false, false, false, 6), // W (uncalled, post-Riichi)
+        ];
+
+        let p3 = PlayerState::default();
+
+        let rules = RulesetConfig::tenhou_sanma_hanchan();
+        let mut ks = KyokuState::new_from_stream(
+            rules,
+            0,
+            0,
+            1,
+            1,
+            0,
+            [36_000, 34_000, 35_000, 0],
+            Tile34(0),
+            [p0, p1, p2, p3],
+        );
+        ks.dora_indicators.push(Tile34(9));
+        ks.dora_indicators.push(Tile34(18));
+        ks.total_kans = 2;
+        ks.kan_owners_mask = 1 << 2;
+        ks.any_call_or_kan = true;
+        ks.live_remaining = 46;
+        ks.global_turn_counter = 8;
+        ks.phase = DecisionPhase::SelfTurn { actor: 0 };
+
+        let mask = ks.legal_v2_actions(0);
+        assert!(mask.contains(V2Action::KITA));
+
+        let mut parent_ring = engine.v2_new_ring();
+        let root_obs = V2EntityObs::encode(
+            &ks,
+            0,
+            RankWeights::TENHOU_SANMA,
+            V2_DEFAULT_EVAL_ALPHA,
+            false,
+        );
+        let base_out = engine.v2_forward_with_ring(
+            &mut parent_ring,
+            &root_obs,
+            None,
+            mask,
+            RankWeights::TENHOU_SANMA,
+            false,
+        );
+
+        let sampler_cfg = BeliefSamplerConfig {
+            num_worlds: 24,
+            gibbs_sweeps: 3,
+            prior_temperature: 1.0,
+            riichi_resample_tries: 24,
+        };
+        let mut rng = ChaCha8Rng::seed_from_u64(20261221);
+        let (worlds, audits) =
+            sample_consistent_worlds_v2_with_audit(&ks, 0, &base_out, &sampler_cfg, &mut rng);
+        assert_eq!(worlds.len(), 24);
+        assert_eq!(audits.len(), 24);
+
+        for (w_idx, (world, audit)) in worlds.iter().zip(audits.iter()).enumerate() {
+            assert_eq!(world.sampled_hands[0], ks.players[0].hand);
+            assert_eq!(world.sampled_hands[0].total_tiles(), 11);
+            assert_eq!(world.sampled_hands[1].total_tiles(), 13);
+            assert_eq!(world.sampled_hands[2].total_tiles(), 7);
+            assert_eq!(world.sampled_hands[3].total_tiles(), 0);
+
+            for opp_hand in &world.sampled_hands[1..=2] {
+                assert_eq!(&opp_hand.counts[1..=7], &[0u8; 7]);
+                assert_eq!(opp_hand.counts[Tile34::N.index()], 0);
+            }
+
+            assert!(
+                world.riichi_constraints_satisfied,
+                "Sanma world {w_idx} failed Riichi tenpai/non-furiten constraint"
+            );
+            assert_eq!(
+                compute_shanten_for_players(&world.sampled_hands[1].counts, 0, 3),
+                0
+            );
+            let s1_waits = tenpai_waits_mask_for_players(&world.sampled_hands[1].counts, 0, 3);
+            assert_ne!(s1_waits, 0);
+            assert_eq!(s1_waits & ((1u64 << 8) | (1u64 << 13)), 0);
+
+            assert_eq!(audit.rinshan_drawn, 5);
+            assert_eq!(audit.dora_revealed, 3);
+            assert_eq!(audit.live_end, 89);
+            assert_eq!(audit.live_cursor, 43);
+            assert_eq!(world.sampled_wall.num_players(), 3);
+            assert_eq!(world.sampled_wall.live_remaining(), 46);
+            assert_eq!(
+                world.sampled_wall.dora_indicators().as_slice(),
+                &[Tile34(0), Tile34(9), Tile34(18)]
+            );
+
+            let mut seen_136 = [0u8; 136];
+            for &c in &audit.tiles[..108] {
+                assert!(c.tile34().is_sanma_tile());
+                seen_136[c.0 as usize] += 1;
+            }
+            for (id, &cnt) in seen_136.iter().enumerate() {
+                let expected = u8::from(!(4..32).contains(&id));
+                assert_eq!(
+                    cnt, expected,
+                    "Sanma 108-card permutation broken at Tile136({id}) in world {w_idx}"
+                );
+            }
+        }
+
+        let search_cfg = SearchConfig {
+            force_trigger: true,
+            horizon_decisions: 4,
+            top_k_candidates: 3,
+            sampler: BeliefSamplerConfig {
+                num_worlds: 4,
+                gibbs_sweeps: 1,
+                prior_temperature: 1.0,
+                riichi_resample_tries: 8,
+            },
+            seed: 777,
+            ..Default::default()
+        };
+        let mut ring_search = engine.v2_new_ring();
+        let mut ring_ref = engine.v2_new_ring();
+        let res = PosteriorSearchEngine::search_v2_with_ring(
+            &engine,
+            &mut ring_search,
+            &ks,
+            0,
+            mask,
+            false,
+            RankWeights::TENHOU_SANMA,
+            V2_DEFAULT_EVAL_ALPHA,
+            &search_cfg,
+        );
+        assert_eq!(res.num_worlds_evaluated, 4);
+        assert!(mask.contains(res.chosen_action));
+        assert!(
+            res.candidates.iter().any(|c| c.action == V2Action::KITA),
+            "KITA must always be evaluated among Sanma root search candidates when legal"
+        );
+
+        let _ = engine.v2_forward_with_ring(
+            &mut ring_ref,
+            &root_obs,
+            None,
+            mask,
+            RankWeights::TENHOU_SANMA,
+            true,
+        );
+        let probe_a = engine.v2_forward_with_ring(
+            &mut ring_search,
+            &root_obs,
+            None,
+            mask,
+            RankWeights::TENHOU_SANMA,
+            false,
+        );
+        let probe_b = engine.v2_forward_with_ring(
+            &mut ring_ref,
+            &root_obs,
+            None,
+            mask,
+            RankWeights::TENHOU_SANMA,
+            false,
+        );
+        for i in 0..NUM_V2_ACTIONS {
+            assert_eq!(
+                probe_a.policy_logits[i].to_bits(),
+                probe_b.policy_logits[i].to_bits(),
+                "Sanma V2RingProbe search mutated parent_ring at action {i}"
+            );
+        }
     }
 }

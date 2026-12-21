@@ -681,6 +681,41 @@ impl TrainEngine {
             Self::PureCpuSmoke(e) => e.v2_step_muon_adamw(cfg),
         }
     }
+
+    pub fn v2_eval_seq_sl_no_grad(
+        &self,
+        batch: &V2SeqTrainMicroBatch,
+        use_ema: bool,
+    ) -> V2TrainMetrics {
+        match self {
+            #[cfg(feature = "libtorch")]
+            Self::Torch(e) => e.v2_eval_seq_sl_no_grad(batch, use_ema),
+            Self::PureCpuSmoke(e) => e.v2_eval_seq_sl_no_grad(batch, use_ema),
+        }
+    }
+
+    pub fn v2_sync_weights_from(&self, src: &Self) {
+        match (self, src) {
+            #[cfg(feature = "libtorch")]
+            (Self::Torch(d), Self::Torch(s)) => d.v2_sync_weights_from(s),
+            (Self::PureCpuSmoke(d), Self::PureCpuSmoke(s)) => d.v2_sync_weights_from(s),
+            #[cfg(feature = "libtorch")]
+            _ => {
+                let w = src.export_weights();
+                let _ = self.import_weights(&w);
+            }
+        }
+    }
+
+    pub fn v2_add_grads_from(&self, src: &Self) {
+        match (self, src) {
+            #[cfg(feature = "libtorch")]
+            (Self::Torch(d), Self::Torch(s)) => d.v2_add_grads_from(s),
+            (Self::PureCpuSmoke(d), Self::PureCpuSmoke(s)) => d.v2_add_grads_from(s),
+            #[cfg(feature = "libtorch")]
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -781,12 +816,14 @@ mod tests {
                 is_aka,
                 is_kakan,
                 is_ankan,
+                is_kita,
             } => DecisionPhase::Claim {
                 discarder,
                 tile: map_tile(tile),
                 is_aka,
                 is_kakan,
                 is_ankan,
+                is_kita,
             },
             DecisionPhase::Finished => DecisionPhase::Finished,
         };
@@ -914,6 +951,7 @@ mod tests {
             is_aka: true,
             is_kakan: false,
             is_ankan: false,
+            is_kita: false,
         };
         let ks_b = permute_kyoku_state_s3(&ks_a, perm);
 
@@ -1346,18 +1384,33 @@ mod tests {
         );
 
         // Verify strict `Muon` vs `AdamW` parameter partition!
-        // `L = 6` blocks × `12` internal 2D matrices/block = `72` Muon tensors (18 QkvChunks + 54 SingleMatrix).
-        let mut muon_count = 0usize;
+        // Actor: `L = 6` blocks × `12` internal 2D matrices/block = `72` Actor Muon tensors (`18` QkvChunks).
+        // Critic: `oracle_layers = 2` blocks × `6` internal 2D matrices/block = `12` Critic Muon tensors (`4` QkvChunks).
+        // Stripped deployment checkpoint retains exact `48,154,545` (`48.15M`) parameters!
+        assert_eq!(
+            full_v2.strip_oracle_critic().total_parameters(),
+            48_154_545,
+            "deployment-stripped V2 FTT param count must remain 100% compatible (48.15M)"
+        );
+        let mut actor_muon_count = 0usize;
+        let mut critic_muon_count = 0usize;
         let mut qkv_chunk_count = 0usize;
         for pt in &full_v2.tensors {
             let mkind = JanriWeights::muon_param_kind(&pt.name, &full_v2.config);
             if let Some(mk) = mkind {
-                muon_count += 1;
+                let in_actor_blk =
+                    pt.name.starts_with("ftt.blocks.") && !pt.name.ends_with(".cond_gb.weight");
+                let in_oracle_blk = pt.name.starts_with("ftt.q_oracle.blocks.");
                 assert!(
-                    pt.name.starts_with("ftt.blocks.") && !pt.name.ends_with(".cond_gb.weight"),
-                    "Muon must ONLY touch internal FTT block 2D matrices, got {}",
+                    in_actor_blk || in_oracle_blk,
+                    "Muon must ONLY touch internal FTT / Temporal Q_oracle block 2D matrices, got {}",
                     pt.name
                 );
+                if in_actor_blk {
+                    actor_muon_count += 1;
+                } else {
+                    critic_muon_count += 1;
+                }
                 assert_eq!(pt.shape.len(), 2);
                 if let MuonParamKind::QkvChunks {
                     q_rows,
@@ -1367,17 +1420,23 @@ mod tests {
                 {
                     qkv_chunk_count += 1;
                     assert_eq!(q_rows + k_rows + v_rows, pt.shape[0]);
-                    if pt.name.contains(".temporal.qkv.") {
+                    if in_actor_blk && pt.name.contains(".temporal.qkv.") {
                         assert_eq!((q_rows, k_rows, v_rows), (384, 128, 128));
-                    } else {
+                    } else if in_actor_blk {
                         assert_eq!((q_rows, k_rows, v_rows), (512, 512, 512));
+                    } else if pt.name.contains(".temporal.qkv.") {
+                        assert_eq!((q_rows, k_rows, v_rows), (256, 128, 128));
+                    } else {
+                        assert_eq!((q_rows, k_rows, v_rows), (256, 256, 256));
                     }
                 }
             } else {
-                // Embeddings, 1D norms/biases, conditioning, and ALL readout/critic/aux heads MUST be in AdamW!
+                // Embeddings, 1D norms/biases, conditioning/stems, and ALL readout/value/aux heads MUST be in AdamW!
                 if pt.name.starts_with("ftt.embed.")
                     || pt.name.starts_with("ftt.readout.")
-                    || pt.name.starts_with("ftt.q_oracle.")
+                    || pt.name.starts_with("ftt.q_oracle.in_")
+                    || pt.name.starts_with("ftt.q_oracle.v_")
+                    || pt.name.starts_with("ftt.q_oracle.a_")
                     || pt.name.starts_with("ftt.table_value.")
                     || pt.name.starts_with("ftt.pub_value.")
                     || pt.name.starts_with("ftt.aux.")
@@ -1386,8 +1445,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(muon_count, 6 * 12);
-        assert_eq!(qkv_chunk_count, 6 * 3);
+        assert_eq!(actor_muon_count, 6 * 12);
+        assert_eq!(critic_muon_count, 2 * 6);
+        assert_eq!(qkv_chunk_count, 6 * 3 + 2 * 2);
 
         // Verify `.safetensors` F32 & BF16 save/load + `strip_oracle_critic` (`ftt.q_oracle.*` stripped!)
         let tiny_v2 = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 777);
@@ -1415,6 +1475,41 @@ mod tests {
         assert!(reloaded_deploy.ensure_oracle_critic(999));
         assert!(reloaded_deploy.config.has_oracle_critic);
         assert_eq!(reloaded_deploy.tensors.len(), tiny_v2.tensors.len());
+
+        // Verify seamless upgrade of a pre-temporal legacy `Q_oracle` `.safetensors` checkpoint:
+        // remove `.temporal.` tensors from `tiny_v2`, serialize, reload via `load_safetensors_from_bytes`,
+        // and verify 100% of Actor + existing `Q_oracle` spatial/FFN/readout weights are preserved with
+        // zeroed `temporal.output.weight`!
+        {
+            let mut legacy_non_temporal = tiny_v2.clone();
+            legacy_non_temporal.tensors.retain(|pt| {
+                !(pt.name.starts_with("ftt.q_oracle.blocks.") && pt.name.contains(".temporal."))
+            });
+            let legacy_bytes = legacy_non_temporal
+                .to_safetensors_bytes(SafetensorsDtype::F32, false)
+                .unwrap();
+            let upgraded = JanriWeights::load_safetensors_from_bytes(&legacy_bytes).unwrap();
+            assert_eq!(upgraded.tensors.len(), tiny_v2.tensors.len());
+            for old_pt in &legacy_non_temporal.tensors {
+                assert_eq!(
+                    upgraded.get(&old_pt.name).unwrap().data,
+                    old_pt.data,
+                    "upgrading legacy Q_oracle must preserve existing tensor {} 100% bit-identically",
+                    old_pt.name
+                );
+            }
+            for ol in 0..upgraded.config.oracle_layers {
+                assert!(
+                    upgraded
+                        .get(&format!("ftt.q_oracle.blocks.{ol}.temporal.output.weight"))
+                        .unwrap()
+                        .data
+                        .iter()
+                        .all(|&v| v == 0.0),
+                    "upgraded temporal.output.weight must start at 0.0 for zero step-0 Critic shock"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
@@ -1512,6 +1607,7 @@ mod tests {
             is_aka: false,
             is_kakan: false,
             is_ankan: false,
+            is_kita: false,
         };
         seq_states.push(ks1.clone());
 
@@ -1535,6 +1631,7 @@ mod tests {
             is_aka: true,
             is_kakan: false,
             is_ankan: false,
+            is_kita: false,
         };
         seq_states.push(ks2.clone());
 
@@ -1718,6 +1815,249 @@ mod tests {
                 assert!((perm_logits3[a] - out3_p.policy_logits[a]).abs() < 1e-5);
             }
             let tbl_p = engine.forward_table_values(&[table_obs_of(&ks3_p, 0)], &[rw])[0];
+            for r in 0..4 {
+                assert!((tbl_ref[r] - tbl_p[r]).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn test_sanma_v2_ftt_s2_hard_equivariance_under_1e_5_and_4p_to_3p_transfer() {
+        use janri_core::{V2Action, meld};
+        use janri_obs::S2_SANMA_PERMUTATIONS;
+        use janri_shanten::MeldKind;
+
+        // 1. Legacy 4P ModelConfig JSON (without `"num_players"`) MUST default to `num_players == 4`
+        let legacy_json = r#"{
+            "generation":"V2","is_ftt_v2":true,"d_model":64,"num_layers":2,"num_heads":4,"ffn_dim":192,
+            "cond_dim":16,"oracle_dim":32,"rms_eps":1e-6,"wait_pos_weight":6.0,"has_oracle_critic":true
+        }"#;
+        let parsed_legacy: ModelConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed_legacy.num_players, 4);
+        assert!(!parsed_legacy.is_sanma());
+
+        // 2. Cross-mode `4P -> 3P` weight transfer (`adapt_4p_to_3p_sanma`):
+        //    - Every tensor except `ftt.readout.global.{weight,bias}` and `ftt.q_oracle.a_global.{weight,bias}` is 100% bit-identical;
+        //    - Row 2 (`682: KITA`) of `ftt.readout.global.weight` is zeroed and `bias[2] == +2.5`;
+        //    - Rows `8..12` of `ftt.q_oracle.a_global.{weight,bias}` are zeroed;
+        //    - Re-running `adapt_4p_to_3p_sanma()` on an already-3P checkpoint returns `Ok(false)` without clobbering trained weights!
+        let w_4p = make_nonzero_v2_test_weights(2026333);
+        assert_eq!(w_4p.config.num_players, 4);
+        let mut w_3p = w_4p.clone();
+        assert!(w_3p.adapt_4p_to_3p_sanma().unwrap());
+        assert_eq!(w_3p.config.num_players, 3);
+        assert!(w_3p.config.is_sanma());
+
+        let d = w_3p.config.d_model;
+        let od = w_3p.config.oracle_dim;
+        for (t4, t3) in w_4p.tensors.iter().zip(w_3p.tensors.iter()) {
+            assert_eq!(t4.name, t3.name);
+            assert_eq!(
+                t4.shape, t3.shape,
+                "4P and 3P tensor shapes must be 100% isomorphic!"
+            );
+            match t3.name.as_str() {
+                "ftt.readout.global.weight" => {
+                    assert_eq!(&t3.data[0..2 * d], &t4.data[0..2 * d]);
+                    assert!(t3.data[2 * d..3 * d].iter().all(|&v| v == 0.0));
+                    assert_eq!(&t3.data[3 * d..4 * d], &t4.data[3 * d..4 * d]);
+                }
+                "ftt.readout.global.bias" => {
+                    assert_eq!(t3.data[0], t4.data[0]);
+                    assert_eq!(t3.data[1], t4.data[1]);
+                    assert_eq!(t3.data[2], 2.5);
+                    assert_eq!(t3.data[3], t4.data[3]);
+                }
+                "ftt.q_oracle.a_global.weight" => {
+                    assert_eq!(&t3.data[0..8 * od], &t4.data[0..8 * od]);
+                    assert!(t3.data[8 * od..12 * od].iter().all(|&v| v == 0.0));
+                    assert_eq!(&t3.data[12 * od..16 * od], &t4.data[12 * od..16 * od]);
+                }
+                "ftt.q_oracle.a_global.bias" => {
+                    assert_eq!(&t3.data[0..8], &t4.data[0..8]);
+                    assert_eq!(&t3.data[8..12], &[0.0; 4]);
+                    assert_eq!(&t3.data[12..16], &t4.data[12..16]);
+                }
+                _ => assert_eq!(
+                    t3.data, t4.data,
+                    "non-KITA tensor {} must be bit-identical",
+                    t3.name
+                ),
+            }
+        }
+        // Mutate KITA bias to 3.25 and verify second call is a no-op (`Ok(false)`)!
+        w_3p.get_mut("ftt.readout.global.bias").unwrap().data[2] = 3.25;
+        assert!(!w_3p.adapt_4p_to_3p_sanma().unwrap());
+        assert_eq!(w_3p.get("ftt.readout.global.bias").unwrap().data[2], 3.25);
+        w_3p.get_mut("ftt.readout.global.bias").unwrap().data[2] = 2.5;
+
+        // 3. End-to-end `$S_2$` (`perm = [0, 2, 1]`, Manzu fixed, Pinzu <-> Souzu) hard equivariance (`< 1e-5`)
+        //    across multi-step `V2RingHistory`, `V2RingProbe`, `684` actions (including `682: KITA` and Robbing Kita!),
+        //    `Q_oracle[684][4]`, `TableValueHead[4]`, and `AuxHidden`!
+        let engine = PureCpuEngine::new(w_3p);
+        let mut p0 = PlayerState {
+            hand: HandCounts::from_tenhou_str("19m23406p4567s114z").unwrap(),
+            last_drawn: Some((Tile34(13), true)), // 5pr
+            kita_count: 1,
+            ..Default::default()
+        };
+        p0.kita_turns.push(0);
+        let mut p1 = PlayerState {
+            hand: HandCounts::from_tenhou_str("11m234567p23456s").unwrap(),
+            is_riichi: true,
+            ..Default::default()
+        };
+        p1.discards.push(DiscardRecord {
+            tile: Tile34(18 + 3),
+            is_aka: false,
+            tsumogiri: true,
+            is_riichi_declare: true,
+            was_called: false,
+            turn_idx: 1,
+            meld_count_at_discard: 0,
+        });
+        p1.furiten.record_own_discard(Tile34(18 + 3));
+
+        let mut p2 = PlayerState {
+            hand: HandCounts::from_tenhou_str("1199p223355z").unwrap(),
+            kita_count: 2,
+            ..Default::default()
+        };
+        p2.kita_turns.push(0);
+        p2.kita_turns.push(2);
+        p2.melds
+            .push(meld::make_meld(MeldKind::Pon, Tile34(9 + 7), 0, Some(0)));
+
+        let mut ks0 = KyokuState::new_from_stream(
+            RulesetConfig::tenhou_sanma_hanchan(),
+            1, // South
+            2, // South-3 All-Last
+            2, // 2 honba
+            1, // 1 kyotaku
+            2, // oya = seat 2
+            [48_500, -1_500, 57_000, 0],
+            Tile34::W, // 3z indicator -> 4z is Dora
+            [p0, p1, p2, PlayerState::default()],
+        );
+        ks0.global_turn_counter = 3;
+        ks0.live_remaining = 38;
+        ks0.phase = DecisionPhase::SelfTurn { actor: 0 };
+
+        // Step 1: opponent 2 declares `Kita` (`is_kita: true` claim window for seat 0!)
+        let mut ks1 = ks0.clone();
+        ks1.players[0].hand.remove(Tile34(0), false);
+        ks1.players[0].last_drawn = None;
+        ks1.phase = DecisionPhase::Claim {
+            discarder: 2,
+            tile: Tile34::N,
+            is_aka: false,
+            is_kakan: false,
+            is_ankan: false,
+            is_kita: true,
+        };
+
+        // Step 2 (via `V2RingHistory::probe`): seat 0 draws `8p`
+        let mut ks2 = ks1.clone();
+        ks2.players[0].hand.add(Tile34(9 + 7), false);
+        ks2.players[0].last_drawn = Some((Tile34(9 + 7), false));
+        ks2.phase = DecisionPhase::SelfTurn { actor: 0 };
+
+        let rw = RankWeights::TENHOU_SANMA;
+        let alpha = 0.01f32;
+        let mut ring_ref = V2RingHistory::new(engine.config());
+        let mut ref_outs = Vec::new();
+        for ks in [&ks0, &ks1] {
+            let mask = ks.legal_v2_actions(0);
+            let obs = V2EntityObs::encode(ks, 0, rw, alpha, false);
+            let ora = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(ks, 0));
+            let out = engine.v2_forward_with_ring(&mut ring_ref, &obs, Some(&ora), mask, rw, true);
+            ref_outs.push((mask, out));
+        }
+        // Verify `682: KITA` raw policy logit on Step 0 equals `+2.5` (from `adapt_4p_to_3p_sanma`)!
+        assert!(ref_outs[0].0.contains(V2Action::KITA));
+        assert!(
+            (ref_outs[0].1.policy_logits[V2Action::KITA.index()] - 2.5).abs() < 1e-5,
+            "expected KITA initial logit == +2.5 after 4P->3P transfer, got {}",
+            ref_outs[0].1.policy_logits[V2Action::KITA.index()]
+        );
+
+        let mut probe_ref = ring_ref.probe();
+        let mask2_ref = ks2.legal_v2_actions(0);
+        let obs2_ref = V2EntityObs::encode(&ks2, 0, rw, alpha, false);
+        let ora2_ref = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(&ks2, 0));
+        let out2_ref =
+            engine.v2_probe_with_ring(&mut probe_ref, &obs2_ref, Some(&ora2_ref), mask2_ref, rw);
+        let tbl_ref = engine.v2_forward_table_values(&[table_obs_of(&ks2, 0)], &[rw])[0];
+
+        for perm in S2_SANMA_PERMUTATIONS {
+            let mut ring_p = V2RingHistory::new(engine.config());
+            for (step_idx, ks) in [&ks0, &ks1].iter().enumerate() {
+                let ks_p = permute_kyoku_state_s3(ks, perm);
+                let mask_p = ks_p.legal_v2_actions(0);
+                assert_eq!(mask_p, ref_outs[step_idx].0.permute_suit(&perm));
+                let obs_p = V2EntityObs::encode(&ks_p, 0, rw, alpha, false);
+                let ora_p = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(&ks_p, 0));
+                let out_p = engine.v2_forward_with_ring(
+                    &mut ring_p,
+                    &obs_p,
+                    Some(&ora_p),
+                    mask_p,
+                    rw,
+                    true,
+                );
+
+                let (_, ref_out) = &ref_outs[step_idx];
+                let perm_logits = permute_v2_action_array(&ref_out.policy_logits, &perm);
+                let perm_probs = permute_v2_action_array(&ref_out.probs, &perm);
+                let perm_q =
+                    permute_v2_action_array(&ref_out.oracle_q.as_ref().unwrap().q_actions, &perm);
+                let oq_p = out_p.oracle_q.as_ref().unwrap();
+
+                for a in 0..NUM_V2_ACTIONS {
+                    let dl = (perm_logits[a] - out_p.policy_logits[a]).abs();
+                    assert!(
+                        dl < 1e-5,
+                        "Sanma S_2 violation on policy_logits[{a}] step={step_idx} perm={perm:?}: diff={dl}"
+                    );
+                    assert!((perm_probs[a] - out_p.probs[a]).abs() < 1e-5);
+                    for r in 0..4 {
+                        let dq = (perm_q[a][r] - oq_p.q_actions[a][r]).abs();
+                        assert!(
+                            dq < 1e-5,
+                            "Sanma S_2 violation on Q_oracle[{a}][{r}] step={step_idx} perm={perm:?}: diff={dq}"
+                        );
+                    }
+                }
+                for r in 0..4 {
+                    assert!((ref_out.v_dp[r] - out_p.v_dp[r]).abs() < 1e-5);
+                    assert!(
+                        (ref_out.oracle_q.as_ref().unwrap().v_base[r] - oq_p.v_base[r]).abs()
+                            < 1e-5
+                    );
+                }
+                for opp in 0..3 {
+                    for t in 0..34 {
+                        let pt = permute_tile34(t, perm);
+                        assert!(
+                            (ref_out.opp_wait_probs[opp][t] - out_p.opp_wait_probs[opp][pt]).abs()
+                                < 1e-5
+                        );
+                    }
+                }
+            }
+
+            let ks2_p = permute_kyoku_state_s3(&ks2, perm);
+            let mask2_p = ks2_p.legal_v2_actions(0);
+            let obs2_p = V2EntityObs::encode(&ks2_p, 0, rw, alpha, false);
+            let ora2_p = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(&ks2_p, 0));
+            let mut probe_p = ring_p.probe();
+            let out2_p =
+                engine.v2_probe_with_ring(&mut probe_p, &obs2_p, Some(&ora2_p), mask2_p, rw);
+            let perm_logits2 = permute_v2_action_array(&out2_ref.policy_logits, &perm);
+            for a in 0..NUM_V2_ACTIONS {
+                assert!((perm_logits2[a] - out2_p.policy_logits[a]).abs() < 1e-5);
+            }
+            let tbl_p = engine.v2_forward_table_values(&[table_obs_of(&ks2_p, 0)], &[rw])[0];
             for r in 0..4 {
                 assert!((tbl_ref[r] - tbl_p[r]).abs() < 1e-6);
             }
@@ -2050,13 +2390,15 @@ mod tests {
             soft_advantages: vec![1.2, -0.8, 0.9, 1.1, -0.7, 0.0],
         };
 
-        // (3A) Critic Warmup (`freeze_actor = true`)
+        // (3A) Critic Warmup (`freeze_actor = true`): Actor Master + Actor EMA frozen, Critic Muon + Critic AdamW update!
         let pre_critic_w = train_eng.export_weights();
+        let pre_critic_ema = train_eng.export_ema_weights();
         train_eng.v2_zero_grad();
         let cw0 = train_eng.v2_accum_seq_microbatch(&train_mb, 0.18, 1.0, 0.2, 1.0, true);
         let cw_gn = train_eng.v2_step_muon_adamw(&V2MuonAdamwConfig::critic_warmup());
         assert!(cw_gn.is_finite() && cw_gn > 0.0);
         let post_critic_w = train_eng.export_weights();
+        let post_critic_ema = train_eng.export_ema_weights();
         assert_eq!(
             pre_critic_w
                 .get("ftt.blocks.0.temporal.qkv.weight")
@@ -2069,9 +2411,31 @@ mod tests {
             "FTT backbone must remain 100% frozen when freeze_actor = true"
         );
         assert_eq!(
+            pre_critic_ema
+                .get("ftt.blocks.0.temporal.qkv.weight")
+                .unwrap()
+                .data,
+            post_critic_ema
+                .get("ftt.blocks.0.temporal.qkv.weight")
+                .unwrap()
+                .data,
+            "Actor EMA must remain 100% frozen when freeze_actor = true"
+        );
+        assert_eq!(
             pre_critic_w.get("ftt.readout.tile.weight").unwrap().data,
             post_critic_w.get("ftt.readout.tile.weight").unwrap().data,
             "Actor readout must remain 100% frozen when freeze_actor = true"
+        );
+        assert_ne!(
+            pre_critic_w
+                .get("ftt.q_oracle.blocks.0.temporal.qkv.weight")
+                .unwrap()
+                .data,
+            post_critic_w
+                .get("ftt.q_oracle.blocks.0.temporal.qkv.weight")
+                .unwrap()
+                .data,
+            "Temporal Q_oracle Muon matrices must actively update during Critic warmup!"
         );
         assert_ne!(
             pre_critic_w.get("ftt.q_oracle.v_fc2.bias").unwrap().data,
@@ -2101,6 +2465,7 @@ mod tests {
             let lr_mu = 1.0e-3f32;
             let cfg_mu = V2MuonAdamwConfig {
                 muon_lr: lr_mu,
+                muon_critic_lr: lr_mu,
                 muon_momentum: 0.95,
                 adamw_actor_lr: 1.0e-4,
                 adamw_critic_lr: 1.0e-4,

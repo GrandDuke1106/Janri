@@ -3,9 +3,9 @@
 本手册列出从牌谱预校验、`Janri v1` 四阶段复现到 `Janri v2`（`FTT + RingHistory + Soft-VRPO + Muon`）训练、断点续训、模型汤融合与实时看板监控的完整命令。
 
 > **复现路线选择**：
-> - **路线 A（推荐：用已发布 `janri_v1_ppo.safetensors` 在线蒸馏预热 `Janri v2`）**：跳过 `Step 1`，直接按 **`Step 2 (2.1) -> Step 3`** 执行 `train-v2-vrpo` 与 `janri soup`。
-> - **路线 B（全链路复现：从 `.mjson` 牌谱训练 `v1` 再训练 `v2`）**：依次执行 **`Step 0 -> Step 1 -> Step 2 (2.1) -> Step 3`**。
-> - **路线 C（从 `.mjson` 离线序列 BC 预热或零先验直训 `Janri v2`）**：在 `train-v2-vrpo` 中改用 `--mjson-bc` 或设 `--distill-epochs 0` 从随机初始化启动（见 **`Step 2 (2.2)`**）。
+> - **路线 A（推荐：天凤凤凰卓序列预训练 + `0%` 锚点纯自博弈）**：依次执行 **`Step 2 (2.1 make-v2-shards + train-v2-sl -> 2.2 train-v2-vrpo) -> Step 3`**，先用紧凑 `.jv2shard` 分片在多卡上训练 `FTT` 底座，再进入无任何人类/V1 锚点的纯自博弈强化学习。
+> - **路线 B（无牌谱环境：用已发布 `janri_v1_ppo.safetensors` 在线蒸馏预热 `Janri v2`）**：跳过牌谱打包，直接按 **`Step 2 (2.3) -> Step 3`** 执行 `train-v2-vrpo` 与 `janri soup`。
+> - **路线 C（复现 `Janri v1` 基座或零先验直训 `Janri v2`）**：`Janri v1` 全链路复现见 **`Step 1`**；`Janri v2` 零先验从随机初始化直训见 **`Step 2 (2.3)`**。
 >
 > **精度说明**：训练时通过 `--cuda --bf16` 开启 `BF16` 混合精度计算（内部保留 `FP32` 主权重、归约与 `AdamW / Muon` 状态）；落盘检查点默认采用 `FP32` 以保留 `EMA(0.9999)` 尾段精度供 `janri soup` 算术平均，若需直接导出半体积 `BF16` 权重可附加 `--save-bf16`。
 
@@ -135,69 +135,119 @@ mkdir -p checkpoints/v1_sl checkpoints/v1_mpo checkpoints/v1_ppo models \
 
 ---
 
-## Step 2：训练 `Janri v2` (`train-v2-vrpo`)
+## Step 2：训练 `Janri v2` (`make-v2-shards -> train-v2-sl -> train-v2-vrpo`)
 
-### 2.1 路线 A / B：在线序列蒸馏预热 + `Soft-VRPO + Muon`（标准配置）
+### 2.1 路线 A（阶段一）：打包 `.jv2shard` 序列分片与多卡监督预训练 (`train-v2-sl`)
 
-下方命令首先由 `models/janri_v1_ppo.safetensors` 运行 `54` 轮带 $S_3$ 花色增广的在线整小局序列蒸馏预热（Stage A），再运行 `6` 轮冻结 Actor 的 Critic 预热（Stage B），随后进入 **0% 老师锚点** 的多赛制 `Soft-VRPO + TableValueHead + Muon` 自博弈（Stage C），并在每 `100` 轮与 `v1_ppo` 运行 `2,000` 半庄跨代 4 座对称复式 `AIVAT` 评测（24GB 显卡推荐 `--microbatch-kyokus 8`，32GB 显卡可设为 `12`）：
+`make-v2-shards` 直接读取天凤 `.zip`（支持 `ZIP64`）或 `.mjson(.gz)` 目录，完成 136 张牌山还原、全动作状态机校验、掉线过滤与经验贝叶斯玩家权重统计，并将 `2026` 年牌谱划分为时间外推验证集；随后 `train-v2-sl` 支持单卡或多卡数据并行（`--cuda-devices 0,1`）预训练整网与 $Q_{\text{oracle}}$：
+
+```bash
+mkdir -p /data/tenhou/v2_shards checkpoints/v2_sl
+
+# 1. 清洗校验并打包紧凑 .jv2shard 序列分片（约 2.5 KB/半庄）
+./target/release/janri make-v2-shards \
+  --mjson-dir /data/tenhou/phoenix_zips \
+  --out-dir /data/tenhou/v2_shards \
+  --games-per-shard 16384 \
+  --max-train-year 2025 \
+  --threads 32
+
+# 2. 双卡数据并行 FTT 序列预训练（单 24GB 卡可改用 --cuda-devices 0 --microbatch-kyokus 16）
+./target/release/janri train-v2-sl \
+  --shard-dir /data/tenhou/v2_shards/train \
+  --val-shard-dir /data/tenhou/v2_shards/val \
+  --microbatch-kyokus 24 \
+  --grad-accum-per-gpu 2 \
+  --max-steps 36000 \
+  --warmup-steps 1000 \
+  --peak-muon-lr 1.2e-3 \
+  --min-muon-lr 5e-5 \
+  --peak-lr-actor 5e-4 \
+  --peak-lr-critic 8e-4 \
+  --elite-tail-fraction 0.25 \
+  --elite-mix-prob 0.70 \
+  --elite-min-year 2019 \
+  --elite-min-eb-pt 1.0 \
+  --val-interval 1500 \
+  --max-val-kyokus 2048 \
+  --eval-anchor models/janri_v1_ppo.safetensors \
+  --eval-interval 9000 \
+  --eval-wall-sets 125 \
+  --checkpoint-interval 1500 \
+  --resume \
+  --cuda \
+  --cuda-devices 0,1 \
+  --bf16 \
+  --save-dir checkpoints/v2_sl \
+  --output checkpoints/v2_sl/v2_sl_best.safetensors
+```
+
+### 2.2 路线 A（阶段二）：`0%` 锚点多赛制纯自博弈 (`train-v2-vrpo`)
+
+加载 `v2_sl_best.safetensors`（包含已预热的 `v2.oracle_critic.*`），先运行 `8` 轮冻结 Actor 的 Critic 对齐，随后进入不设任何人类或 `v1` 常驻对手与 KL 惩罚的纯自博弈 `Soft-VRPO + TableValueHead + Muon`，每 `100` 轮在 4 个主流赛制上与 `janri_v1_ppo` 运行 `2,000` 半庄复式 `AIVAT` 评测：
 
 ```bash
 mkdir -p checkpoints/v2_vrpo models
 
 ./target/release/janri train-v2-vrpo \
-  --distill-teacher models/janri_v1_ppo.safetensors \
-  --distill-epochs 54 \
-  --warmup-critic-epochs 6 \
+  --init-weights checkpoints/v2_sl/v2_sl_best.safetensors \
+  --distill-epochs 0 \
+  --warmup-critic-epochs 8 \
   --epochs 3000 \
-  --games-per-epoch 112 \
-  --microbatch-kyokus 12 \
-  --grad-accum-steps 4 \
-  --ppo-epochs 1 \
-  --muon-lr 3.5e-5 \
-  --distill-muon-lr 1.2e-3 \
-  --lr-actor 2.0e-5 \
-  --lr-critic 1.5e-4 \
-  --wd-actor 0.0 \
-  --wd-critic 1e-4 \
-  --alpha-min 0.002 \
+  --games-per-epoch 224 \
+  --microbatch-kyokus 14 \
+  --grad-accum-steps 110 \
+  --critic-epochs 2 \
+  --critic-replay-kyokus 16384 \
+  --ppo-epochs 2 \
+  --q-boost-mix 0.50 \
+  --raw-score-bonus 0.0 \
+  --muon-lr 3.5e-4 \
+  --muon-critic-lr 4.5e-4 \
+  --lr-actor 2.0e-4 \
+  --lr-critic 3.8e-4 \
+  --wd-actor 0.01 \
+  --wd-critic 0.01 \
+  --alpha-min 0.0020 \
   --alpha-max 0.020 \
   --kyoku-bootstrap-mix 0.70 \
   --gamma 1.0 \
   --gae-lambda 0.95 \
   --clip-eps 0.18 \
-  --q-loss-coef 0.50 \
-  --aux-loss-coef 0.20 \
+  --q-loss-coef 1.0 \
+  --aux-loss-coef 0.25 \
   --rulesets tenhou-hanchan,riichi-dev-openskill,mahjong-soul,m-league,dirichlet \
   --ruleset-probs 0.30,0.25,0.25,0.10,0.10 \
-  --pfsp-ratio 0.20 \
-  --examiner-floor-prob 0.25 \
-  --examiner-retire-epochs 100 \
-  --active-league-cohort 3 \
-  --league-snapshot-interval 15 \
-  --max-league-snapshots 24 \
-  --ema-decay 0.9995 \
+  --pfsp-ratio 0.15 \
+  --active-league-cohort 2 \
+  --league-snapshot-interval 10 \
+  --max-league-snapshots 10 \
+  --ema-decay 0.996 \
   --tail-fraction 0.15 \
   --tail-lr-scale 0.20 \
-  --tail-ema-decay 0.9999 \
+  --tail-ema-decay 0.9992 \
   --eval-anchor models/janri_v1_ppo.safetensors \
   --eval-rulesets tenhou-hanchan,riichi-dev-openskill,mahjong-soul,m-league \
   --eval-interval 100 \
   --eval-wall-sets 125 \
   --checkpoint-interval 5 \
-  --threads 16 \
+  --threads 20 \
   --resume \
   --cuda \
+  --cuda-devices 0,1 \
   --bf16 \
   --save-dir checkpoints/v2_vrpo \
   --output models/janri_v2_ftt.safetensors
 ```
 
-### 2.2 路线 C：`.mjson` 序列行为克隆预热或从零直训
+### 2.3 路线 B / C / 三麻迁移：无牌谱在线蒸馏、零先验直训或三人麻将训练
 
-- **使用 `.mjson` / `.mjson.gz` 牌谱做 Stage A 序列预热**：将上式中的 `--distill-teacher ...` 替换为 `--mjson-bc /path/to/mjson_dir --distill-epochs 8`；
-- **零先验从随机初始化直训**：省略 `--distill-teacher` 与 `--mjson-bc`，显式传入 `--distill-epochs 0 --warmup-critic-epochs 0 --examiner-floor-prob 0.0`，并将总轮次相应调大。
+- **三人麻将（Sanma）热迁移与自博弈训练**：可通过 `janri adapt-4p-to-3p-sanma --input models/janri_v2_ftt.safetensors --output checkpoints/v2_sanma_init.safetensors` 将四麻 `Janri v2` 基座热迁移为三麻元数据权重（或使用 `make-v2-shards --sanma` 打包天凤三麻 `00b9` 牌谱跑 `train-v2-sl`），随后在 `train-v2-vrpo` 中附加 `--sanma` 启动三麻多赛制自博弈；
+- **无牌谱在线序列蒸馏预热**：将 `2.2` 中的 `--init-weights ... --distill-epochs 0` 替换为 `--distill-teacher models/janri_v1_ppo.safetensors --distill-epochs 54 --distill-muon-lr 1.2e-3`（可选附加 `--examiner-floor-prob 0.25 --examiner-retire-epochs 100`）；
+- **直接读取少量 `.mjson(.gz)` 做 Stage A 预热**：使用 `--mjson-bc /path/to/mjson_dir --distill-epochs 8`；
+- **零先验从随机初始化直训**：省略 `--init-weights`、`--distill-teacher` 与 `--mjson-bc`，显式传入 `--distill-epochs 0 --warmup-critic-epochs 0`，并将总轮次相应调大。
 
-### 2.3 原子断点续训 (`--resume`) 与动态总轮数调整
+### 2.4 原子断点续训 (`--resume`) 与动态总轮数调整
 
 每隔 `--checkpoint-interval` 轮，`train-v2-vrpo` 向 `<save_dir>/resume/` 原子写出 `master.safetensors`、`ema.safetensors`、`optim_exp_avg.safetensors`、`optim_exp_avg_sq.safetensors`、`league/*.safetensors` 与 `resume_state.json`，并在 `<save_dir>/` 同步更新 `latest_ema.safetensors`（无损 `FP32`）与 `latest_deploy_bf16.safetensors`（已剥离 `ftt.q_oracle.*` 的半体积部署权重）。
 
@@ -240,7 +290,7 @@ mkdir -p checkpoints/v2_vrpo models
 | 日志 / JSON 字段 | 参考健康表现 | 物理含义 |
 | :--- | :---: | :--- |
 | `sp` vs `grad` | 无 OOM，耗时稳定 | 当轮分布式/本地采样重放耗时与整小局序列反向更新耗时 |
-| `clip` (`clip_fraction`) | **`2% ~ 12%`**（Stage C） | 活跃决策帧触发 $\lvert r_t(\theta) - 1 \rvert > 0.18$ 裁剪的比例（反映 `muon_lr` 步长处于信任域内） |
+| `clip` (`clip_fraction`) | **`0.8% ~ 6.0%`**（Stage C） | 活跃决策帧触发 $\lvert r_t(\theta) - 1 \rvert > 0.18$ 裁剪的平均比例（反映大 Batch `muon_lr` 步长处于信任域内） |
 | `ent (lo_a / hi_a)` | **`lo_a < hi_a`**（Stage C） | 活跃帧平均策略香农熵，以及低 $\alpha$ 小局与高 $\alpha$ 小局的分层策略熵（验证闭环 QRE 温度条件化生效） |
 | `q_ora` vs `pub_v` | `q_ora <= pub_v` | $Q_{\text{oracle}}(s_t, a_t)$ 与公开价值头 `pub_value` 对多步 VRPO 靶值 $G_{4,t}^{\text{VRPO},\lambda}$ 的均方误差 |
 | `tbl_v` (`table_value_loss`) | `~0.28 ~ 0.35` | 局首无手牌 `TableValueHead` 拟合整场终局四顺位分布的残差 |

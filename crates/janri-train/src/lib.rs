@@ -11,6 +11,8 @@ pub mod telemetry;
 pub mod v1_mpo;
 pub mod v1_ppo;
 pub mod v1_sl;
+pub mod v2_shard;
+pub mod v2_sl;
 pub mod v2_vrpo;
 
 pub use checkpoint::{
@@ -34,14 +36,24 @@ pub use soup::{
 };
 pub use telemetry::{
     EmbeddedRunPayload, TelemetryLogger, TelemetryRecord, estimate_tenhou_phoenix_stable_dan,
-    render_dashboard_html, resolve_telemetry_dir,
+    estimate_tenhou_sanma_phoenix_stable_dan, render_dashboard_html, resolve_telemetry_dir,
 };
 pub use v1_mpo::{V1MpoConfig, V1MpoReport, run_v1_mpo};
 pub use v1_ppo::{V1PpoConfig, V1PpoReport, compute_rnad_gae_episode, run_v1_ppo};
 pub use v1_sl::{V1SlConfig, V1SlReport, run_v1_sl};
+pub use v2_shard::{
+    EB_PRIOR_GAMES, JV2SHARD_MAGIC, PlayerEbSummary, SampledV2SlKyoku, StreamingV2KyokuSampler,
+    V2CompactGame, V2CompactKyoku, V2ShardPackConfig, V2ShardPackReport, V2SlStreamControl,
+    compute_tenhou_final_ranks, compute_tenhou_final_ranks_for_players, discover_v2_shard_files,
+    era_recency_weight, load_fixed_v2_validation_kyokus, pack_tenhou_to_v2_shards,
+    parse_and_verify_mjson_for_v2, permute_v2_action_s3, permute_v2_legal_mask_s3,
+    player_eb_skill_weight, read_v2_shard_file, replay_v2_compact_kyoku_for_seat,
+    write_v2_shard_file,
+};
+pub use v2_sl::{V2SlConfig, V2SlReport, pack_v2_sparse_sl_microbatch, run_v2_sl};
 pub use v2_vrpo::{
     SOFT_VRPO_MIN_LOG_PROB, V2VrpoConfig, V2VrpoReport, compute_soft_vrpo_kyoku_targets,
-    extract_v2_mjson_kyoku_sequences, run_v2_vrpo,
+    compute_soft_vrpo_kyoku_targets_qboost, extract_v2_mjson_kyoku_sequences, run_v2_vrpo,
 };
 
 /// Cap `glibc` per-thread `malloc` arenas (`M_ARENA_MAX = -8`) to `2` so 32-thread Rayon
@@ -1434,6 +1446,1273 @@ mod tests {
             &PathBuf::from("tail_epoch_2000.safetensors")
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_v2_shard_pack_eb_ranking_and_sl_to_vrpo_handoff() {
+        use byteorder::{LittleEndian, WriteBytesExt};
+        use std::path::Path;
+
+        // Write a real PKZIP archive (Store method 0) containing 3 Phoenix `00a9` games (`2024`, `2025`, `2026`)
+        fn write_store_zip(zip_path: &Path, files: &[(&str, &[u8])]) {
+            let mut out = Vec::new();
+            let mut cd = Vec::new();
+            for &(name, data) in files {
+                let local_off = out.len() as u32;
+                let nb = name.as_bytes();
+                // Local file header (`0x04034b50`)
+                out.write_u32::<LittleEndian>(0x0403_4b50).unwrap();
+                out.write_u16::<LittleEndian>(20).unwrap();
+                out.write_u16::<LittleEndian>(0).unwrap();
+                out.write_u16::<LittleEndian>(0).unwrap(); // method 0 = Store
+                out.write_u16::<LittleEndian>(0).unwrap();
+                out.write_u16::<LittleEndian>(0).unwrap();
+                out.write_u32::<LittleEndian>(0).unwrap();
+                out.write_u32::<LittleEndian>(data.len() as u32).unwrap();
+                out.write_u32::<LittleEndian>(data.len() as u32).unwrap();
+                out.write_u16::<LittleEndian>(nb.len() as u16).unwrap();
+                out.write_u16::<LittleEndian>(0).unwrap();
+                out.extend_from_slice(nb);
+                out.extend_from_slice(data);
+
+                // Central directory header (`0x02014b50`)
+                cd.write_u32::<LittleEndian>(0x0201_4b50).unwrap();
+                cd.write_u16::<LittleEndian>(20).unwrap();
+                cd.write_u16::<LittleEndian>(20).unwrap();
+                cd.write_u16::<LittleEndian>(0).unwrap();
+                cd.write_u16::<LittleEndian>(0).unwrap();
+                cd.write_u16::<LittleEndian>(0).unwrap();
+                cd.write_u16::<LittleEndian>(0).unwrap();
+                cd.write_u32::<LittleEndian>(0).unwrap();
+                cd.write_u32::<LittleEndian>(data.len() as u32).unwrap();
+                cd.write_u32::<LittleEndian>(data.len() as u32).unwrap();
+                cd.write_u16::<LittleEndian>(nb.len() as u16).unwrap();
+                cd.write_u16::<LittleEndian>(0).unwrap();
+                cd.write_u16::<LittleEndian>(0).unwrap();
+                cd.write_u16::<LittleEndian>(0).unwrap();
+                cd.write_u16::<LittleEndian>(0).unwrap();
+                cd.write_u32::<LittleEndian>(0).unwrap();
+                cd.write_u32::<LittleEndian>(local_off).unwrap();
+                cd.extend_from_slice(nb);
+            }
+            let cd_off = out.len() as u32;
+            let cd_sz = cd.len() as u32;
+            out.extend_from_slice(&cd);
+            // EOCD (`0x06054b50`)
+            out.write_u32::<LittleEndian>(0x0605_4b50).unwrap();
+            out.write_u16::<LittleEndian>(0).unwrap();
+            out.write_u16::<LittleEndian>(0).unwrap();
+            out.write_u16::<LittleEndian>(files.len() as u16).unwrap();
+            out.write_u16::<LittleEndian>(files.len() as u16).unwrap();
+            out.write_u32::<LittleEndian>(cd_sz).unwrap();
+            out.write_u32::<LittleEndian>(cd_off).unwrap();
+            out.write_u16::<LittleEndian>(0).unwrap();
+            std::fs::write(zip_path, out).unwrap();
+        }
+
+        let tmp = std::env::temp_dir().join("janri_v2_shard_sl_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let g1 = generate_verified_complete_mjson_game(101, RulesetConfig::tenhou_hanchan());
+        let g2 = generate_verified_complete_mjson_game(202, RulesetConfig::tenhou_hanchan());
+        let g3 = generate_verified_complete_mjson_game(303, RulesetConfig::tenhou_hanchan());
+        let zip_p = tmp.join("tenhou_sample.zip");
+        write_store_zip(
+            &zip_p,
+            &[
+                ("2024050101gm-00a9-0000-11111111.mjson", g1.as_bytes()),
+                ("2025060101gm-00a9-0000-22222222.mjson", g2.as_bytes()),
+                ("2026010101gm-00a9-0000-33333333.mjson", g3.as_bytes()),
+            ],
+        );
+
+        let train_dir = tmp.join("shards/train");
+        let val_dir = tmp.join("shards/val");
+        let pack_rep = pack_tenhou_to_v2_shards(&V2ShardPackConfig {
+            input_paths: vec![zip_p],
+            train_out_dir: train_dir.clone(),
+            val_out_dir: val_dir.clone(),
+            games_per_shard: 2,
+            require_tenhou_phoenix: true,
+            min_year: None,
+            max_train_year: Some(2025),
+            fallback_val_ratio: 0.0,
+            max_games: 0,
+            rules: RulesetConfig::tenhou_hanchan(),
+            seed: 77,
+        })
+        .unwrap();
+
+        assert_eq!(pack_rep.train_games, 2);
+        assert_eq!(pack_rep.val_games, 1);
+        assert_eq!(pack_rep.unique_named_players, 4);
+
+        // Run 2 steps -> resume to 4 steps of `run_v2_sl` on tiny V2 smoke model!
+        let sl_save = tmp.join("v2_sl_ckpt");
+        let sl_out = tmp.join("v2_sl_out.safetensors");
+        let sl_cfg_1 = V2SlConfig {
+            train_shard_paths: vec![train_dir.clone()],
+            val_shard_paths: vec![val_dir.clone()],
+            model_config: ModelConfig::tiny_smoke(ModelGeneration::V2),
+            microbatch_kyokus: 2,
+            grad_accum_per_gpu: 1,
+            max_steps: 2,
+            warmup_steps: 1,
+            val_interval: 2,
+            max_val_kyokus: 4,
+            checkpoint_interval: 2,
+            resume: true,
+            save_dir: Some(sl_save.clone()),
+            allow_pure_cpu_smoke: true,
+            output_path: sl_out.clone(),
+            ..V2SlConfig::default()
+        };
+        let rep1 = run_v2_sl(&sl_cfg_1).unwrap();
+        assert_eq!(rep1.steps_run, 2);
+        assert!(rep1.best_val_policy_loss.unwrap().is_finite());
+
+        let sl_cfg_2 = V2SlConfig {
+            max_steps: 4,
+            ..sl_cfg_1
+        };
+        let rep2 = run_v2_sl(&sl_cfg_2).unwrap();
+        assert_eq!(rep2.steps_run, 4);
+        assert!(sl_out.is_file());
+
+        // Verify `v2_sl_out.safetensors` retains `has_oracle_critic == true` and seamlessly seeds
+        // 0%-anchor pure self-play `run_v2_vrpo` (`distill_epochs = 0`, no human model pinned in league)!
+        let loaded_sl = JanriWeights::load_safetensors(&sl_out).unwrap();
+        assert_eq!(loaded_sl.config.generation, ModelGeneration::V2);
+        assert!(loaded_sl.config.has_oracle_critic);
+
+        let vrpo_out = tmp.join("v2_vrpo_from_sl.safetensors");
+        let vrpo_rep = run_v2_vrpo(&V2VrpoConfig {
+            init_weights_path: Some(sl_out),
+            distill_epochs: 0,
+            warmup_critic_epochs: 1,
+            epochs: 2,
+            games_per_epoch: 2,
+            microbatch_kyokus: 2,
+            grad_accum_steps: 1,
+            ppo_epochs_per_rollout: 1,
+            eval_interval: 0,
+            checkpoint_interval: 0,
+            allow_pure_cpu_smoke: true,
+            output_path: vrpo_out.clone(),
+            ..V2VrpoConfig::default()
+        })
+        .unwrap();
+        assert_eq!(vrpo_rep.epochs_completed, 2);
+        assert_eq!(vrpo_rep.distill_epochs_run, 0);
+        assert_eq!(vrpo_rep.critic_warmup_epochs_run, 1);
+        assert_eq!(vrpo_rep.vrpo_rl_epochs_run, 1);
+        assert!(vrpo_out.is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Simulate a complete 3-player Sanma Hanchan via `GameState` + `V2TableStepper`,
+    /// serializing authentic 3-seat `"scores"`, 3-seat `"tehais"`, and alternating `"kita"`/`"nuki"`
+    /// MJAI JSONL lines verified 100% against `janri_core::verify_mjai_stream`.
+    fn generate_verified_complete_sanma_mjson_game(seed: u64, rules: RulesetConfig) -> String {
+        use janri_core::{
+            V2Action, V2DecodedAction, V2TableStepper, V2TileFamily, v2_action_to_mjai_response,
+        };
+
+        assert!(rules.is_sanma());
+        let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x5A3A_3A00_u64.wrapping_add(17));
+        let mut game = GameState::new(rules, seed);
+        let mut lines: Vec<String> = Vec::with_capacity(512);
+        let mut kita_emit_count = 0usize;
+
+        lines.push(
+            serde_json::json!({
+                "type": "start_game",
+                "names": ["SanmaA", "SanmaB", "SanmaC"],
+            })
+            .to_string(),
+        );
+
+        while !game.is_game_over {
+            let wall_ref = Wall::from_seed_for_players(game.seed, game.kyoku_counter, 3);
+            let init_hands = wall_ref.initial_hands();
+            let tehais_3: Vec<Vec<String>> = (0..3)
+                .map(|s| {
+                    (0..13)
+                        .map(|i| {
+                            let c = init_hands[s][i];
+                            c.tile34().to_mjai_str(rules.card_is_aka(c)).to_string()
+                        })
+                        .collect()
+                })
+                .collect();
+            let oya = game.kyoku.oya;
+            let init_dora = wall_ref.initial_dora_indicator();
+            let sc3 = [
+                game.kyoku.scores[0],
+                game.kyoku.scores[1],
+                game.kyoku.scores[2],
+            ];
+            lines.push(
+                serde_json::json!({
+                    "type": "start_kyoku",
+                    "bakaze": bakaze_str(game.kyoku.round_wind),
+                    "kyoku": game.kyoku.kyoku_idx + 1,
+                    "honba": game.kyoku.honba,
+                    "kyotaku": game.kyoku.kyotaku,
+                    "oya": oya,
+                    "dora_marker": init_dora.tile34().to_mjai_str(rules.card_is_aka(init_dora)),
+                    "scores": sc3,
+                    "tehais": tehais_3,
+                })
+                .to_string(),
+            );
+
+            let (first_t, first_aka) = game.kyoku.players[oya as usize]
+                .last_drawn
+                .expect("dealer has initial draw");
+            lines.push(
+                serde_json::to_string(&MjaiEvent::Tsumo {
+                    actor: oya,
+                    pai: first_t.to_mjai_str(first_aka).to_string(),
+                })
+                .unwrap(),
+            );
+
+            let mut stepper = V2TableStepper::new_all_v2(&game.kyoku);
+            while game.kyoku.phase != DecisionPhase::Finished {
+                let prev_dora_len = game.kyoku.dora_indicators.len();
+                let prev_riichi: [bool; 3] =
+                    std::array::from_fn(|s| game.kyoku.players[s].is_riichi);
+                let prev_melds: [usize; 3] =
+                    std::array::from_fn(|s| game.kyoku.players[s].melds.len());
+                let prev_daiminkan_wait = stepper.is_awaiting_daiminkan_noop();
+
+                let v2_pend = stepper.pending_v2_frames_mask();
+                assert_ne!(v2_pend, 0);
+
+                if prev_daiminkan_wait {
+                    for s in 0..3u8 {
+                        if (v2_pend & (1u8 << s)) != 0 {
+                            assert!(stepper.submit_v2_action(&mut game.kyoku, s, V2Action::NOOP));
+                        }
+                    }
+                    for di in prev_dora_len..game.kyoku.dora_indicators.len() {
+                        let ind_c = wall_ref_sanma_dora_card(&wall_ref, rules, di);
+                        lines.push(
+                            serde_json::to_string(&MjaiEvent::Dora { dora_marker: ind_c }).unwrap(),
+                        );
+                    }
+                    if let DecisionPhase::SelfTurn { actor } = game.kyoku.phase
+                        && let Some((dt, d_aka)) = game.kyoku.players[actor as usize].last_drawn
+                    {
+                        lines.push(
+                            serde_json::to_string(&MjaiEvent::Tsumo {
+                                actor,
+                                pai: dt.to_mjai_str(d_aka).to_string(),
+                            })
+                            .unwrap(),
+                        );
+                    }
+                    continue;
+                }
+
+                match game.kyoku.phase {
+                    DecisionPhase::SelfTurn { actor } | DecisionPhase::MeldDiscard { actor } => {
+                        for s in 0..3u8 {
+                            if s != actor && (v2_pend & (1u8 << s)) != 0 {
+                                assert!(stepper.submit_v2_action(
+                                    &mut game.kyoku,
+                                    s,
+                                    V2Action::NOOP
+                                ));
+                            }
+                        }
+                        let mask = stepper.pending_v2_legal_mask(&game.kyoku, actor);
+                        let all_legal: Vec<V2Action> = mask.iter().collect();
+                        let is_v2_riichi = |a: V2Action| {
+                            matches!(
+                                a.decode(),
+                                Some(V2DecodedAction::Tile {
+                                    family: V2TileFamily::RiichiTedashi
+                                        | V2TileFamily::RiichiTedashiRed
+                                        | V2TileFamily::RiichiTsumogiri
+                                        | V2TileFamily::RiichiTsumogiriRed,
+                                    ..
+                                })
+                            )
+                        };
+                        let chosen = all_legal
+                            .iter()
+                            .copied()
+                            .find(|a| {
+                                matches!(
+                                    a.decode(),
+                                    Some(V2DecodedAction::Tile {
+                                        family: V2TileFamily::Tsumo,
+                                        ..
+                                    })
+                                )
+                            })
+                            .or_else(|| mask.contains(V2Action::KITA).then_some(V2Action::KITA))
+                            .or_else(|| {
+                                all_legal
+                                    .iter()
+                                    .copied()
+                                    .find(|&a| is_v2_riichi(a) && rng.random_bool(0.5))
+                            })
+                            .unwrap_or_else(|| all_legal[rng.random_range(0..all_legal.len())]);
+
+                        if chosen == V2Action::KITA {
+                            let kind = if kita_emit_count.is_multiple_of(2) {
+                                "kita"
+                            } else {
+                                "nuki"
+                            };
+                            kita_emit_count += 1;
+                            lines.push(
+                                serde_json::json!({
+                                    "type": kind,
+                                    "actor": actor,
+                                    "pai": "N",
+                                })
+                                .to_string(),
+                            );
+                        } else if is_v2_riichi(chosen) {
+                            lines.push(serde_json::to_string(&MjaiEvent::Reach { actor }).unwrap());
+                            let ev = v2_action_to_mjai_response(&game.kyoku, actor, chosen, false);
+                            lines.push(serde_json::to_string(&ev).unwrap());
+                        } else if !matches!(
+                            chosen.decode(),
+                            Some(
+                                V2DecodedAction::Kyuushu
+                                    | V2DecodedAction::Tile {
+                                        family: V2TileFamily::Tsumo,
+                                        ..
+                                    }
+                            )
+                        ) {
+                            let ev = v2_action_to_mjai_response(&game.kyoku, actor, chosen, false);
+                            if ev != MjaiEvent::None {
+                                lines.push(serde_json::to_string(&ev).unwrap());
+                            }
+                        }
+
+                        assert!(stepper.submit_v2_action(&mut game.kyoku, actor, chosen));
+                    }
+                    DecisionPhase::Claim { .. } => {
+                        let mut claim_ev_for_seat: [Option<MjaiEvent>; 3] = [None, None, None];
+                        let mut choices = [V2Action::NOOP; 3];
+                        for s in 0..3u8 {
+                            if (v2_pend & (1u8 << s)) == 0 {
+                                continue;
+                            }
+                            let mask = stepper.pending_v2_legal_mask(&game.kyoku, s);
+                            let chosen = if mask.is_forced() {
+                                mask.first_action().unwrap()
+                            } else {
+                                let all_c: Vec<V2Action> = mask.iter().collect();
+                                if let Some(ron_a) = all_c.iter().copied().find(|a| {
+                                    matches!(
+                                        a.decode(),
+                                        Some(V2DecodedAction::Tile {
+                                            family: V2TileFamily::Ron,
+                                            ..
+                                        })
+                                    )
+                                }) {
+                                    ron_a
+                                } else {
+                                    let calls: Vec<V2Action> = all_c
+                                        .into_iter()
+                                        .filter(|&a| a != V2Action::PASS)
+                                        .collect();
+                                    if !calls.is_empty() && rng.random_bool(0.35) {
+                                        calls[rng.random_range(0..calls.len())]
+                                    } else {
+                                        V2Action::PASS
+                                    }
+                                }
+                            };
+                            if !matches!(chosen, V2Action::PASS | V2Action::NOOP)
+                                && !matches!(
+                                    chosen.decode(),
+                                    Some(V2DecodedAction::Tile {
+                                        family: V2TileFamily::Ron,
+                                        ..
+                                    })
+                                )
+                            {
+                                claim_ev_for_seat[s as usize] =
+                                    Some(v2_action_to_mjai_response(&game.kyoku, s, chosen, false));
+                            }
+                            choices[s as usize] = chosen;
+                        }
+                        for (s, &chosen) in choices.iter().enumerate() {
+                            if (v2_pend & (1u8 << s)) != 0 {
+                                assert!(stepper.submit_v2_action(&mut game.kyoku, s as u8, chosen));
+                            }
+                        }
+
+                        let mut meld_happened = false;
+                        for s in 0..3 {
+                            if game.kyoku.players[s].melds.len() > prev_melds[s]
+                                && let Some(ev) = claim_ev_for_seat[s].take()
+                            {
+                                meld_happened = true;
+                                for (r, &was_r) in prev_riichi.iter().enumerate() {
+                                    if !was_r && game.kyoku.players[r].is_riichi {
+                                        let mut d = [0i32; 3];
+                                        d[r] = -1000;
+                                        lines.push(
+                                            serde_json::json!({
+                                                "type": "reach_accepted",
+                                                "actor": r,
+                                                "deltas": d,
+                                                "scores": [
+                                                    game.kyoku.scores[0],
+                                                    game.kyoku.scores[1],
+                                                    game.kyoku.scores[2],
+                                                ],
+                                            })
+                                            .to_string(),
+                                        );
+                                    }
+                                }
+                                for di in prev_dora_len..game.kyoku.dora_indicators.len() {
+                                    let ind_c = wall_ref_sanma_dora_card(&wall_ref, rules, di);
+                                    lines.push(
+                                        serde_json::to_string(&MjaiEvent::Dora {
+                                            dora_marker: ind_c,
+                                        })
+                                        .unwrap(),
+                                    );
+                                }
+                                lines.push(serde_json::to_string(&ev).unwrap());
+                            }
+                        }
+                        if meld_happened {
+                            continue;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+
+                for (r, &was_r) in prev_riichi.iter().enumerate() {
+                    if !was_r && game.kyoku.players[r].is_riichi {
+                        let mut d = [0i32; 3];
+                        d[r] = -1000;
+                        lines.push(
+                            serde_json::json!({
+                                "type": "reach_accepted",
+                                "actor": r,
+                                "deltas": d,
+                                "scores": [
+                                    game.kyoku.scores[0],
+                                    game.kyoku.scores[1],
+                                    game.kyoku.scores[2],
+                                ],
+                            })
+                            .to_string(),
+                        );
+                    }
+                }
+                for di in prev_dora_len..game.kyoku.dora_indicators.len() {
+                    let ind_c = wall_ref_sanma_dora_card(&wall_ref, rules, di);
+                    lines.push(
+                        serde_json::to_string(&MjaiEvent::Dora { dora_marker: ind_c }).unwrap(),
+                    );
+                }
+                if let DecisionPhase::SelfTurn { actor } = game.kyoku.phase
+                    && let Some((dt, d_aka)) = game.kyoku.players[actor as usize].last_drawn
+                {
+                    lines.push(
+                        serde_json::to_string(&MjaiEvent::Tsumo {
+                            actor,
+                            pai: dt.to_mjai_str(d_aka).to_string(),
+                        })
+                        .unwrap(),
+                    );
+                }
+            }
+
+            let cur_dora_cnt = game.kyoku.dora_indicators.len();
+            match game
+                .kyoku
+                .outcome
+                .as_ref()
+                .expect("finished Sanma kyoku has outcome")
+            {
+                KyokuOutcome::Hora { wins, .. } => {
+                    let uras = extract_sanma_ura_strings(&wall_ref, rules, cur_dora_cnt);
+                    for &(winner, target, _, deltas) in wins {
+                        let winner_ura = if game.kyoku.players[winner as usize].is_riichi {
+                            uras.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        lines.push(
+                            serde_json::json!({
+                                "type": "hora",
+                                "actor": winner,
+                                "target": target,
+                                "ura_markers": winner_ura,
+                                "deltas": [deltas[0], deltas[1], deltas[2]],
+                            })
+                            .to_string(),
+                        );
+                    }
+                }
+                KyokuOutcome::Ryukyoku { reason, deltas, .. } => {
+                    lines.push(
+                        serde_json::json!({
+                            "type": "ryukyoku",
+                            "reason": draw_reason_mjai(*reason),
+                            "deltas": [deltas[0], deltas[1], deltas[2]],
+                        })
+                        .to_string(),
+                    );
+                }
+            }
+            lines.push(serde_json::to_string(&MjaiEvent::EndKyoku).unwrap());
+            game.advance_after_kyoku();
+        }
+        lines.push(serde_json::to_string(&MjaiEvent::EndGame).unwrap());
+
+        let mut out = String::with_capacity(lines.len() * 96);
+        for l in &lines {
+            out.push_str(l);
+            out.push('\n');
+        }
+        let status = verify_mjai_stream(out.as_bytes(), rules)
+            .expect("synthetic 3P Sanma .mjson game must pass verify_mjai_stream with 0 errors");
+        assert!(
+            matches!(status, GameVerifyStatus::Verified { .. }),
+            "expected Verified Sanma status, got {status:?}"
+        );
+        out
+    }
+
+    fn wall_ref_sanma_dora_card(base_wall: &Wall, rules: RulesetConfig, dora_idx: usize) -> String {
+        let mut w = base_wall.clone();
+        while w.dora_indicators().len() <= dora_idx {
+            let card = w.reveal_next_dora().unwrap();
+            if w.dora_indicators().len() == dora_idx + 1 {
+                return card
+                    .tile34()
+                    .to_mjai_str(rules.card_is_aka(card))
+                    .to_string();
+            }
+        }
+        let c = w.initial_dora_indicator();
+        c.tile34().to_mjai_str(rules.card_is_aka(c)).to_string()
+    }
+
+    fn extract_sanma_ura_strings(
+        base_wall: &Wall,
+        rules: RulesetConfig,
+        revealed_dora_count: usize,
+    ) -> Vec<String> {
+        let mut w = base_wall.clone();
+        while w.dora_indicators().len() < revealed_dora_count {
+            let _ = w.reveal_next_dora();
+        }
+        w.ura_dora_indicator_cards()
+            .into_iter()
+            .map(|c| c.tile34().to_mjai_str(rules.card_is_aka(c)).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn test_sanma_v2_shard_s2_sl_4p_to_3p_transfer_vrpo_and_soup() {
+        use janri_core::{V2Action, V2DecodedAction};
+
+        // 1) Negative-score 3P ranking MUST exclude dummy seat 3 (`0` pts)!
+        let ranks_neg = compute_tenhou_final_ranks_for_players([-5_000, 75_000, 35_000, 0], 0, 3);
+        assert_eq!(ranks_neg, [2, 0, 1, 3]);
+        assert!(
+            (estimate_tenhou_sanma_phoenix_stable_dan([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0])
+                - 7.0)
+                .abs()
+                < 1e-9
+        );
+
+        let tmp = unique_test_dir("sanma_v2_full_pipeline");
+        let raw_dir = tmp.join("raw_sanma");
+        std::fs::create_dir_all(&raw_dir).unwrap();
+
+        let sanma_rules = RulesetConfig::tenhou_sanma_hanchan();
+        let sg1 = generate_verified_complete_sanma_mjson_game(701, sanma_rules);
+        let sg2 = generate_verified_complete_sanma_mjson_game(802, sanma_rules);
+        let fg_4p = generate_verified_complete_mjson_game(903, RulesetConfig::tenhou_hanchan());
+
+        // Authentic `00b9` (Sanma Phoenix Hanchan) plain & `.mjson.gz`, plus a `00a9` 4P file that MUST be filtered out!
+        std::fs::write(
+            raw_dir.join("2025050101gm-00b9-0000-11111111.mjson"),
+            sg1.as_bytes(),
+        )
+        .unwrap();
+        {
+            let f = std::fs::File::create(raw_dir.join("2026020101gm-00b9-0000-22222222.mjson.gz"))
+                .unwrap();
+            let mut gz = GzEncoder::new(f, Compression::fast());
+            gz.write_all(sg2.as_bytes()).unwrap();
+            gz.finish().unwrap();
+        }
+        std::fs::write(
+            raw_dir.join("2025050101gm-00a9-0000-99999999.mjson"),
+            fg_4p.as_bytes(),
+        )
+        .unwrap();
+
+        // 2) Pack `.jv2shard` in 3P Sanma mode and verify 108-card bijective conservation + dummy seat 3 masking!
+        let train_dir = tmp.join("shards_sanma/train");
+        let val_dir = tmp.join("shards_sanma/val");
+        let pack_rep = pack_tenhou_to_v2_shards(&V2ShardPackConfig {
+            input_paths: vec![raw_dir.clone()],
+            train_out_dir: train_dir.clone(),
+            val_out_dir: val_dir.clone(),
+            games_per_shard: 4,
+            require_tenhou_phoenix: true,
+            min_year: None,
+            max_train_year: Some(2025),
+            fallback_val_ratio: 0.0,
+            max_games: 0,
+            rules: sanma_rules,
+            seed: 2026,
+        })
+        .unwrap();
+        assert_eq!(pack_rep.filtered_by_meta, 1, "4P 00a9 log must be filtered");
+        assert_eq!(pack_rep.train_games, 1);
+        assert_eq!(pack_rep.val_games, 1);
+        assert_eq!(pack_rep.unique_named_players, 3);
+
+        let shard_files = discover_v2_shard_files(std::slice::from_ref(&train_dir)).unwrap();
+        let packed_games = read_v2_shard_file(&shard_files[0]).unwrap();
+        assert_eq!(packed_games.len(), 1);
+        let pg = &packed_games[0];
+        assert_eq!(pg.seat_w_sl_milli[3], 0);
+        assert_eq!(pg.seat_valid_kyoku_mask[3], 0);
+        for ky in &pg.kyokus {
+            let mut seen136 = [false; 136];
+            for &b in &ky.wall_tiles[..108] {
+                let idx = b as usize;
+                assert!(
+                    !(4..32).contains(&idx),
+                    "2m..8m card {idx} forbidden in Sanma .jv2shard"
+                );
+                assert!(!seen136[idx], "duplicate card {idx} in Sanma 108-card wall");
+                seen136[idx] = true;
+            }
+            assert!(ky.wall_tiles[108..].iter().all(|&b| b == 0));
+        }
+
+        // 3) Verify `StreamingV2KyokuSampler` samples strictly `$S_2$` (zero `2m..8m` leakage, seats `0..3`, 4-dim zero-sum `terminal_v_dp`)!
+        let sampler = StreamingV2KyokuSampler::spawn(
+            std::slice::from_ref(&train_dir),
+            6,
+            sanma_rules,
+            true,
+            0.002,
+            0.010,
+            2019,
+            1.0,
+            0.0,
+            1234,
+        )
+        .unwrap();
+        for _ in 0..4 {
+            let batch = sampler.next_macro_batch().unwrap();
+            for item in &batch {
+                assert!(item.record.seat < 3);
+                assert_eq!(item.record.terminal_v_dp[3], 0.0);
+                let sum_tv: f32 = item.record.terminal_v_dp.iter().sum();
+                assert!(sum_tv.abs() < 1e-6);
+                for fr in &item.record.frames {
+                    for act in fr.legal_mask.iter() {
+                        if let Some(V2DecodedAction::Tile { tile, .. }) = act.decode() {
+                            assert!(
+                                tile.is_sanma_tile(),
+                                "S_2 augmentation leaked 2m..8m tile {tile:?}!"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        drop(sampler);
+
+        // 4) Run `train-v2-sl --sanma` pure-CPU smoke on the packed 3P shards!
+        let sl_out = tmp.join("sanma_v2_sl.safetensors");
+        let sl_rep = run_v2_sl(&V2SlConfig {
+            train_shard_paths: vec![train_dir],
+            val_shard_paths: vec![val_dir],
+            model_config: ModelConfig::tiny_sanma_smoke(),
+            microbatch_kyokus: 2,
+            grad_accum_per_gpu: 1,
+            max_steps: 2,
+            warmup_steps: 1,
+            val_interval: 2,
+            max_val_kyokus: 3,
+            checkpoint_interval: 0,
+            allow_pure_cpu_smoke: true,
+            output_path: sl_out.clone(),
+            ..V2SlConfig::sanma_default()
+        })
+        .unwrap();
+        assert_eq!(sl_rep.steps_run, 2);
+        let sl_loaded = JanriWeights::load_safetensors(&sl_out).unwrap();
+        assert_eq!(sl_loaded.config.num_players, 3);
+
+        // 5) Cross-Mode `4麻 -> 3麻` Weight Transfer (`--sanma --init-weights <4p_v2_stripped.safetensors>`)
+        //    into `run_v2_vrpo` (Stage B Critic + KITA Warmup -> Stage C Damped Soft-VRPO + 3-Seat Duplicate Eval + Tail Soup)!
+        let four_p_v2_path = tmp.join("four_p_v2_stripped.safetensors");
+        let mut four_p_w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 99)
+            .strip_oracle_critic();
+        assert_eq!(four_p_w.config.num_players, 4);
+        assert!(!four_p_w.config.has_oracle_critic);
+        // Set negative dummy bias on global slot 2 (`682`) before saving 4P weights to verify `+2.5` KITA reset!
+        if let Some(gb) = four_p_w
+            .tensors
+            .iter_mut()
+            .find(|t| t.name == "ftt.readout.global.bias")
+        {
+            gb.data[2] = -7.0;
+        }
+        save_safetensors_atomic(&four_p_w, &four_p_v2_path, SafetensorsDtype::F32, true).unwrap();
+
+        let vrpo_save_dir = tmp.join("sanma_vrpo_ckpt");
+        let vrpo_out = tmp.join("sanma_v2_vrpo.safetensors");
+        let vrpo_rep = run_v2_vrpo(&V2VrpoConfig {
+            init_weights_path: Some(four_p_v2_path.clone()),
+            distill_epochs: 0,
+            warmup_critic_epochs: 1,
+            epochs: 2,
+            games_per_epoch: 2,
+            microbatch_kyokus: 2,
+            grad_accum_steps: 1,
+            ppo_epochs_per_rollout: 1,
+            eval_interval: 2,
+            eval_wall_sets: 2, // 2 wall sets * 3 cyclic seats = 6 duplicate games
+            eval_rulesets: vec![("tenhou-sanma-hanchan".to_string(), sanma_rules)],
+            checkpoint_interval: 2,
+            save_dir: Some(vrpo_save_dir.clone()),
+            tail_fraction: 1.0,
+            allow_pure_cpu_smoke: true,
+            output_dtype: SafetensorsDtype::F32,
+            strip_oracle_critic_on_output: true,
+            output_path: vrpo_out.clone(),
+            ..V2VrpoConfig::sanma_damped_default()
+        })
+        .unwrap();
+        assert_eq!(vrpo_rep.epochs_completed, 2);
+        assert_eq!(vrpo_rep.critic_warmup_epochs_run, 1);
+        assert_eq!(vrpo_rep.vrpo_rl_epochs_run, 1);
+        assert_eq!(vrpo_rep.tail_checkpoints_saved.len(), 2);
+        assert!(vrpo_rep.final_metrics.policy_loss.is_finite());
+        assert!(vrpo_rep.final_metrics.q_oracle_loss.is_finite());
+        assert!(vrpo_rep.final_metrics.table_value_loss.is_finite());
+
+        let vrpo_loaded = JanriWeights::load_safetensors(&vrpo_out).unwrap();
+        assert_eq!(vrpo_loaded.config.num_players, 3);
+        let kita_bias = vrpo_loaded
+            .tensors
+            .iter()
+            .find(|t| t.name == "ftt.readout.global.bias")
+            .unwrap()
+            .data[2];
+        assert!(
+            kita_bias > 2.0,
+            "4P -> 3P transfer must initialize KITA (682) bias near +2.5, got {kita_bias}"
+        );
+        let _ = V2Action::KITA;
+
+        // 6) Run 3-seat Greedy Model Soup on the exported Sanma tail checkpoints & verify 4P/3P mix rejection!
+        let soup_out = tmp.join("sanma_soup.safetensors");
+        let soup_rep = run_greedy_model_soup(&SoupConfig {
+            candidates_dir: vrpo_save_dir.clone(),
+            pattern: "tail_*.safetensors".to_string(),
+            eval_rulesets: vec![sanma_rules],
+            num_wall_sets_per_ruleset: 1,
+            output_path: soup_out.clone(),
+            ..SoupConfig::sanma_default()
+        })
+        .unwrap();
+        assert!(!soup_rep.selected_paths.is_empty());
+        let soup_loaded = JanriWeights::load_safetensors(&soup_out).unwrap();
+        assert_eq!(soup_loaded.config.num_players, 3);
+
+        // Mixing a 4P candidate into a 3P soup directory MUST error cleanly!
+        std::fs::copy(
+            &four_p_v2_path,
+            vrpo_save_dir.join("tail_epoch_9999.safetensors"),
+        )
+        .unwrap();
+        let bad_soup = run_greedy_model_soup(&SoupConfig {
+            candidates_dir: vrpo_save_dir,
+            pattern: "tail_*.safetensors".to_string(),
+            eval_rulesets: vec![sanma_rules],
+            num_wall_sets_per_ruleset: 1,
+            output_path: tmp.join("bad_soup.safetensors"),
+            ..SoupConfig::sanma_default()
+        });
+        assert!(
+            bad_soup.is_err(),
+            "mixing 3P and 4P checkpoints in soup must fail"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_paper_aligned_qboost_retrace_raw_score_bonus_and_pre_temporal_resume_upgrade() {
+        use janri_arena::compute_terminal_v_dp_with_score_bonus;
+        use janri_core::RankWeights;
+
+        // 1) Exact QRE Fixed-Point Invariance & Policy-Weighted Zero-Mean Expectation for `Q-boosting` (`\beta_q \in {0.0, 0.5, 1.0}`):
+        //    Suppose at frame 0 there are 3 legal actions with true 4-rank Q-values `q_a[0..3]`.
+        //    Under exact QRE stationary policy `\pi^*_\alpha(a) \propto \exp(<w, q_a> / (\alpha * rms(w)))`,
+        //    `V_base = \sum_a \pi^*_\alpha(a) q_a`, and if `G_4 == q_a` (converged expected return),
+        //    `\tilde{A}(a; \alpha)` MUST vanish identically (`< 1e-6`) for EVERY action `a` and EVERY `q_boost_mix`!
+        let rw = RankWeights::TENHOU;
+        let alpha = 0.25f32;
+        let rms_w = rw.rms();
+        let q_actions: [[f32; 4]; 3] = [
+            [0.35, 0.15, -0.10, -0.40],
+            [0.10, 0.20, 0.05, -0.35],
+            [-0.25, -0.05, 0.10, 0.20],
+        ];
+        let u_actions: [f32; 3] = std::array::from_fn(|a| {
+            (rw.0[0] * q_actions[a][0]
+                + rw.0[1] * q_actions[a][1]
+                + rw.0[2] * q_actions[a][2]
+                + rw.0[3] * q_actions[a][3])
+                / rms_w
+        });
+        let max_logit = u_actions
+            .iter()
+            .map(|&u| u / alpha)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let exps: [f32; 3] = std::array::from_fn(|a| ((u_actions[a] / alpha) - max_logit).exp());
+        let sum_exp: f32 = exps.iter().sum();
+        let pi_star: [f32; 3] = std::array::from_fn(|a| exps[a] / sum_exp);
+        let ln_pi: [f32; 3] = std::array::from_fn(|a| pi_star[a].ln());
+        let entropy: f32 = -pi_star
+            .iter()
+            .zip(ln_pi.iter())
+            .map(|(&p, &lp)| p * lp)
+            .sum::<f32>();
+
+        let mut v_base0 = [0.0f32; 4];
+        for a in 0..3 {
+            for r in 0..4 {
+                v_base0[r] += pi_star[a] * q_actions[a][r];
+            }
+        }
+        assert!(v_base0.iter().sum::<f32>().abs() < 1e-6);
+
+        for &beta_q in &[0.0f32, 0.50, 1.0] {
+            let mut expected_adv = 0.0f32;
+            for a in 0..3 {
+                // Frame 0: active (`is_forced = false`), Frame 1: passive (`is_forced = true`) -> telescopes `G_0 == G_1 == q_actions[a]`!
+                let (g4, adv) = compute_soft_vrpo_kyoku_targets_qboost(
+                    rw,
+                    alpha,
+                    &[false, true],
+                    &[v_base0, [0.1, -0.2, 0.3, -0.2]],
+                    &[q_actions[a], [0.0; 4]],
+                    &[ln_pi[a], 0.0],
+                    &[entropy, 0.0],
+                    q_actions[a],
+                    None,
+                    0.0,
+                    0.99,
+                    0.95,
+                    beta_q,
+                    None,
+                );
+                for r in 0..4 {
+                    assert!(
+                        (g4[0][r] - q_actions[a][r]).abs() < 1e-6,
+                        "passive frame telescoping failed at r={r}"
+                    );
+                }
+                assert!(
+                    adv[0].abs() < 1e-5,
+                    "QRE fixed-point invariance violated for beta_q={beta_q}, action={a}: adv={}",
+                    adv[0]
+                );
+                assert_eq!(adv[1], 0.0);
+
+                // Also test non-converged `G_4(a) != Q_oracle(a)` (`G_4(a) = Q_oracle(a) + \Delta(a)` with
+                // `\sum_a \pi^*(a) \Delta(a) = 0`, while `Q_oracle` uses arbitrary un-converged Dueling `q_unconv(a)`):
+                // `\sum_a \pi^*(a) \tilde{A}(a)` MUST remain `0.0` for EVERY `beta_q`!
+                let raw_pert = match a {
+                    0 => [0.18f32, -0.06, -0.04, -0.08],
+                    1 => [-0.12f32, 0.08, 0.02, 0.02],
+                    _ => [0.05f32, -0.09, 0.06, -0.02],
+                };
+                let mean_pert: [f32; 4] = std::array::from_fn(|r| {
+                    pi_star[0] * [0.18f32, -0.06, -0.04, -0.08][r]
+                        + pi_star[1] * [-0.12f32, 0.08, 0.02, 0.02][r]
+                        + pi_star[2] * [0.05f32, -0.09, 0.06, -0.02][r]
+                });
+                let term_other: [f32; 4] =
+                    std::array::from_fn(|r| q_actions[a][r] + (raw_pert[r] - mean_pert[r]));
+                let q_unconv: [f32; 4] =
+                    std::array::from_fn(|r| v_base0[r] - 0.7 * (raw_pert[r] - mean_pert[r]));
+                let (_, adv_nc) = compute_soft_vrpo_kyoku_targets_qboost(
+                    rw,
+                    alpha,
+                    &[false],
+                    &[v_base0],
+                    &[q_unconv],
+                    &[ln_pi[a]],
+                    &[entropy],
+                    term_other,
+                    None,
+                    0.0,
+                    1.0,
+                    0.95,
+                    beta_q,
+                    None,
+                );
+                expected_adv += pi_star[a] * adv_nc[0];
+            }
+            assert!(
+                expected_adv.abs() < 1e-5,
+                "policy-weighted zero-mean expectation failed for beta_q={beta_q}: {expected_adv}"
+            );
+        }
+
+        // 2) Off-Policy Retrace(`\lambda`) Truncation `\rho_{t+1} = \min(1, \exp(\ln \pi_{now} - \ln \pi_{beh}))`:
+        //    When `\ln \pi_{now}(a_1) = -3.0` and `\ln \pi_{beh}(a_1) = -1.0`, `\rho_1 = \exp(-2.0) < 1.0` shrinks trace `G_1 - Q_1`,
+        //    whereas when `\ln \pi_{now}(a_1) = -0.5 > \ln \pi_{beh}(a_1) = -1.5`, `\rho_1` clips cleanly at `1.0`!
+        let v_seq = [[0.0f32; 4], [0.10, 0.0, -0.10, 0.0]];
+        let q_seq = [[0.0f32; 4], [-0.10, 0.0, 0.10, 0.0]];
+        let term = [0.50f32, 0.0, -0.50, 0.0];
+        let (g_on, _) = compute_soft_vrpo_kyoku_targets_qboost(
+            rw,
+            0.01,
+            &[false, false],
+            &v_seq,
+            &q_seq,
+            &[-1.0, -0.5],
+            &[0.5, 0.5],
+            term,
+            None,
+            0.0,
+            1.0,
+            0.90,
+            0.50,
+            None,
+        );
+        let (g_clipped_1, _) = compute_soft_vrpo_kyoku_targets_qboost(
+            rw,
+            0.01,
+            &[false, false],
+            &v_seq,
+            &q_seq,
+            &[-1.0, -0.5],
+            &[0.5, 0.5],
+            term,
+            None,
+            0.0,
+            1.0,
+            0.90,
+            0.50,
+            Some(&[-1.0, -1.5]),
+        );
+        assert!(
+            (g_on[0][0] - g_clipped_1[0][0]).abs() < 1e-6,
+            "Retrace rho > 1 must clip identically to on-policy rho = 1"
+        );
+        let (g_shrunk, _) = compute_soft_vrpo_kyoku_targets_qboost(
+            rw,
+            0.01,
+            &[false, false],
+            &v_seq,
+            &q_seq,
+            &[-1.0, -3.0],
+            &[0.5, 0.5],
+            term,
+            None,
+            0.0,
+            1.0,
+            0.90,
+            0.50,
+            Some(&[-1.0, -1.0]),
+        );
+        let expected_g0 = v_seq[1][0] + 0.90 * (-2.0f32).exp() * (term[0] - q_seq[1][0]);
+        assert!((g_shrunk[0][0] - expected_g0).abs() < 1e-6);
+
+        // 3) Continuous Zero-Sum Raw-Score Shaping (`compute_terminal_v_dp_with_score_bonus`):
+        //    Verify row zero-sum, table zero-sum, Sanma slot-3/seat-3 zero lock, and exact `<w, v_dp[s]> == u_rank[s] + \kappa*(S_s - \bar{S})/10000`!
+        let kappa = 0.25f32;
+        for (rules, scores, kyotaku) in [
+            (
+                RulesetConfig::tenhou_hanchan(),
+                [48_200, 26_800, 19_000, 5_000],
+                1u8,
+            ),
+            (
+                RulesetConfig::m_league(),
+                [35_000, 35_000, 20_000, 9_000],
+                1u8,
+            ),
+            (
+                RulesetConfig::tenhou_sanma_hanchan(),
+                [61_000, 38_000, 5_000, 0],
+                1u8,
+            ),
+        ] {
+            let p_cnt = rules.active_players();
+            let shaped = compute_terminal_v_dp_with_score_bonus(&rules, scores, kyotaku, kappa);
+            let mut rules_with_bonus = rules;
+            rules_with_bonus.point_bonus_per_10k += kappa;
+            let (_, exact_utils) = rules_with_bonus.settle_final_game(scores, kyotaku);
+
+            for r in 0..4 {
+                let col_sum: f32 = shaped[..p_cnt].iter().map(|row| row[r]).sum();
+                assert!(
+                    col_sum.abs() < 1e-5,
+                    "table column zero-sum violated at r={r}: {col_sum}"
+                );
+            }
+            for s in 0..p_cnt {
+                let row_sum: f32 = shaped[s].iter().sum();
+                assert!(
+                    row_sum.abs() < 1e-6,
+                    "row zero-sum violated at s={s}: {row_sum}"
+                );
+                if p_cnt == 3 {
+                    assert_eq!(shaped[s][3], 0.0);
+                }
+                let w = rules.rank_weights.0;
+                let dot_u = w[0] * shaped[s][0]
+                    + w[1] * shaped[s][1]
+                    + w[2] * shaped[s][2]
+                    + w[3] * shaped[s][3];
+                assert!(
+                    (dot_u - exact_utils[s]).abs() < 1e-5,
+                    "dot(w, shaped_v_dp[{s}]) = {dot_u} != exact_util {}",
+                    exact_utils[s]
+                );
+            }
+            if p_cnt == 3 {
+                assert_eq!(shaped[3], [0.0; 4]);
+            }
+        }
+
+        // 4) Pre-Temporal `resume/` Checkpoint Optimizer State Upgrade + 3-Step Critic Replay `run_v2_vrpo`!
+        let tmp = unique_test_dir("pre_temporal_resume_and_qboost");
+        let save_dir = tmp.join("ckpt");
+        let out_p = tmp.join("out.safetensors");
+        let base_cfg = V2VrpoConfig {
+            distill_epochs: 0,
+            warmup_critic_epochs: 0,
+            epochs: 1,
+            games_per_epoch: 1,
+            microbatch_kyokus: 2,
+            grad_accum_steps: 1,
+            ppo_epochs_per_rollout: 1,
+            critic_epochs_per_rollout: 1,
+            critic_replay_kyokus: 32,
+            q_boost_mix: 0.50,
+            raw_score_bonus_per_10k: 0.25,
+            model_config: ModelConfig::tiny_smoke(ModelGeneration::V2),
+            allow_pure_cpu_smoke: true,
+            eval_interval: 0,
+            checkpoint_interval: 1,
+            save_dir: Some(save_dir.clone()),
+            output_path: out_p.clone(),
+            ..V2VrpoConfig::default()
+        };
+        let r1 = run_v2_vrpo(&base_cfg).unwrap();
+        assert_eq!(r1.epochs_completed, 1);
+
+        // Simulate a pre-temporal `resume/` checkpoint on disk by stripping `.temporal.` tensors from
+        // `master.safetensors`, `ema.safetensors`, `optim_exp_avg.safetensors`, `optim_exp_avg_sq.safetensors`, and `param_steps`!
+        let resume_dir = save_dir.join("resume");
+        let is_ora_temp =
+            |name: &str| name.starts_with("ftt.q_oracle.blocks.") && name.contains(".temporal.");
+        let full_master =
+            JanriWeights::load_safetensors(&resume_dir.join("master.safetensors")).unwrap();
+        let kept_indices: Vec<usize> = full_master
+            .tensors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (!is_ora_temp(&t.name)).then_some(i))
+            .collect();
+        assert_eq!(kept_indices.len() + 10, full_master.tensors.len());
+
+        for fname in [
+            "master.safetensors",
+            "ema.safetensors",
+            "optim_exp_avg.safetensors",
+            "optim_exp_avg_sq.safetensors",
+        ] {
+            let p = resume_dir.join(fname);
+            let mut w = JanriWeights::load_safetensors(&p).unwrap();
+            w.tensors.retain(|t| !is_ora_temp(&t.name));
+            let bytes = w
+                .to_safetensors_bytes(SafetensorsDtype::F32, false)
+                .unwrap();
+            std::fs::write(&p, bytes).unwrap();
+        }
+        let meta_p = rl_resume_meta_path(&save_dir);
+        let mut meta: RlCheckpointMeta =
+            serde_json::from_str(&std::fs::read_to_string(&meta_p).unwrap()).unwrap();
+        meta.param_steps = kept_indices
+            .iter()
+            .map(|&i| meta.param_steps[i].max(7))
+            .collect();
+        std::fs::write(&meta_p, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+        // Verify `try_load_rl_checkpoint` upgrades `param_steps`, zeros `exp_avg` & `exp_avg_sq` on `.temporal.`,
+        // and `run_v2_vrpo --resume` runs Epochs 2 & 3 cleanly with Cross-Epoch Critic Replay!
+        let upgraded = try_load_rl_checkpoint(&save_dir).unwrap().unwrap();
+        assert_eq!(
+            upgraded.optim_state.param_steps.len(),
+            full_master.tensors.len()
+        );
+        for (idx, t) in upgraded.master_weights.tensors.iter().enumerate() {
+            if is_ora_temp(&t.name) {
+                assert_eq!(upgraded.optim_state.param_steps[idx], 0);
+                assert!(
+                    upgraded.optim_state.exp_avg.tensors[idx]
+                        .data
+                        .iter()
+                        .all(|&v| v == 0.0)
+                );
+                assert!(
+                    upgraded.optim_state.exp_avg_sq.tensors[idx]
+                        .data
+                        .iter()
+                        .all(|&v| v == 0.0)
+                );
+            } else {
+                assert!(upgraded.optim_state.param_steps[idx] >= 7);
+            }
+        }
+
+        let r2 = run_v2_vrpo(&V2VrpoConfig {
+            epochs: 2,
+            resume: true,
+            ..base_cfg
+        })
+        .unwrap();
+        assert_eq!(r2.epochs_completed, 2);
+        assert_eq!(r2.vrpo_rl_epochs_run, 1);
+        assert!(r2.final_metrics.q_oracle_loss.is_finite());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_v2_compact_kyoku_streaming_replay_bit_exact_4p_and_sanma() {
+        assert!(
+            std::mem::size_of::<janri_arena::V2CompactSeatKyoku>() <= 512,
+            "V2CompactSeatKyoku struct size {} exceeds 512B budget",
+            std::mem::size_of::<janri_arena::V2CompactSeatKyoku>()
+        );
+
+        for is_sanma in [false, true] {
+            let mut mc = ModelConfig::tiny_smoke(ModelGeneration::V2);
+            mc.num_players = if is_sanma { 3 } else { 4 };
+            let weights = JanriWeights::init(mc.clone(), 4242);
+            let eng = std::sync::Arc::new(
+                janri_nn::InferenceEngine::from_weights(weights, false, false).unwrap(),
+            );
+            let sp_cfg = janri_arena::V2SelfPlayConfig {
+                num_games: 2,
+                collect_oracle_obs: true,
+                ruleset_mix: janri_arena::RulesetMixConfig {
+                    is_sanma,
+                    ..janri_arena::RulesetMixConfig::default()
+                },
+                base_seed: 98_765,
+                raw_score_bonus_per_10k: 0.25,
+                ..janri_arena::V2SelfPlayConfig::default()
+            };
+
+            let (eager_eps, eager_stats) =
+                janri_arena::run_v2_self_play_games_updating_league(&eng, None, &sp_cfg).unwrap();
+            let (compact_kys, compact_stats) =
+                janri_arena::run_v2_self_play_compact_kyokus_updating_league(&eng, None, &sp_cfg)
+                    .unwrap();
+
+            assert_eq!(eager_stats.games_completed, compact_stats.games_completed);
+            assert_eq!(eager_stats.kyokus_completed, compact_stats.kyokus_completed);
+            assert_eq!(eager_stats.total_steps, compact_stats.total_steps);
+            assert_eq!(eager_stats.active_steps, compact_stats.active_steps);
+
+            let eager_flat: Vec<_> = eager_eps.into_iter().flat_map(|ep| ep.kyokus).collect();
+            assert_eq!(eager_flat.len(), compact_kys.len());
+            assert!(!compact_kys.is_empty());
+
+            for (ek, ck_handle) in eager_flat.iter().zip(compact_kys.iter()) {
+                assert_eq!(ck_handle.frame_count as usize, ek.frames.len());
+                assert_eq!(ck_handle.active_frame_count as usize, ek.active_frames());
+                let mk = ck_handle.materialize();
+                assert_eq!(mk.game_id, ek.game_id);
+                assert_eq!(mk.seat, ek.seat);
+                assert_eq!(mk.kyoku_seq, ek.kyoku_seq);
+                assert_eq!(mk.alpha.to_bits(), ek.alpha.to_bits());
+                assert_eq!(mk.rank_weights, ek.rank_weights);
+                assert_eq!(mk.start_table_obs, ek.start_table_obs);
+                assert_eq!(mk.post_kyoku_table_obs_4seat, ek.post_kyoku_table_obs_4seat);
+                assert_eq!(mk.terminal_v_dp, ek.terminal_v_dp);
+                assert_eq!(mk.ending_class, ek.ending_class);
+                assert_eq!(mk.frames.len(), ek.frames.len());
+                for (mf, ef) in mk.frames.iter().zip(ek.frames.iter()) {
+                    assert_eq!(mf.obs.cells, ef.obs.cells);
+                    assert_eq!(mf.obs.cont, ef.obs.cont);
+                    assert_eq!(mf.obs.alpha.to_bits(), ef.obs.alpha.to_bits());
+                    assert_eq!(mf.legal_mask, ef.legal_mask);
+                    assert_eq!(mf.executed_action, ef.executed_action);
+                    assert_eq!(mf.is_forced, ef.is_forced);
+                    assert_eq!(
+                        mf.worker_old_log_prob.to_bits(),
+                        ef.worker_old_log_prob.to_bits()
+                    );
+                    assert_eq!(mf.aux_wait, ef.aux_wait);
+                    assert_eq!(mf.aux_own, ef.aux_own);
+                    assert_eq!(mf.aux_danger, ef.aux_danger);
+                    let m_ora = mf.ora_obs.as_ref().unwrap();
+                    let e_ora = ef.ora_obs.as_ref().unwrap();
+                    assert_eq!(m_ora.spatial, e_ora.spatial);
+                    assert_eq!(m_ora.global, e_ora.global);
+                }
+            }
+        }
+
+        // Exercise multi-sub-window (`accum_k = 20 > window_mbs = 16`) streaming replay + sparse `legal_old_probs`
+        let tmp = unique_test_dir("compact_streaming_window_vrpo");
+        let rep = run_v2_vrpo(&V2VrpoConfig {
+            distill_epochs: 0,
+            warmup_critic_epochs: 0,
+            epochs: 2,
+            games_per_epoch: 1,
+            microbatch_kyokus: 1,
+            grad_accum_steps: 20,
+            ppo_epochs_per_rollout: 1,
+            critic_epochs_per_rollout: 1,
+            critic_replay_kyokus: 64,
+            model_config: ModelConfig::tiny_smoke(ModelGeneration::V2),
+            allow_pure_cpu_smoke: true,
+            eval_interval: 0,
+            checkpoint_interval: 0,
+            save_dir: None,
+            output_path: tmp.join("out.safetensors"),
+            ..V2VrpoConfig::default()
+        })
+        .unwrap();
+        assert_eq!(rep.epochs_completed, 2);
+        assert!(rep.final_metrics.policy_loss.is_finite());
+        assert!(rep.final_metrics.q_oracle_loss.is_finite());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

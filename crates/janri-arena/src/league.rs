@@ -64,14 +64,14 @@ pub struct SeatAssignmentConfig {
 }
 
 impl SeatAssignmentConfig {
-    /// Default `Janri v2` Soft-VRPO self-play / PFSP balance (`80%` learner seat probability, `~20%` PFSP historical snapshots, `4` active cohort).
+    /// Default `Janri v2` Soft-VRPO self-play / PFSP balance (`85%` current QRE self-play seat probability, `~15%` recent PFSP historical snapshots, `2` active cohort).
     pub const fn v2_vrpo() -> Self {
         Self {
-            self_play_seat_prob: 0.80,
+            self_play_seat_prob: 0.85,
             pfsp_power: 2.0,
             min_learner_seats: 1,
             examiner_floor_prob: 0.20,
-            active_cohort_size: 4,
+            active_cohort_size: 2,
         }
     }
 
@@ -121,7 +121,18 @@ pub struct LeagueSamplingSpec {
 impl LeagueSamplingSpec {
     /// Sample `(opp_indices, is_learner)` identically to [`OpponentLeague::sample_table_opponents`].
     pub fn sample_table_opponents(&self, rng: &mut impl Rng) -> ([Option<usize>; 4], [bool; 4]) {
+        self.sample_table_opponents_for_players(4, rng)
+    }
+
+    /// Sample `(opp_indices, is_learner)` for `num_players` active seats (`3` in Sanma, `4` in 4P),
+    /// keeping dummy seat `3` fixed to `(None, false)` when `num_players == 3`.
+    pub fn sample_table_opponents_for_players(
+        &self,
+        num_players: u8,
+        rng: &mut impl Rng,
+    ) -> ([Option<usize>; 4], [bool; 4]) {
         sample_table_opponents_from_probs(
+            num_players,
             self.min_learner_seats,
             self.self_play_seat_prob,
             self.entry_models.len(),
@@ -132,21 +143,27 @@ impl LeagueSamplingSpec {
 }
 
 fn sample_table_opponents_from_probs(
+    num_players: u8,
     min_learner_seats: usize,
     self_play_seat_prob: f32,
     num_entries: usize,
     weights: &[f64],
     rng: &mut impl Rng,
 ) -> ([Option<usize>; 4], [bool; 4]) {
-    let min_learners = min_learner_seats.min(4);
-    if num_entries == 0 || min_learners >= 4 || self_play_seat_prob >= 1.0 {
-        return ([None; 4], [true; 4]);
+    let p_cnt = if num_players == 3 { 3usize } else { 4usize };
+    let min_learners = min_learner_seats.min(p_cnt);
+    if num_entries == 0 || min_learners >= p_cnt || self_play_seat_prob >= 1.0 {
+        let mut all_learners = [false; 4];
+        for flag in &mut all_learners[..p_cnt] {
+            *flag = true;
+        }
+        return ([None; 4], all_learners);
     }
 
     let p_self = self_play_seat_prob.clamp(0.0, 1.0);
     let mut is_learner = [false; 4];
     let mut learner_count = 0usize;
-    for flag in &mut is_learner {
+    for flag in &mut is_learner[..p_cnt] {
         if rng.random::<f32>() < p_self {
             *flag = true;
             learner_count += 1;
@@ -156,7 +173,7 @@ fn sample_table_opponents_from_probs(
     if learner_count < min_learners {
         let mut non_learners = [0usize; 4];
         let mut n_non = 0usize;
-        for (s, &flag) in is_learner.iter().enumerate() {
+        for (s, &flag) in is_learner[..p_cnt].iter().enumerate() {
             if !flag {
                 non_learners[n_non] = s;
                 n_non += 1;
@@ -170,13 +187,13 @@ fn sample_table_opponents_from_probs(
         }
     }
 
-    if is_learner == [true; 4] {
+    if is_learner[..p_cnt].iter().all(|&b| b) {
         return ([None; 4], is_learner);
     }
 
     let total_w: f64 = weights.iter().sum();
     let mut opp_indices = [None; 4];
-    for seat in 0..4 {
+    for seat in 0..p_cnt {
         if !is_learner[seat] {
             let chosen = if total_w > 0.0 {
                 let target = rng.random::<f64>() * total_w;
@@ -772,18 +789,30 @@ impl OpponentLeague {
         false
     }
 
-    /// Sample 4-seat table assignment `(opp_indices, is_learner)`:
-    /// - If the league is empty, all 4 seats are assigned to the learner (`([None; 4], [true; 4])`).
-    /// - Otherwise each seat is assigned to the learner with probability `self_play_seat_prob`
-    ///   (guaranteeing at least `min_learner_seats.min(4)` uniformly chosen learner seats),
-    ///   and non-learner seats sample historical opponents via PFSP weighting.
+    /// Sample 4-seat table assignment `(opp_indices, is_learner)`.
     pub fn sample_table_opponents(&self, rng: &mut impl Rng) -> ([Option<usize>; 4], [bool; 4]) {
-        let min_learners = self.cfg.min_learner_seats.min(4);
-        if self.entries.is_empty() || min_learners >= 4 || self.cfg.self_play_seat_prob >= 1.0 {
-            return ([None; 4], [true; 4]);
+        self.sample_table_opponents_for_players(4, rng)
+    }
+
+    /// Sample table assignment `(opp_indices, is_learner)` for `num_players` active seats (`3` or `4`),
+    /// leaving dummy seat `3` as `(None, false)` when `num_players == 3`.
+    pub fn sample_table_opponents_for_players(
+        &self,
+        num_players: u8,
+        rng: &mut impl Rng,
+    ) -> ([Option<usize>; 4], [bool; 4]) {
+        let p_cnt = if num_players == 3 { 3usize } else { 4usize };
+        let min_learners = self.cfg.min_learner_seats.min(p_cnt);
+        if self.entries.is_empty() || min_learners >= p_cnt || self.cfg.self_play_seat_prob >= 1.0 {
+            let mut all_learners = [false; 4];
+            for flag in &mut all_learners[..p_cnt] {
+                *flag = true;
+            }
+            return ([None; 4], all_learners);
         }
         let weights = self.sampling_probabilities();
         sample_table_opponents_from_probs(
+            num_players,
             self.cfg.min_learner_seats,
             self.cfg.self_play_seat_prob,
             self.entries.len(),
@@ -800,9 +829,21 @@ impl OpponentLeague {
         is_learner: &[bool; 4],
         final_ranks: [u8; 4],
     ) {
+        self.record_game_outcome_by_ids_for_players(4, opp_ids, is_learner, final_ranks);
+    }
+
+    /// Record final `num_players`-seat game rankings resolving opponent seats by snapshot `id`.
+    pub fn record_game_outcome_by_ids_for_players(
+        &mut self,
+        num_players: u8,
+        opp_ids: &[Option<&str>; 4],
+        is_learner: &[bool; 4],
+        final_ranks: [u8; 4],
+    ) {
+        let p_cnt = if num_players == 3 { 3usize } else { 4usize };
         let mut resolved = [None; 4];
         let mut any_missing_retired = false;
-        for s in 0..4 {
+        for s in 0..p_cnt {
             if !is_learner[s]
                 && let Some(target_id) = opp_ids[s]
             {
@@ -814,16 +855,25 @@ impl OpponentLeague {
             }
         }
         if !any_missing_retired {
-            self.record_game_outcome(&resolved, is_learner, final_ranks);
+            self.record_game_outcome_for_players(num_players, &resolved, is_learner, final_ranks);
         }
     }
 
-    /// Record final 4-player game rankings (`0` = 1st place .. `3` = 4th place), updating:
-    /// 1. `games_played` for each participating historical snapshot,
-    /// 2. `win_score_ema` (learner's pairwise win score in `[0, 1]` against each participating snapshot),
-    /// 3. Zero-sum-conserving 4-player pairwise Elo across all 6 seat pairs `(i, j)`.
+    /// Record final 4-player game rankings (`0` = 1st place .. `3` = 4th place).
     pub fn record_game_outcome(
         &mut self,
+        opp_indices: &[Option<usize>; 4],
+        is_learner: &[bool; 4],
+        final_ranks: [u8; 4],
+    ) {
+        self.record_game_outcome_for_players(4, opp_indices, is_learner, final_ranks);
+    }
+
+    /// Record final `num_players`-seat game rankings (`3` in Sanma, `4` in 4P), strictly excluding
+    /// dummy `seat 3` when `num_players == 3`.
+    pub fn record_game_outcome_for_players(
+        &mut self,
+        num_players: u8,
         opp_indices: &[Option<usize>; 4],
         is_learner: &[bool; 4],
         final_ranks: [u8; 4],
@@ -834,8 +884,11 @@ impl OpponentLeague {
             Snapshot(usize),
         }
 
+        let p_cnt = if num_players == 3 { 3usize } else { 4usize };
+        let elo_k = if p_cnt == 3 { 12.0 } else { PAIRWISE_ELO_K };
+
         let mut seats = [Participant::Learner; 4];
-        for s in 0..4 {
+        for s in 0..p_cnt {
             if !is_learner[s]
                 && let Some(idx) = opp_indices[s]
                 && idx < self.entries.len()
@@ -844,35 +897,32 @@ impl OpponentLeague {
             }
         }
 
-        // 1. Snapshot current ratings before computing the 6 pairwise Elo updates.
         let rating_of = |p: Participant, learner_elo: f64, entries: &[LeagueEntry]| -> f64 {
             match p {
                 Participant::Learner => learner_elo,
                 Participant::Snapshot(idx) => entries[idx].elo,
             }
         };
-        let seat_elos: [f64; 4] = [
-            rating_of(seats[0], self.learner_elo, &self.entries),
-            rating_of(seats[1], self.learner_elo, &self.entries),
-            rating_of(seats[2], self.learner_elo, &self.entries),
-            rating_of(seats[3], self.learner_elo, &self.entries),
-        ];
+        let mut seat_elos = [0.0_f64; 4];
+        for s in 0..p_cnt {
+            seat_elos[s] = rating_of(seats[s], self.learner_elo, &self.entries);
+        }
 
         let mut seat_elo_deltas = [0.0_f64; 4];
-        for i in 0..4 {
-            for j in (i + 1)..4 {
+        for i in 0..p_cnt {
+            for j in (i + 1)..p_cnt {
                 if seats[i] == seats[j] {
                     continue;
                 }
                 let expected_i = 1.0 / (1.0 + 10.0_f64.powf((seat_elos[j] - seat_elos[i]) / 400.0));
                 let actual_i = pairwise_rank_score(final_ranks[i], final_ranks[j]);
-                let delta = PAIRWISE_ELO_K * (actual_i - expected_i);
+                let delta = elo_k * (actual_i - expected_i);
                 seat_elo_deltas[i] += delta;
                 seat_elo_deltas[j] -= delta;
             }
         }
 
-        for s in 0..4 {
+        for s in 0..p_cnt {
             match seats[s] {
                 Participant::Learner => {
                     self.learner_elo += seat_elo_deltas[s];
@@ -883,11 +933,9 @@ impl OpponentLeague {
             }
         }
 
-        // 2. Update `games_played` (once per participating snapshot per game) and `win_score_ema`
-        //    (learner's mean pairwise win score against each participating snapshot in this game).
         let mut learner_seats = [0usize; 4];
         let mut n_learners = 0usize;
-        for (s, &p) in seats.iter().enumerate() {
+        for (s, &p) in seats[..p_cnt].iter().enumerate() {
             if p == Participant::Learner {
                 learner_seats[n_learners] = s;
                 n_learners += 1;
@@ -896,7 +944,7 @@ impl OpponentLeague {
 
         let mut seen_snapshots = [usize::MAX; 4];
         let mut n_seen = 0usize;
-        for s in 0..4 {
+        for s in 0..p_cnt {
             let Participant::Snapshot(idx) = seats[s] else {
                 continue;
             };
@@ -911,7 +959,7 @@ impl OpponentLeague {
             if n_learners > 0 {
                 let mut sum_learner_score = 0.0_f64;
                 let mut pair_cnt = 0usize;
-                for (opp_s, &opp_p) in seats.iter().enumerate() {
+                for (opp_s, &opp_p) in seats[..p_cnt].iter().enumerate() {
                     if opp_p == Participant::Snapshot(idx) {
                         for &lrn_s in &learner_seats[..n_learners] {
                             sum_learner_score +=

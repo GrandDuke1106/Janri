@@ -56,13 +56,47 @@ fn combine_final_with_head(a: &[u8; 10], b: &[u8; 10], needed_mentsu: usize) -> 
     best
 }
 
-/// Exact normal-form (`(4 - num_melds)` mentsu + 1 pair) shanten (`-1..=8`).
+/// Exact O(1) branchless group distance vector `[u8; 10]` for 3-player Sanma Manzu (`1m` and `9m` only,
+/// `2m..8m` capacity `0` -> zero sequences possible, at most `2` triplets `111m + 999m` and `1` pair).
+#[inline(always)]
+fn sanma_man_cost(c0: u8, c8: u8) -> [u8; 10] {
+    let p0 = 2u8.saturating_sub(c0);
+    let p8 = 2u8.saturating_sub(c8);
+    let k0 = 3u8.saturating_sub(c0);
+    let k8 = 3u8.saturating_sub(c8);
+    [
+        0,                      // m=0, p=0
+        p0.min(p8),             // m=0, p=1
+        k0.min(k8),             // m=1, p=0
+        (k0 + p8).min(p0 + k8), // m=1, p=1
+        k0 + k8,                // m=2, p=0
+        INF_COST,               // m=2, p=1 (impossible: only 2 distinct Manzu tiles exist!)
+        INF_COST,               // m=3, p=0
+        INF_COST,               // m=3, p=1
+        INF_COST,               // m=4, p=0
+        INF_COST,               // m=4, p=1
+    ]
+}
+
+/// Exact normal-form (`(4 - num_melds)` mentsu + 1 pair) shanten (`-1..=8`) for 4-player Riichi.
 #[inline]
 pub fn normal_shanten(counts: &[u8; 34], num_melds: usize) -> i8 {
+    normal_shanten_for_players(counts, num_melds, 4)
+}
+
+/// Exact normal-form (`(4 - num_melds)` mentsu + 1 pair) shanten (`-1..=8`) for `num_players` (`4` or `3`).
+#[inline]
+pub fn normal_shanten_for_players(counts: &[u8; 34], num_melds: usize, num_players: u8) -> i8 {
     debug_assert!(num_melds <= 4);
     let needed = 4 - num_melds;
     let tbl = tables();
-    let d0 = &tbl.suit[encode_base5(&counts[0..9])];
+    let sanma_d0;
+    let d0: &[u8; 10] = if num_players == 3 {
+        sanma_d0 = sanma_man_cost(counts[0], counts[8]);
+        &sanma_d0
+    } else {
+        &tbl.suit[encode_base5(&counts[0..9])]
+    };
     let d1 = &tbl.suit[encode_base5(&counts[9..18])];
     let d2 = &tbl.suit[encode_base5(&counts[18..27])];
     let d3 = &tbl.honor[encode_base5(&counts[27..34])];
@@ -112,7 +146,17 @@ pub fn kokushi_shanten(counts: &[u8; 34]) -> i8 {
 /// Full shanten breakdown across all legal hand structures (`num_melds` includes Ankan as well as open melds).
 #[inline]
 pub fn compute_shanten_breakdown(counts: &[u8; 34], num_melds: usize) -> ShantenBreakdown {
-    let normal = normal_shanten(counts, num_melds);
+    compute_shanten_breakdown_for_players(counts, num_melds, 4)
+}
+
+/// Full shanten breakdown across all legal hand structures for `num_players` (`4` or `3`).
+#[inline]
+pub fn compute_shanten_breakdown_for_players(
+    counts: &[u8; 34],
+    num_melds: usize,
+    num_players: u8,
+) -> ShantenBreakdown {
+    let normal = normal_shanten_for_players(counts, num_melds, num_players);
     if num_melds == 0 {
         let chiitoi = chiitoitsu_shanten(counts);
         let kokushi = kokushi_shanten(counts);
@@ -136,22 +180,49 @@ pub fn compute_shanten_breakdown(counts: &[u8; 34], num_melds: usize) -> Shanten
 /// Overall minimum shanten (`-1` = winning 14-tile hand, `0` = tenpai, `1..=8`).
 #[inline]
 pub fn compute_shanten(counts: &[u8; 34], num_melds: usize) -> i8 {
-    compute_shanten_breakdown(counts, num_melds).min_shanten
+    compute_shanten_breakdown_for_players(counts, num_melds, 4).min_shanten
+}
+
+/// Overall minimum shanten (`-1` = winning 14-tile hand, `0` = tenpai, `1..=8`) for `num_players` (`4` or `3`).
+#[inline]
+pub fn compute_shanten_for_players(counts: &[u8; 34], num_melds: usize, num_players: u8) -> i8 {
+    compute_shanten_breakdown_for_players(counts, num_melds, num_players).min_shanten
 }
 
 /// Fast simultaneous computation of current shanten and exact 34-tile advancing ukeire/wait bitmask.
 /// When `shanten == 0` on a `(3M + 1)`-tile hand, `ukeire_mask` is the exact **Tenpai Winning Wait Mask**!
 pub fn compute_shanten_and_ukeire(counts: &[u8; 34], num_melds: usize) -> ShantenAndUkeire {
+    compute_shanten_and_ukeire_for_players(counts, num_melds, 4)
+}
+
+/// Fast simultaneous computation of current shanten and exact 34-tile advancing ukeire/wait bitmask
+/// for `num_players` (`4` or `3`; in 3-player Sanma `2m..8m` sequences and ukeire bits `1..=7` are blocked).
+pub fn compute_shanten_and_ukeire_for_players(
+    counts: &[u8; 34],
+    num_melds: usize,
+    num_players: u8,
+) -> ShantenAndUkeire {
     debug_assert!(num_melds <= 4);
+    let is_sanma = num_players == 3;
     let needed = 4 - num_melds;
     let tbl = tables();
 
-    let idx0 = encode_base5(&counts[0..9]);
+    let idx0 = if is_sanma {
+        0
+    } else {
+        encode_base5(&counts[0..9])
+    };
     let idx1 = encode_base5(&counts[9..18]);
     let idx2 = encode_base5(&counts[18..27]);
     let idx3 = encode_base5(&counts[27..34]);
 
-    let d0 = &tbl.suit[idx0];
+    let sanma_d0;
+    let d0: &[u8; 10] = if is_sanma {
+        sanma_d0 = sanma_man_cost(counts[0], counts[8]);
+        &sanma_d0
+    } else {
+        &tbl.suit[idx0]
+    };
     let d1 = &tbl.suit[idx1];
     let d2 = &tbl.suit[idx2];
     let d3 = &tbl.honor[idx3];
@@ -185,13 +256,30 @@ pub fn compute_shanten_and_ukeire(counts: &[u8; 34], num_melds: usize) -> Shante
         let rem2 = merge_cost(&m01, d3, needed);
         let rem3 = merge_cost(&m01, d2, needed);
 
-        for j in 0..9 {
-            if counts[j] < 4 {
-                let cand = &tbl.suit[idx0 + POW5[j]];
-                if combine_final_with_head(cand, &rem0, needed) < normal_dist {
-                    mask |= 1u64 << j;
+        if is_sanma {
+            if counts[0] < 4 {
+                let cand = sanma_man_cost(counts[0] + 1, counts[8]);
+                if combine_final_with_head(&cand, &rem0, needed) < normal_dist {
+                    mask |= 1u64 << 0;
                 }
             }
+            if counts[8] < 4 {
+                let cand = sanma_man_cost(counts[0], counts[8] + 1);
+                if combine_final_with_head(&cand, &rem0, needed) < normal_dist {
+                    mask |= 1u64 << 8;
+                }
+            }
+        } else {
+            for j in 0..9 {
+                if counts[j] < 4 {
+                    let cand = &tbl.suit[idx0 + POW5[j]];
+                    if combine_final_with_head(cand, &rem0, needed) < normal_dist {
+                        mask |= 1u64 << j;
+                    }
+                }
+            }
+        }
+        for j in 0..9 {
             if counts[9 + j] < 4 {
                 let cand = &tbl.suit[idx1 + POW5[j]];
                 if combine_final_with_head(cand, &rem1, needed) < normal_dist {
@@ -228,6 +316,9 @@ pub fn compute_shanten_and_ukeire(counts: &[u8; 34], num_melds: usize) -> Shante
             }
         }
         for (t, &c) in counts.iter().enumerate() {
+            if is_sanma && !Tile34(t as u8).is_sanma_tile() {
+                continue;
+            }
             if c == 1 && pairs < 7 {
                 // Pairing an existing singleton increases pairs by 1 (keeping kinds unchanged).
                 mask |= 1u64 << t;
@@ -264,18 +355,38 @@ pub fn compute_shanten_and_ukeire(counts: &[u8; 34], num_melds: usize) -> Shante
 /// For a `(3M + 1)`-tile hand, returns the 34-bit bitmask of winning tiles (`0` if not tenpai).
 #[inline]
 pub fn tenpai_waits_mask(counts: &[u8; 34], num_melds: usize) -> u64 {
-    let res = compute_shanten_and_ukeire(counts, num_melds);
+    tenpai_waits_mask_for_players(counts, num_melds, 4)
+}
+
+/// For a `(3M + 1)`-tile hand, returns the 34-bit bitmask of winning tiles (`0` if not tenpai) for `num_players`.
+#[inline]
+pub fn tenpai_waits_mask_for_players(counts: &[u8; 34], num_melds: usize, num_players: u8) -> u64 {
+    let res = compute_shanten_and_ukeire_for_players(counts, num_melds, num_players);
     if res.shanten == 0 { res.ukeire_mask } else { 0 }
 }
 
 /// For a `(3M + 2)`-tile hand (14 tiles when closed), returns a 34-bit bitmask of tiles `t`
 /// present in `counts` such that discarding `t` leaves the hand in tenpai (`shanten == 0`).
 pub fn tenpai_discards_mask(counts: &mut [u8; 34], num_melds: usize) -> u64 {
+    tenpai_discards_mask_for_players(counts, num_melds, 4)
+}
+
+/// For a `(3M + 2)`-tile hand (14 tiles when closed), returns a 34-bit bitmask of tiles `t`
+/// present in `counts` such that discarding `t` leaves the hand in tenpai (`shanten == 0`) for `num_players`.
+pub fn tenpai_discards_mask_for_players(
+    counts: &mut [u8; 34],
+    num_melds: usize,
+    num_players: u8,
+) -> u64 {
+    let is_sanma = num_players == 3;
     let mut discard_mask = 0u64;
     for t in 0..34 {
+        if is_sanma && !Tile34(t as u8).is_sanma_tile() {
+            continue;
+        }
         if counts[t] > 0 {
             counts[t] -= 1;
-            if compute_shanten(counts, num_melds) == 0 {
+            if compute_shanten_for_players(counts, num_melds, num_players) == 0 {
                 discard_mask |= 1u64 << t;
             }
             counts[t] += 1;

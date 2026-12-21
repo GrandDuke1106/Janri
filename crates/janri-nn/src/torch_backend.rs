@@ -50,6 +50,7 @@ unsafe extern "C" {
         rope_base: f32,
         oracle_layers: i32,
         oracle_heads: i32,
+        oracle_temporal_kv_heads: i32,
         oracle_ffn_dim: i32,
         rms_eps: f32,
         eb_lambda_shrink: f32,
@@ -241,6 +242,8 @@ unsafe extern "C" {
         total_steps: i32,
         in_k_f32: *const f32,
         in_v_f32: *const f32,
+        in_ora_k_f32_nullable: *const f32,
+        in_ora_v_f32_nullable: *const f32,
     );
 
     fn janri_torch_v2_pool_export_slot(
@@ -248,6 +251,8 @@ unsafe extern "C" {
         slot_id: i32,
         out_k_f32: *mut f32,
         out_v_f32: *mut f32,
+        out_ora_k_f32_nullable: *mut f32,
+        out_ora_v_f32_nullable: *mut f32,
     ) -> i32;
 
     fn janri_torch_v2_pool_forward_batch(
@@ -332,6 +337,7 @@ unsafe extern "C" {
     fn janri_torch_v2_step_muon_adamw(
         handle: *mut c_void,
         muon_lr: f32,
+        muon_critic_lr: f32,
         muon_momentum: f32,
         adamw_actor_lr: f32,
         adamw_critic_lr: f32,
@@ -341,6 +347,35 @@ unsafe extern "C" {
         ema_decay: f32,
         freeze_actor: i32,
     ) -> f32;
+
+    fn janri_torch_v2_eval_seq_sl_no_grad(
+        handle: *mut c_void,
+        b: i64,
+        t: i64,
+        cells_i16: *const i16,
+        cont_f32: *const f32,
+        alphas_f32: *const f32,
+        delta_w_f32: *const f32,
+        table_obs_f32: *const f32,
+        terminal_v_dp_f32: *const f32,
+        legal_masks_u64: *const u64,
+        executed_actions: *const i64,
+        valid_frame_mask: *const f32,
+        actor_active_mask: *const f32,
+        target_g4: *const f32,
+        ora_sp_nullable: *const f32,
+        ora_gl_nullable: *const f32,
+        aux_wait_targets: *const f32,
+        aux_own_targets: *const f32,
+        aux_danger_targets: *const f32,
+        ending_targets: *const i64,
+        use_ema: i32,
+        out_metrics8: *mut f32,
+    );
+
+    fn janri_torch_v2_sync_weights_from(dst_handle: *mut c_void, src_handle: *mut c_void);
+
+    fn janri_torch_v2_add_grads_from(dst_handle: *mut c_void, src_handle: *mut c_void);
 }
 
 struct RawTorchHandle(*mut c_void);
@@ -536,6 +571,7 @@ impl TorchEngine {
                 cfg.rope_base,
                 cfg.oracle_layers as i32,
                 cfg.oracle_heads as i32,
+                cfg.oracle_temporal_kv_heads as i32,
                 cfg.oracle_ffn_dim as i32,
                 cfg.rms_eps,
                 cfg.eb_lambda_shrink,
@@ -1517,6 +1553,10 @@ impl TorchEngine {
         commit: bool,
     ) -> V2InferenceOutput {
         assert_eq!(self.skeleton.config.generation, ModelGeneration::V2);
+        let eval_ora = self.skeleton.config.has_oracle_critic && ora_obs.is_some();
+        if eval_ora {
+            ring.ensure_ora_cache();
+        }
         {
             let guard = self.handle.lock();
             unsafe {
@@ -1526,6 +1566,16 @@ impl TorchEngine {
                     ring.total_steps as i32,
                     ring.k_cache.as_ptr(),
                     ring.v_cache.as_ptr(),
+                    if ring.ora_k_cache.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        ring.ora_k_cache.as_ptr()
+                    },
+                    if ring.ora_v_cache.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        ring.ora_v_cache.as_ptr()
+                    },
                 );
             }
         }
@@ -1545,6 +1595,16 @@ impl TorchEngine {
                     0,
                     ring.k_cache.as_mut_ptr(),
                     ring.v_cache.as_mut_ptr(),
+                    if ring.ora_k_cache.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        ring.ora_k_cache.as_mut_ptr()
+                    },
+                    if ring.ora_v_cache.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        ring.ora_v_cache.as_mut_ptr()
+                    },
                 )
             };
             ring.total_steps = steps.max(0) as usize;
@@ -1561,6 +1621,9 @@ impl TorchEngine {
         rank_weights: RankWeights,
     ) -> V2InferenceOutput {
         let mut materialized = probe.materialize_ring();
+        if self.skeleton.config.has_oracle_critic && ora_obs.is_some() {
+            materialized.ensure_ora_cache();
+        }
         {
             let guard = self.handle.lock();
             unsafe {
@@ -1570,6 +1633,16 @@ impl TorchEngine {
                     materialized.total_steps as i32,
                     materialized.k_cache.as_ptr(),
                     materialized.v_cache.as_ptr(),
+                    if materialized.ora_k_cache.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        materialized.ora_k_cache.as_ptr()
+                    },
+                    if materialized.ora_v_cache.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        materialized.ora_v_cache.as_ptr()
+                    },
                 );
             }
         }
@@ -1589,6 +1662,16 @@ impl TorchEngine {
                     1,
                     materialized.k_cache.as_mut_ptr(),
                     materialized.v_cache.as_mut_ptr(),
+                    if materialized.ora_k_cache.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        materialized.ora_k_cache.as_mut_ptr()
+                    },
+                    if materialized.ora_v_cache.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        materialized.ora_v_cache.as_mut_ptr()
+                    },
                 )
             };
             materialized.total_steps = steps.max(0) as usize;
@@ -1713,17 +1796,17 @@ impl TorchEngine {
                     .target_policy_probs
                     .as_ref()
                     .map_or(std::ptr::null(), |v| v.as_ptr()),
-                if batch.target_policy_probs.is_none() {
+                if batch.target_policy_probs.is_none() && !batch.old_probs.is_empty() {
                     batch.old_probs.as_ptr()
                 } else {
                     std::ptr::null()
                 },
-                if batch.target_policy_probs.is_none() {
+                if batch.target_policy_probs.is_none() && !batch.old_log_probs.is_empty() {
                     batch.old_log_probs.as_ptr()
                 } else {
                     std::ptr::null()
                 },
-                if batch.target_policy_probs.is_none() {
+                if batch.target_policy_probs.is_none() && !batch.soft_advantages.is_empty() {
                     batch.soft_advantages.as_ptr()
                 } else {
                     std::ptr::null()
@@ -1756,6 +1839,7 @@ impl TorchEngine {
             janri_torch_v2_step_muon_adamw(
                 guard.0,
                 cfg.muon_lr,
+                cfg.muon_critic_lr,
                 cfg.muon_momentum,
                 cfg.adamw_actor_lr,
                 cfg.adamw_critic_lr,
@@ -1765,6 +1849,92 @@ impl TorchEngine {
                 cfg.ema_decay,
                 i32::from(cfg.freeze_actor),
             )
+        }
+    }
+
+    pub fn v2_eval_seq_sl_no_grad(
+        &self,
+        batch: &V2SeqTrainMicroBatch,
+        use_ema: bool,
+    ) -> V2TrainMetrics {
+        assert_eq!(self.skeleton.config.generation, ModelGeneration::V2);
+        let b = batch.batch_seqs;
+        let t = batch.max_seq_len;
+        let bt = b * t;
+        if bt == 0 {
+            return V2TrainMetrics::default();
+        }
+        let has_ora = self.skeleton.config.has_oracle_critic
+            && batch.ora_sp.len() == bt * ORACLE_SPATIAL_FLOATS
+            && batch.ora_gl.len() == bt * ORACLE_GLOBAL_DIM;
+        let mut m8 = [0.0f32; 8];
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_v2_eval_seq_sl_no_grad(
+                guard.0,
+                b as i64,
+                t as i64,
+                batch.cells_i16.as_ptr(),
+                batch.cont_f32.as_ptr(),
+                batch.alphas_f32.as_ptr(),
+                batch.delta_w_f32.as_ptr(),
+                batch.table_obs_f32.as_ptr(),
+                batch.terminal_v_dp.as_ptr(),
+                batch.legal_masks_u64.as_ptr(),
+                batch.executed_actions.as_ptr(),
+                batch.valid_frame_mask.as_ptr(),
+                batch.actor_active_mask.as_ptr(),
+                batch.target_g4.as_ptr(),
+                if has_ora {
+                    batch.ora_sp.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                if has_ora {
+                    batch.ora_gl.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                batch.aux_wait_targets.as_ptr(),
+                batch.aux_own_targets.as_ptr(),
+                batch.aux_danger_targets.as_ptr(),
+                batch.ending_targets.as_ptr(),
+                i32::from(use_ema),
+                m8.as_mut_ptr(),
+            );
+        }
+        V2TrainMetrics {
+            policy_loss: m8[0],
+            q_oracle_loss: m8[1],
+            pub_value_loss: m8[2],
+            table_value_loss: m8[3],
+            aux_loss: m8[4],
+            policy_entropy: m8[5],
+            clip_fraction: m8[6],
+            top1_acc: m8[7],
+            grad_norm: 0.0,
+        }
+    }
+
+    pub fn v2_sync_weights_from(&self, src: &Self) {
+        if std::ptr::eq(self, src) {
+            return;
+        }
+        let dst_guard = self.handle.lock();
+        let src_guard = src.handle.lock();
+        unsafe {
+            janri_torch_v2_sync_weights_from(dst_guard.0, src_guard.0);
+        }
+    }
+
+    pub fn v2_add_grads_from(&self, src: &Self) {
+        if std::ptr::eq(self, src) {
+            return;
+        }
+        let dst_guard = self.handle.lock();
+        let src_guard = src.handle.lock();
+        unsafe {
+            janri_torch_v2_add_grads_from(dst_guard.0, src_guard.0);
         }
     }
 }

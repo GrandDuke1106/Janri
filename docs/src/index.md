@@ -11,7 +11,7 @@
 ### 1. 单二进制双代架构并存与双后端执行 (`v1` & `v2`, `libtorch` & `pure-cpu`)
 - **双代模型自动路由**：同一套可执行文件 `janri` 通过读取 `.safetensors` 元数据中的架构标识自动选择执行路径：
   1. **`Janri v1` (`ModelGeneration::V1`, `21.71M` 参数)**：无状态 `PublicObs`（`[96, 34] + [64]`）输入、`46` 维动作空间与 12 层混合卷积-注意力网络，完整保留已发布权重的推理与四阶段复现管线；
-  2. **`Janri v2` (`ModelGeneration::V2`, 部署版 `48.15M` 参数 / 训练态 `50.04M` 参数)**：有状态 `684` 维单步原子动作空间、`K = 39` 持久化实体特征、6 层二维 Field-Time Transformer（`FTT`）与 `W = 128` 环形时序缓存 `RingHistory`。
+  2. **`Janri v2` (`ModelGeneration::V2`, 部署版 `48.15M` 参数 / 训练态 `50.44M` 参数)**：有状态 `684` 维单步原子动作空间、`K = 39` 持久化实体特征、6 层二维 Field-Time Transformer（`FTT`）与 `W = 128` 环形时序缓存 `RingHistory`；通过 `ModelConfig.num_players`（`4` 或 `3`）在不改动 C++ 算子张量形状的前提下同时支持四人麻将（`136` 张牌）与三人麻将（`108` 张牌，槽位 `682` 对应拔北动作 `V2Action::KITA`，第 4 相对席位实体置零掩码）。
 - **双计算后端**：
   1. **`--features libtorch`**：通过 C++20 FFI 调用 PyTorch 原生 `scaled_dot_product_attention`、逐块激活重计算（Per-Block Gradient Checkpointing）与 `BF16` 矩阵乘，用于模型训练与 GPU 批量评测；
   2. **`--features pure-cpu`**：100% 纯安全 Rust 前向实现，不依赖 `libtorch.so` 或 CUDA，与 `libtorch` `FP32` 前向输出的逐头数值误差：`v1 < 1e-5`、`v2 < 1e-4`。
@@ -19,17 +19,17 @@
 ### 2. 端到端 $S_3$ 花色置换硬等变性
 万子（`0..9`）、筒子（`9..18`）、索子（`18..27`）在麻将规则与收益下具有对称群 $S_3$ 置换对称性（注：真实和牌结算 `janri-core` 完整保留绿一色役满判定，仅在 `v2` 的 `16` 类观测距离 DP 中不单列绿一色分支，以确保输入观测 100% 满足 $S_3$ 等变）：
 - `v1` 采用三花色隔离卷积 `SuitCleanConv(k=5)`、字牌 `HonorMixer` 与共享序数嵌入；
-- `v2` 在 `K = 39` 实体（`34` 种牌 + `4` 相对席位 + `1` 全局寄存器）上对 `0..27` 数牌共享 `1..9` 序数键嵌入（严禁在 4 个席位实体中写入具体花色编号，对手染手倾向直接投射在对应数牌实体行上），在 `39×39` 空间注意力中注入同花色有向序数差 `[-8..+8]` 与异花色同数字（三色）结构偏置，并通过 `[34, 20]` 共享牌动作读出头 + `[4]` 全局读出头输出 `684` 维动作 logits。单元测试验证多步 `RingHistory` 推进下的全网 $S_3$ 置换误差 `< 1e-5`。
+- `v2` 在 `K = 39` 实体（`34` 种牌 + `4` 相对席位 + `1` 全局寄存器）上对 `0..27` 数牌共享 `1..9` 序数键嵌入（严禁在 4 个席位实体中写入具体花色编号，对手染手倾向直接投射在对应数牌实体行上），在 `39×39` 空间注意力中注入同花色有向序数差 `[-8..+8]` 与异花色同数字（三色）结构偏置，并通过 `[34, 20]` 共享牌动作读出头 + `[4]` 全局读出头输出 `684` 维动作 logits。单元测试验证多步 `RingHistory` 推进下的四麻全网 $S_3$ 置换误差与三麻筒/索 $S_2$ 置换误差均 `< 1e-5`。
 
 ### 3. 编译期防牌山剧透的非对称训练 Critic (`OracleHandsView<'a>`)
 在麻将强化学习中，若向训练期 Critic 暴露未摸牌山 `Wall`、岭上牌或未翻开里宝牌，一旦桌面发生吃、碰或大明杠改变摸牌模 4 相位，价值目标会产生无法由公开策略解释的跳变噪声。
 - `janri-obs` 定义受限借用视图 `OracleHandsView<'a>`，结构体物理上不持有任何指向 `Wall` 的引用，仅读取三名对手当前的暗手 `HandCounts`、副露数与振听状态 `FuritenState`。
-- 在 `Janri v2` 中，轻量上帝 Critic 直接拼接 `detach(Actor 末层 39 实体表征)` 与三家暗手特征，经过 2 层 `D_ora = 256` $S_3$ 等变空间交互层（不重复运行第二颗 6 层 FTT），输出策略加权零均值中心化的 Dueling 四顺位动作价值 $Q_{\text{oracle}}(s_t, a) \in \mathbb{R}^{684 \times 4}$；导出部署权重时自动剥离 `ftt.q_oracle.*` 参数。
+- 在 `Janri v2` 中，轻量上帝 Critic 直接拼接 `detach(Actor 末层 39 实体表征)` 与三家暗手特征，经过 2 层 `D_ora = 256` 的空间 MHA + 因果时序 GQA（`RoPE`）等变 Mini-FTT 交互层，输出策略加权零均值中心化的 Dueling 四顺位动作价值 $Q_{\text{oracle}}(s_t, a) \in \mathbb{R}^{684 \times 4}$；导出部署权重时自动剥离 `ftt.q_oracle.*` 参数。
 
-### 4. 双级降方差回溯与混合正交化优化 (`Soft-VRPO + TableValueHead + Muon`)
-- **局内多步无偏 VRPO 控制变量回溯**：每轮多趟 PPO 更新前，先对整小局重放序列执行一次 `no_grad` 前向缓存 $\pi_{\text{old}}(\cdot \mid I_t)$、策略熵 $\mathcal{H}_t$ 与 $Q_{\text{oracle}}$，再沿整小局帧序列逆序计算带动作依赖控制变量的多步无偏四顺位回溯靶值 $G_{4,t}^{\text{VRPO},\lambda}$（对单合法动作被动 `NOOP` 或立直强制摸切帧令 $\gamma_t = 1.0, \lambda_t = 1.0$），并与采样温度 $\alpha$ 闭环构成 Soft-VRPO 优势；
-- **跨小局 `TableValueHead` 软截断**：在局间洗牌边界评估严格无手牌的 `48` 维局首记分牌势函数 `TableValueHead`，经四家行、列双零和中心化后以默认 `0.70` 权重软截断后续小局配牌方差；
-- **`Muon + AdamW` 参数分组**：`Muon`（5 步 Newton-Schulz 正交化，拼接 `QKV` 按 `Q/K/V` 分块独立正交化）仅作用于 FTT 骨干内部 `72` 个二维投影矩阵；所有嵌入层、一维归一化/偏置、条件调制层及末层输出读出头统一由 `AdamW` 更新。
+### 4. 双级降方差回溯与混合正交化优化 (`Soft-VRPO + Q-boosting + TableValueHead + Muon`)
+- **跨轮 `Retrace(λ)` Critic 回放与 `Q-boosting` 优势**：主节点内存中以 `264 B/小局` 紧凑动作流句柄维护跨轮经验池，先冻结 Actor 以离策 `Retrace(λ)` 更新时序 $Q_{\text{oracle}}$，再在当轮序列上计算多步无偏 VRPO 四顺位回溯靶值 $G_{4,t}^{\text{VRPO},\lambda}$（被动单动作帧取 $\gamma_t = 1.0, \lambda_t = 1.0$），融合 $Q_{\text{oracle}}(s_t, a_t)$ 与 $G_{4,t}^{\text{VRPO},\lambda}$ 的凸组合（`Q-boosting`）及采样温度 $\alpha$ 熵正则项更新策略；
+- **跨小局 `TableValueHead` 软截断**：在局间洗牌边界评估严格无手牌的 `48` 维局首记分牌势函数 `TableValueHead`，经行、列双零和中心化后以默认 `0.70` 权重软截断后续小局配牌方差；
+- **Actor / Critic 分离 `Muon + AdamW` 参数分组**：`Muon`（5 步 Newton-Schulz 正交化，拼接 `QKV` 按 `Q/K/V` 分块独立正交化）分别作用于 FTT 骨干内部 `72` 个二维矩阵与 `Q_oracle` 内部 `12` 个二维矩阵；所有嵌入层、一维归一化/偏置、条件调制层及末层输出读出头统一由 `AdamW` 更新。
 
 ---
 
@@ -71,7 +71,7 @@ flowchart LR
         EV["janri-arena 跨代复式 AIVAT
             & <12 KB/局 分布式采样"]
         CL["janri bot | riichi-dev | review
-            train-v1-* | train-v2-vrpo | soup"]
+            train-v1-* | train-v2-sl | train-v2-vrpo"]
         PS --> CL
         EV --> CL
     end
@@ -92,8 +92,8 @@ flowchart LR
 | **状态机校验** | 天凤凤凰桌半庄 (`00a9`) 全量重放 | `100,000` 半庄 / `1,059,491` 小局 / `65,022,658` 步决策，`0` 掩码误差、`0` 点数偏差 |
 | **底层原语耗时** | `janri-shanten` & `janri-core` (`9950X3D`) | 向听查询 `~41 ns` / 34-bit 进张 `~216 ns` / 高点法结算 `~128 ns` / 状态步进 `~2.34 µs` |
 | **`Janri v1` 规格** | 无状态混合等变骨干 | `L = 12, d_model = 320`，`46` 维动作，总参数量 `21,711,875` (`21.71M`) |
-| **`Janri v2` 规格** | 有状态二维 `FTT` + `RingHistory` | `L = 6, D = 512, FFN = 1536 ReLU², W = 128, K = 39`，`684` 维原子动作；部署参数 `48,154,545` (`48.15M`)，含训练 `Q_oracle` 为 `50,042,949` (`50.04M`) |
-| **多规则条件化** | `AdaRMSNorm(x, Δw)` 单权重支持赛制 | 天凤 `(2,1,0,-3)`、雀魂 `(1.80,0.95,0.15,-2.90)`、`riichi.dev` `(1.5,0.5,-0.5,-1.5)`、`M-League` `(2.5,0.5,-0.5,-2.5)` |
+| **`Janri v2` 规格** | 有状态二维 `FTT` + `RingHistory` | `L = 6, D = 512, FFN = 1536 ReLU², W = 128, K = 39`，`684` 维原子动作（四麻/三麻同构）；部署参数 `48,154,545` (`48.15M`)，含时序 `Q_oracle` 为 `50,436,933` (`50.44M`) |
+| **多规则条件化** | `AdaRMSNorm(x, Δw)` 单权重支持赛制 | 四麻：天凤 `(2,1,0,-3)`、雀魂 `(1.80,0.95,0.15,-2.90)`、`riichi.dev` `(1.5,0.5,-0.5,-1.5)`、`M-League` `(2.5,0.5,-0.5,-2.5)`；三麻：天凤三麻 `(1.80,0.45,-2.25,0)`、雀魂三麻 `(1.65,0.45,-2.10,0)`、`sanma-openskill` `(1.5,0,-1.5,0)` |
 | **双后端一致性** | `libtorch` (`FP32`) vs `pure-cpu` 前向对齐 | `v1` 全头最大绝对误差 `< 1e-5`；`v2` 序列与增量 `RingHistory` 最大绝对误差 `< 1e-4` |
 | **分布式通信开销** | `v2` 紧凑自博弈轨迹回传包 | 仅传牌山种子、`α`、`u16` 动作流与 `old_log_prob`，实测 `< 2 KB/半庄`（无展开观测张量传输） |
 
@@ -119,4 +119,4 @@ flowchart LR
 1. **运行对局 Bot、接入 `riichi.dev` 或使用牌谱复盘工具**：阅读 **[第一卷：快速开始与部署指南](./getting-started/installation.md)**。
 2. **了解麻将状态机、`46` / `684` 动作层、向听查表与 `16` 役种容量 DP**：阅读 **[第二卷：多规则麻将引擎与牌理算法](./engine/state-machine.md)**。
 3. **了解 `K = 39` 实体特征、$S_3$ 等变 `FTT + RingHistory` 架构与盲后验搜索**：阅读 **[第三卷：特征规范、神经网络与盲后验搜索](./architecture/observation-spec.md)**。
-4. **复现 `v1` 训练或 `v2` 在线序列蒸馏 + `Soft-VRPO + Muon` 多卡训练**：阅读 **[第四卷：训练管线与优化算法](./training/v1-pipeline.md)** 与 **[第五卷：复式评测、不变量校验与模型卡](./evaluation/duplicate-methodology.md)**。
+4. **复现 `v1` 训练或 `v2` 序列预训练 + `Soft-VRPO + Muon` 多卡训练**：阅读 **[第四卷：训练管线与优化算法](./training/v1-pipeline.md)** 与 **[第五卷：复式评测、不变量校验与模型卡](./evaluation/duplicate-methodology.md)**。

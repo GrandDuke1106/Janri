@@ -63,7 +63,8 @@ impl Default for SearchTriggerConfig {
 /// strictly from public `kyoku.scores` and ruleset tie-break rules.
 #[inline]
 fn observer_rank_and_margins(kyoku: &KyokuState, observer_seat: u8) -> (usize, i32, i32) {
-    let obs = (observer_seat as usize) % 4;
+    let p_cnt = kyoku.rules.active_players();
+    let obs = (observer_seat as usize) % p_cnt;
     let my_score = kyoku.scores[obs];
     let split_ties = kyoku.rules.tie_break == TieBreakPolicy::SplitRankWeights;
 
@@ -71,7 +72,7 @@ fn observer_rank_and_margins(kyoku: &KyokuState, observer_seat: u8) -> (usize, i
     let mut best_other_score = i32::MIN;
     let mut min_abs_diff = i32::MAX;
 
-    for (s, &sc) in kyoku.scores.iter().enumerate() {
+    for (s, &sc) in kyoku.scores[..p_cnt].iter().enumerate() {
         if s == obs {
             continue;
         }
@@ -103,11 +104,13 @@ pub fn should_trigger_search(
     base_out: &InferenceOutput,
     cfg: &SearchTriggerConfig,
 ) -> Option<TriggerReason> {
-    if kyoku.phase == DecisionPhase::Finished || legal_mask.count() < 2 || observer_seat >= 4 {
+    let p_u8 = kyoku.rules.num_players;
+    let p_cnt = kyoku.rules.active_players();
+    if kyoku.phase == DecisionPhase::Finished || legal_mask.count() < 2 || observer_seat >= p_u8 {
         return None;
     }
 
-    let round_num = kyoku.round_wind * 4 + kyoku.kyoku_idx;
+    let round_num = kyoku.round_wind * p_u8 + kyoku.kyoku_idx;
     let is_all_last_or_later = round_num + 1 >= kyoku.rules.base_rounds;
     let my_score = kyoku.scores[observer_seat as usize];
     let (my_rank, lead_over_second, min_opp_diff) = observer_rank_and_margins(kyoku, observer_seat);
@@ -156,7 +159,11 @@ pub fn should_trigger_search(
     // 3. All-Last / West sudden-death close placement boundary check.
     if cfg.always_in_all_last_close_race && is_all_last_or_later {
         let margin = cfg.close_race_point_margin.max(0);
-        let max_table_score = kyoku.scores.iter().copied().max().unwrap_or(my_score);
+        let max_table_score = kyoku.scores[..p_cnt]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(my_score);
         let near_west_cutoff = kyoku.rules.west_extension
             && max_table_score < kyoku.rules.return_score
             && (kyoku.rules.return_score - my_score) <= margin;
@@ -189,11 +196,13 @@ pub fn should_trigger_v2_search(
     base_out: &V2InferenceOutput,
     cfg: &SearchTriggerConfig,
 ) -> Option<TriggerReason> {
-    if kyoku.phase == DecisionPhase::Finished || legal_mask.count() < 2 || observer_seat >= 4 {
+    let p_u8 = kyoku.rules.num_players;
+    let p_cnt = kyoku.rules.active_players();
+    if kyoku.phase == DecisionPhase::Finished || legal_mask.count() < 2 || observer_seat >= p_u8 {
         return None;
     }
 
-    let round_num = kyoku.round_wind * 4 + kyoku.kyoku_idx;
+    let round_num = kyoku.round_wind * p_u8 + kyoku.kyoku_idx;
     let is_all_last_or_later = round_num + 1 >= kyoku.rules.base_rounds;
     let my_score = kyoku.scores[observer_seat as usize];
     let (my_rank, lead_over_second, min_opp_diff) = observer_rank_and_margins(kyoku, observer_seat);
@@ -243,7 +252,11 @@ pub fn should_trigger_v2_search(
 
     if cfg.always_in_all_last_close_race && is_all_last_or_later {
         let margin = cfg.close_race_point_margin.max(0);
-        let max_table_score = kyoku.scores.iter().copied().max().unwrap_or(my_score);
+        let max_table_score = kyoku.scores[..p_cnt]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(my_score);
         let near_west_cutoff = kyoku.rules.west_extension
             && max_table_score < kyoku.rules.return_score
             && (kyoku.rules.return_score - my_score) <= margin;

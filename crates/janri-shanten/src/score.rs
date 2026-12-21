@@ -16,6 +16,8 @@ pub struct AgariScore {
     pub dora_han: u8,
     pub aka_han: u8,
     pub ura_han: u8,
+    #[serde(default)]
+    pub kita_han: u8,
     pub total_han: u8,
     pub fu: u8,
     pub yakuman_multiplier: u8,
@@ -74,7 +76,7 @@ pub fn compute_base_points(
     }
 }
 
-/// Compute pure hand points won by `is_dealer` for given `base_points` and `is_tsumo`.
+/// Compute pure hand points won by `is_dealer` for given `base_points` and `is_tsumo` (4-player standard).
 #[inline]
 pub const fn compute_hand_points(base_points: i32, is_dealer: bool, is_tsumo: bool) -> i32 {
     if is_tsumo {
@@ -87,6 +89,32 @@ pub const fn compute_hand_points(base_points: i32, is_dealer: bool, is_tsumo: bo
         ceil100(base_points * 6)
     } else {
         ceil100(base_points * 4)
+    }
+}
+
+/// Compute pure hand points won by `is_dealer` under `ScoringRules` (supporting 4-player and 3-player Sanma
+/// with either `tsumo_loss = true` ツモ損あり or `tsumo_loss = false` ツモ損なし / 丸取り).
+#[inline]
+pub const fn compute_hand_points_for_rules(
+    base_points: i32,
+    is_dealer: bool,
+    is_tsumo: bool,
+    rules: ScoringRules,
+) -> i32 {
+    if !rules.is_sanma || !is_tsumo {
+        return compute_hand_points(base_points, is_dealer, is_tsumo);
+    }
+    if rules.tsumo_loss {
+        if is_dealer {
+            ceil100(base_points * 2) * 2
+        } else {
+            ceil100(base_points * 2) + ceil100(base_points)
+        }
+    } else if is_dealer {
+        let ko_4p = ceil100(base_points * 2);
+        (ko_4p + ceil100(ko_4p / 2)) * 2
+    } else {
+        ceil100(base_points * 2) + ceil100(base_points) * 2
     }
 }
 
@@ -113,9 +141,11 @@ pub fn score_agari(ctx: &AgariContext<'_>) -> Option<AgariScore> {
             .yaku_han
             .saturating_add(ev.dora_han)
             .saturating_add(ev.aka_han)
-            .saturating_add(ev.ura_han);
+            .saturating_add(ev.ura_han)
+            .saturating_add(ev.kita_han);
         let base_points = compute_base_points(total_han, ev.fu, ev.yakuman_multiplier, ctx.rules);
-        let hand_points = compute_hand_points(base_points, is_dealer, ctx.is_tsumo);
+        let hand_points =
+            compute_hand_points_for_rules(base_points, is_dealer, ctx.is_tsumo, ctx.rules);
         let key = (
             hand_points,
             base_points,
@@ -132,6 +162,7 @@ pub fn score_agari(ctx: &AgariContext<'_>) -> Option<AgariScore> {
                     dora_han: ev.dora_han,
                     aka_han: ev.aka_han,
                     ura_han: ev.ura_han,
+                    kita_han: ev.kita_han,
                     total_han,
                     fu: ev.fu,
                     yakuman_multiplier: ev.yakuman_multiplier,
@@ -158,15 +189,46 @@ pub fn settle_hora_deltas(
     kyotaku_sticks: u8,
     pao: Option<PaoLiability>,
 ) -> [i32; 4] {
+    settle_hora_deltas_for_table(
+        score,
+        dealer_seat,
+        winner_seat,
+        target_seat,
+        honba,
+        kyotaku_sticks,
+        pao,
+        4,
+        300,
+        false,
+    )
+}
+
+/// Compute exact point delta vector `[i32; 4]` for a 4-player (`num_players == 4`) or 3-player Sanma
+/// (`num_players == 3`, with `deltas[3] == 0` permanently frozen) `Hora` settlement.
+#[allow(clippy::too_many_arguments)]
+pub fn settle_hora_deltas_for_table(
+    score: &AgariScore,
+    dealer_seat: u8,
+    winner_seat: u8,
+    target_seat: u8,
+    honba: u8,
+    kyotaku_sticks: u8,
+    pao: Option<PaoLiability>,
+    num_players: u8,
+    honba_points: i32,
+    tsumo_loss: bool,
+) -> [i32; 4] {
+    let p_cnt = if num_players == 3 { 3usize } else { 4usize };
     let mut deltas = [0i32; 4];
     let w = winner_seat as usize;
     let d = dealer_seat as usize;
     let is_dealer = w == d;
     let is_tsumo = winner_seat == target_seat;
-    let honba_pts = (honba as i32) * 300;
+    let honba_pts = (honba as i32) * honba_points;
+    let honba_each = honba_pts / ((p_cnt as i32) - 1);
     let kyotaku_pts = (kyotaku_sticks as i32) * 1000;
 
-    if let Some(pao_info) = pao.filter(|p| p.seat != winner_seat) {
+    if let Some(pao_info) = pao.filter(|p| p.seat != winner_seat && (p.seat as usize) < p_cnt) {
         let p = pao_info.seat as usize;
         let pao_base = if pao_info.yakuman_mult > 0 && score.yakuman_multiplier > 0 {
             8000 * (pao_info.yakuman_mult.min(score.yakuman_multiplier) as i32)
@@ -176,14 +238,14 @@ pub fn settle_hora_deltas(
         let rem_base = (score.base_points - pao_base).max(0);
 
         if is_tsumo {
-            // Pao seat pays 100% of the Pao portion + all honba!
+            // Pao seat pays 100% of the Ron-equivalent Pao portion + all honba!
             let pao_total = compute_hand_points(pao_base, is_dealer, false) + honba_pts;
             deltas[p] -= pao_total;
             deltas[w] += pao_total;
 
             // Any non-Pao composite yakuman remainder is paid via normal Tsumo split (without honba)
             if rem_base > 0 {
-                apply_normal_tsumo_split(&mut deltas, rem_base, w, d, 0);
+                apply_table_tsumo_split(&mut deltas, rem_base, w, d, 0, p_cnt, tsumo_loss);
             }
         } else {
             let t = target_seat as usize;
@@ -204,7 +266,15 @@ pub fn settle_hora_deltas(
             }
         }
     } else if is_tsumo {
-        apply_normal_tsumo_split(&mut deltas, score.base_points, w, d, honba);
+        apply_table_tsumo_split(
+            &mut deltas,
+            score.base_points,
+            w,
+            d,
+            honba_each,
+            p_cnt,
+            tsumo_loss,
+        );
     } else {
         let t = target_seat as usize;
         let ron_pts = compute_hand_points(score.base_points, is_dealer, false) + honba_pts;
@@ -214,20 +284,54 @@ pub fn settle_hora_deltas(
 
     deltas[w] += kyotaku_pts;
     debug_assert_eq!(deltas.iter().sum::<i32>(), kyotaku_pts);
+    if p_cnt == 3 {
+        debug_assert_eq!(deltas[3], 0);
+    }
     deltas
 }
 
-fn apply_normal_tsumo_split(
+fn apply_table_tsumo_split(
     deltas: &mut [i32; 4],
     base_points: i32,
     w: usize,
     d: usize,
-    honba: u8,
+    honba_each: i32,
+    p_cnt: usize,
+    tsumo_loss: bool,
 ) {
-    let honba_each = (honba as i32) * 100;
+    if p_cnt == 3 && !tsumo_loss {
+        // 3-player Sanma Marudori (`ツモ損なし`): split phantom 4th seat's share across the 2 active opponents.
+        if w == d {
+            let ko_4p = ceil100(base_points * 2);
+            let pay = ko_4p + ceil100(ko_4p / 2) + honba_each;
+            for s in 0..3 {
+                if s != w {
+                    deltas[s] -= pay;
+                    deltas[w] += pay;
+                }
+            }
+        } else {
+            let oya_4p = ceil100(base_points * 2);
+            let ko_4p = ceil100(base_points);
+            let ko_extra = (ko_4p / 200) * 100;
+            let oya_extra = ko_4p - ko_extra;
+            let oya_pay = oya_4p + oya_extra + honba_each;
+            let ko_pay = ko_4p + ko_extra + honba_each;
+            for s in 0..3 {
+                if s == w {
+                    continue;
+                }
+                let pay = if s == d { oya_pay } else { ko_pay };
+                deltas[s] -= pay;
+                deltas[w] += pay;
+            }
+        }
+        return;
+    }
+
     if w == d {
         let pay = ceil100(base_points * 2) + honba_each;
-        for s in 0..4 {
+        for s in 0..p_cnt {
             if s != w {
                 deltas[s] -= pay;
                 deltas[w] += pay;
@@ -236,7 +340,7 @@ fn apply_normal_tsumo_split(
     } else {
         let oya_pay = ceil100(base_points * 2) + honba_each;
         let ko_pay = ceil100(base_points) + honba_each;
-        for s in 0..4 {
+        for s in 0..p_cnt {
             if s == w {
                 continue;
             }

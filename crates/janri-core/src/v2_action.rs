@@ -8,7 +8,7 @@ use crate::meld::{can_chi, chi_partners};
 use crate::mjai::MjaiEvent;
 use crate::ruleset::MultiRonPolicy;
 use crate::state::{DrawReason, KyokuState};
-use janri_shanten::{MeldKind, Tile34, tenpai_waits_mask};
+use janri_shanten::{MeldKind, Tile34, tenpai_waits_mask_for_players};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
@@ -102,10 +102,14 @@ impl V2TileFamily {
 /// Decoded structure of a `V2Action(0..684)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum V2DecodedAction {
-    Tile { tile: Tile34, family: V2TileFamily },
+    Tile {
+        tile: Tile34,
+        family: V2TileFamily,
+    },
     Pass,
     Kyuushu,
-    Dummy,
+    /// 3-player Sanma North extraction (`682`; permanently masked illegal in 4-player Riichi).
+    Kita,
     Noop,
 }
 
@@ -116,6 +120,7 @@ pub struct V2Action(pub u16);
 impl V2Action {
     pub const PASS: Self = Self(680);
     pub const KYUUSHU: Self = Self(681);
+    pub const KITA: Self = Self(682);
     pub const DUMMY: Self = Self(682);
     pub const NOOP: Self = Self(683);
 
@@ -152,7 +157,7 @@ impl V2Action {
             match id - V2_TILE_ACTIONS {
                 0 => Some(V2DecodedAction::Pass),
                 1 => Some(V2DecodedAction::Kyuushu),
-                2 => Some(V2DecodedAction::Dummy),
+                2 => Some(V2DecodedAction::Kita),
                 3 => Some(V2DecodedAction::Noop),
                 _ => None,
             }
@@ -193,7 +198,7 @@ impl V2Action {
         match self.decode() {
             Some(V2DecodedAction::Pass) => "pass".to_string(),
             Some(V2DecodedAction::Kyuushu) => "kyuushu".to_string(),
-            Some(V2DecodedAction::Dummy) => "dummy".to_string(),
+            Some(V2DecodedAction::Kita) => "kita".to_string(),
             Some(V2DecodedAction::Noop) => "noop".to_string(),
             Some(V2DecodedAction::Tile { tile, family }) => {
                 let ord = tile.to_mjai_str(false);
@@ -385,7 +390,22 @@ impl V2LegalMask {
 /// Compute capacity-filtered 34-bit tenpai wait mask excluding tiles where `closed_hand[w] + self_melds[w] >= 4`.
 #[inline]
 pub fn v2_meld_capped_waits_mask(counts: &[u8; 34], melds: &[janri_shanten::MeldInfo]) -> u64 {
-    let raw = tenpai_waits_mask(counts, melds.len());
+    v2_meld_capped_waits_mask_for_players(counts, melds, 4, 0)
+}
+
+/// Compute capacity-filtered 34-bit tenpai wait mask for `num_players` (`4` or `3`),
+/// excluding tiles where `closed_hand[w] + self_melds[w] >= 4`.
+/// Note: In Tenhou (`00b9`) and Mahjong Soul 3-player Sanma, self-extracted Norths (`Kita`) are
+/// NOT part of `closed_hand + self_melds`, so karaten North-tanki Riichi after 3 self-extracted
+/// Norths remains legal (consistent with exhaustive-draw tenpai rules).
+#[inline]
+pub fn v2_meld_capped_waits_mask_for_players(
+    counts: &[u8; 34],
+    melds: &[janri_shanten::MeldInfo],
+    num_players: u8,
+    _self_kita_count: u8,
+) -> u64 {
+    let raw = tenpai_waits_mask_for_players(counts, melds.len(), num_players);
     if raw == 0 || melds.is_empty() {
         return raw;
     }
@@ -410,7 +430,7 @@ pub fn v2_meld_capped_waits_mask(counts: &[u8; 34], melds: &[janri_shanten::Meld
     }
     let mut filtered = 0u64;
     for t in 0..34usize {
-        if (raw & (1u64 << t)) != 0 && counts[t] + self_exposed[t] < 4 {
+        if (raw & (1u64 << t)) != 0 && counts[t].saturating_add(self_exposed[t]) < 4 {
             filtered |= 1u64 << t;
         }
     }
@@ -422,6 +442,11 @@ impl KyokuState {
     /// When `seat` has no active decision right (e.g., passive public event observation or `Finished`),
     /// returns `V2LegalMask::NOOP_ONLY` (`action 683`).
     pub fn legal_v2_actions(&self, seat: u8) -> V2LegalMask {
+        let p_u8 = self.rules.active_players() as u8;
+        if seat >= p_u8 {
+            return V2LegalMask::NOOP_ONLY;
+        }
+        let is_sanma = self.rules.is_sanma();
         let p = &self.players[seat as usize];
         if p.unknown_tiles > 0 || self.phase == DecisionPhase::Finished {
             return V2LegalMask::NOOP_ONLY;
@@ -439,22 +464,25 @@ impl KyokuState {
                 // 1. Tsumo Hora check
                 if !after_call
                     && let Some((drawn_t, _)) = p.last_drawn
+                    && (!is_sanma || drawn_t.is_sanma_tile())
                     && self.can_tsumo_hora(seat)
                 {
                     mask.set(V2Action::from_tile_family(drawn_t, V2TileFamily::Tsumo));
                 }
 
-                // 2. Atomic Riichi eligibility
+                // 2. Atomic Riichi eligibility (`live_remaining >= P`)
                 let riichi_ok = !after_call
                     && !p.is_riichi
                     && !p.reach_declared
                     && p.is_menzen()
                     && self.scores[seat as usize] >= 1000
-                    && self.live_remaining >= 4;
+                    && self.live_remaining >= p_u8;
 
                 // 3. Discards (Tedashi / Tsumogiri, Ordinary / Red) + Atomic Riichi Discards
                 if p.is_riichi && !after_call {
-                    if let Some((drawn_t, drawn_red)) = p.last_drawn {
+                    if let Some((drawn_t, drawn_red)) = p.last_drawn
+                        && (!is_sanma || drawn_t.is_sanma_tile())
+                    {
                         let fam = if drawn_red {
                             V2TileFamily::TsumogiriRed
                         } else {
@@ -465,6 +493,9 @@ impl KyokuState {
                 } else {
                     let forbid = if after_call { self.kuikae_forbidden } else { 0 };
                     for t in 0..34u8 {
+                        if is_sanma && !Tile34(t).is_sanma_tile() {
+                            continue;
+                        }
                         let total = p.hand.counts[t as usize];
                         if total == 0 || (forbid & (1u64 << t)) != 0 {
                             continue;
@@ -478,7 +509,12 @@ impl KyokuState {
                         let tenpai_after = if riichi_ok {
                             let mut cand = p.hand.counts;
                             cand[t as usize] -= 1;
-                            v2_meld_capped_waits_mask(&cand, &p.melds) != 0
+                            v2_meld_capped_waits_mask_for_players(
+                                &cand,
+                                &p.melds,
+                                self.rules.num_players,
+                                p.kita_count,
+                            ) != 0
                         } else {
                             false
                         };
@@ -532,7 +568,19 @@ impl KyokuState {
                     }
                 }
 
-                // 5. Kyuushu Kyuuhai (`681`)
+                // 5. 3-player Sanma `KITA` (`682`):
+                // Legal on own draw turn (`!after_call`), non-Haitei (`live_remaining > 0`), holding `4z` (`Tile34::N`);
+                // if already in Riichi, ONLY legal when the just-drawn tile is `4z` (pre-Riichi `4z` in closed hand is forbidden!).
+                if is_sanma
+                    && !after_call
+                    && self.live_remaining > 0
+                    && p.hand.counts[Tile34::N.index()] > 0
+                    && (!p.is_riichi || p.last_drawn.is_some_and(|(dt, _)| dt == Tile34::N))
+                {
+                    mask.set(V2Action::KITA);
+                }
+
+                // 6. Kyuushu Kyuuhai (`681`)
                 if !after_call
                     && self.rules.abortive_draws
                     && !self.any_call_or_kan
@@ -554,14 +602,15 @@ impl KyokuState {
                 is_aka,
                 is_kakan,
                 is_ankan,
+                is_kita,
             } => {
-                if discarder == seat {
+                if discarder == seat || (is_sanma && !tile.is_sanma_tile()) {
                     return V2LegalMask::NOOP_ONLY;
                 }
                 let mut any_claim = false;
 
-                // 1. Ron / Chankan (`RON` family 10)
-                if self.can_ron_hora(seat, tile, is_aka, is_kakan, is_ankan) {
+                // 1. Ron / Chankan / Robbing Kita (`RON` family 10; note `is_kita` does NOT confer 1-han Chankan yaku)
+                if self.can_ron_hora_ext(seat, tile, is_aka, is_kakan, is_ankan, is_kita) {
                     mask.set(V2Action::from_tile_family(tile, V2TileFamily::Ron));
                     any_claim = true;
                 }
@@ -573,6 +622,7 @@ impl KyokuState {
 
                 if !is_kakan
                     && !is_ankan
+                    && !is_kita
                     && !p.is_riichi
                     && !p.reach_declared
                     && self.live_remaining > 0
@@ -603,8 +653,8 @@ impl KyokuState {
                         any_claim = true;
                     }
 
-                    // Chi (from Kamicha only, suited tiles only)
-                    if (discarder + 1) % 4 == seat && tile.is_suited() {
+                    // Chi (4-player ONLY, from Kamicha only, suited tiles only)
+                    if !is_sanma && (discarder + 1) % 4 == seat && tile.is_suited() {
                         for &(chi_v1, fam_plain, fam_red) in &[
                             (
                                 Action::CHI_LOW,
@@ -671,9 +721,11 @@ pub fn v2_action_to_mjai_response(
 ) -> MjaiEvent {
     let p = &kyoku.players[seat as usize];
     match action.decode() {
-        Some(V2DecodedAction::Pass | V2DecodedAction::Dummy | V2DecodedAction::Noop) | None => {
-            MjaiEvent::None
-        }
+        Some(V2DecodedAction::Pass | V2DecodedAction::Noop) | None => MjaiEvent::None,
+        Some(V2DecodedAction::Kita) => MjaiEvent::Kita {
+            actor: seat,
+            pai: "N".to_string(),
+        },
         Some(V2DecodedAction::Kyuushu) => MjaiEvent::Ryukyoku {
             reason: Some("kyushukyuhai".to_string()),
             deltas: None,
@@ -895,7 +947,8 @@ pub fn classify_v2_mjai_frame_emission(hero_seat: u8, ev: &MjaiEvent) -> V2MjaiF
         MjaiEvent::Dahai { actor, .. }
         | MjaiEvent::Ankan { actor, .. }
         | MjaiEvent::Kakan { actor, .. }
-        | MjaiEvent::Daiminkan { actor, .. } => {
+        | MjaiEvent::Daiminkan { actor, .. }
+        | MjaiEvent::Kita { actor, .. } => {
             if *actor != hero_seat {
                 V2MjaiFrameDisposition::EmitFrame
             } else {
@@ -955,8 +1008,13 @@ impl V2TableStepper {
 
     #[inline]
     pub const fn new_all_v2(kyoku: &KyokuState) -> Self {
+        let is_v2_seat = if kyoku.rules.is_sanma() {
+            [true, true, true, false]
+        } else {
+            [true; 4]
+        };
         let mut st = Self {
-            is_v2_seat: [true; 4],
+            is_v2_seat,
             pending_v2_frames_mask: 0,
             pending_v1_actions_mask: 0,
             v2_claim_responses: [None; 4],
@@ -1007,9 +1065,10 @@ impl V2TableStepper {
     fn schedule_phase_entry(&mut self, kyoku: &KyokuState, emit_meld_noop_except: Option<u8>) {
         self.pending_v2_frames_mask = 0;
         self.pending_v1_actions_mask = 0;
+        let p_u8 = kyoku.rules.active_players() as u8;
 
         if let Some(caller) = self.pending_daiminkan_caller {
-            for s in 0..4u8 {
+            for s in 0..p_u8 {
                 if s != caller && self.is_v2_seat[s as usize] {
                     self.pending_v2_frames_mask |= 1u8 << s;
                 }
@@ -1020,24 +1079,28 @@ impl V2TableStepper {
         match kyoku.phase {
             DecisionPhase::Finished => {}
             DecisionPhase::SelfTurn { actor } => {
-                if self.is_v2_seat[actor as usize] {
-                    self.pending_v2_frames_mask |= 1u8 << actor;
-                } else {
-                    self.pending_v1_actions_mask |= 1u8 << actor;
+                if actor < p_u8 {
+                    if self.is_v2_seat[actor as usize] {
+                        self.pending_v2_frames_mask |= 1u8 << actor;
+                    } else {
+                        self.pending_v1_actions_mask |= 1u8 << actor;
+                    }
                 }
             }
             DecisionPhase::MeldDiscard { actor } => {
                 if emit_meld_noop_except == Some(actor) {
-                    for s in 0..4u8 {
+                    for s in 0..p_u8 {
                         if s != actor && self.is_v2_seat[s as usize] {
                             self.pending_v2_frames_mask |= 1u8 << s;
                         }
                     }
                 }
-                if self.is_v2_seat[actor as usize] {
-                    self.pending_v2_frames_mask |= 1u8 << actor;
-                } else {
-                    self.pending_v1_actions_mask |= 1u8 << actor;
+                if actor < p_u8 {
+                    if self.is_v2_seat[actor as usize] {
+                        self.pending_v2_frames_mask |= 1u8 << actor;
+                    } else {
+                        self.pending_v1_actions_mask |= 1u8 << actor;
+                    }
                 }
             }
             DecisionPhase::ReachDiscard { actor } | DecisionPhase::KanSelect { actor } => {
@@ -1046,7 +1109,7 @@ impl V2TableStepper {
                 self.pending_v1_actions_mask |= 1u8 << actor;
             }
             DecisionPhase::Claim { discarder, .. } => {
-                for s in 0..4u8 {
+                for s in 0..p_u8 {
                     if s == discarder {
                         continue;
                     }
@@ -1190,6 +1253,9 @@ impl V2TableStepper {
                 kyoku.finish_abortive_draw(DrawReason::KyushuKyuhai);
                 self.schedule_phase_entry(kyoku, None);
             }
+            Some(V2DecodedAction::Kita) => {
+                self.open_v2_kita(kyoku, seat);
+            }
             Some(V2DecodedAction::Tile { tile, family }) => match family {
                 V2TileFamily::Tsumo => {
                     kyoku.execute_tsumo_hora(seat, None);
@@ -1256,6 +1322,11 @@ impl V2TableStepper {
         self.init_mixed_claim_window(kyoku);
     }
 
+    fn open_v2_kita(&mut self, kyoku: &mut KyokuState, seat: u8) {
+        kyoku.execute_kita_without_auto_resolve(seat);
+        self.init_mixed_claim_window(kyoku);
+    }
+
     fn init_mixed_claim_window(&mut self, kyoku: &mut KyokuState) {
         let DecisionPhase::Claim {
             discarder,
@@ -1268,18 +1339,24 @@ impl V2TableStepper {
             return;
         };
 
+        let p_u8 = kyoku.rules.active_players() as u8;
         self.v2_claim_responses = [None; 4];
         kyoku.claim_responses = [None; 4];
         self.v2_claim_responses[discarder as usize] = Some(V2Action::PASS);
         kyoku.claim_responses[discarder as usize] = Some(Action::PASS);
+        for inactive in p_u8..4u8 {
+            self.v2_claim_responses[inactive as usize] = Some(V2Action::PASS);
+            kyoku.claim_responses[inactive as usize] = Some(Action::PASS);
+        }
 
-        for opp in 0..4u8 {
+        for opp in 0..p_u8 {
             if opp == discarder {
                 continue;
             }
             if !self.is_v2_seat[opp as usize] && kyoku.legal_actions(opp).is_empty() {
                 if !is_ankan {
-                    let waits = kyoku.players[opp as usize].current_waits_mask();
+                    let waits = kyoku.players[opp as usize]
+                        .current_waits_mask_for_players(kyoku.rules.num_players);
                     let in_r = kyoku.players[opp as usize].is_riichi;
                     kyoku.players[opp as usize]
                         .furiten
@@ -1305,13 +1382,17 @@ impl V2TableStepper {
             is_aka,
             is_kakan,
             is_ankan,
+            is_kita,
         } = kyoku.phase
         else {
             return;
         };
 
+        let p_cnt = kyoku.rules.active_players();
+        let p_u8 = p_cnt as u8;
+
         // Normalize every response into both `kyoku.claim_responses` (coarse priority) and `v2_claim_responses` (exact red-5 details).
-        for opp in 0..4u8 {
+        for opp in 0..p_u8 {
             if opp == discarder {
                 continue;
             }
@@ -1333,15 +1414,17 @@ impl V2TableStepper {
             }
         }
 
-        // 0. Record pass-furiten for any seat that did NOT claim `Action::HORA`.
-        for opp in 0..4u8 {
+        // 0. Record pass-furiten for any active seat that did NOT claim `Action::HORA`.
+        for opp in 0..p_u8 {
             if opp == discarder {
                 continue;
             }
             if kyoku.claim_responses[opp as usize] != Some(Action::HORA)
-                && (!is_ankan || kyoku.can_ron_hora(opp, tile, is_aka, is_kakan, is_ankan))
+                && (!is_ankan
+                    || kyoku.can_ron_hora_ext(opp, tile, is_aka, is_kakan, is_ankan, is_kita))
             {
-                let waits = kyoku.players[opp as usize].current_waits_mask();
+                let waits = kyoku.players[opp as usize]
+                    .current_waits_mask_for_players(kyoku.rules.num_players);
                 let in_r = kyoku.players[opp as usize].is_riichi;
                 kyoku.players[opp as usize]
                     .furiten
@@ -1349,10 +1432,10 @@ impl V2TableStepper {
             }
         }
 
-        // 1. Priority 1: Hora (Ron / Chankan)
+        // 1. Priority 1: Hora (Ron / Chankan / Robbing Kita)
         let mut ron_winners: SmallVec<[u8; 3]> = SmallVec::new();
-        for offset in 1..=3u8 {
-            let s = (discarder + offset) % 4;
+        for offset in 1..p_u8 {
+            let s = (discarder + offset) % p_u8;
             if kyoku.claim_responses[s as usize] == Some(Action::HORA) {
                 ron_winners.push(s);
             }
@@ -1369,7 +1452,22 @@ impl V2TableStepper {
             if kyoku.rules.multi_ron == MultiRonPolicy::Atamahane && ron_winners.len() > 1 {
                 ron_winners.truncate(1);
             }
-            kyoku.execute_ron_horas(discarder, tile, is_aka, is_kakan, &ron_winners, None);
+            kyoku.execute_ron_horas_ext(
+                discarder,
+                tile,
+                is_aka,
+                is_kakan,
+                is_kita,
+                &ron_winners,
+                None,
+            );
+            self.schedule_phase_entry(kyoku, None);
+            return;
+        }
+
+        // Sanma `Kita` passed -> complete Kita Rinshan draw and enter `SelfTurn { actor: discarder }`!
+        if is_kita {
+            kyoku.complete_kita_after_claim(discarder);
             self.schedule_phase_entry(kyoku, None);
             return;
         }
@@ -1390,32 +1488,38 @@ impl V2TableStepper {
         }
         kyoku.flush_pending_kan_dora();
 
-        // Post-discard abortive draws (`Suukantsu`, `SuuchaRiichi`, `SuufonRenda`)
+        // Post-discard abortive draws (`Suukantsu`; plus 4P-only `SuuchaRiichi` & `SuufonRenda`)
         if kyoku.rules.abortive_draws {
             if kyoku.total_kans == 4 && kyoku.kan_owners_mask.count_ones() >= 2 {
                 kyoku.finish_abortive_draw(DrawReason::Suukantsu);
                 self.schedule_phase_entry(kyoku, None);
                 return;
             }
-            if kyoku.players.iter().all(|pl| pl.is_riichi) {
-                kyoku.finish_abortive_draw(DrawReason::SuuchaRiichi);
-                self.schedule_phase_entry(kyoku, None);
-                return;
-            }
-            if !kyoku.any_call_or_kan
-                && kyoku.players.iter().all(|pl| pl.discards.len() == 1)
-                && tile.is_wind()
-                && kyoku.players.iter().all(|pl| pl.discards[0].tile == tile)
-            {
-                kyoku.finish_abortive_draw(DrawReason::SuufonRenda);
-                self.schedule_phase_entry(kyoku, None);
-                return;
+            if !kyoku.rules.is_sanma() {
+                if kyoku.players[..p_cnt].iter().all(|pl| pl.is_riichi) {
+                    kyoku.finish_abortive_draw(DrawReason::SuuchaRiichi);
+                    self.schedule_phase_entry(kyoku, None);
+                    return;
+                }
+                if !kyoku.any_call_or_kan
+                    && kyoku.players[..p_cnt]
+                        .iter()
+                        .all(|pl| pl.discards.len() == 1)
+                    && tile.is_wind()
+                    && kyoku.players[..p_cnt]
+                        .iter()
+                        .all(|pl| pl.discards[0].tile == tile)
+                {
+                    kyoku.finish_abortive_draw(DrawReason::SuufonRenda);
+                    self.schedule_phase_entry(kyoku, None);
+                    return;
+                }
             }
         }
 
         // 2. Priority 2: Pon or Daiminkan
-        for offset in 1..=3u8 {
-            let caller = (discarder + offset) % 4;
+        for offset in 1..p_u8 {
+            let caller = (discarder + offset) % p_u8;
             match kyoku.claim_responses[caller as usize] {
                 Some(Action::PON) => {
                     let explicit_aka = if self.is_v2_seat[caller as usize] {
@@ -1436,7 +1540,8 @@ impl V2TableStepper {
                 Some(Action::KAN) => {
                     // Declare Daiminkan FIRST so `s != caller` V2 seats observe the public Daiminkan frame
                     // with exact pre-rinshan `live_remaining`, then draw rinshan!
-                    let any_other_v2 = (0..4u8).any(|s| s != caller && self.is_v2_seat[s as usize]);
+                    let any_other_v2 =
+                        (0..p_u8).any(|s| s != caller && self.is_v2_seat[s as usize]);
                     if any_other_v2 {
                         kyoku.execute_daiminkan_declare_only(caller, discarder, tile, is_aka);
                         self.pending_daiminkan_caller = Some(caller);
@@ -1451,39 +1556,41 @@ impl V2TableStepper {
             }
         }
 
-        // 3. Priority 3: Chi (`caller = (discarder + 1) % 4`)
-        let kamicha_next = (discarder + 1) % 4;
-        if let Some(act @ (Action::CHI_LOW | Action::CHI_MID | Action::CHI_HIGH)) =
-            kyoku.claim_responses[kamicha_next as usize]
-        {
-            let explicit_consumed = if self.is_v2_seat[kamicha_next as usize] {
-                let use_red = matches!(
-                    self.v2_claim_responses[kamicha_next as usize].and_then(V2Action::decode),
-                    Some(V2DecodedAction::Tile {
-                        family: V2TileFamily::ChiLowRed
-                            | V2TileFamily::ChiMidRed
-                            | V2TileFamily::ChiHighRed,
-                        ..
-                    })
+        // 3. Priority 3: Chi (4-player only, `caller = (discarder + 1) % 4`)
+        if !kyoku.rules.is_sanma() {
+            let kamicha_next = (discarder + 1) % 4;
+            if let Some(act @ (Action::CHI_LOW | Action::CHI_MID | Action::CHI_HIGH)) =
+                kyoku.claim_responses[kamicha_next as usize]
+            {
+                let explicit_consumed = if self.is_v2_seat[kamicha_next as usize] {
+                    let use_red = matches!(
+                        self.v2_claim_responses[kamicha_next as usize].and_then(V2Action::decode),
+                        Some(V2DecodedAction::Tile {
+                            family: V2TileFamily::ChiLowRed
+                                | V2TileFamily::ChiMidRed
+                                | V2TileFamily::ChiHighRed,
+                            ..
+                        })
+                    );
+                    let (_, p1, p2) = chi_partners(act, tile).expect("verified legal chi");
+                    let p_hand = &kyoku.players[kamicha_next as usize].hand;
+                    let a1 = use_red && p1.aka_slot().is_some_and(|s| p_hand.aka[s]);
+                    let a2 = use_red && !a1 && p2.aka_slot().is_some_and(|s| p_hand.aka[s]);
+                    Some([(p1, a1), (p2, a2)])
+                } else {
+                    None
+                };
+                kyoku.execute_chi(
+                    kamicha_next,
+                    discarder,
+                    tile,
+                    is_aka,
+                    act,
+                    explicit_consumed,
                 );
-                let (_, p1, p2) = chi_partners(act, tile).expect("verified legal chi");
-                let p_hand = &kyoku.players[kamicha_next as usize].hand;
-                let a1 = use_red && p1.aka_slot().is_some_and(|s| p_hand.aka[s]);
-                let a2 = use_red && !a1 && p2.aka_slot().is_some_and(|s| p_hand.aka[s]);
-                Some([(p1, a1), (p2, a2)])
-            } else {
-                None
-            };
-            kyoku.execute_chi(
-                kamicha_next,
-                discarder,
-                tile,
-                is_aka,
-                act,
-                explicit_consumed,
-            );
-            self.schedule_phase_entry(kyoku, Some(kamicha_next));
-            return;
+                self.schedule_phase_entry(kyoku, Some(kamicha_next));
+                return;
+            }
         }
 
         // 4. Nobody claimed -> next live draw or exhaustive draw!
@@ -1585,6 +1692,7 @@ mod tests {
             is_aka: true,
             is_kakan: false,
             is_ankan: false,
+            is_kita: false,
         };
         let m1 = ks_claim.legal_v2_actions(1);
         assert!(m1.contains(V2Action::from_tile_family(Tile34(4), V2TileFamily::Pon)));
@@ -1602,6 +1710,7 @@ mod tests {
             is_aka: false,
             is_kakan: false,
             is_ankan: false,
+            is_kita: false,
         };
         let m2 = ks_claim.legal_v2_actions(2);
         assert!(!m2.contains(V2Action::from_tile_family(Tile34(4), V2TileFamily::Pon)));

@@ -20,6 +20,55 @@ pub fn compute_terminal_v_dp(
     leftover_kyotaku: u8,
 ) -> [[f32; 4]; 4] {
     let _ = leftover_kyotaku;
+    if rules.is_sanma() {
+        // 3-player Sanma: NEVER include dummy `abs_seat = 3` in score ranking.
+        // Active seats `0, 1, 2` receive centered 3-rank offsets `[+2/3, -1/3, -1/3, 0.0]`
+        // (with rank slot `3` locked to `0.0` and 4-dim sum `== 0.0` aligning with C++ `x - x.mean(-1)`),
+        // while dummy `out[3]` stays `[0.0; 4]`.
+        let mut order: [usize; 3] = [0, 1, 2];
+        order.sort_by(|&a, &b| raw_scores[b].cmp(&raw_scores[a]).then_with(|| a.cmp(&b)));
+
+        let mut out = [[0.0_f32; 4]; 4];
+        let base_neg = -1.0_f32 / 3.0_f32;
+        match rules.tie_break {
+            TieBreakPolicy::InitialSeatOrder => {
+                for (rank, &seat) in order.iter().enumerate() {
+                    let mut v = [base_neg, base_neg, base_neg, 0.0];
+                    v[rank] = 2.0_f32 / 3.0_f32;
+                    let mean = (v[0] + v[1] + v[2]) / 3.0_f32;
+                    for slot in &mut v[0..3] {
+                        *slot -= mean;
+                    }
+                    out[seat] = v;
+                }
+            }
+            TieBreakPolicy::SplitRankWeights => {
+                let mut i = 0usize;
+                while i < 3 {
+                    let mut j = i + 1;
+                    while j < 3 && raw_scores[order[j]] == raw_scores[order[i]] {
+                        j += 1;
+                    }
+                    let k = (j - i) as f32;
+                    let tied_val = (1.0 / k) - (1.0 / 3.0);
+                    let mut v = [base_neg, base_neg, base_neg, 0.0];
+                    for slot in &mut v[i..j] {
+                        *slot = tied_val;
+                    }
+                    let mean = (v[0] + v[1] + v[2]) / 3.0_f32;
+                    for slot in &mut v[0..3] {
+                        *slot -= mean;
+                    }
+                    for &seat in &order[i..j] {
+                        out[seat] = v;
+                    }
+                    i = j;
+                }
+            }
+        }
+        return out;
+    }
+
     let mut order: [usize; 4] = [0, 1, 2, 3];
     order.sort_by(|&a, &b| raw_scores[b].cmp(&raw_scores[a]).then_with(|| a.cmp(&b)));
 
@@ -56,6 +105,94 @@ pub fn compute_terminal_v_dp(
                 i = j;
             }
         }
+    }
+
+    out
+}
+
+/// Compute the zero-sum terminal 4-rank offset `terminal_v_dp[seat][0..4]` folded with an optional
+/// continuous zero-sum raw-score reward delta $\Delta u_s = \kappa \frac{S_s - \bar{S}}{10\,000}$
+/// (`\kappa = rules.point_bonus_per_10k + raw_score_bonus_per_10k`) projected along the centered
+/// active rank-weight direction $w_{\text{dir}}$:
+/// - Preserves exact row zero-sum ($\sum_{r=0}^3 v_{\text{dp}}[s][r] = 0$, with $v_{\text{dp}}[s][3] \equiv 0$
+///   and $v_{\text{dp}}[3] \equiv \mathbf{0}$ in 3-player Sanma),
+/// - Preserves exact table/column zero-sum across active seats ($\sum_{s=0}^{P-1} v_{\text{dp}}[s][r] = 0$), and
+/// - Satisfies $\langle w, v_{\text{dp}}[s]\rangle \equiv u_{\text{rank}}[s] + \Delta u_s$ for every active seat.
+pub fn compute_terminal_v_dp_with_score_bonus(
+    rules: &RulesetConfig,
+    raw_scores: [i32; 4],
+    leftover_kyotaku: u8,
+    raw_score_bonus_per_10k: f32,
+) -> [[f32; 4]; 4] {
+    let mut out = compute_terminal_v_dp(rules, raw_scores, leftover_kyotaku);
+    let bonus = rules.point_bonus_per_10k + raw_score_bonus_per_10k;
+    if bonus.abs() <= 1e-8 {
+        return out;
+    }
+
+    let p_cnt = rules.active_players();
+    let mut order: [usize; 4] = [0, 1, 2, 3];
+    order[..p_cnt].sort_by(|&a, &b| raw_scores[b].cmp(&raw_scores[a]).then_with(|| a.cmp(&b)));
+
+    let mut exact_scores = [
+        raw_scores[0] as f32,
+        raw_scores[1] as f32,
+        raw_scores[2] as f32,
+        raw_scores[3] as f32,
+    ];
+    if leftover_kyotaku > 0 {
+        let kyotaku_pts = (leftover_kyotaku as f32) * 1000.0;
+        match rules.tie_break {
+            TieBreakPolicy::InitialSeatOrder => {
+                exact_scores[order[0]] += kyotaku_pts;
+            }
+            TieBreakPolicy::SplitRankWeights => {
+                let top_score = raw_scores[order[0]];
+                let tied_cnt = order[..p_cnt]
+                    .iter()
+                    .filter(|&&s| raw_scores[s] == top_score)
+                    .count()
+                    .max(1);
+                let each_f = kyotaku_pts / (tied_cnt as f32);
+                for &s in &order[..p_cnt] {
+                    if raw_scores[s] == top_score {
+                        exact_scores[s] += each_f;
+                    }
+                }
+            }
+        }
+    }
+
+    let mean_score = exact_scores[..p_cnt].iter().sum::<f32>() / (p_cnt as f32);
+    let w = rules.rank_weights.0;
+    let mean_w = w[..p_cnt].iter().sum::<f32>() / (p_cnt as f32);
+    let mut w_dir = [0.0f32; 4];
+    let mut w_norm_sq = 0.0f32;
+    for r in 0..p_cnt {
+        let d = w[r] - mean_w;
+        w_dir[r] = d;
+        w_norm_sq += d * d;
+    }
+    if w_norm_sq <= 1e-8 {
+        return out;
+    }
+
+    for seat in 0..p_cnt {
+        let delta_u = bonus * (exact_scores[seat] - mean_score) / 10_000.0;
+        let scale = delta_u / w_norm_sq;
+        for r in 0..p_cnt {
+            out[seat][r] += scale * w_dir[r];
+        }
+        let row_mean = out[seat][..p_cnt].iter().sum::<f32>() / (p_cnt as f32);
+        for slot in &mut out[seat][..p_cnt] {
+            *slot -= row_mean;
+        }
+        if p_cnt == 3 {
+            out[seat][3] = 0.0;
+        }
+    }
+    if p_cnt == 3 {
+        out[3] = [0.0; 4];
     }
 
     out

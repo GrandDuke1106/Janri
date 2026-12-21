@@ -1,6 +1,6 @@
 # 4 座对称复式牌山与无偏 `AIVAT` 评测方法
 
-立直麻将单场半庄的配牌与摸牌随机方差较大，且在天凤、雀魂与 `riichi.dev` 采用的东一局起家座次破平规则（`InitialSeatOrder: 0 > 1 > 2 > 3`）下，起家东家天然享有同分顺位优先权。`crates/janri-arena` 实现了 **4 座对称复式牌山评测器（`janri eval-duplicate`）**，支持同代（`v1 vs v1`、`v2 vs v2`）以及**跨代同桌对打（`v2 684 动作 RingHistory` vs `v1 46 动作 PublicObs`）**，并集成首摸前 13 张配牌四手轮换无偏 `AIVAT` 控制变量。
+立直麻将单场半庄的配牌与摸牌随机方差较大，且在天凤、雀魂与 `riichi.dev` 采用的东一局起家座次破平规则（`InitialSeatOrder: 0 > 1 > 2 > 3`）下，起家东家天然享有同分顺位优先权。`crates/janri-arena` 实现了 **对称复式牌山评测器（`janri eval-duplicate`）**，支持四人麻将 4 座对称轮换（同代 `v1 vs v1`、`v2 vs v2` 及**跨代同桌对打 `v2 684 动作 RingHistory` vs `v1 46 动作 PublicObs`**）与三人麻将 3 座对称轮换（`v2 vs v2`），并集成首摸前 13 张配牌轮换无偏 `AIVAT` 控制变量。
 
 ---
 

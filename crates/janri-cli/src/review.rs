@@ -374,29 +374,31 @@ fn parse_csv_i32(s: &str) -> Result<Vec<i32>> {
 
 fn parse_tenhou_ten_scores(s: &str) -> Result<[i32; 4]> {
     let vals = parse_csv_i32(s)?;
-    if vals.len() < 4 {
-        bail!("expected 4 scores in ten='{s}'");
+    if vals.len() < 3 {
+        bail!("expected 3 or 4 scores in ten='{s}'");
     }
-    let abs_sum: i64 = vals[..4].iter().map(|&v| i64::from(v).abs()).sum();
+    let n = vals.len().min(4);
+    let abs_sum: i64 = vals[..n].iter().map(|&v| i64::from(v).abs()).sum();
     let scale = if abs_sum <= 4_000 { 100 } else { 1 };
     Ok([
         vals[0] * scale,
         vals[1] * scale,
         vals[2] * scale,
-        vals[3] * scale,
+        vals.get(3).copied().unwrap_or(0) * scale,
     ])
 }
 
 fn parse_tenhou_sc_deltas_and_scores(s: &str) -> Result<([i32; 4], [i32; 4])> {
     let vals = parse_csv_i32(s)?;
-    if vals.len() < 8 {
-        bail!("expected 8 integers in Tenhou sc='{s}'");
+    if vals.len() < 6 {
+        bail!("expected 6 or 8 integers in Tenhou sc='{s}'");
     }
-    let base_sum: i64 = (0..4).map(|i| i64::from(vals[i * 2]).abs()).sum();
+    let n_seats = (vals.len() / 2).min(4);
+    let base_sum: i64 = (0..n_seats).map(|i| i64::from(vals[i * 2]).abs()).sum();
     let scale = if base_sum <= 4_000 { 100 } else { 1 };
     let mut deltas = [0i32; 4];
     let mut post_scores = [0i32; 4];
-    for i in 0..4 {
+    for i in 0..n_seats {
         let before = vals[i * 2] * scale;
         let delta = vals[i * 2 + 1] * scale;
         deltas[i] = delta;
@@ -406,14 +408,48 @@ fn parse_tenhou_sc_deltas_and_scores(s: &str) -> Result<([i32; 4], [i32; 4])> {
 }
 
 /// Decode Tenhou's 16-bit `<N who="..." m="..."/>` meld bitfield into a canonical [`MjaiEvent`]
-/// (`Chi`, `Pon`, `Daiminkan`, `Kakan`, or `Ankan`) plus the consumed 136-tile IDs removed from `who`'s hand.
+/// (`Chi`, `Pon`, `Daiminkan`, `Kakan`, `Ankan`, or `Kita`) plus the consumed 136-tile IDs removed from `who`'s hand.
 pub fn decode_tenhou_16bit_meld(
     who: u8,
     m: u16,
     has_aka: bool,
 ) -> Result<(MjaiEvent, SmallVec<[u8; 4]>)> {
+    decode_tenhou_16bit_meld_for_players(who, m, has_aka, 4, None)
+}
+
+/// Decode Tenhou's 16-bit `<N who="..." m="..."/>` meld bitfield for `num_players` (`4` or `3` Sanma),
+/// using `last_discard_actor` when present or mapping 3P relative table sides (`1=Shimocha, 3=Kamicha`) into `0..3`.
+pub fn decode_tenhou_16bit_meld_for_players(
+    who: u8,
+    m: u16,
+    has_aka: bool,
+    num_players: u8,
+    last_discard_actor: Option<u8>,
+) -> Result<(MjaiEvent, SmallVec<[u8; 4]>)> {
     let from_rel = (m & 0x0003) as u8;
-    let target = (who + from_rel) % 4;
+    let target = if num_players == 3 {
+        if let Some(da) = last_discard_actor
+            && da < 3
+            && da != who
+        {
+            da
+        } else {
+            match from_rel {
+                1 => (who + 1) % 3,
+                3 => (who + 2) % 3,
+                2 => {
+                    if who == 0 {
+                        2
+                    } else {
+                        0
+                    }
+                }
+                _ => who,
+            }
+        }
+    } else {
+        (who + from_rel) % 4
+    };
 
     if (m & (1 << 2)) != 0 {
         // 1. Chi (`bit 2 = 1`)
@@ -519,7 +555,15 @@ pub fn decode_tenhou_16bit_meld(
     }
 
     if (m & (1 << 5)) != 0 {
-        bail!("3-player Sanma Kita/Nuki meld (m={m:#06x}) is unsupported in 4-player Riichi");
+        let raw_id136 = ((m >> 8) & 0x00FF) as u8;
+        let mut consumed_ids: SmallVec<[u8; 4]> = SmallVec::new();
+        consumed_ids.push(raw_id136);
+        let pai = if raw_id136 < 136 {
+            tile136_to_mjai(raw_id136, has_aka)?
+        } else {
+            "N".to_string()
+        };
+        return Ok((MjaiEvent::Kita { actor: who, pai }, consumed_ids));
     }
 
     // 4. Ankan (`from_rel == 0`) or Daiminkan (`from_rel in 1..=3`)
@@ -567,6 +611,7 @@ pub fn decode_tenhou_16bit_meld(
 pub fn parse_tenhou_xml_to_mjai(xml: &str) -> Result<Vec<MjaiEvent>> {
     let mut events: Vec<MjaiEvent> = Vec::with_capacity(256);
     let mut has_aka = true;
+    let mut is_sanma_xml = false;
     let mut names = vec![
         "Player0".to_string(),
         "Player1".to_string(),
@@ -576,6 +621,7 @@ pub fn parse_tenhou_xml_to_mjai(xml: &str) -> Result<Vec<MjaiEvent>> {
     let mut emitted_start_game = false;
     let mut kyoku_open = false;
     let mut last_drawn_136: [Option<u8>; 4] = [None; 4];
+    let mut last_discard_actor: Option<u8> = None;
 
     let mut cursor = 0usize;
     while let Some(rel_lt) = xml[cursor..].find('<') {
@@ -622,6 +668,7 @@ pub fn parse_tenhou_xml_to_mjai(xml: &str) -> Result<Vec<MjaiEvent>> {
                     let actor = tag_bytes[0] - b'D';
                     let tsumogiri = last_drawn_136[actor as usize] == Some(tile_id);
                     last_drawn_136[actor as usize] = None;
+                    last_discard_actor = Some(actor);
                     events.push(MjaiEvent::Dahai {
                         actor,
                         pai,
@@ -639,14 +686,18 @@ pub fn parse_tenhou_xml_to_mjai(xml: &str) -> Result<Vec<MjaiEvent>> {
                 if let Some(t_str) = get_xml_attr(&attrs, "type")
                     && let Ok(flags) = t_str.parse::<u16>()
                 {
-                    if (flags & 0x0010) != 0 {
-                        bail!("3-player Sanma Tenhou XML log (GO type={flags}) is unsupported");
-                    }
+                    is_sanma_xml = (flags & 0x0010) != 0;
                     has_aka = (flags & 0x0002) == 0;
                 }
             }
             "UN" if !emitted_start_game => {
                 if get_xml_attr(&attrs, "n0").is_some() {
+                    let n3_raw = get_xml_attr(&attrs, "n3").unwrap_or_default();
+                    if n3_raw.is_empty() {
+                        is_sanma_xml = true;
+                    }
+                    let n_players = if is_sanma_xml { 3 } else { 4 };
+                    names.truncate(n_players);
                     for (s, slot) in names.iter_mut().enumerate() {
                         let key = format!("n{s}");
                         if let Some(raw_n) = get_xml_attr(&attrs, &key) {
@@ -666,7 +717,16 @@ pub fn parse_tenhou_xml_to_mjai(xml: &str) -> Result<Vec<MjaiEvent>> {
                 }
             }
             "INIT" => {
+                let n_players = if is_sanma_xml
+                    || get_xml_attr(&attrs, "hai3").is_none_or(|s| s.trim().is_empty())
+                {
+                    is_sanma_xml = true;
+                    3usize
+                } else {
+                    4usize
+                };
                 if !emitted_start_game {
+                    names.truncate(n_players);
                     events.push(MjaiEvent::StartGame {
                         names: names.clone(),
                         id: None,
@@ -696,17 +756,21 @@ pub fn parse_tenhou_xml_to_mjai(xml: &str) -> Result<Vec<MjaiEvent>> {
                     _ => "N",
                 }
                 .to_string();
-                let kyoku = (round_num % 4) + 1;
                 let oya = get_xml_attr(&attrs, "oya")
                     .and_then(|s| s.parse::<u8>().ok())
-                    .unwrap_or(round_num % 4);
+                    .unwrap_or(round_num % (n_players as u8));
+                let kyoku = if is_sanma_xml {
+                    (oya % 3) + 1
+                } else {
+                    (round_num % 4) + 1
+                };
                 let scores = get_xml_attr(&attrs, "ten")
                     .map(parse_tenhou_ten_scores)
                     .transpose()?;
 
                 let mut tehais: [[String; 13]; 4] =
                     std::array::from_fn(|_| std::array::from_fn(|_| String::new()));
-                for (s, seat_tehai) in tehais.iter_mut().enumerate() {
+                for (s, seat_tehai) in tehais.iter_mut().take(n_players).enumerate() {
                     let key = format!("hai{s}");
                     let hai_str = get_xml_attr(&attrs, &key)
                         .with_context(|| format!("missing {key} in Tenhou <INIT/>"))?;
@@ -720,6 +784,7 @@ pub fn parse_tenhou_xml_to_mjai(xml: &str) -> Result<Vec<MjaiEvent>> {
                 }
 
                 last_drawn_136 = [None; 4];
+                last_discard_actor = None;
                 events.push(MjaiEvent::StartKyoku {
                     bakaze,
                     kyoku,
@@ -740,8 +805,11 @@ pub fn parse_tenhou_xml_to_mjai(xml: &str) -> Result<Vec<MjaiEvent>> {
                     .context("missing m in <N/>")?
                     .parse()?;
                 let m = m_raw as u16;
-                let (meld_ev, _) = decode_tenhou_16bit_meld(who, m, has_aka)?;
+                let n_p = if is_sanma_xml { 3 } else { 4 };
+                let (meld_ev, _) =
+                    decode_tenhou_16bit_meld_for_players(who, m, has_aka, n_p, last_discard_actor)?;
                 last_drawn_136[who as usize] = None;
+                last_discard_actor = None;
                 events.push(meld_ev);
             }
             "REACH" => {
@@ -894,6 +962,9 @@ enum ParsedNet6Call {
     Ankan {
         consumed: [String; 4],
     },
+    Kita {
+        pai: String,
+    },
 }
 
 fn parse_two_digit_tiles(digits: &str) -> Result<Vec<String>> {
@@ -912,7 +983,7 @@ fn parse_two_digit_tiles(digits: &str) -> Result<Vec<String>> {
 fn parse_net6_meld_string(s: &str) -> Result<ParsedNet6Call> {
     let Some((letter_pos, kind)) = s
         .char_indices()
-        .find(|&(_, ch)| matches!(ch, 'c' | 'p' | 'm' | 'k' | 'a'))
+        .find(|&(_, ch)| matches!(ch, 'c' | 'p' | 'm' | 'k' | 'a' | 'n'))
     else {
         bail!("unrecognized Tenhou/Majsoul JSON meld token '{s}'");
     };
@@ -920,6 +991,12 @@ fn parse_net6_meld_string(s: &str) -> Result<ParsedNet6Call> {
     let after = &s[letter_pos + 1..];
 
     match kind {
+        'n' => {
+            let mut tiles = parse_two_digit_tiles(before)?;
+            tiles.extend(parse_two_digit_tiles(after)?);
+            let pai = tiles.into_iter().next().unwrap_or_else(|| "N".to_string());
+            Ok(ParsedNet6Call::Kita { pai })
+        }
         'a' => {
             let mut tiles = parse_two_digit_tiles(before)?;
             tiles.extend(parse_two_digit_tiles(after)?);
@@ -1013,32 +1090,92 @@ fn parse_net6_meld_string(s: &str) -> Result<ParsedNet6Call> {
     }
 }
 
+#[inline]
+fn net6_rel_matches_discarder(cand_seat: usize, rel: u8, cur_seat: usize, num_p: usize) -> bool {
+    if num_p == 3 {
+        let mapped = match rel {
+            1 => (cand_seat + 1) % 3,
+            3 => (cand_seat + 2) % 3,
+            2 => {
+                if cand_seat == 0 {
+                    2
+                } else {
+                    0
+                }
+            }
+            _ => return false,
+        };
+        mapped == cur_seat
+    } else {
+        ((cand_seat + rel as usize) % 4) == cur_seat
+    }
+}
+
 fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
     let rounds = root
         .get("log")
         .and_then(Value::as_array)
         .context("missing 'log' array in Tenhou/Majsoul JSON")?;
+
+    let first_r = rounds.first().and_then(Value::as_array);
+    let is_sanma_net6 = root
+        .get("name")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.len() == 3
+                || (arr.len() >= 4
+                    && arr
+                        .get(3)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.trim().is_empty())
+                    && first_r.is_some_and(|r| {
+                        r.len() < 16
+                            || r.get(1)
+                                .and_then(Value::as_array)
+                                .is_some_and(|sc| sc.len() == 3)
+                            || r.get(13)
+                                .and_then(Value::as_array)
+                                .is_some_and(Vec::is_empty)
+                    }))
+        })
+        || first_r.is_some_and(|r| {
+            (13..16).contains(&r.len())
+                || r.get(1)
+                    .and_then(Value::as_array)
+                    .is_some_and(|sc| sc.len() == 3)
+                || (r.len() >= 16
+                    && r.get(13)
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty))
+        });
+
+    let num_p = if is_sanma_net6 { 3usize } else { 4usize };
+    let default_start = if is_sanma_net6 { 35_000i32 } else { 25_000i32 };
+    let compact_3p_round_nums = is_sanma_net6
+        && rounds.iter().any(|rv| {
+            rv.as_array()
+                .and_then(|r| r.first())
+                .and_then(Value::as_array)
+                .and_then(|h| h.first())
+                .and_then(Value::as_u64)
+                == Some(3)
+        });
+
     let names: Vec<String> = root
         .get("name")
         .and_then(Value::as_array)
         .map(|arr| {
-            (0..4)
+            (0..num_p)
                 .map(|i| {
                     arr.get(i)
                         .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
                         .unwrap_or("Player")
                         .to_string()
                 })
                 .collect()
         })
-        .unwrap_or_else(|| {
-            vec![
-                "Player0".to_string(),
-                "Player1".to_string(),
-                "Player2".to_string(),
-                "Player3".to_string(),
-            ]
-        });
+        .unwrap_or_else(|| (0..num_p).map(|i| format!("Player{i}")).collect());
 
     let mut events = Vec::with_capacity(rounds.len() * 80 + 4);
     events.push(MjaiEvent::StartGame {
@@ -1048,12 +1185,16 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
         aka_flag: Some(true),
     });
 
+    let min_round_len = 4 + num_p * 3;
     for (r_idx, round_val) in rounds.iter().enumerate() {
         let r_arr = round_val
             .as_array()
             .with_context(|| format!("round #{r_idx} in 'log' is not an array"))?;
-        if r_arr.len() < 16 {
-            bail!("round #{r_idx} in 'log' has {} < 16 elements", r_arr.len());
+        if r_arr.len() < min_round_len {
+            bail!(
+                "round #{r_idx} in 'log' has {} < {min_round_len} elements",
+                r_arr.len()
+            );
         }
 
         let header = r_arr[0]
@@ -1062,8 +1203,16 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
         let round_num = header.first().and_then(Value::as_u64).unwrap_or(0) as u8;
         let honba = header.get(1).and_then(Value::as_u64).unwrap_or(0) as u8;
         let kyotaku = header.get(2).and_then(Value::as_u64).unwrap_or(0) as u8;
-        let oya = round_num % 4;
-        let bakaze = match round_num / 4 {
+        let (wind_idx, oya) = if is_sanma_net6 {
+            if compact_3p_round_nums {
+                (round_num / 3, round_num % 3)
+            } else {
+                (round_num / 4, (round_num % 4).min(2))
+            }
+        } else {
+            (round_num / 4, round_num % 4)
+        };
+        let bakaze = match wind_idx {
             0 => "E",
             1 => "S",
             2 => "W",
@@ -1074,9 +1223,12 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
         let s_arr = r_arr[1]
             .as_array()
             .context("round[1] scores array missing")?;
-        let mut cur_scores = [25_000i32; 4];
-        for (s, dst) in cur_scores.iter_mut().enumerate() {
-            *dst = s_arr.get(s).and_then(Value::as_i64).unwrap_or(25_000) as i32;
+        let mut cur_scores = [0i32; 4];
+        for (s, dst) in cur_scores.iter_mut().take(num_p).enumerate() {
+            *dst = s_arr
+                .get(s)
+                .and_then(Value::as_i64)
+                .unwrap_or(i64::from(default_start)) as i32;
         }
 
         let doras: Vec<String> = r_arr[2]
@@ -1103,7 +1255,7 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
             std::array::from_fn(|_| std::array::from_fn(|_| String::new()));
         let mut draws: [&[Value]; 4] = [&[]; 4];
         let mut discards: [&[Value]; 4] = [&[]; 4];
-        for s in 0..4 {
+        for s in 0..num_p {
             let h_arr = r_arr[4 + s * 3]
                 .as_array()
                 .with_context(|| format!("round #{r_idx} seat {s} haipai missing"))?;
@@ -1126,7 +1278,7 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
 
         events.push(MjaiEvent::StartKyoku {
             bakaze,
-            kyoku: (round_num % 4) + 1,
+            kyoku: oya + 1,
             honba,
             kyotaku,
             oya,
@@ -1233,6 +1385,24 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
             }
 
             if let Some(s) = disc_item.as_str()
+                && s.contains('n')
+            {
+                let ParsedNet6Call::Kita { pai } = parse_net6_meld_string(s)? else {
+                    unreachable!()
+                };
+                last_drawn_str[cur_seat] = None;
+                events.push(MjaiEvent::Kita {
+                    actor: cur_seat as u8,
+                    pai: pai.clone(),
+                });
+                last_discard = Some((cur_seat as u8, pai));
+                if draw_idx[cur_seat] >= draws[cur_seat].len() {
+                    break;
+                }
+                continue;
+            }
+
+            if let Some(s) = disc_item.as_str()
                 && s.contains('k')
             {
                 let ParsedNet6Call::Kakan { pai, consumed } = parse_net6_meld_string(s)? else {
@@ -1291,7 +1461,7 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
             last_discard = Some((cur_seat as u8, pai.clone()));
 
             // If all draw streams are exhausted, the round ended immediately on this discard (Ron or Exhaustive Draw)!
-            if (0..4).all(|s| draw_idx[s] >= draws[s].len()) {
+            if (0..num_p).all(|s| draw_idx[s] >= draws[s].len()) {
                 break;
             }
 
@@ -1317,8 +1487,8 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
 
             // Check if any opponent's immediate next draw item calls `(cur_seat, pai)`.
             let mut next_caller: Option<usize> = None;
-            for offset in 1..=3usize {
-                let cand_seat = (cur_seat + offset) % 4;
+            for offset in 1..num_p {
+                let cand_seat = (cur_seat + offset) % num_p;
                 let Some(next_draw) = draws[cand_seat].get(draw_idx[cand_seat]) else {
                     continue;
                 };
@@ -1338,10 +1508,13 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                             ..
                         } => {
                             cp == &pai
-                                && from_rel
-                                    .is_none_or(|rel| ((cand_seat + rel as usize) % 4) == cur_seat)
+                                && from_rel.is_none_or(|rel| {
+                                    net6_rel_matches_discarder(cand_seat, rel, cur_seat, num_p)
+                                })
                         }
-                        ParsedNet6Call::Chi { pai: ref cp, .. } => offset == 1 && cp == &pai,
+                        ParsedNet6Call::Chi { pai: ref cp, .. } => {
+                            !is_sanma_net6 && offset == 1 && cp == &pai
+                        }
                         _ => false,
                     };
                     if matches_this {
@@ -1352,11 +1525,12 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                 }
             }
 
-            cur_seat = next_caller.unwrap_or((cur_seat + 1) % 4);
+            cur_seat = next_caller.unwrap_or((cur_seat + 1) % num_p);
         }
 
-        // Parse `round[16]` terminal result array (`["和了", deltas, info, ...]` or `["流局", deltas]` etc.)
-        if let Some(res_arr) = r_arr.get(16).and_then(Value::as_array)
+        // Parse terminal result array (`r_arr[13]` in 14-element 3P JSON or `r_arr[16]` in 17-element JSON).
+        let res_idx = if r_arr.len() >= 17 { 16 } else { 4 + num_p * 3 };
+        if let Some(res_arr) = r_arr.get(res_idx).and_then(Value::as_array)
             && let Some(tag) = res_arr.first().and_then(Value::as_str)
         {
             if tag == "和了" {
@@ -1373,7 +1547,7 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                         .and_then(Value::as_u64)
                         .unwrap_or(winner as u64) as u8;
                     if let Some(d) = deltas {
-                        for s in 0..4 {
+                        for s in 0..num_p {
                             cur_scores[s] += d[s];
                         }
                     }
@@ -1395,7 +1569,7 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
             } else {
                 let deltas = res_arr.get(1).and_then(parse_json_deltas_4);
                 if let Some(d) = deltas {
-                    for s in 0..4 {
+                    for s in 0..num_p {
                         cur_scores[s] += d[s];
                     }
                 }
@@ -1425,14 +1599,14 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
 
 fn parse_json_deltas_4(v: &Value) -> Option<[i32; 4]> {
     let arr = v.as_array()?;
-    if arr.len() < 4 {
+    if arr.len() < 3 {
         return None;
     }
     Some([
         arr[0].as_i64()? as i32,
         arr[1].as_i64()? as i32,
         arr[2].as_i64()? as i32,
-        arr[3].as_i64()? as i32,
+        arr.get(3).and_then(Value::as_i64).unwrap_or(0) as i32,
     ])
 }
 
@@ -1444,12 +1618,40 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
         .and_then(Value::as_array)
         .context("missing 'records' or 'actions' array in Mahjong Soul JSON")?;
 
+    let inferred_majsoul_players = root
+        .get("accounts")
+        .or_else(|| root.get("players"))
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .map_or_else(
+            || {
+                records
+                    .iter()
+                    .find_map(|rec| {
+                        let name = rec
+                            .get("name")
+                            .or_else(|| rec.get("type"))
+                            .and_then(Value::as_str)?;
+                        if name.rsplit('.').next().unwrap_or(name) == "RecordNewRound" {
+                            let d = rec.get("data").unwrap_or(rec);
+                            let sc_len = d.get("scores")?.as_array()?.len();
+                            Some(if sc_len == 3 { 3 } else { 4 })
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(4)
+            },
+            |arr| if arr.len() == 3 { 3 } else { 4 },
+        );
+
     let names: Vec<String> = root
         .get("accounts")
         .or_else(|| root.get("players"))
         .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
         .map(|arr| {
-            (0..4)
+            (0..inferred_majsoul_players)
                 .map(|s| {
                     arr.iter()
                         .find(|p| p.get("seat").and_then(Value::as_u64).unwrap_or(0) == s as u64)
@@ -1462,12 +1664,9 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                 .collect()
         })
         .unwrap_or_else(|| {
-            vec![
-                "Player0".to_string(),
-                "Player1".to_string(),
-                "Player2".to_string(),
-                "Player3".to_string(),
-            ]
+            (0..inferred_majsoul_players)
+                .map(|i| format!("Player{i}"))
+                .collect()
         });
 
     let mut events = Vec::new();
@@ -1526,10 +1725,15 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                 let mut dealer_14th: Option<String> = None;
                 for (s, seat_tehai) in tehais.iter_mut().enumerate() {
                     let key = format!("tiles{s}");
-                    let arr = data
-                        .get(&key)
-                        .and_then(Value::as_array)
-                        .with_context(|| format!("missing {key} in RecordNewRound"))?;
+                    let Some(arr) = data.get(&key).and_then(Value::as_array) else {
+                        if s == 3 {
+                            break;
+                        }
+                        bail!("missing {key} in RecordNewRound");
+                    };
+                    if s == 3 && arr.is_empty() {
+                        break;
+                    }
                     if arr.len() < 13 {
                         bail!("{key} has {} < 13 tiles", arr.len());
                     }
@@ -1683,7 +1887,7 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                     let added_aka = pai.ends_with('r');
                     events.push(MjaiEvent::Kakan {
                         actor,
-                        pai,
+                        pai: pai.clone(),
                         consumed: [
                             t34.to_mjai_str(has_aka && !added_aka).to_string(),
                             t34.to_mjai_str(false).to_string(),
@@ -1702,6 +1906,20 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                         ],
                     });
                 }
+                last_discard = Some((actor, pai));
+            }
+            "RecordBaBei" => {
+                flush_majsoul_pending_reach(
+                    &mut pending_reach_seat,
+                    &mut tracked_scores,
+                    &mut events,
+                );
+                let actor = data.get("seat").and_then(Value::as_u64).unwrap_or(0) as u8;
+                events.push(MjaiEvent::Kita {
+                    actor,
+                    pai: "N".to_string(),
+                });
+                last_discard = Some((actor, "N".to_string()));
             }
             "RecordHule" => {
                 pending_reach_seat = None;
@@ -1820,8 +2038,8 @@ fn format_kyoku_label(round_wind: u8, kyoku_idx: u8, honba: u8) -> String {
     format!("{wind_name} {} (Honba {honba})", kyoku_idx + 1)
 }
 
-fn format_hand_and_melds(hand: &HandCounts, melds: &[MeldInfo]) -> String {
-    let mut out = String::with_capacity(40);
+fn format_hand_and_melds(hand: &HandCounts, melds: &[MeldInfo], kita_count: u8) -> String {
+    let mut out = String::with_capacity(48);
     for (suit_idx, suffix) in [(0usize, 'm'), (9, 'p'), (18, 's'), (27, 'z')] {
         let len = if suffix == 'z' { 7 } else { 9 };
         let mut suit_buf = String::new();
@@ -1848,7 +2066,7 @@ fn format_hand_and_melds(hand: &HandCounts, melds: &[MeldInfo]) -> String {
             out.push(suffix);
         }
     }
-    if !melds.is_empty() {
+    if !melds.is_empty() || kita_count > 0 {
         out.push_str(" [");
         for (idx, m) in melds.iter().enumerate() {
             if idx > 0 {
@@ -1862,6 +2080,12 @@ fn format_hand_and_melds(hand: &HandCounts, melds: &[MeldInfo]) -> String {
                 MeldKind::Ankan => "Ankan",
             };
             let _ = write!(out, "{tag}({})", m.base_tile);
+        }
+        if kita_count > 0 {
+            if !melds.is_empty() {
+                out.push(' ');
+            }
+            let _ = write!(out, "Kita(N)x{kita_count}");
         }
         out.push(']');
     }
@@ -2028,10 +2252,16 @@ pub fn evaluate_game_review(
     gating: InferenceGatingConfig,
     search_cfg: Option<&SearchConfig>,
 ) -> Result<ReviewReport> {
+    let max_seats = rules.active_players() as u8;
     if let Some(s) = reviewed_seat
-        && s >= 4
+        && s >= max_seats
     {
-        bail!("--seat must be 0..=3, got {s}");
+        bail!("--seat must be 0..={}, got {s}", max_seats - 1);
+    }
+    if rules.is_sanma() && engine.generation() == ModelGeneration::V1 {
+        bail!(
+            "Janri v1 supports 4-player Riichi only; use a Janri v2 checkpoint for 3-player Sanma review"
+        );
     }
     if engine.generation() == ModelGeneration::V2 {
         return evaluate_game_review_v2(
@@ -2465,6 +2695,9 @@ pub fn evaluate_game_review(
                     tracked_scores = ks.scores;
                 }
             }
+            MjaiEvent::Kita { .. } => {
+                bail!("3-player Sanma Kita event requires a Janri v2 checkpoint and Sanma ruleset");
+            }
             MjaiEvent::ReachAccepted { .. }
             | MjaiEvent::EndKyoku
             | MjaiEvent::EndGame
@@ -2700,7 +2933,7 @@ pub fn evaluate_game_review(
             .collect();
 
         let p_state = &ks.players[cap.seat as usize];
-        let hand_str = format_hand_and_melds(&p_state.hand, &p_state.melds);
+        let hand_str = format_hand_and_melds(&p_state.hand, &p_state.melds, p_state.kita_count);
         let doras: Vec<String> = ks
             .dora_indicators
             .iter()
@@ -2792,7 +3025,7 @@ fn format_v2_action_label(ks: &KyokuState, seat: u8, act: V2Action) -> String {
     match act.decode() {
         Some(V2DecodedAction::Pass) => "Pass".to_string(),
         Some(V2DecodedAction::Kyuushu) => "KyushuKyuhai".to_string(),
-        Some(V2DecodedAction::Dummy) => "Dummy".to_string(),
+        Some(V2DecodedAction::Kita) => "Kita(N)".to_string(),
         Some(V2DecodedAction::Noop) | None => "Noop".to_string(),
         Some(V2DecodedAction::Tile { tile, family }) => match family {
             V2TileFamily::Tedashi => format!("Cut {}", tile.to_mjai_str(false)),
@@ -2889,6 +3122,7 @@ fn match_v2_self_turn_action_in_log(tail: &[MjaiEvent], actor: u8) -> Option<V2A
                 .map(|(x, _)| x)?;
             Some(V2Action::from_tile_family(t, V2TileFamily::Tsumo))
         }
+        MjaiEvent::Kita { actor: a, .. } if *a == actor => Some(V2Action::KITA),
         MjaiEvent::Ryukyoku { .. } => Some(V2Action::KYUUSHU),
         _ => None,
     }
@@ -2908,6 +3142,9 @@ fn match_v2_claim_action_in_log(
     let mut scan_idx = 0usize;
     while scan_idx < tail.len() {
         match &tail[scan_idx] {
+            MjaiEvent::Kita { .. } => {
+                break;
+            }
             MjaiEvent::ReachAccepted { .. } | MjaiEvent::Dora { .. } => {
                 scan_idx += 1;
             }
@@ -3005,19 +3242,22 @@ fn evaluate_game_review_v2(
     search_cfg: Option<&SearchConfig>,
 ) -> Result<ReviewReport> {
     let _ = gating;
-    let active_seats: [bool; 4] = std::array::from_fn(|s| match reviewed_seat {
-        Some(rs) => rs as usize == s,
-        None => true,
+    let p_cnt = rules.active_players();
+    let p_u8 = p_cnt as u8;
+    let active_seats: [bool; 4] = std::array::from_fn(|s| {
+        s < p_cnt
+            && match reviewed_seat {
+                Some(rs) => rs as usize == s,
+                None => true,
+            }
     });
     let mut rings: [V2RingHistory; 4] = std::array::from_fn(|_| engine.v2_new_ring());
 
-    let mut player_names = vec![
-        "Player0".to_string(),
-        "Player1".to_string(),
-        "Player2".to_string(),
-        "Player3".to_string(),
-    ];
+    let mut player_names: Vec<String> = (0..p_cnt).map(|s| format!("Player{s}")).collect();
     let mut tracked_scores = [rules.start_score; 4];
+    if rules.is_sanma() {
+        tracked_scores[3] = 0;
+    }
     let mut table_history = [janri_core::SeatGameHistory::default(); 4];
     let mut current_kyoku: Option<KyokuState> = None;
     let mut kyoku_labels: Vec<String> = Vec::new();
@@ -3061,7 +3301,7 @@ fn evaluate_game_review_v2(
         }
 
         let player_act = player_action_opt.unwrap();
-        let all_known = ks.players.iter().all(|p| p.unknown_tiles == 0);
+        let all_known = ks.players[..p_cnt].iter().all(|p| p.unknown_tiles == 0);
         let ora_opt = (all_known && engine.config().has_oracle_critic)
             .then(|| HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(ks, seat)));
 
@@ -3196,7 +3436,7 @@ fn evaluate_game_review_v2(
 
         let tile_combined_risk = |t_idx: usize| -> f32 {
             let mut p_safe = 1.0f32;
-            for opp_d in &out.opp_danger_probs {
+            for opp_d in &out.opp_danger_probs[..p_cnt - 1] {
                 p_safe *= 1.0 - opp_d[t_idx].clamp(0.0, 1.0);
             }
             (1.0 - p_safe).clamp(0.0, 1.0)
@@ -3233,7 +3473,7 @@ fn evaluate_game_review_v2(
             .collect();
 
         let p_state = &ks.players[seat as usize];
-        let hand_str = format_hand_and_melds(&p_state.hand, &p_state.melds);
+        let hand_str = format_hand_and_melds(&p_state.hand, &p_state.melds, p_state.kita_count);
         let doras: Vec<String> = ks
             .dora_indicators
             .iter()
@@ -3372,10 +3612,8 @@ fn evaluate_game_review_v2(
                     let is_reach_discard = matches!(ks.phase, DecisionPhase::ReachDiscard { .. })
                         || (ks.players[*actor as usize].reach_declared
                             && !ks.players[*actor as usize].is_riichi);
-                    // Open transient Claim window BEFORE auto-resolve so all 3 non-discarders emit exact V2 claim/NOOP frames!
-                    if matches!(ks.phase, DecisionPhase::Claim { .. }) {
-                        ks.apply_live_mjai_event(&MjaiEvent::None)?;
-                    }
+                    // Open transient Claim window BEFORE auto-resolve so all active non-discarders emit exact V2 claim/NOOP frames!
+                    ks.resolve_pending_claims_as_all_pass();
                     ks.kuikae_forbidden = 0;
                     ks.execute_discard_without_auto_resolve(
                         *actor,
@@ -3384,7 +3622,7 @@ fn evaluate_game_review_v2(
                         is_reach_discard,
                         Some(*tsumogiri),
                     );
-                    for s in 0..4u8 {
+                    for s in 0..p_u8 {
                         if s == *actor || !active_seats[s as usize] {
                             continue;
                         }
@@ -3410,7 +3648,7 @@ fn evaluate_game_review_v2(
                     let k_lbl = &kyoku_labels[k_idx];
                     ks.apply_live_mjai_event(ev)?;
                     tracked_scores = ks.scores;
-                    for s in 0..4u8 {
+                    for s in 0..p_u8 {
                         if !active_seats[s as usize] {
                             continue;
                         }
@@ -3448,7 +3686,7 @@ fn evaluate_game_review_v2(
                     let k_lbl = &kyoku_labels[k_idx];
                     ks.apply_live_mjai_event(ev)?;
                     tracked_scores = ks.scores;
-                    for s in 0..4u8 {
+                    for s in 0..p_u8 {
                         if s != *actor && active_seats[s as usize] {
                             eval_v2_seat_frame(
                                 ks,
@@ -3468,18 +3706,15 @@ fn evaluate_game_review_v2(
                 if let Some(ks) = current_kyoku.as_mut() {
                     let k_idx = kyoku_labels.len() - 1;
                     let k_lbl = &kyoku_labels[k_idx];
-                    ks.apply_live_mjai_event(ev)?;
+                    ks.resolve_pending_claims_as_all_pass();
+                    let (kt, a0) = parse_known_tile(&consumed[0])?;
+                    let (_, a1) = parse_known_tile(&consumed[1])?;
+                    let (_, a2) = parse_known_tile(&consumed[2])?;
+                    let (_, a3) = parse_known_tile(&consumed[3])?;
+                    let has_aka = a0 || a1 || a2 || a3;
+                    ks.execute_self_kan_without_auto_resolve_ext(*actor, kt, Some((true, has_aka)));
                     tracked_scores = ks.scores;
-                    let (kt, _) = parse_known_tile(&consumed[0])?;
-                    let saved_phase = ks.phase;
-                    ks.phase = DecisionPhase::Claim {
-                        discarder: *actor,
-                        tile: kt,
-                        is_aka: false,
-                        is_kakan: false,
-                        is_ankan: true,
-                    };
-                    for s in 0..4u8 {
+                    for s in 0..p_u8 {
                         if s == *actor || !active_seats[s as usize] {
                             continue;
                         }
@@ -3497,25 +3732,17 @@ fn evaluate_game_review_v2(
                             &mut rings[s as usize],
                         );
                     }
-                    ks.phase = saved_phase;
                 }
             }
             MjaiEvent::Kakan { actor, pai, .. } => {
                 if let Some(ks) = current_kyoku.as_mut() {
                     let k_idx = kyoku_labels.len() - 1;
                     let k_lbl = &kyoku_labels[k_idx];
-                    ks.apply_live_mjai_event(ev)?;
-                    tracked_scores = ks.scores;
+                    ks.resolve_pending_claims_as_all_pass();
                     let (kt, k_aka) = parse_known_tile(pai)?;
-                    let saved_phase = ks.phase;
-                    ks.phase = DecisionPhase::Claim {
-                        discarder: *actor,
-                        tile: kt,
-                        is_aka: k_aka,
-                        is_kakan: true,
-                        is_ankan: false,
-                    };
-                    for s in 0..4u8 {
+                    ks.execute_self_kan_without_auto_resolve_ext(*actor, kt, Some((false, k_aka)));
+                    tracked_scores = ks.scores;
+                    for s in 0..p_u8 {
                         if s == *actor || !active_seats[s as usize] {
                             continue;
                         }
@@ -3533,7 +3760,34 @@ fn evaluate_game_review_v2(
                             &mut rings[s as usize],
                         );
                     }
-                    ks.phase = saved_phase;
+                }
+            }
+            MjaiEvent::Kita { actor, .. } => {
+                if let Some(ks) = current_kyoku.as_mut() {
+                    let k_idx = kyoku_labels.len() - 1;
+                    let k_lbl = &kyoku_labels[k_idx];
+                    ks.resolve_pending_claims_as_all_pass();
+                    ks.execute_kita_without_auto_resolve(*actor);
+                    tracked_scores = ks.scores;
+                    let north = Tile34(30);
+                    for s in 0..p_u8 {
+                        if s == *actor || !active_seats[s as usize] {
+                            continue;
+                        }
+                        let mask = ks.legal_v2_actions(s);
+                        let p_act =
+                            match_v2_claim_action_in_log(ks, &events[idx + 1..], *actor, s, north);
+                        eval_v2_seat_frame(
+                            ks,
+                            s,
+                            mask,
+                            false,
+                            Some(p_act),
+                            k_idx,
+                            k_lbl,
+                            &mut rings[s as usize],
+                        );
+                    }
                 }
             }
             MjaiEvent::Reach { .. }

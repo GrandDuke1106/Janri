@@ -5,6 +5,7 @@ use crate::action::{Action, DecisionPhase};
 use crate::mjai::{MjaiEvent, decode_mjai_chi, parse_bakaze, parse_known_tile};
 use crate::ruleset::RulesetConfig;
 use crate::state::{DrawReason, GameState, KyokuOutcome, KyokuState, PlayerState};
+use crate::v2_action::V2Action;
 use anyhow::{Context, Result, bail};
 use flate2::bufread::MultiGzDecoder;
 use janri_shanten::{MjaiTile, Tile34};
@@ -109,9 +110,14 @@ pub fn verify_mjai_stream<R: BufRead>(reader: R, rules: RulesetConfig) -> Result
     let mut decisions_checked = 0usize;
     let mut multi_kan_selects = 0usize;
 
+    let p_cnt = rules.active_players();
+    let p_u8 = p_cnt as u8;
     let mut current_kyoku: Option<KyokuState> = None;
     let mut expected_next: Option<Option<NextKyokuParams>> = None;
     let mut tracked_scores = [rules.start_score; 4];
+    if rules.is_sanma() {
+        tracked_scores[3] = 0;
+    }
     let mut pending_horas: SmallVec<[PendingHoraEntry; 3]> = SmallVec::new();
 
     for (line_no, line_res) in reader.lines().enumerate() {
@@ -138,9 +144,18 @@ pub fn verify_mjai_stream<R: BufRead>(reader: R, rules: RulesetConfig) -> Result
                 tehais,
             } => {
                 let rw = parse_bakaze(&bakaze)?;
-                let k_idx = kyoku.checked_sub(1).context("kyoku must be 1..=4")?;
-                let round_num = rw * 4 + k_idx;
-                let init_scores = scores.unwrap_or(tracked_scores);
+                let k_idx = kyoku.checked_sub(1).context("kyoku must be >= 1")?;
+                if k_idx >= p_u8 {
+                    bail!(
+                        "line {}: kyoku={kyoku} exceeds num_players={p_u8}",
+                        line_no + 1
+                    );
+                }
+                let round_num = rw * p_u8 + k_idx;
+                let mut init_scores = scores.unwrap_or(tracked_scores);
+                if rules.is_sanma() {
+                    init_scores[3] = 0;
+                }
 
                 if let Some(exp) = expected_next.take() {
                     let Some((exp_round, exp_honba, exp_kyotaku, exp_scores)) = exp else {
@@ -162,7 +177,7 @@ pub fn verify_mjai_stream<R: BufRead>(reader: R, rules: RulesetConfig) -> Result
                 tracked_scores = init_scores;
                 let (dora_t, _) = parse_known_tile(&dora_marker)?;
                 let mut players: [PlayerState; 4] = Default::default();
-                for seat in 0..4 {
+                for seat in 0..p_cnt {
                     for ts in &tehais[seat] {
                         match Tile34::parse_mjai(ts) {
                             Some(MjaiTile::Known { tile, is_aka }) => {
@@ -229,6 +244,7 @@ pub fn verify_mjai_stream<R: BufRead>(reader: R, rules: RulesetConfig) -> Result
                     ks.phase,
                     DecisionPhase::Claim { is_kakan: true, .. }
                         | DecisionPhase::Claim { is_ankan: true, .. }
+                        | DecisionPhase::Claim { is_kita: true, .. }
                 ) {
                     pass_all_pending_claims(ks, &mut decisions_checked)?;
                 }
@@ -405,6 +421,25 @@ pub fn verify_mjai_stream<R: BufRead>(reader: R, rules: RulesetConfig) -> Result
                     &mut multi_kan_selects,
                 )?;
             }
+            MjaiEvent::Kita { actor, pai } => {
+                let ks = current_kyoku
+                    .as_mut()
+                    .context("kita outside active kyoku")?;
+                let (kt, _) = parse_known_tile(&pai)?;
+                if kt != Tile34::N {
+                    bail!("line {}: kita tile must be N (4z), got {pai}", line_no + 1);
+                }
+                let legal = ks.legal_v2_actions(actor);
+                if !legal.contains(V2Action::KITA) {
+                    bail!(
+                        "line {}: V2Action::KITA illegal for actor {actor} in phase {:?}",
+                        line_no + 1,
+                        ks.phase
+                    );
+                }
+                decisions_checked += 1;
+                ks.execute_kita(actor);
+            }
             MjaiEvent::Hora {
                 actor,
                 target,
@@ -449,7 +484,7 @@ pub fn verify_mjai_stream<R: BufRead>(reader: R, rules: RulesetConfig) -> Result
                     return Ok(GameVerifyStatus::SkippedIncomplete);
                 };
                 tracked_scores = ks.scores;
-                let round_num = ks.round_wind * 4 + ks.kyoku_idx;
+                let round_num = ks.round_wind * p_u8 + ks.kyoku_idx;
                 expected_next = Some(GameState::compute_next_kyoku_params(
                     &rules, round_num, ks.honba, ks.kyotaku, ks.scores, outcome,
                 ));
@@ -480,7 +515,8 @@ pub fn verify_mjai_stream<R: BufRead>(reader: R, rules: RulesetConfig) -> Result
 }
 
 fn pass_all_pending_claims(ks: &mut KyokuState, decisions_checked: &mut usize) -> Result<()> {
-    for seat in 0..4u8 {
+    let p_u8 = ks.rules.active_players() as u8;
+    for seat in 0..p_u8 {
         if ks.claim_responses[seat as usize].is_none() {
             let legal = ks.legal_actions(seat);
             if !legal.contains(Action::PASS) {
@@ -497,9 +533,11 @@ fn update_non_winning_claim_furiten(ks: &mut KyokuState, tile: Tile34) {
     let DecisionPhase::Claim { discarder, .. } = ks.phase else {
         return;
     };
-    for opp in 0..4u8 {
+    let p_u8 = ks.rules.active_players() as u8;
+    for opp in 0..p_u8 {
         if opp != discarder {
-            let waits = ks.players[opp as usize].current_waits_mask();
+            let waits =
+                ks.players[opp as usize].current_waits_mask_for_players(ks.rules.num_players);
             let in_r = ks.players[opp as usize].is_riichi;
             ks.players[opp as usize]
                 .furiten
@@ -574,12 +612,13 @@ fn apply_and_verify_horas(
             }
         }
     } else {
-        // Single or Multi-Ron (including Chankan!)
+        // Single or Multi-Ron (including Chankan & Robbing Kita!)
         let DecisionPhase::Claim {
             discarder,
             tile,
             is_aka,
             is_kakan,
+            is_kita,
             ..
         } = ks.phase
         else {
@@ -605,11 +644,12 @@ fn apply_and_verify_horas(
             winners.push(w);
             ura_lists.push(uras.iter().copied().collect());
         }
-        ks.execute_ron_horas(
+        ks.execute_ron_horas_ext(
             discarder,
             tile,
             is_aka,
             is_kakan,
+            is_kita,
             &winners,
             Some(&ura_lists),
         );
@@ -652,14 +692,17 @@ fn apply_and_verify_ryukyoku(
             ks.apply_action(actor, Action::RYUKYOKU);
         }
         DecisionPhase::Claim { discarder, .. } => {
-            // Check if Sanchahou (all 3 opponents can legally Ron, or explicit reason == "sanchahou")
+            // Check if Sanchahou (4-player: all 3 opponents can legally Ron, or explicit reason == "sanchahou")
+            let p_u8 = ks.rules.active_players() as u8;
             let mut ron_capable = 0usize;
-            for opp in 0..4u8 {
+            for opp in 0..p_u8 {
                 if opp != discarder && ks.legal_actions(opp).contains(Action::HORA) {
                     ron_capable += 1;
                 }
             }
-            if reason == Some("sanchahou") || (ron_capable == 3 && ks.live_remaining > 0) {
+            if reason == Some("sanchahou")
+                || (!ks.rules.is_sanma() && ron_capable == 3 && ks.live_remaining > 0)
+            {
                 if ron_capable < 3 {
                     bail!("line {line_no}: log claims sanchahou, only {ron_capable} could Ron!");
                 }
@@ -690,6 +733,25 @@ fn apply_and_verify_ryukyoku(
 
 /// Collect up to `max_games` 4-player Phoenix Hanchan (`00a9`) `.mjson` file paths across year directories.
 pub fn collect_phoenix_hanchan_files(root: &Path, max_files: usize) -> Result<Vec<PathBuf>> {
+    collect_phoenix_hanchan_files_for_players(root, max_files, 4)
+}
+
+/// Collect up to `max_files` Tenhou Phoenix Hanchan `.mjson` file paths (`00a9` for `num_players == 4`,
+/// `00b9` for `num_players == 3`) across year directories (or directly inside `root` if flat).
+pub fn collect_phoenix_hanchan_files_for_players(
+    root: &Path,
+    max_files: usize,
+    num_players: u8,
+) -> Result<Vec<PathBuf>> {
+    let want_four_player = num_players != 3;
+    let file_matches = |p: &Path| {
+        p.extension()
+            .is_some_and(|ext| ext == "mjson" || ext == "jsonl" || ext == "gz")
+            && parse_tenhou_filename(p).is_some_and(|m| {
+                m.is_four_player == want_four_player && m.is_phoenix && m.is_hanchan
+            })
+    };
+
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(root)
         .with_context(|| format!("failed to list {}", root.display()))?
         .filter_map(|e| e.ok().map(|de| de.path()))
@@ -697,6 +759,8 @@ pub fn collect_phoenix_hanchan_files(root: &Path, max_files: usize) -> Result<Ve
         .collect();
     // Sort newest years first (2025, 2024, 2023, ...) for modern Tenhou Phoenix rules coverage
     dirs.sort_by(|a, b| b.cmp(a));
+    // Also scan `root` itself in case `.mjson` logs sit directly in `root` without year subdirs.
+    dirs.push(root.to_path_buf());
 
     let mut files = Vec::with_capacity(max_files.min(120_000));
     for dir in dirs {
@@ -708,12 +772,7 @@ pub fn collect_phoenix_hanchan_files(root: &Path, max_files: usize) -> Result<Ve
         };
         let mut dir_files: Vec<PathBuf> = entries
             .filter_map(|e| e.ok().map(|de| de.path()))
-            .filter(|p| {
-                p.extension()
-                    .is_some_and(|ext| ext == "mjson" || ext == "jsonl" || ext == "gz")
-                    && parse_tenhou_filename(p)
-                        .is_some_and(|m| m.is_four_player && m.is_phoenix && m.is_hanchan)
-            })
+            .filter(|p| p.is_file() && file_matches(p))
             .collect();
         dir_files.sort();
         for f in dir_files {
@@ -743,7 +802,7 @@ pub fn verify_tenhou_directory_with_rules(
 ) -> Result<BatchVerifyReport> {
     // Over-collect by ~5% to account for any mid-match player disconnects skipped cleanly.
     let candidate_cap = target_verified_games + (target_verified_games / 20) + 1000;
-    let paths = collect_phoenix_hanchan_files(root, candidate_cap)?;
+    let paths = collect_phoenix_hanchan_files_for_players(root, candidate_cap, rules.num_players)?;
 
     let verified_counter = AtomicUsize::new(0);
     let skipped_counter = AtomicUsize::new(0);

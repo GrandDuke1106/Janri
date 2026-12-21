@@ -25,6 +25,8 @@ const MAX_STEPS_PER_GAME: usize = 50_000;
 /// Multi-ruleset sampling distribution for table-coherent self-play conditioning.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RulesetMixConfig {
+    #[serde(default)]
+    pub is_sanma: bool,
     pub tenhou_prob: f32,
     #[serde(default)]
     pub tonpu_prob: f32,
@@ -36,9 +38,15 @@ pub struct RulesetMixConfig {
 }
 
 impl RulesetMixConfig {
-    /// `Janri v2` multi-ruleset curriculum (`30%` Tenhou, `25%` OpenSkill, `25%` Mahjong Soul, `10%` M-League, `10%` Dirichlet zero-sum).
+    #[inline]
+    pub const fn num_players(&self) -> u8 {
+        if self.is_sanma { 3 } else { 4 }
+    }
+
+    /// `Janri v2` 4-player multi-ruleset curriculum (`30%` Tenhou, `25%` OpenSkill, `25%` Mahjong Soul, `10%` M-League, `10%` Dirichlet zero-sum).
     pub const fn v2_multi_ruleset() -> Self {
         Self {
+            is_sanma: false,
             tenhou_prob: 0.30,
             tonpu_prob: 0.0,
             openskill_prob: 0.25,
@@ -48,9 +56,24 @@ impl RulesetMixConfig {
         }
     }
 
+    /// `Janri v2` 3-player Sanma multi-ruleset curriculum (`35%` Tenhou Sanma, `5%` Tenhou Sanma Tonpu,
+    /// `25%` Sanma OpenSkill, `20%` Mahjong Soul Sanma, `5%` Sanma Marudori no-tsumo-loss, `10%` 3P Dirichlet).
+    pub const fn v2_sanma_multi_ruleset() -> Self {
+        Self {
+            is_sanma: true,
+            tenhou_prob: 0.35,
+            tonpu_prob: 0.05,
+            openskill_prob: 0.25,
+            majsoul_prob: 0.20,
+            m_league_prob: 0.05,
+            dirichlet_prob: 0.10,
+        }
+    }
+
     /// `Janri v1` pure Tenhou Phoenix Hanchan (`100%` Tenhou).
     pub const fn v1_tenhou_only() -> Self {
         Self {
+            is_sanma: false,
             tenhou_prob: 1.0,
             tonpu_prob: 0.0,
             openskill_prob: 0.0,
@@ -62,6 +85,28 @@ impl RulesetMixConfig {
 
     /// Return the primary preset [`RulesetConfig`] with the highest configured probability weight.
     pub fn primary_ruleset(&self) -> RulesetConfig {
+        if self.is_sanma {
+            let candidates = [
+                (self.tenhou_prob, RulesetConfig::tenhou_sanma_hanchan()),
+                (self.tonpu_prob, RulesetConfig::tenhou_sanma_tonpu()),
+                (self.openskill_prob, RulesetConfig::sanma_openskill()),
+                (
+                    self.majsoul_prob,
+                    RulesetConfig::mahjong_soul_sanma_hanchan(),
+                ),
+                (
+                    self.m_league_prob,
+                    RulesetConfig::sanma_openskill().with_tsumo_loss(false),
+                ),
+            ];
+            return candidates
+                .into_iter()
+                .max_by(|(pa, _), (pb, _)| pa.total_cmp(pb))
+                .filter(|(p, _)| *p > 0.0)
+                .map(|(_, r)| r)
+                .unwrap_or_else(RulesetConfig::tenhou_sanma_hanchan);
+        }
+
         let candidates = [
             (self.tenhou_prob, RulesetConfig::tenhou_hanchan()),
             (self.tonpu_prob, RulesetConfig::tenhou_tonpu()),
@@ -110,7 +155,35 @@ impl RulesetMixConfig {
         RankWeights([w1, w2, w3, w4])
     }
 
-    /// Sample a single [`RulesetConfig`] ONCE for the entire 4-player table/game so all 4 seats
+    /// Sample monotone zero-sum 3-player Sanma utility weights `w = [w1 >= w2 >= w3, 0.0]` with
+    /// exact `w1 + w2 + w3 == 0.0`, `w4 == 0.0`, and total spread `w1 - w3` in `[2.2, 5.0]`
+    /// via a 2-gap `Dirichlet(1, 1)` simplex.
+    pub fn sample_sanma_dirichlet_rank_weights(rng: &mut impl Rng) -> RankWeights {
+        let e1 = (-rng.random_range(1e-6_f64..1.0_f64).ln()).max(1e-3);
+        let e2 = (-rng.random_range(1e-6_f64..1.0_f64).ln()).max(1e-3);
+        let sum_e = e1 + e2;
+        let p1 = e1 / sum_e;
+        let p2 = e2 / sum_e;
+
+        let spread = rng.random_range(2.201_f64..=4.999_f64);
+        let g1 = spread * p1;
+        let g2 = spread * p2;
+
+        let u3 = 0.0_f64;
+        let u2 = g2;
+        let u1 = g1 + g2;
+        let mean = (u1 + u2 + u3) / 3.0_f64;
+
+        let w1 = (u1 - mean) as f32;
+        let w2 = (u2 - mean) as f32;
+        let w3 = -(w1 + w2);
+
+        debug_assert!(w1 >= w2 && w2 >= w3);
+        debug_assert!((2.2..=5.0).contains(&(w1 - w3)));
+        RankWeights([w1, w2, w3, 0.0])
+    }
+
+    /// Sample a single [`RulesetConfig`] ONCE for the entire table/game so all active seats
     /// share identical rules and `RankWeights` throughout the game (table-coherent conditioning).
     pub fn sample_ruleset(&self, rng: &mut impl Rng) -> RulesetConfig {
         let p_ten = self.tenhou_prob.max(0.0);
@@ -120,6 +193,35 @@ impl RulesetMixConfig {
         let p_mlg = self.m_league_prob.max(0.0);
         let p_dir = self.dirichlet_prob.max(0.0);
         let total = p_ten + p_ton + p_osk + p_mjs + p_mlg + p_dir;
+
+        if self.is_sanma {
+            if total <= 0.0 {
+                return RulesetConfig::tenhou_sanma_hanchan();
+            }
+            let draw = rng.random::<f32>() * total;
+            let c1 = p_ten;
+            let c2 = c1 + p_ton;
+            let c3 = c2 + p_osk;
+            let c4 = c3 + p_mjs;
+            let c5 = c4 + p_mlg;
+            return if draw < c1 {
+                RulesetConfig::tenhou_sanma_hanchan()
+            } else if draw < c2 {
+                RulesetConfig::tenhou_sanma_tonpu()
+            } else if draw < c3 {
+                RulesetConfig::sanma_openskill()
+            } else if draw < c4 {
+                RulesetConfig::mahjong_soul_sanma_hanchan()
+            } else if draw < c5 {
+                RulesetConfig::sanma_openskill().with_tsumo_loss(false)
+            } else {
+                let use_tsumo_loss = rng.random::<bool>();
+                let mut cfg = RulesetConfig::tenhou_sanma_hanchan().with_tsumo_loss(use_tsumo_loss);
+                cfg.rank_weights = Self::sample_sanma_dirichlet_rank_weights(rng);
+                cfg
+            };
+        }
+
         if total <= 0.0 {
             return RulesetConfig::tenhou_hanchan();
         }

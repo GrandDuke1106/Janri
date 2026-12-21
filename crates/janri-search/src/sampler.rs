@@ -4,10 +4,14 @@
 //! non-double-counted called discards, and revealed dora indicators) and conditional Gibbs sampling
 //! for Riichi tenpai + non-furiten wait constraints.
 
-use janri_core::{DecisionPhase, KyokuState, Wall, wall::DEAD_WALL_TILES};
+use janri_core::{
+    DecisionPhase, KyokuState, RulesetConfig, Wall,
+    wall::{DEAD_WALL_TILES, SANMA_TOTAL_TILES},
+};
 use janri_nn::{InferenceOutput, V2InferenceOutput};
 use janri_shanten::{
-    HandCounts, MeldKind, Tile34, Tile136, compute_shanten, compute_shanten_and_ukeire,
+    HandCounts, MeldKind, Tile34, Tile136, compute_shanten_and_ukeire_for_players,
+    compute_shanten_for_players,
 };
 use rand::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -65,7 +69,12 @@ pub(crate) struct RawWallAudit {
 /// - `want_aka == Some(false)` or `None`: prefers an unseen non-red copy first, falling back to the red copy
 ///   (e.g., when a revealed dora indicator is a `5` whose 3 non-red copies are all visible elsewhere).
 #[inline]
-fn mark_seen_tile(seen: &mut [bool; 136], tile: Tile34, want_aka: Option<bool>) -> Option<Tile136> {
+fn mark_seen_tile(
+    seen: &mut [bool; 136],
+    rules: &RulesetConfig,
+    tile: Tile34,
+    want_aka: Option<bool>,
+) -> Option<Tile136> {
     if tile.0 >= 34 {
         return None;
     }
@@ -74,7 +83,7 @@ fn mark_seen_tile(seen: &mut [bool; 136], tile: Tile34, want_aka: Option<bool>) 
 
     for offset in 0..4usize {
         let id = base + offset;
-        if !seen[id] && Tile136(id as u8).is_aka() == prefer_aka {
+        if !seen[id] && rules.card_is_aka(Tile136(id as u8)) == prefer_aka {
             seen[id] = true;
             return Some(Tile136(id as u8));
         }
@@ -89,13 +98,16 @@ fn mark_seen_tile(seen: &mut [bool; 136], tile: Tile34, want_aka: Option<bool>) 
     None
 }
 
-/// Compute exact required closed-hand tile counts for the 3 relative opponents (`0=Shimocha, 1=Toimen, 2=Kamicha`).
+/// Compute exact required closed-hand tile counts for the active relative opponents (`0..num_opps`).
+/// In 3-player Sanma (`num_opps == 2`), `sizes[2]` is fixed to `0`.
 ///
 /// Strictly blind: NEVER inspects which tiles an opponent holds — reads only `unknown_tiles` and scalar `total_tiles()`.
 fn compute_required_opponent_sizes(kyoku: &KyokuState, observer_seat: u8) -> [usize; 3] {
     let mut sizes = [0usize; 3];
-    for (rel, dst) in sizes.iter_mut().enumerate() {
-        let opp = ((observer_seat as usize) + 1 + rel) % 4;
+    let p_cnt = kyoku.rules.active_players();
+    let num_opps = p_cnt.saturating_sub(1);
+    for (rel, dst) in sizes.iter_mut().take(num_opps).enumerate() {
+        let opp = ((observer_seat as usize) + 1 + rel) % p_cnt;
         let p = &kyoku.players[opp];
         *dst = if p.unknown_tiles > 0 {
             (p.unknown_tiles as usize) + (p.hand.total_tiles() as usize)
@@ -114,8 +126,9 @@ fn compute_required_opponent_sizes(kyoku: &KyokuState, observer_seat: u8) -> [us
 
 /// Publicly known furiten masks for `opp_seat`: `(own_discarded_mask, full_post_riichi_genbutsu_mask)`.
 ///
-/// Excludes any currently pending unresolved `DecisionPhase::Claim` discard on the table.
+/// Excludes any currently pending unresolved `DecisionPhase::Claim` discard or Kita on the table.
 fn public_opponent_furiten_masks(kyoku: &KyokuState, opp_seat: u8) -> (u64, u64) {
+    let p_cnt = kyoku.rules.active_players();
     let pl = &kyoku.players[opp_seat as usize];
     let mut own_mask = 0u64;
     for d in &pl.discards {
@@ -137,6 +150,7 @@ fn public_opponent_furiten_masks(kyoku: &KyokuState, opp_seat: u8) -> (u64, u64)
                 discarder,
                 is_kakan: false,
                 is_ankan: false,
+                is_kita: false,
                 ..
             } => kyoku.players[discarder as usize]
                 .discards
@@ -144,14 +158,31 @@ fn public_opponent_furiten_masks(kyoku: &KyokuState, opp_seat: u8) -> (u64, u64)
                 .map(|d| (discarder as usize, d.turn_idx)),
             _ => None,
         };
+        let pending_kita = match kyoku.phase {
+            DecisionPhase::Claim {
+                discarder,
+                is_kita: true,
+                ..
+            } => kyoku.players[discarder as usize]
+                .kita_turns
+                .last()
+                .copied()
+                .map(|kt| (discarder as usize, kt)),
+            _ => None,
+        };
 
-        for (s, other) in kyoku.players.iter().enumerate() {
+        for (s, other) in kyoku.players[..p_cnt].iter().enumerate() {
             if s == opp_seat as usize {
                 continue;
             }
             for d in &other.discards {
                 if d.turn_idx > riichi_turn && Some((s, d.turn_idx)) != pending_claim {
                     full_mask |= 1u64 << d.tile.0;
+                }
+            }
+            for &kt in &other.kita_turns {
+                if kt > riichi_turn && Some((s, kt)) != pending_kita {
+                    full_mask |= 1u64 << Tile34::N.0;
                 }
             }
         }
@@ -162,14 +193,19 @@ fn public_opponent_furiten_masks(kyoku: &KyokuState, opp_seat: u8) -> (u64, u64)
 
 /// Evaluate `(shanten, waits_mask)` for a candidate closed hand of `total_tiles` with `num_melds` melds.
 #[inline]
-fn eval_riichi_hand_status(counts: &[u8; 34], num_melds: usize, total_tiles: usize) -> (i8, u64) {
+fn eval_riichi_hand_status(
+    counts: &[u8; 34],
+    num_melds: usize,
+    total_tiles: usize,
+    num_players: u8,
+) -> (i8, u64) {
     let std_wait_tiles = (4usize.saturating_sub(num_melds)) * 3 + 1;
     if total_tiles == std_wait_tiles {
-        let su = compute_shanten_and_ukeire(counts, num_melds);
+        let su = compute_shanten_and_ukeire_for_players(counts, num_melds, num_players);
         let waits = if su.shanten == 0 { su.ukeire_mask } else { 0 };
         (su.shanten, waits)
     } else if total_tiles == std_wait_tiles + 1 {
-        let sh = compute_shanten(counts, num_melds);
+        let sh = compute_shanten_for_players(counts, num_melds, num_players);
         if sh > 0 {
             return (sh, 0);
         }
@@ -178,7 +214,7 @@ fn eval_riichi_hand_status(counts: &[u8; 34], num_melds: usize, total_tiles: usi
         for d in 0..34usize {
             if c_copy[d] > 0 {
                 c_copy[d] -= 1;
-                let su = compute_shanten_and_ukeire(&c_copy, num_melds);
+                let su = compute_shanten_and_ukeire_for_players(&c_copy, num_melds, num_players);
                 if su.shanten == 0 {
                     best_waits |= su.ukeire_mask;
                 }
@@ -187,7 +223,10 @@ fn eval_riichi_hand_status(counts: &[u8; 34], num_melds: usize, total_tiles: usi
         }
         (sh, best_waits)
     } else {
-        (compute_shanten(counts, num_melds), 0)
+        (
+            compute_shanten_for_players(counts, num_melds, num_players),
+            0,
+        )
     }
 }
 
@@ -250,6 +289,7 @@ fn run_riichi_gibbs_sweeps(
     hand_cards: &mut [Tile136],
     wall_pool: &mut [Tile136],
     num_melds: usize,
+    num_players: u8,
     own_disc_mask: u64,
     full_ban_mask: u64,
     own_w: &[f32; 34],
@@ -288,7 +328,8 @@ fn run_riichi_gibbs_sweeps(
                 }
 
                 hand_counts[t] += 1;
-                let (sh, waits) = eval_riichi_hand_status(&hand_counts, num_melds, need);
+                let (sh, waits) =
+                    eval_riichi_hand_status(&hand_counts, num_melds, need, num_players);
                 hand_counts[t] -= 1;
 
                 let base_w = (avail as f32) * own_w[t];
@@ -391,6 +432,8 @@ fn run_non_riichi_ownership_sweeps(
     opp_is_riichi: &[bool; 3],
     opp_melds_len: &[usize; 3],
     opp_own_disc_mask: &[u64; 3],
+    num_opps: usize,
+    num_players: u8,
     wall_pool: &mut [Tile136],
     own_w: &[[f32; 34]; 3],
     wait_w: &[[f32; 34]; 3],
@@ -402,7 +445,7 @@ fn run_non_riichi_ownership_sweeps(
     }
 
     let mut use_tenpai_prior = [false; 3];
-    for rel in 0..3usize {
+    for rel in 0..num_opps {
         if !opp_is_riichi[rel] {
             let max_wait = wait_w[rel].iter().copied().fold(0.0_f32, f32::max);
             use_tenpai_prior[rel] = opp_melds_len[rel] >= 2 || max_wait >= 0.25;
@@ -411,7 +454,7 @@ fn run_non_riichi_ownership_sweeps(
 
     let soft_open_tenpai_factor =
         |counts: &[u8; 34], num_melds: usize, need: usize, disc_mask: u64, ww: &[f32; 34]| -> f32 {
-            let (sh, waits) = eval_riichi_hand_status(counts, num_melds, need);
+            let (sh, waits) = eval_riichi_hand_status(counts, num_melds, need, num_players);
             if sh <= 0 && waits != 0 && (waits & disc_mask) == 0 {
                 1.0 + 3.0 * wait_posterior_weight(waits, ww).sqrt()
             } else if sh <= 0 {
@@ -424,7 +467,7 @@ fn run_non_riichi_ownership_sweeps(
         };
 
     for _sweep in 0..sweeps {
-        for rel in 0..3usize {
+        for rel in 0..num_opps {
             if opp_is_riichi[rel] || opp_cards[rel].is_empty() {
                 continue;
             }
@@ -495,11 +538,19 @@ fn sample_worlds_internal(
         return Vec::new();
     }
 
-    let obs_idx = (observer_seat as usize) % 4;
+    let is_sanma = kyoku.rules.is_sanma();
+    let num_players = kyoku.rules.num_players;
+    let p_cnt = kyoku.rules.active_players();
+    let num_opps = p_cnt.saturating_sub(1);
+    let obs_idx = (observer_seat as usize) % p_cnt;
     let observer_hand = kyoku.players[obs_idx].hand;
 
-    // ---- 1. Exact 136-Tile Seen Accounting ----
+    // ---- 1. Exact Physical Card Seen Accounting (`136` in 4P; `108` in 3P Sanma + `Kita`) ----
     let mut seen = [false; 136];
+    if is_sanma {
+        // Pre-exclude `2m..8m` (`Tile34(1..=7)` -> `Tile136(4..32)`) from the physical universe!
+        seen[4..32].fill(true);
+    }
     let mut seen_non_dora_cards: Vec<Tile136> = Vec::with_capacity(96);
 
     // 1a) Observer's closed hand (exact aka + non-aka copies)
@@ -511,32 +562,32 @@ fn sample_worlds_internal(
         let tile = Tile34(t as u8);
         let has_aka = tile.aka_slot().is_some_and(|s| observer_hand.aka[s]);
         if has_aka {
-            if let Some(c) = mark_seen_tile(&mut seen, tile, Some(true)) {
+            if let Some(c) = mark_seen_tile(&mut seen, &kyoku.rules, tile, Some(true)) {
                 seen_non_dora_cards.push(c);
             }
             for _ in 1..cnt {
-                if let Some(c) = mark_seen_tile(&mut seen, tile, Some(false)) {
+                if let Some(c) = mark_seen_tile(&mut seen, &kyoku.rules, tile, Some(false)) {
                     seen_non_dora_cards.push(c);
                 }
             }
         } else {
             for _ in 0..cnt {
-                if let Some(c) = mark_seen_tile(&mut seen, tile, Some(false)) {
+                if let Some(c) = mark_seen_tile(&mut seen, &kyoku.rules, tile, Some(false)) {
                     seen_non_dora_cards.push(c);
                 }
             }
         }
     }
 
-    // 1b) All 4 players' declared melds (`Chi`, `Pon`, `Daiminkan`, `Kakan`, `Ankan`)
-    for pl in &kyoku.players {
+    // 1b) Active players' declared melds (`Chi`, `Pon`, `Daiminkan`, `Kakan`, `Ankan`) + extracted `Kita` (`4z`)
+    for pl in &kyoku.players[..p_cnt] {
         for m in &pl.melds {
             match m.kind {
                 MeldKind::Chi => {
                     for off in 0..3u8 {
                         let t = Tile34(m.base_tile.0 + off);
                         let is_aka = m.aka_count > 0 && t.is_five();
-                        if let Some(c) = mark_seen_tile(&mut seen, t, Some(is_aka)) {
+                        if let Some(c) = mark_seen_tile(&mut seen, &kyoku.rules, t, Some(is_aka)) {
                             seen_non_dora_cards.push(c);
                         }
                     }
@@ -544,7 +595,9 @@ fn sample_worlds_internal(
                 MeldKind::Pon => {
                     for k in 0..3u8 {
                         let is_aka = k < m.aka_count;
-                        if let Some(c) = mark_seen_tile(&mut seen, m.base_tile, Some(is_aka)) {
+                        if let Some(c) =
+                            mark_seen_tile(&mut seen, &kyoku.rules, m.base_tile, Some(is_aka))
+                        {
                             seen_non_dora_cards.push(c);
                         }
                     }
@@ -552,20 +605,27 @@ fn sample_worlds_internal(
                 MeldKind::Daiminkan | MeldKind::Kakan | MeldKind::Ankan => {
                     for k in 0..4u8 {
                         let is_aka = k < m.aka_count;
-                        if let Some(c) = mark_seen_tile(&mut seen, m.base_tile, Some(is_aka)) {
+                        if let Some(c) =
+                            mark_seen_tile(&mut seen, &kyoku.rules, m.base_tile, Some(is_aka))
+                        {
                             seen_non_dora_cards.push(c);
                         }
                     }
                 }
             }
         }
+        for _ in 0..pl.kita_count {
+            if let Some(c) = mark_seen_tile(&mut seen, &kyoku.rules, Tile34::N, Some(false)) {
+                seen_non_dora_cards.push(c);
+            }
+        }
     }
 
-    // 1c) All 4 players' uncalled discards (`!d.was_called`; called discards are already inside `melds`!)
-    for pl in &kyoku.players {
+    // 1c) Active players' uncalled discards (`!d.was_called`; called discards are already inside `melds`!)
+    for pl in &kyoku.players[..p_cnt] {
         for d in &pl.discards {
             if !d.was_called
-                && let Some(c) = mark_seen_tile(&mut seen, d.tile, Some(d.is_aka))
+                && let Some(c) = mark_seen_tile(&mut seen, &kyoku.rules, d.tile, Some(d.is_aka))
             {
                 seen_non_dora_cards.push(c);
             }
@@ -578,7 +638,7 @@ fn sample_worlds_internal(
         let want_aka = ind
             .aka_slot()
             .map(|slot| (kyoku.dora_indicator_aka_mask & (1u8 << slot)) != 0);
-        if let Some(c) = mark_seen_tile(&mut seen, ind, want_aka) {
+        if let Some(c) = mark_seen_tile(&mut seen, &kyoku.rules, ind, want_aka) {
             revealed_dora_cards.push(c);
         }
     }
@@ -592,16 +652,20 @@ fn sample_worlds_internal(
     let opp_sizes = compute_required_opponent_sizes(kyoku, observer_seat);
     let inv_temp = 1.0f32 / cfg.prior_temperature.max(1e-3);
 
-    let mut opp_seats = [0u8; 3];
+    let mut opp_seats = [3u8; 3];
     let mut opp_is_riichi = [false; 3];
     let mut opp_melds_len = [0usize; 3];
     let mut opp_own_disc_mask = [0u64; 3];
     let mut opp_full_ban_mask = [0u64; 3];
     let mut own_w = [[1.0f32; 34]; 3];
     let mut wait_w = [[1.0f32; 34]; 3];
+    if is_sanma {
+        own_w[2] = [0.0f32; 34];
+        wait_w[2] = [0.0f32; 34];
+    }
 
-    for rel in 0..3usize {
-        let opp = ((obs_idx + 1 + rel) % 4) as u8;
+    for rel in 0..num_opps {
+        let opp = ((obs_idx + 1 + rel) % p_cnt) as u8;
         let pl = &kyoku.players[opp as usize];
         opp_seats[rel] = opp;
         opp_is_riichi[rel] = pl.is_riichi || pl.reach_declared;
@@ -611,6 +675,11 @@ fn sample_worlds_internal(
         opp_full_ban_mask[rel] = full_m;
 
         for t in 0..34usize {
+            if is_sanma && (1..=7).contains(&t) {
+                own_w[rel][t] = 0.0;
+                wait_w[rel][t] = 0.0;
+                continue;
+            }
             let mut ow = opp_owns_probs[rel][t].clamp(0.01, 0.99).powf(inv_temp);
             if opp_is_riichi[rel] && (own_m & (1u64 << t)) != 0 {
                 // Downweight already-discarded tiles in a Riichi player's closed hand prior.
@@ -623,11 +692,22 @@ fn sample_worlds_internal(
 
     // Deal Riichi opponents first so they draw from the full unseen pool before unconstrained opponents.
     let mut deal_order = [0usize, 1, 2];
-    deal_order.sort_by_key(|&rel| (!opp_is_riichi[rel], rel));
+    deal_order.sort_by_key(|&rel| (rel >= num_opps, !opp_is_riichi[rel], rel));
 
-    let rinshan_drawn = (kyoku.total_kans as usize).min(4);
+    let total_kita: usize = if is_sanma {
+        kyoku.players[..3]
+            .iter()
+            .map(|p| p.kita_count as usize)
+            .sum()
+    } else {
+        0
+    };
+    let max_rinshan = if is_sanma { 8 } else { 4 };
+    let rinshan_drawn = ((kyoku.total_kans as usize) + total_kita).min(max_rinshan);
     let target_dora_revealed = kyoku.dora_indicators.len().clamp(1, 5);
-    let live_end = 136 - DEAD_WALL_TILES - rinshan_drawn; // 122 - rinshan_drawn
+    let total_phys_tiles = if is_sanma { SANMA_TOTAL_TILES } else { 136 };
+    let dora_base = total_phys_tiles - DEAD_WALL_TILES;
+    let live_end = dora_base - rinshan_drawn;
 
     let mut worlds = Vec::with_capacity(cfg.num_worlds);
     let mut work_pool: Vec<Tile136> = Vec::with_capacity(base_unseen_pool.len());
@@ -640,6 +720,9 @@ fn sample_worlds_internal(
         let mut cursor = 0usize;
 
         for &rel in &deal_order {
+            if rel >= num_opps {
+                continue;
+            }
             let rem_avail = work_pool.len().saturating_sub(cursor);
             let need = opp_sizes[rel].min(rem_avail);
             if need == 0 {
@@ -667,7 +750,8 @@ fn sample_worlds_internal(
                     for &c in cand_slice {
                         c_counts[c.tile34().index()] += 1;
                     }
-                    let (sh, waits) = eval_riichi_hand_status(&c_counts, opp_melds_len[rel], need);
+                    let (sh, waits) =
+                        eval_riichi_hand_status(&c_counts, opp_melds_len[rel], need, num_players);
                     let (tier, wait_score) =
                         if sh <= 0 && waits != 0 && (waits & opp_full_ban_mask[rel]) == 0 {
                             (3u8, wait_posterior_weight(waits, &wait_w[rel]))
@@ -707,11 +791,12 @@ fn sample_worlds_internal(
         // Run conditional Gibbs sweeps for Riichi opponents against `wall_pool`
         if cfg.gibbs_sweeps > 0 {
             for &rel in &deal_order {
-                if opp_is_riichi[rel] {
+                if rel < num_opps && opp_is_riichi[rel] {
                     run_riichi_gibbs_sweeps(
                         &mut opp_cards[rel],
                         &mut wall_pool,
                         opp_melds_len[rel],
+                        num_players,
                         opp_own_disc_mask[rel],
                         opp_full_ban_mask[rel],
                         &own_w[rel],
@@ -732,6 +817,7 @@ fn sample_worlds_internal(
                             &c_counts,
                             opp_melds_len[rel],
                             opp_cards[rel].len(),
+                            num_players,
                         );
                         if sh <= 0 && waits != 0 && (waits & opp_own_disc_mask[rel]) == 0 {
                             break;
@@ -748,6 +834,7 @@ fn sample_worlds_internal(
                                 &mut opp_cards[rel],
                                 &mut wall_pool,
                                 opp_melds_len[rel],
+                                num_players,
                                 opp_own_disc_mask[rel],
                                 opp_full_ban_mask[rel],
                                 &own_w[rel],
@@ -763,6 +850,7 @@ fn sample_worlds_internal(
                                 &after_counts,
                                 opp_melds_len[rel],
                                 opp_cards[rel].len(),
+                                num_players,
                             );
                             let improved =
                                 (sh2 <= 0 && waits2 != 0 && (waits2 & opp_own_disc_mask[rel]) == 0)
@@ -781,6 +869,8 @@ fn sample_worlds_internal(
                 &opp_is_riichi,
                 &opp_melds_len,
                 &opp_own_disc_mask,
+                num_opps,
+                num_players,
                 &mut wall_pool,
                 &own_w,
                 &wait_w,
@@ -794,14 +884,18 @@ fn sample_worlds_internal(
         sampled_hands[obs_idx] = observer_hand;
         let mut all_riichi_ok = true;
 
-        for rel in 0..3usize {
+        for rel in 0..num_opps {
             let mut hc = HandCounts::new();
             for &c in &opp_cards[rel] {
-                hc.add(c.tile34(), c.is_aka());
+                hc.add(c.tile34(), kyoku.rules.card_is_aka(c));
             }
             if opp_is_riichi[rel] {
-                let (sh, waits) =
-                    eval_riichi_hand_status(&hc.counts, opp_melds_len[rel], opp_cards[rel].len());
+                let (sh, waits) = eval_riichi_hand_status(
+                    &hc.counts,
+                    opp_melds_len[rel],
+                    opp_cards[rel].len(),
+                    num_players,
+                );
                 let ok = sh <= 0 && waits != 0 && (waits & opp_own_disc_mask[rel]) == 0;
                 if !ok {
                     all_riichi_ok = false;
@@ -810,7 +904,7 @@ fn sample_worlds_internal(
             sampled_hands[opp_seats[rel] as usize] = hc;
         }
 
-        // ---- 3. Construct 136-Card `sampled_wall` ----
+        // ---- 3. Construct Physical `sampled_wall` (`108` cards in 3P Sanma; `136` cards in 4P) ----
         wall_pool.shuffle(rng);
 
         let mut local_revealed_dora = revealed_dora_cards.clone();
@@ -825,34 +919,42 @@ fn sample_worlds_internal(
 
         let mut tiles = [Tile136(0); 136];
 
-        // 3a) Place revealed omote/kan-dora indicators at `122 + 2*k` (`k < dora_revealed`)
+        // 3a) Place revealed omote/kan-dora indicators at `dora_base + 2*k` (`k < dora_revealed`)
         for (k, &ind_card) in local_revealed_dora.iter().take(dora_revealed).enumerate() {
-            tiles[122 + 2 * k] = ind_card;
+            tiles[dora_base + 2 * k] = ind_card;
         }
 
         // 3b) Fill remaining unrevealed dead-wall slots (`14 - dora_revealed` cards total):
-        //     - unrevealed kan-dora (`122 + 2*k` for `k in dora_revealed..5`)
-        //     - unrevealed ura-dora (`123 + 2*k` for `k in 0..5`)
-        //     - remaining rinshan (`132 + rinshan_drawn .. 136`)
-        //     - shifted dead-wall padding after `rinshan_drawn` kans (`live_end .. 122`)
+        //     - unrevealed kan-dora (`dora_base + 2*k` for `k in dora_revealed..5`)
+        //     - unrevealed ura-dora (`dora_base + 1 + 2*k` for `k in 0..5`)
+        //     - remaining `4` non-indicator dead-wall slots in `(live_end..dora_base) ∪ (dora_base+10..total_phys_tiles)`
+        //       not already consumed by `Wall::rinshan_slot_index(num_players, 0..rinshan_drawn)`.
         for k in dora_revealed..5 {
             if let Some(c) = wall_pool.pop() {
-                tiles[122 + 2 * k] = c;
+                tiles[dora_base + 2 * k] = c;
             }
         }
         for k in 0..5 {
             if let Some(c) = wall_pool.pop() {
-                tiles[123 + 2 * k] = c;
+                tiles[dora_base + 1 + 2 * k] = c;
             }
         }
-        for slot in &mut tiles[(132 + rinshan_drawn)..136] {
-            if let Some(c) = wall_pool.pop() {
-                *slot = c;
+        let mut drawn_rinshan_slot_mask = [false; 136];
+        for r in 0..rinshan_drawn {
+            drawn_rinshan_slot_mask[Wall::rinshan_slot_index(num_players, r)] = true;
+        }
+        for idx in (dora_base + 10)..total_phys_tiles {
+            if !drawn_rinshan_slot_mask[idx]
+                && let Some(c) = wall_pool.pop()
+            {
+                tiles[idx] = c;
             }
         }
-        for slot in &mut tiles[live_end..122] {
-            if let Some(c) = wall_pool.pop() {
-                *slot = c;
+        for idx in live_end..dora_base {
+            if !drawn_rinshan_slot_mask[idx]
+                && let Some(c) = wall_pool.pop()
+            {
+                tiles[idx] = c;
             }
         }
 
@@ -866,9 +968,9 @@ fn sample_worlds_internal(
                 .expect("live_rem bounded by wall_pool.len()");
         }
 
-        // 3d) Fill historical already-consumed prefix (`0..live_cursor` and `132..132+rinshan_drawn`)
-        //     with any leftover unseen cards + `seen_non_dora_cards` + `opp_cards` so `tiles[0..136]`
-        //     is a full 136-card permutation on every physically conserved `KyokuState`.
+        // 3d) Fill historical already-consumed prefix (`0..live_cursor` and the `rinshan_drawn` consumed rinshan slots)
+        //     with any leftover unseen cards + `seen_non_dora_cards` + `opp_cards` so `tiles[0..total_phys_tiles]`
+        //     is an exact 136-card (4P) or 108-card (3P Sanma) permutation!
         let mut hist_iter = wall_pool
             .into_iter()
             .chain(seen_non_dora_cards.iter().copied())
@@ -881,9 +983,10 @@ fn sample_worlds_internal(
                 *slot = c;
             }
         }
-        for slot in &mut tiles[132..(132 + rinshan_drawn)] {
+        for r in 0..rinshan_drawn {
+            let r_idx = Wall::rinshan_slot_index(num_players, r);
             if let Some(c) = hist_iter.next() {
-                *slot = c;
+                tiles[r_idx] = c;
             }
         }
 
@@ -898,8 +1001,14 @@ fn sample_worlds_internal(
             });
         }
 
-        let sampled_wall =
-            Wall::from_raw_state(tiles, live_cursor, live_end, rinshan_drawn, dora_revealed);
+        let sampled_wall = Wall::from_raw_state_for_players(
+            tiles,
+            num_players,
+            live_cursor,
+            live_end,
+            rinshan_drawn,
+            dora_revealed,
+        );
 
         worlds.push(SampledWorld {
             sampled_hands,
@@ -989,6 +1098,27 @@ pub(crate) fn sample_consistent_worlds_with_audit(
     kyoku: &KyokuState,
     observer_seat: u8,
     base_out: &InferenceOutput,
+    cfg: &BeliefSamplerConfig,
+    rng: &mut impl Rng,
+) -> (Vec<SampledWorld>, Vec<RawWallAudit>) {
+    let mut audits = Vec::with_capacity(cfg.num_worlds);
+    let worlds = sample_worlds_internal(
+        kyoku,
+        observer_seat,
+        &base_out.opp_owns_probs,
+        &base_out.opp_wait_probs,
+        cfg,
+        rng,
+        Some(&mut audits),
+    );
+    (worlds, audits)
+}
+
+#[cfg(test)]
+pub(crate) fn sample_consistent_worlds_v2_with_audit(
+    kyoku: &KyokuState,
+    observer_seat: u8,
+    base_out: &V2InferenceOutput,
     cfg: &BeliefSamplerConfig,
     rng: &mut impl Rng,
 ) -> (Vec<SampledWorld>, Vec<RawWallAudit>) {

@@ -77,8 +77,14 @@ const fn default_oracle_layers() -> usize {
 const fn default_oracle_heads() -> usize {
     4
 }
+const fn default_oracle_temporal_kv_heads() -> usize {
+    2
+}
 const fn default_oracle_ffn_dim() -> usize {
     768
+}
+const fn default_num_players_4() -> u8 {
+    4
 }
 
 /// Architectural configuration of `Janri v1` and `Janri v2` (`FTT`).
@@ -87,6 +93,9 @@ pub struct ModelConfig {
     pub generation: ModelGeneration,
     #[serde(default)]
     pub is_ftt_v2: bool,
+    /// Active table player count (`4` for 4-player Riichi default; `3` for 3-player Sanma `Janri v2`).
+    #[serde(default = "default_num_players_4")]
+    pub num_players: u8,
     pub d_model: usize,
     pub num_layers: usize,
     pub num_heads: usize,
@@ -119,6 +128,8 @@ pub struct ModelConfig {
     pub oracle_layers: usize,
     #[serde(default = "default_oracle_heads")]
     pub oracle_heads: usize,
+    #[serde(default = "default_oracle_temporal_kv_heads")]
+    pub oracle_temporal_kv_heads: usize,
     #[serde(default = "default_oracle_ffn_dim")]
     pub oracle_ffn_dim: usize,
     pub rms_eps: f32,
@@ -136,6 +147,7 @@ impl ModelConfig {
         Self {
             generation: ModelGeneration::V1,
             is_ftt_v2: false,
+            num_players: 4,
             d_model: 320,
             num_layers: 12,
             num_heads: 5,
@@ -155,6 +167,7 @@ impl ModelConfig {
             rope_base: 10_000.0,
             oracle_layers: 2,
             oracle_heads: 4,
+            oracle_temporal_kv_heads: 2,
             oracle_ffn_dim: 768,
             rms_eps: 1e-6,
             layer_scale_init: 0.1,
@@ -167,11 +180,12 @@ impl ModelConfig {
     /// Production `Janri v2` FTT specification:
     /// `L = 6` symmetric 6-sublayer FTT blocks (`D = 512, FFN = 1536 ReLU²`),
     /// Spatial MHA `8 × 64`, Temporal GQA `Q = 6 × 64, KV = 2 × 64`, `W = 128` full-kyoku window,
-    /// `684` `$S_3$`-equivariant actions + `TableValueHead` + 2-layer `D_ora = 256` `Q_oracle`.
+    /// `684` `$S_3$`-equivariant actions + `TableValueHead` + 2-layer `D_ora = 256` Temporal Mini-FTT `Q_oracle`.
     pub const fn v2_default() -> Self {
         Self {
             generation: ModelGeneration::V2,
             is_ftt_v2: true,
+            num_players: 4,
             d_model: 512,
             num_layers: 6,
             num_heads: 8,
@@ -191,6 +205,7 @@ impl ModelConfig {
             rope_base: 10_000.0,
             oracle_layers: 2,
             oracle_heads: 4,
+            oracle_temporal_kv_heads: 2,
             oracle_ffn_dim: 768,
             rms_eps: 1e-6,
             layer_scale_init: 0.1,
@@ -200,12 +215,25 @@ impl ModelConfig {
         }
     }
 
+    /// Production 3-player Sanma `Janri v2` FTT specification (100% tensor-shape isomorphic to `v2_default()`, `num_players = 3`).
+    pub const fn v2_sanma_default() -> Self {
+        let mut cfg = Self::v2_default();
+        cfg.num_players = 3;
+        cfg
+    }
+
+    #[inline]
+    pub const fn is_sanma(&self) -> bool {
+        self.num_players == 3
+    }
+
     /// Compact smoke-test configuration for fast CPU & GPU unit tests.
     pub const fn tiny_smoke(generation: ModelGeneration) -> Self {
         match generation {
             ModelGeneration::V1 => Self {
                 generation: ModelGeneration::V1,
                 is_ftt_v2: false,
+                num_players: 4,
                 d_model: 64,
                 num_layers: 2,
                 num_heads: 4,
@@ -225,6 +253,7 @@ impl ModelConfig {
                 rope_base: 10_000.0,
                 oracle_layers: 2,
                 oracle_heads: 4,
+                oracle_temporal_kv_heads: 2,
                 oracle_ffn_dim: 96,
                 rms_eps: 1e-6,
                 layer_scale_init: 0.1,
@@ -235,6 +264,7 @@ impl ModelConfig {
             ModelGeneration::V2 => Self {
                 generation: ModelGeneration::V2,
                 is_ftt_v2: true,
+                num_players: 4,
                 d_model: 64,
                 num_layers: 2,
                 num_heads: 4,
@@ -254,6 +284,7 @@ impl ModelConfig {
                 rope_base: 10_000.0,
                 oracle_layers: 2,
                 oracle_heads: 4,
+                oracle_temporal_kv_heads: 2,
                 oracle_ffn_dim: 96,
                 rms_eps: 1e-6,
                 layer_scale_init: 0.1,
@@ -262,6 +293,13 @@ impl ModelConfig {
                 has_oracle_critic: true,
             },
         }
+    }
+
+    /// Compact 3-player Sanma `Janri v2` smoke-test configuration (`num_players = 3`).
+    pub const fn tiny_sanma_smoke() -> Self {
+        let mut cfg = Self::tiny_smoke(ModelGeneration::V2);
+        cfg.num_players = 3;
+        cfg
     }
 
     #[inline]
@@ -287,6 +325,16 @@ impl ModelConfig {
     #[inline]
     pub const fn oracle_head_dim(&self) -> usize {
         self.oracle_dim / self.oracle_heads
+    }
+
+    #[inline]
+    pub const fn oracle_temporal_q_dim(&self) -> usize {
+        self.oracle_heads * self.oracle_head_dim()
+    }
+
+    #[inline]
+    pub const fn oracle_temporal_kv_dim(&self) -> usize {
+        self.oracle_temporal_kv_heads * self.oracle_head_dim()
     }
 
     #[inline]

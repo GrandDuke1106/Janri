@@ -134,12 +134,44 @@ impl JanriWeights {
 
         let st = SafeTensors::deserialize(bytes).context("invalid safetensors payload")?;
 
+        // Seamlessly upgrade pre-temporal `Janri v2` `Q_oracle` checkpoints (which carry `ftt.q_oracle.in_tile.weight`
+        // and `spatial` / `ffn` / `readout` tensors, missing only the new `ftt.q_oracle.blocks.*.temporal.*` sublayers):
+        // preserves 100% of `48.15M` Actor/TableValue/PubValue/Aux weights AND existing `Q_oracle` weights while
+        // zero-initializing `temporal.output.weight` so step-0 forward predictions are bit-identical!
+        let upgrading_legacy_non_temporal_oracle = config.generation == ModelGeneration::V2
+            && config.has_oracle_critic
+            && st.tensor("ftt.q_oracle.in_tile.weight").is_ok()
+            && st
+                .tensor("ftt.q_oracle.blocks.0.temporal.qkv.weight")
+                .is_err();
+
         // Build canonical skeleton to guarantee exact deterministic parameter ordering!
-        let mut skeleton = Self::init(config, 0);
+        let mut skeleton = Self::init(
+            config,
+            if upgrading_legacy_non_temporal_oracle {
+                2026_0684
+            } else {
+                0
+            },
+        );
         for pt in &mut skeleton.tensors {
-            let view = st
-                .tensor(&pt.name)
-                .with_context(|| format!("missing tensor '{}' in .safetensors", pt.name))?;
+            let view = match st.tensor(&pt.name) {
+                Ok(v) => v,
+                Err(_)
+                    if upgrading_legacy_non_temporal_oracle
+                        && pt.name.starts_with("ftt.q_oracle.blocks.")
+                        && pt.name.contains(".temporal.") =>
+                {
+                    if pt.name.ends_with(".temporal.output.weight") {
+                        pt.data.fill(0.0);
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("missing tensor '{}' in .safetensors", pt.name));
+                }
+            };
             if view.shape() != pt.shape.as_slice() {
                 bail!(
                     "shape mismatch for '{}': got {:?}, expected {:?}",

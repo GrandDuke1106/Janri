@@ -27,7 +27,7 @@
 # 第四卷：训练管线与优化算法
 
 - [Janri v1 四阶段训练管线](./training/v1-pipeline.md)
-- [Janri v2 在线序列蒸馏、Soft-VRPO 与 Muon 优化](./training/v2-rnad-dynamics.md)
+- [Janri v2 序列预训练、Soft-VRPO 与 Muon 优化](./training/v2-rnad-dynamics.md)
 - [超参数规范总表](./training/hyperparameters.md)
 - [端到端训练与复现操作手册](./training/reproduction-guide.md)
 - [多显卡加速与紧凑轨迹分布式采样](./training/distributed-multi-gpu.md)

@@ -330,14 +330,26 @@ impl DuplicateReport {
             "| **平均顺位 (`Avg Rank`)** | **`{:.4}`** ± `{:.4}` | `[{:.4}, {:.4}]` |",
             self.mean_rank, r_margin, self.ci95_rank.0, self.ci95_rank.1
         );
-        let _ = writeln!(
-            md,
-            "| **四顺位分布 (`1st / 2nd / 3rd / 4th`)** | `{:.2}% / {:.2}% / {:.2}% / {:.2}%` | 对称零偏基准 `25.00% × 4` |",
-            self.rank_rates[0] * 100.0,
-            self.rank_rates[1] * 100.0,
-            self.rank_rates[2] * 100.0,
-            self.rank_rates[3] * 100.0,
-        );
+        let is_sanma = self.num_wall_sets > 0 && self.total_games == 3 * self.num_wall_sets;
+        let anchor_mult = if is_sanma { "x2" } else { "x3" };
+        if is_sanma {
+            let _ = writeln!(
+                md,
+                "| **三顺位分布 (`1st / 2nd / 3rd`)** | `{:.2}% / {:.2}% / {:.2}%` | 对称零偏基准 `33.33% × 3` |",
+                self.rank_rates[0] * 100.0,
+                self.rank_rates[1] * 100.0,
+                self.rank_rates[2] * 100.0,
+            );
+        } else {
+            let _ = writeln!(
+                md,
+                "| **四顺位分布 (`1st / 2nd / 3rd / 4th`)** | `{:.2}% / {:.2}% / {:.2}% / {:.2}%` | 对称零偏基准 `25.00% × 4` |",
+                self.rank_rates[0] * 100.0,
+                self.rank_rates[1] * 100.0,
+                self.rank_rates[2] * 100.0,
+                self.rank_rates[3] * 100.0,
+            );
+        }
         if self.challenger_search_triggered_decisions > 0 {
             let _ = writeln!(
                 md,
@@ -360,12 +372,12 @@ impl DuplicateReport {
         let _ = writeln!(md, "<details>");
         let _ = writeln!(
             md,
-            "<summary>详细对局战术统计面板 (`{challenger_label}` x1 vs `{anchor_label}` x3)</summary>"
+            "<summary>详细对局战术统计面板 (`{challenger_label}` x1 vs `{anchor_label}` {anchor_mult})</summary>"
         );
         let _ = writeln!(md);
         let _ = writeln!(
             md,
-            "| 统计指标 (`Metric`) | `{challenger_label}` (`x1`) | `{anchor_label}` (`x3`) |"
+            "| 统计指标 (`Metric`) | `{challenger_label}` (`x1`) | `{anchor_label}` (`{anchor_mult}`) |"
         );
         let _ = writeln!(md, "| :--- | :---: | :---: |");
         let _ = writeln!(
@@ -662,28 +674,44 @@ impl SideStatsAccum {
         self.south4_leading_dealer_call_count += other.south4_leading_dealer_call_count;
     }
 
-    fn finalize(&self) -> TacticalStats {
+    fn finalize_for_players(&self, is_sanma: bool) -> TacticalStats {
         let div = |num: f64, den: usize| -> f64 { if den > 0 { num / (den as f64) } else { 0.0 } };
-        let rank_rates = if self.games > 0 {
-            [
-                self.rank_counts[0] / (self.games as f64),
-                self.rank_counts[1] / (self.games as f64),
-                self.rank_counts[2] / (self.games as f64),
-                self.rank_counts[3] / (self.games as f64),
-            ]
-        } else {
-            [0.25; 4]
-        };
-        let mean_rank =
-            1.0 * rank_rates[0] + 2.0 * rank_rates[1] + 3.0 * rank_rates[2] + 4.0 * rank_rates[3];
         let avg_game_delta_score = div(self.game_delta_score_sum, self.games);
-        let tenhou_7dan_pt_ev = 90.0 * rank_rates[0] + 45.0 * rank_rates[1] - 135.0 * rank_rates[3];
-        let majsoul_pt_ev = 144.0 * rank_rates[0] + 76.0 * rank_rates[1] + 12.0 * rank_rates[2]
-            - 232.0 * rank_rates[3]
-            + avg_game_delta_score / 1_000.0;
-        let m_league_pt_ev = 50.0 * rank_rates[0] + 10.0 * rank_rates[1]
-            - 10.0 * rank_rates[2]
-            - 50.0 * rank_rates[3];
+        let (rank_rates, mean_rank, tenhou_7dan_pt_ev, majsoul_pt_ev, m_league_pt_ev) = if is_sanma
+        {
+            let rr = if self.games > 0 {
+                [
+                    self.rank_counts[0] / (self.games as f64),
+                    self.rank_counts[1] / (self.games as f64),
+                    self.rank_counts[2] / (self.games as f64),
+                    0.0,
+                ]
+            } else {
+                [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0]
+            };
+            let mr = 1.0 * rr[0] + 2.0 * rr[1] + 3.0 * rr[2];
+            let th = 90.0 * rr[0] + 22.5 * rr[1] - 112.5 * rr[2];
+            let ms = 105.0 * rr[0] - 105.0 * rr[2] + avg_game_delta_score / 1_000.0;
+            let ml = 75.0 * rr[0] - 75.0 * rr[2];
+            (rr, mr, th, ms, ml)
+        } else {
+            let rr = if self.games > 0 {
+                [
+                    self.rank_counts[0] / (self.games as f64),
+                    self.rank_counts[1] / (self.games as f64),
+                    self.rank_counts[2] / (self.games as f64),
+                    self.rank_counts[3] / (self.games as f64),
+                ]
+            } else {
+                [0.25; 4]
+            };
+            let mr = 1.0 * rr[0] + 2.0 * rr[1] + 3.0 * rr[2] + 4.0 * rr[3];
+            let th = 90.0 * rr[0] + 45.0 * rr[1] - 135.0 * rr[3];
+            let ms = 144.0 * rr[0] + 76.0 * rr[1] + 12.0 * rr[2] - 232.0 * rr[3]
+                + avg_game_delta_score / 1_000.0;
+            let ml = 50.0 * rr[0] + 10.0 * rr[1] - 10.0 * rr[2] - 50.0 * rr[3];
+            (rr, mr, th, ms, ml)
+        };
 
         TacticalStats {
             games: self.games,
@@ -901,25 +929,28 @@ fn push_aivat_13tile_obs_quad(
     wall: &Wall,
     cand_seat: u8,
 ) {
+    let p_cnt = rules.active_players();
+    let p_u8 = rules.num_players;
     let init_hands = wall.initial_hands();
     let dora_card = wall.initial_dora_indicator();
     let dora_tile = dora_card.tile34();
-    let dora_aka_mask = if dora_card.is_aka() {
+    let dora_aka_mask = if rules.card_is_aka(dora_card) {
         dora_tile.aka_slot().map_or(0u8, |slot| 1u8 << slot)
     } else {
         0u8
     };
-    let oya = round_number % 4;
-    let cand_idx = (cand_seat as usize) % 4;
+    let oya = round_number % p_u8;
+    let cand_idx = (cand_seat as usize) % p_cnt;
+    let init_live_rem = if rules.is_sanma() { 55 } else { 70 };
 
-    out.reserve(4);
-    for hand_cards in &init_hands {
+    out.reserve(p_cnt);
+    for hand_cards in &init_hands[..p_cnt] {
         let mut hc = janri_shanten::HandCounts::new();
         for &c in hand_cards {
-            hc.add(c.tile34(), c.is_aka());
+            hc.add(c.tile34(), rules.card_is_aka(c));
         }
         let mut players: [janri_core::PlayerState; 4] = Default::default();
-        for (s, pl) in players.iter_mut().enumerate() {
+        for (s, pl) in players[..p_cnt].iter_mut().enumerate() {
             if s == cand_idx {
                 pl.hand = hc;
                 pl.unknown_tiles = 0;
@@ -929,8 +960,8 @@ fn push_aivat_13tile_obs_quad(
         }
         let mut ks = KyokuState::new_from_stream(
             rules,
-            round_number / 4,
-            round_number % 4,
+            round_number / p_u8,
+            round_number % p_u8,
             honba,
             kyotaku,
             oya,
@@ -939,7 +970,7 @@ fn push_aivat_13tile_obs_quad(
             players,
         );
         ks.dora_indicator_aka_mask = dora_aka_mask;
-        ks.live_remaining = 70;
+        ks.live_remaining = init_live_rem;
         ks.table_history = table_history;
         ks.phase = DecisionPhase::SelfTurn { actor: oya };
         out.push(PublicObs::default());
@@ -950,22 +981,31 @@ fn push_aivat_13tile_obs_quad(
 }
 
 #[inline]
-pub(crate) fn score_aivat_quad_outputs(
+pub(crate) fn score_aivat_tuple_outputs(
     outs: &[janri_nn::InferenceOutput],
     cand_seat: u8,
+    is_sanma: bool,
 ) -> (f64, f64) {
-    debug_assert_eq!(outs.len(), 4);
-    let c_idx = (cand_seat as usize) % 4;
+    let p_cnt = if is_sanma { 3usize } else { 4usize };
+    debug_assert_eq!(outs.len(), p_cnt);
+    let c_idx = (cand_seat as usize) % p_cnt;
     let mut u_vals = [0.0_f64; 4];
     let mut th_vals = [0.0_f64; 4];
-    for j in 0..4 {
+    let mut u_sum = 0.0_f64;
+    let mut th_sum = 0.0_f64;
+    for j in 0..p_cnt {
         u_vals[j] = outs[j].expected_utility as f64;
         let dp = outs[j].v_dp;
-        th_vals[j] = 90.0 * (dp[0] as f64) + 45.0 * (dp[1] as f64) - 135.0 * (dp[3] as f64);
+        th_vals[j] = if is_sanma {
+            90.0 * (dp[0] as f64) + 22.5 * (dp[1] as f64) - 112.5 * (dp[2] as f64)
+        } else {
+            90.0 * (dp[0] as f64) + 45.0 * (dp[1] as f64) - 135.0 * (dp[3] as f64)
+        };
+        u_sum += u_vals[j];
+        th_sum += th_vals[j];
     }
-    let u_mean = 0.25 * (u_vals[0] + u_vals[1] + u_vals[2] + u_vals[3]);
-    let th_mean = 0.25 * (th_vals[0] + th_vals[1] + th_vals[2] + th_vals[3]);
-    (u_vals[c_idx] - u_mean, th_vals[c_idx] - th_mean)
+    let inv = 1.0 / (p_cnt as f64);
+    (u_vals[c_idx] - u_sum * inv, th_vals[c_idx] - th_sum * inv)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -981,25 +1021,28 @@ fn push_aivat_13tile_v2_obs_quad(
     cand_seat: u8,
     cand_rw: RankWeights,
 ) {
+    let p_cnt = rules.active_players();
+    let p_u8 = rules.num_players;
     let init_hands = wall.initial_hands();
     let dora_card = wall.initial_dora_indicator();
     let dora_tile = dora_card.tile34();
-    let dora_aka_mask = if dora_card.is_aka() {
+    let dora_aka_mask = if rules.card_is_aka(dora_card) {
         dora_tile.aka_slot().map_or(0u8, |slot| 1u8 << slot)
     } else {
         0u8
     };
-    let oya = round_number % 4;
-    let cand_idx = (cand_seat as usize) % 4;
+    let oya = round_number % p_u8;
+    let cand_idx = (cand_seat as usize) % p_cnt;
+    let init_live_rem = if rules.is_sanma() { 55 } else { 70 };
 
-    out.reserve(4);
-    for hand_cards in &init_hands {
+    out.reserve(p_cnt);
+    for hand_cards in &init_hands[..p_cnt] {
         let mut hc = janri_shanten::HandCounts::new();
         for &c in hand_cards {
-            hc.add(c.tile34(), c.is_aka());
+            hc.add(c.tile34(), rules.card_is_aka(c));
         }
         let mut players: [janri_core::PlayerState; 4] = Default::default();
-        for (s, pl) in players.iter_mut().enumerate() {
+        for (s, pl) in players[..p_cnt].iter_mut().enumerate() {
             if s == cand_idx {
                 pl.hand = hc;
                 pl.unknown_tiles = 0;
@@ -1009,8 +1052,8 @@ fn push_aivat_13tile_v2_obs_quad(
         }
         let mut ks = KyokuState::new_from_stream(
             rules,
-            round_number / 4,
-            round_number % 4,
+            round_number / p_u8,
+            round_number % p_u8,
             honba,
             kyotaku,
             oya,
@@ -1019,7 +1062,7 @@ fn push_aivat_13tile_v2_obs_quad(
             players,
         );
         ks.dora_indicator_aka_mask = dora_aka_mask;
-        ks.live_remaining = 70;
+        ks.live_remaining = init_live_rem;
         ks.table_history = table_history;
         ks.phase = DecisionPhase::SelfTurn { actor: oya };
         out.push(V2EntityObs::encode(
@@ -1033,25 +1076,79 @@ fn push_aivat_13tile_v2_obs_quad(
 }
 
 #[inline]
-fn score_aivat_quad_v2_outputs(outs: &[V2InferenceOutput], cand_seat: u8) -> (f64, f64) {
-    debug_assert_eq!(outs.len(), 4);
-    let c_idx = (cand_seat as usize) % 4;
+fn score_aivat_tuple_v2_outputs(
+    outs: &[V2InferenceOutput],
+    cand_seat: u8,
+    is_sanma: bool,
+) -> (f64, f64) {
+    let p_cnt = if is_sanma { 3usize } else { 4usize };
+    debug_assert_eq!(outs.len(), p_cnt);
+    let c_idx = (cand_seat as usize) % p_cnt;
     let mut u_vals = [0.0_f64; 4];
     let mut th_vals = [0.0_f64; 4];
-    for j in 0..4 {
+    let mut u_sum = 0.0_f64;
+    let mut th_sum = 0.0_f64;
+    for j in 0..p_cnt {
         u_vals[j] = outs[j].expected_utility as f64;
         let dp = outs[j].v_dp;
-        th_vals[j] = 90.0 * (dp[0] as f64) + 45.0 * (dp[1] as f64) - 135.0 * (dp[3] as f64);
+        th_vals[j] = if is_sanma {
+            90.0 * (dp[0] as f64) + 22.5 * (dp[1] as f64) - 112.5 * (dp[2] as f64)
+        } else {
+            90.0 * (dp[0] as f64) + 45.0 * (dp[1] as f64) - 135.0 * (dp[3] as f64)
+        };
+        u_sum += u_vals[j];
+        th_sum += th_vals[j];
     }
-    let u_mean = 0.25 * (u_vals[0] + u_vals[1] + u_vals[2] + u_vals[3]);
-    let th_mean = 0.25 * (th_vals[0] + th_vals[1] + th_vals[2] + th_vals[3]);
-    (u_vals[c_idx] - u_mean, th_vals[c_idx] - th_mean)
+    let inv = 1.0 / (p_cnt as f64);
+    (u_vals[c_idx] - u_sum * inv, th_vals[c_idx] - th_sum * inv)
+}
+
+#[inline]
+fn reconstruct_seat_rank_probs(v_dp: [f32; 4], is_sanma: bool) -> [f64; 4] {
+    if is_sanma {
+        let unif = 1.0_f64 / 3.0_f64;
+        let mut probs = [
+            (v_dp[0] as f64 + unif).clamp(0.0, 1.0),
+            (v_dp[1] as f64 + unif).clamp(0.0, 1.0),
+            (v_dp[2] as f64 + unif).clamp(0.0, 1.0),
+            0.0,
+        ];
+        let p_sum = probs[0] + probs[1] + probs[2];
+        if p_sum > 1e-9 {
+            probs[0] /= p_sum;
+            probs[1] /= p_sum;
+            probs[2] /= p_sum;
+        } else {
+            probs = [unif, unif, unif, 0.0];
+        }
+        probs
+    } else {
+        let mut probs = [
+            (v_dp[0] as f64 + 0.25).clamp(0.0, 1.0),
+            (v_dp[1] as f64 + 0.25).clamp(0.0, 1.0),
+            (v_dp[2] as f64 + 0.25).clamp(0.0, 1.0),
+            (v_dp[3] as f64 + 0.25).clamp(0.0, 1.0),
+        ];
+        let p_sum: f64 = probs.iter().sum();
+        if p_sum > 1e-9 {
+            for p in &mut probs {
+                *p /= p_sum;
+            }
+        } else {
+            probs = [0.25; 4];
+        }
+        probs
+    }
 }
 
 #[inline]
 fn is_seat_sole_first_at_start(rules: &RulesetConfig, scores: [i32; 4], seat: usize) -> bool {
+    let p_cnt = rules.active_players();
+    if seat >= p_cnt {
+        return false;
+    }
     let my_score = scores[seat];
-    for (other, &other_score) in scores.iter().enumerate() {
+    for (other, &other_score) in scores[..p_cnt].iter().enumerate() {
         if other == seat {
             continue;
         }
@@ -1085,17 +1182,21 @@ fn compute_final_exact_scores(
     ];
     if leftover_kyotaku > 0 {
         let kyotaku_pts = (leftover_kyotaku as f64) * 1000.0;
+        let p_cnt = rules.active_players();
         let mut order = [0usize, 1, 2, 3];
-        order.sort_by(|&a, &b| raw_scores[b].cmp(&raw_scores[a]).then_with(|| a.cmp(&b)));
+        order[..p_cnt].sort_by(|&a, &b| raw_scores[b].cmp(&raw_scores[a]).then_with(|| a.cmp(&b)));
         match rules.tie_break {
             TieBreakPolicy::InitialSeatOrder => {
                 exact[order[0]] += kyotaku_pts;
             }
             TieBreakPolicy::SplitRankWeights => {
                 let top_score = raw_scores[order[0]];
-                let tied_cnt = raw_scores.iter().filter(|&&s| s == top_score).count();
+                let tied_cnt = raw_scores[..p_cnt]
+                    .iter()
+                    .filter(|&&s| s == top_score)
+                    .count();
                 let share = kyotaku_pts / (tied_cnt.max(1) as f64);
-                for (s, &sc) in raw_scores.iter().enumerate() {
+                for (s, &sc) in raw_scores[..p_cnt].iter().enumerate() {
                     if sc == top_score {
                         exact[s] += share;
                     }
@@ -1115,13 +1216,14 @@ fn record_kyoku_tactical_stats(
     cand_accum: &mut SideStatsAccum,
     anchor_accum: &mut SideStatsAccum,
 ) {
+    let p_cnt = kyoku.rules.active_players();
     let oya = kyoku.oya as usize;
     let is_all_last = (round_number + 1) >= kyoku.rules.base_rounds;
     let oya_started_first = is_seat_sole_first_at_start(&kyoku.rules, kyoku_start_scores, oya);
 
     // Pre-extract accepted riichi `(1-based_player_turn, global_turn_idx)` per seat for chasing-riichi detection.
     let mut riichi_meta: [Option<(usize, u8)>; 4] = [None; 4];
-    for (s, slot) in riichi_meta.iter_mut().enumerate() {
+    for (s, slot) in riichi_meta[..p_cnt].iter_mut().enumerate() {
         let pl = &kyoku.players[s];
         if pl.is_riichi {
             let meta = pl
@@ -1140,7 +1242,7 @@ fn record_kyoku_tactical_stats(
         }
     }
 
-    for s in 0..4usize {
+    for s in 0..p_cnt {
         let acc = if s == cand_seat as usize {
             &mut *cand_accum
         } else {
@@ -1167,7 +1269,7 @@ fn record_kyoku_tactical_stats(
         if let Some((r_turn, my_global_t)) = riichi_meta[s] {
             acc.riichi_count += 1;
             acc.riichi_turn_sum += r_turn;
-            let is_chasing = (0..4usize).any(|other| {
+            let is_chasing = (0..p_cnt).any(|other| {
                 other != s && riichi_meta[other].is_some_and(|(_, other_t)| other_t < my_global_t)
             });
             if is_chasing {
@@ -1254,11 +1356,18 @@ pub(crate) fn play_duplicate_game(
     baseline: &BatchClient,
     cfg: &DuplicateConfig,
 ) -> SingleDuplicateGameResult {
+    let p_cnt = cfg.ruleset.active_players();
+    let p_u8 = cfg.ruleset.num_players;
+    let is_sanma = cfg.ruleset.is_sanma();
     let mut game = GameState::new(cfg.ruleset, wall_seed);
 
     let cand_rank_weights = cfg.ruleset.rank_weights;
     let base_rank_weights = if cfg.anchor_zero_cond {
-        RankWeights::TENHOU
+        if is_sanma {
+            RankWeights::TENHOU_SANMA
+        } else {
+            RankWeights::TENHOU
+        }
     } else {
         cfg.ruleset.rank_weights
     };
@@ -1270,7 +1379,7 @@ pub(crate) fn play_duplicate_game(
     let mut anchor_accum = SideStatsAccum::default();
     let mut aivat_obs: Vec<PublicObs> = Vec::with_capacity(48);
     {
-        let wall0 = Wall::from_seed(wall_seed, 0);
+        let wall0 = Wall::from_seed_for_players(wall_seed, 0, p_u8);
         push_aivat_13tile_obs_quad(
             &mut aivat_obs,
             game.rules,
@@ -1385,7 +1494,7 @@ pub(crate) fn play_duplicate_game(
             game.kyotaku = nk;
             game.kyoku_counter += 1;
             let kyoku_salt = ((nr as u64) << 16) | (nh as u64);
-            let synced_wall = Wall::from_seed(wall_seed, kyoku_salt);
+            let synced_wall = Wall::from_seed_for_players(wall_seed, kyoku_salt, p_u8);
             push_aivat_13tile_obs_quad(
                 &mut aivat_obs,
                 game.rules,
@@ -1397,8 +1506,15 @@ pub(crate) fn play_duplicate_game(
                 &synced_wall,
                 cand_seat,
             );
-            let mut next_k =
-                KyokuState::new_with_wall(game.rules, nr / 4, nr % 4, nh, nk, sc, synced_wall);
+            let mut next_k = KyokuState::new_with_wall(
+                game.rules,
+                nr / p_u8,
+                nr % p_u8,
+                nh,
+                nk,
+                sc,
+                synced_wall,
+            );
             next_k.table_history = game.table_history;
             game.kyoku = next_k;
         } else {
@@ -1414,23 +1530,8 @@ pub(crate) fn play_duplicate_game(
     let start_score_f = game.rules.start_score as f64;
 
     let mut cand_probs_out = [0.25_f64; 4];
-    for s in 0..4usize {
-        let v_dp = all_v_dp[s];
-        let mut probs = [
-            (v_dp[0] as f64 + 0.25).clamp(0.0, 1.0),
-            (v_dp[1] as f64 + 0.25).clamp(0.0, 1.0),
-            (v_dp[2] as f64 + 0.25).clamp(0.0, 1.0),
-            (v_dp[3] as f64 + 0.25).clamp(0.0, 1.0),
-        ];
-        let p_sum: f64 = probs.iter().sum();
-        if p_sum > 1e-9 {
-            for p in &mut probs {
-                *p /= p_sum;
-            }
-        } else {
-            probs = [0.25; 4];
-        }
-
+    for s in 0..p_cnt {
+        let probs = reconstruct_seat_rank_probs(all_v_dp[s], is_sanma);
         let acc = if s == cand_seat as usize {
             cand_probs_out = probs;
             &mut cand_accum
@@ -1468,8 +1569,8 @@ pub(crate) fn play_duplicate_game(
             &rws,
             cfg.anchor_gating,
         );
-        for chunk in outs.as_chunks::<4>().0 {
-            let (du, dth) = score_aivat_quad_outputs(chunk, cand_seat);
+        for chunk in outs.chunks_exact(p_cnt) {
+            let (du, dth) = score_aivat_tuple_outputs(chunk, cand_seat, is_sanma);
             cand_aivat_u_corr += du;
             cand_aivat_th_corr += dth;
         }
@@ -1547,12 +1648,13 @@ fn settle_finished_duplicate_kyokus(tbl: &mut ActiveDuplicateTable) {
             tbl.game.scores,
             &outcome,
         ) {
+            let p_u8 = tbl.game.rules.num_players;
             tbl.game.round_number = nr;
             tbl.game.honba = nh;
             tbl.game.kyotaku = nk;
             tbl.game.kyoku_counter += 1;
             let kyoku_salt = ((nr as u64) << 16) | (nh as u64);
-            let synced_wall = Wall::from_seed(tbl.wall_seed, kyoku_salt);
+            let synced_wall = Wall::from_seed_for_players(tbl.wall_seed, kyoku_salt, p_u8);
             push_aivat_13tile_obs_quad(
                 &mut tbl.aivat_obs,
                 tbl.game.rules,
@@ -1564,8 +1666,15 @@ fn settle_finished_duplicate_kyokus(tbl: &mut ActiveDuplicateTable) {
                 &synced_wall,
                 tbl.cand_seat,
             );
-            let mut next_k =
-                KyokuState::new_with_wall(tbl.game.rules, nr / 4, nr % 4, nh, nk, sc, synced_wall);
+            let mut next_k = KyokuState::new_with_wall(
+                tbl.game.rules,
+                nr / p_u8,
+                nr % p_u8,
+                nh,
+                nk,
+                sc,
+                synced_wall,
+            );
             next_k.table_history = tbl.game.table_history;
             tbl.game.kyoku = next_k;
             tbl.kyoku_start_scores = tbl.game.kyoku.scores;
@@ -1633,28 +1742,16 @@ pub(crate) fn advance_duplicate_table_to_neural(
 }
 
 pub(crate) fn finalize_duplicate_table(mut tbl: ActiveDuplicateTable) -> SingleDuplicateGameResult {
+    let is_sanma = tbl.game.rules.is_sanma();
+    let p_cnt = tbl.game.rules.active_players();
     let all_v_dp = compute_terminal_v_dp(&tbl.game.rules, tbl.game.scores, tbl.game.kyotaku);
     let exact_final_scores =
         compute_final_exact_scores(&tbl.game.rules, tbl.game.scores, tbl.game.kyotaku);
     let start_score_f = tbl.game.rules.start_score as f64;
 
     let mut cand_probs_out = [0.25_f64; 4];
-    for (s, &v_dp) in all_v_dp.iter().enumerate() {
-        let mut probs = [
-            (v_dp[0] as f64 + 0.25).clamp(0.0, 1.0),
-            (v_dp[1] as f64 + 0.25).clamp(0.0, 1.0),
-            (v_dp[2] as f64 + 0.25).clamp(0.0, 1.0),
-            (v_dp[3] as f64 + 0.25).clamp(0.0, 1.0),
-        ];
-        let p_sum: f64 = probs.iter().sum();
-        if p_sum > 1e-9 {
-            for p in &mut probs {
-                *p /= p_sum;
-            }
-        } else {
-            probs = [0.25; 4];
-        }
-
+    for (s, &v_dp) in all_v_dp[..p_cnt].iter().enumerate() {
+        let probs = reconstruct_seat_rank_probs(v_dp, is_sanma);
         let acc = if s == tbl.cand_seat as usize {
             cand_probs_out = probs;
             &mut tbl.cand_accum
@@ -1729,8 +1826,10 @@ pub(crate) fn forward_dup_chunked(
 }
 
 pub(crate) fn init_duplicate_table(flat_idx: usize, cfg: &DuplicateConfig) -> ActiveDuplicateTable {
-    let set_idx = flat_idx / 4;
-    let cand_seat = (flat_idx % 4) as u8;
+    let p_cnt = cfg.ruleset.active_players();
+    let p_u8 = cfg.ruleset.num_players;
+    let set_idx = flat_idx / p_cnt;
+    let cand_seat = (flat_idx % p_cnt) as u8;
     let wall_seed = cfg
         .base_seed
         .wrapping_add((set_idx as u64).wrapping_mul(GOLDEN_GAMMA));
@@ -1738,7 +1837,7 @@ pub(crate) fn init_duplicate_table(flat_idx: usize, cfg: &DuplicateConfig) -> Ac
     let kyoku_start_scores = game.kyoku.scores;
     let cur_round_number = game.round_number;
     let mut aivat_obs = Vec::with_capacity(48);
-    let wall0 = Wall::from_seed(wall_seed, 0);
+    let wall0 = Wall::from_seed_for_players(wall_seed, 0, p_u8);
     push_aivat_13tile_obs_quad(
         &mut aivat_obs,
         game.rules,
@@ -1778,20 +1877,23 @@ fn flush_completed_duplicate_tables_aivat(
         return;
     }
     awaiting.sort_unstable_by_key(|t| t.orig_flat_idx);
+    let is_sanma = awaiting[0].game.rules.is_sanma();
+    let p_cnt = awaiting[0].game.rules.active_players();
     let total_obs: usize = awaiting.iter().map(|t| t.aivat_obs.len()).sum();
     if total_obs > 0 {
-        debug_assert_eq!(total_obs % 4, 0);
-        let total_quads = total_obs / 4;
-        let mut quad_slots = Vec::with_capacity(total_quads);
+        debug_assert_eq!(total_obs % p_cnt, 0);
+        let total_tuples = total_obs / p_cnt;
+        let mut tuple_slots = Vec::with_capacity(total_tuples);
         let mut flat_obs = Vec::with_capacity(total_obs);
         for (idx, tbl) in awaiting.iter().enumerate() {
-            let tbl_quads = tbl.aivat_obs.len() / 4;
-            for _ in 0..tbl_quads {
-                quad_slots.push((idx, tbl.cand_seat));
+            let tbl_tuples = tbl.aivat_obs.len() / p_cnt;
+            for _ in 0..tbl_tuples {
+                tuple_slots.push((idx, tbl.cand_seat));
             }
             flat_obs.extend_from_slice(&tbl.aivat_obs);
         }
-        const AIVAT_CHUNK: usize = 512;
+        // `480 = 160 * 3 = 120 * 4`, divisible by both 3P and 4P tuple sizes!
+        const AIVAT_CHUNK: usize = 480;
         let empty_masks = [LegalActionMask::EMPTY; AIVAT_CHUNK];
         let rws = [cand_rw; AIVAT_CHUNK];
         let mut start = 0usize;
@@ -1806,10 +1908,10 @@ fn flush_completed_duplicate_tables_aivat(
                 &rws[..len],
                 anchor_gating,
             );
-            for chunk in outs.as_chunks::<4>().0 {
-                let (idx, c_seat) = quad_slots[q_cursor];
+            for chunk in outs.chunks_exact(p_cnt) {
+                let (idx, c_seat) = tuple_slots[q_cursor];
                 q_cursor += 1;
-                let (du, dth) = score_aivat_quad_outputs(chunk, c_seat);
+                let (du, dth) = score_aivat_tuple_outputs(chunk, c_seat, is_sanma);
                 awaiting[idx].cand_aivat_u_corr += du;
                 awaiting[idx].cand_aivat_th_corr += dth;
             }
@@ -1842,7 +1944,11 @@ fn evaluate_duplicate_rolling_vectorized(
         && cfg.gating == cfg.anchor_gating;
     let cand_rw = cfg.ruleset.rank_weights;
     let base_rw = if cfg.anchor_zero_cond {
-        RankWeights::TENHOU
+        if cfg.ruleset.is_sanma() {
+            RankWeights::TENHOU_SANMA
+        } else {
+            RankWeights::TENHOU
+        }
     } else {
         cfg.ruleset.rank_weights
     };
@@ -2011,8 +2117,16 @@ pub fn evaluate_duplicate_4seat(
     baseline: &BatchClient,
     cfg: &DuplicateConfig,
 ) -> DuplicateReport {
+    let is_sanma = cfg.ruleset.is_sanma();
+    let p_cnt = cfg.ruleset.active_players();
     let n = cfg.num_wall_sets;
     if n == 0 {
+        let neutral_rank = if is_sanma { 2.0 } else { 2.5 };
+        let neutral_rates = if is_sanma {
+            [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0]
+        } else {
+            [0.25; 4]
+        };
         return DuplicateReport {
             num_wall_sets: 0,
             total_games: 0,
@@ -2022,10 +2136,10 @@ pub fn evaluate_duplicate_4seat(
             aivat_utility: 0.0,
             paired_se_aivat_utility: 0.0,
             ci95_aivat_utility: (0.0, 0.0),
-            mean_rank: 2.5,
+            mean_rank: neutral_rank,
             paired_se_rank: 0.0,
-            ci95_rank: (2.5, 2.5),
-            rank_rates: [0.25; 4],
+            ci95_rank: (neutral_rank, neutral_rank),
+            rank_rates: neutral_rates,
             tenhou_7dan_pt_ev: 0.0,
             paired_se_tenhou_7dan_pt: 0.0,
             ci95_tenhou_7dan_pt: (0.0, 0.0),
@@ -2042,12 +2156,12 @@ pub fn evaluate_duplicate_4seat(
             challenger_non_forced_decisions: 0,
             challenger_search_triggered_decisions: 0,
             search_trigger_rate: 0.0,
-            challenger_stats: TacticalStats::default(),
-            anchor_stats: TacticalStats::default(),
+            challenger_stats: SideStatsAccum::default().finalize_for_players(is_sanma),
+            anchor_stats: SideStatsAccum::default().finalize_for_players(is_sanma),
         };
     }
 
-    let total_games = 4 * n;
+    let total_games = p_cnt * n;
     let is_any_v2 = candidate.engine().generation() == ModelGeneration::V2
         || baseline.engine().generation() == ModelGeneration::V2;
 
@@ -2069,8 +2183,8 @@ pub fn evaluate_duplicate_4seat(
             (0..total_games)
                 .into_par_iter()
                 .map(|flat_idx| {
-                    let set_idx = flat_idx / 4;
-                    let cand_seat = (flat_idx % 4) as u8;
+                    let set_idx = flat_idx / p_cnt;
+                    let cand_seat = (flat_idx % p_cnt) as u8;
                     let wall_seed = cfg
                         .base_seed
                         .wrapping_add((set_idx as u64).wrapping_mul(GOLDEN_GAMMA));
@@ -2106,6 +2220,7 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
         seat_engines: [Arc<InferenceEngine>; 4],
         is_v2_seat: [bool; 4],
         ring_slots: [Option<u32>; 4],
+        cand_search_ring: Option<janri_nn::V2RingHistory>,
         game: GameState,
         stepper: V2TableStepper,
         kyoku_start_scores: [i32; 4],
@@ -2119,13 +2234,23 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
         anchor_accum: SideStatsAccum,
     }
 
+    let is_sanma = cfg.ruleset.is_sanma();
+    let p_cnt = cfg.ruleset.active_players();
+    let p_u8 = cfg.ruleset.num_players;
     let cand_rw = cfg.ruleset.rank_weights;
     let base_rw = if cfg.anchor_zero_cond {
-        RankWeights::TENHOU
+        if is_sanma {
+            RankWeights::TENHOU_SANMA
+        } else {
+            RankWeights::TENHOU
+        }
     } else {
         cfg.ruleset.rank_weights
     };
     let base_is_v2 = base_eng.generation() == ModelGeneration::V2;
+    let v2_search_cfg = cfg
+        .challenger_search
+        .filter(|sc| sc.sampler.num_worlds > 0 && cand_eng.generation() == ModelGeneration::V2);
 
     let max_slots = flat_indices.len().min(MAX_CONCURRENT_V2_SELF_PLAY_TABLES);
     let mut ring_pool = V2MultiEngineRingPool::new();
@@ -2142,8 +2267,8 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
 
     let spawn_dup_table =
         |flat_idx: usize, ring_pool: &mut V2MultiEngineRingPool| -> ActiveV2DupTable {
-            let set_idx = flat_idx / 4;
-            let cand_seat = (flat_idx % 4) as u8;
+            let set_idx = flat_idx / p_cnt;
+            let cand_seat = (flat_idx % p_cnt) as u8;
             let wall_seed = cfg
                 .base_seed
                 .wrapping_add((set_idx as u64).wrapping_mul(GOLDEN_GAMMA));
@@ -2155,17 +2280,24 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                     Arc::clone(base_eng)
                 }
             });
-            let is_v2_seat: [bool; 4] =
-                std::array::from_fn(|s| seat_engines[s].generation() == ModelGeneration::V2);
-            let ring_slots: [Option<u32>; 4] =
-                std::array::from_fn(|s| ring_pool.acquire_slot(&seat_engines[s]));
+            let is_v2_seat: [bool; 4] = std::array::from_fn(|s| {
+                s < p_cnt && seat_engines[s].generation() == ModelGeneration::V2
+            });
+            let ring_slots: [Option<u32>; 4] = std::array::from_fn(|s| {
+                if s < p_cnt && !(v2_search_cfg.is_some() && s as u8 == cand_seat) {
+                    ring_pool.acquire_slot(&seat_engines[s])
+                } else {
+                    None
+                }
+            });
+            let cand_search_ring = v2_search_cfg.map(|_| cand_eng.v2_new_ring());
             let stepper = V2TableStepper::new(&game.kyoku, is_v2_seat);
             let kyoku_start_scores = game.kyoku.scores;
             let cur_round_number = game.round_number;
 
             let mut aivat_v1_obs = Vec::new();
             let mut aivat_v2_obs = Vec::new();
-            let wall0 = Wall::from_seed(wall_seed, 0);
+            let wall0 = Wall::from_seed_for_players(wall_seed, 0, p_u8);
             if base_is_v2 {
                 push_aivat_13tile_v2_obs_quad(
                     &mut aivat_v2_obs,
@@ -2200,6 +2332,7 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                 seat_engines,
                 is_v2_seat,
                 ring_slots,
+                cand_search_ring,
                 game,
                 stepper,
                 kyoku_start_scores,
@@ -2270,7 +2403,8 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                         tbl.game.kyotaku = nk;
                         tbl.game.kyoku_counter += 1;
                         let kyoku_salt = ((nr as u64) << 16) | (nh as u64);
-                        let synced_wall = Wall::from_seed(tbl.wall_seed, kyoku_salt);
+                        let synced_wall =
+                            Wall::from_seed_for_players(tbl.wall_seed, kyoku_salt, p_u8);
                         if base_is_v2 {
                             push_aivat_13tile_v2_obs_quad(
                                 &mut tbl.aivat_v2_obs,
@@ -2299,8 +2433,8 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                         }
                         let mut next_k = KyokuState::new_with_wall(
                             tbl.game.rules,
-                            nr / 4,
-                            nr % 4,
+                            nr / p_u8,
+                            nr % p_u8,
                             nh,
                             nk,
                             sc,
@@ -2314,6 +2448,9 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                             if let Some(rslot) = tbl.ring_slots[s] {
                                 tbl.seat_engines[s].v2_pool_reset_slots(&[rslot]);
                             }
+                        }
+                        if let Some(ref mut sring) = tbl.cand_search_ring {
+                            sring.reset();
                         }
                         tbl.stepper = V2TableStepper::new(&tbl.game.kyoku, tbl.is_v2_seat);
                     } else {
@@ -2355,7 +2492,57 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
             continue;
         }
 
-        // Encode all pending V2 frames (`alpha = 0.003`) & V1 actions in parallel
+        let mut chosen_v2_by_tbl: Vec<[Option<V2Action>; 4]> = vec![[None; 4]; slots.len()];
+        let mut chosen_v1_by_tbl: Vec<[Option<Action>; 4]> = vec![[None; 4]; slots.len()];
+        let mut cand_nf_inc: Vec<usize> = vec![0; slots.len()];
+        let mut cand_st_inc: Vec<usize> = vec![0; slots.len()];
+
+        // Evaluate optional Challenger V2 posterior search frames (`V2RingHistory::probe`) in parallel across active slots!
+        if let Some(ref scfg) = v2_search_cfg {
+            let searched: Vec<(usize, u8, V2Action, bool, bool)> = slots
+                .par_iter_mut()
+                .enumerate()
+                .filter_map(|(t_idx, s_opt)| {
+                    let tbl = s_opt.as_mut()?;
+                    let c_seat = tbl.cand_seat;
+                    if !tbl.stepper.has_pending_v2_frame(c_seat) {
+                        return None;
+                    }
+                    let mask = tbl.stepper.pending_v2_legal_mask(&tbl.game.kyoku, c_seat);
+                    let awaiting_dmk = tbl.stepper.is_awaiting_daiminkan_noop();
+                    let sring = tbl.cand_search_ring.as_mut()?;
+                    let res = PosteriorSearchEngine::search_v2_with_ring(
+                        cand_eng,
+                        sring,
+                        &tbl.game.kyoku,
+                        c_seat,
+                        mask,
+                        awaiting_dmk,
+                        cand_rw,
+                        V2_DEFAULT_EVAL_ALPHA,
+                        scfg,
+                    );
+                    Some((
+                        t_idx,
+                        c_seat,
+                        res.chosen_action,
+                        !mask.is_forced(),
+                        res.num_worlds_evaluated > 0,
+                    ))
+                })
+                .collect();
+            for (t_idx, c_seat, act, is_nf, is_trig) in searched {
+                chosen_v2_by_tbl[t_idx][c_seat as usize] = Some(act);
+                if is_nf {
+                    cand_nf_inc[t_idx] += 1;
+                }
+                if is_trig {
+                    cand_st_inc[t_idx] += 1;
+                }
+            }
+        }
+
+        // Encode all remaining pending V2 frames (`alpha = 0.003`) & V1 actions in parallel
         struct DupV2Req {
             table_idx: usize,
             seat: u8,
@@ -2392,6 +2579,9 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                     let eng = Arc::clone(&tbl.seat_engines[s]);
                     let ptr_k = Arc::as_ptr(&eng) as usize;
                     if tbl.stepper.has_pending_v2_frame(seat) {
+                        if v2_search_cfg.is_some() && is_cand {
+                            continue;
+                        }
                         let mask = tbl.stepper.pending_v2_legal_mask(&tbl.game.kyoku, seat);
                         let obs = V2EntityObs::encode(
                             &tbl.game.kyoku,
@@ -2464,10 +2654,6 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
             }
         }
 
-        let mut chosen_v2_by_tbl: Vec<[Option<V2Action>; 4]> = vec![[None; 4]; slots.len()];
-        let mut chosen_v1_by_tbl: Vec<[Option<Action>; 4]> = vec![[None; 4]; slots.len()];
-        let mut cand_nf_inc: Vec<usize> = vec![0; slots.len()];
-
         for (_, (eng, reqs)) in v2_groups {
             let b = reqs.len();
             let mut rslots = Vec::with_capacity(b);
@@ -2529,11 +2715,12 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                 chosen_v2_by_tbl
                     .into_par_iter()
                     .zip(chosen_v1_by_tbl.into_par_iter())
-                    .zip(cand_nf_inc.into_par_iter()),
+                    .zip(cand_nf_inc.into_par_iter().zip(cand_st_inc.into_par_iter())),
             )
-            .for_each(|(s_opt, ((cv2, cv1), nf))| {
+            .for_each(|(s_opt, ((cv2, cv1), (nf, st)))| {
                 if let Some(tbl) = s_opt.as_mut() {
                     tbl.cand_non_forced_decisions += nf;
+                    tbl.cand_search_triggered_decisions += st;
                     apply_stepper_tick_actions(&mut tbl.stepper, &mut tbl.game.kyoku, &cv2, &cv1)
                         .expect("duplicate legal stepper tick must succeed");
                 }
@@ -2543,22 +2730,23 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
     ring_pool.release_slot(base_eng, aivat_v2_slot);
     finished_tables.sort_by_key(|t| t.flat_idx);
 
-    // Batch-evaluate 13-tile 4-hand rotation AIVAT across all finished duplicate games!
+    // Batch-evaluate 13-tile N-hand rotation AIVAT across all finished duplicate games!
     let mut aivat_corrs: Vec<(f64, f64)> = vec![(0.0, 0.0); finished_tables.len()];
     if base_is_v2 {
         let a_slot = aivat_v2_slot.unwrap_or(0);
         base_eng.v2_pool_init((a_slot as usize) + 1);
         base_eng.v2_pool_reset_slots(&[a_slot]);
         let mut flat_v2_obs = Vec::new();
-        let mut quad_meta = Vec::new();
+        let mut tuple_meta = Vec::new();
         for (idx, tbl) in finished_tables.iter().enumerate() {
-            let n_q = tbl.aivat_v2_obs.len() / 4;
+            let n_q = tbl.aivat_v2_obs.len() / p_cnt;
             for _ in 0..n_q {
-                quad_meta.push((idx, tbl.cand_seat));
+                tuple_meta.push((idx, tbl.cand_seat));
             }
             flat_v2_obs.extend_from_slice(&tbl.aivat_v2_obs);
         }
-        const CHUNK: usize = 256;
+        // `384 = 128 * 3 = 96 * 4`, divisible by both 3P and 4P tuple sizes!
+        const CHUNK: usize = 384;
         let mut start = 0usize;
         let mut q_cur = 0usize;
         while start < flat_v2_obs.len() {
@@ -2575,10 +2763,10 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                 &mask_vec,
                 &rw_vec,
             );
-            for chunk in outs.as_chunks::<4>().0 {
-                let (idx, c_seat) = quad_meta[q_cur];
+            for chunk in outs.chunks_exact(p_cnt) {
+                let (idx, c_seat) = tuple_meta[q_cur];
                 q_cur += 1;
-                let (du, dth) = score_aivat_quad_v2_outputs(chunk, c_seat);
+                let (du, dth) = score_aivat_tuple_v2_outputs(chunk, c_seat, is_sanma);
                 aivat_corrs[idx].0 += du;
                 aivat_corrs[idx].1 += dth;
             }
@@ -2586,15 +2774,15 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
         }
     } else {
         let mut flat_v1_obs = Vec::new();
-        let mut quad_meta = Vec::new();
+        let mut tuple_meta = Vec::new();
         for (idx, tbl) in finished_tables.iter().enumerate() {
-            let n_q = tbl.aivat_v1_obs.len() / 4;
+            let n_q = tbl.aivat_v1_obs.len() / p_cnt;
             for _ in 0..n_q {
-                quad_meta.push((idx, tbl.cand_seat));
+                tuple_meta.push((idx, tbl.cand_seat));
             }
             flat_v1_obs.extend_from_slice(&tbl.aivat_v1_obs);
         }
-        const CHUNK: usize = 512;
+        const CHUNK: usize = 480;
         let empty_masks = [LegalActionMask::EMPTY; CHUNK];
         let rws = [cand_rw; CHUNK];
         let mut start = 0usize;
@@ -2609,10 +2797,10 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                 &rws[..len],
                 cfg.anchor_gating,
             );
-            for chunk in outs.as_chunks::<4>().0 {
-                let (idx, c_seat) = quad_meta[q_cur];
+            for chunk in outs.chunks_exact(p_cnt) {
+                let (idx, c_seat) = tuple_meta[q_cur];
                 q_cur += 1;
-                let (du, dth) = score_aivat_quad_outputs(chunk, c_seat);
+                let (du, dth) = score_aivat_tuple_outputs(chunk, c_seat, is_sanma);
                 aivat_corrs[idx].0 += du;
                 aivat_corrs[idx].1 += dth;
             }
@@ -2631,21 +2819,8 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
             let start_score_f = tbl.game.rules.start_score as f64;
             let mut cand_probs_out = [0.25_f64; 4];
 
-            for (s, &v_dp) in all_v_dp.iter().enumerate() {
-                let mut probs = [
-                    (v_dp[0] as f64 + 0.25).clamp(0.0, 1.0),
-                    (v_dp[1] as f64 + 0.25).clamp(0.0, 1.0),
-                    (v_dp[2] as f64 + 0.25).clamp(0.0, 1.0),
-                    (v_dp[3] as f64 + 0.25).clamp(0.0, 1.0),
-                ];
-                let p_sum: f64 = probs.iter().sum();
-                if p_sum > 1e-9 {
-                    for p in &mut probs {
-                        *p /= p_sum;
-                    }
-                } else {
-                    probs = [0.25; 4];
-                }
+            for (s, &v_dp) in all_v_dp[..p_cnt].iter().enumerate() {
+                let probs = reconstruct_seat_rank_probs(v_dp, is_sanma);
                 let acc = if s == tbl.cand_seat as usize {
                     cand_probs_out = probs;
                     &mut tbl.cand_accum
@@ -2692,7 +2867,10 @@ pub(crate) fn aggregate_duplicate_outcomes(
     raw_outcomes: &[SingleDuplicateGameResult],
     cfg: &DuplicateConfig,
 ) -> DuplicateReport {
-    let total_games = 4 * n;
+    let is_sanma = cfg.ruleset.is_sanma();
+    let p_cnt = cfg.ruleset.active_players();
+    let inv_p = 1.0_f64 / (p_cnt as f64);
+    let total_games = p_cnt * n;
 
     let mut cluster_utils = Vec::with_capacity(n);
     let mut cluster_aivat_utils = Vec::with_capacity(n);
@@ -2708,7 +2886,7 @@ pub(crate) fn aggregate_duplicate_outcomes(
     let mut total_cand_accum = SideStatsAccum::default();
     let mut total_anchor_accum = SideStatsAccum::default();
 
-    for cluster in raw_outcomes.as_chunks::<4>().0 {
+    for cluster in raw_outcomes.chunks_exact(p_cnt) {
         let mut sum_u = 0.0_f64;
         let mut sum_au = 0.0_f64;
         let mut sum_r = 0.0_f64;
@@ -2721,33 +2899,47 @@ pub(crate) fn aggregate_duplicate_outcomes(
                 *dst += p;
             }
             let gu = g.cand_final_utility as f64;
-            let gth = 90.0 * g.cand_rank_probs[0] + 45.0 * g.cand_rank_probs[1]
-                - 135.0 * g.cand_rank_probs[3];
+            let (gth, gms, gml) = if is_sanma {
+                (
+                    90.0 * g.cand_rank_probs[0] + 22.5 * g.cand_rank_probs[1]
+                        - 112.5 * g.cand_rank_probs[2],
+                    105.0 * g.cand_rank_probs[0] - 105.0 * g.cand_rank_probs[2]
+                        + g.cand_accum.game_delta_score_sum / 1_000.0,
+                    75.0 * g.cand_rank_probs[0] - 75.0 * g.cand_rank_probs[2],
+                )
+            } else {
+                (
+                    90.0 * g.cand_rank_probs[0] + 45.0 * g.cand_rank_probs[1]
+                        - 135.0 * g.cand_rank_probs[3],
+                    144.0 * g.cand_rank_probs[0]
+                        + 76.0 * g.cand_rank_probs[1]
+                        + 12.0 * g.cand_rank_probs[2]
+                        - 232.0 * g.cand_rank_probs[3]
+                        + g.cand_accum.game_delta_score_sum / 1_000.0,
+                    50.0 * g.cand_rank_probs[0] + 10.0 * g.cand_rank_probs[1]
+                        - 10.0 * g.cand_rank_probs[2]
+                        - 50.0 * g.cand_rank_probs[3],
+                )
+            };
             sum_u += gu;
             sum_au += gu - g.cand_aivat_u_corr;
             sum_r += g.cand_rank_1based;
             sum_th += gth;
             sum_ath += gth - g.cand_aivat_th_corr;
-            sum_ms += 144.0 * g.cand_rank_probs[0]
-                + 76.0 * g.cand_rank_probs[1]
-                + 12.0 * g.cand_rank_probs[2]
-                - 232.0 * g.cand_rank_probs[3]
-                + g.cand_accum.game_delta_score_sum / 1_000.0;
-            sum_ml += 50.0 * g.cand_rank_probs[0] + 10.0 * g.cand_rank_probs[1]
-                - 10.0 * g.cand_rank_probs[2]
-                - 50.0 * g.cand_rank_probs[3];
+            sum_ms += gms;
+            sum_ml += gml;
             total_cand_non_forced += g.cand_non_forced_decisions;
             total_cand_search_trig += g.cand_search_triggered_decisions;
             total_cand_accum.merge(&g.cand_accum);
             total_anchor_accum.merge(&g.anchor_accum);
         }
-        cluster_utils.push(sum_u * 0.25);
-        cluster_aivat_utils.push(sum_au * 0.25);
-        cluster_ranks.push(sum_r * 0.25);
-        cluster_th_pts.push(sum_th * 0.25);
-        cluster_aivat_th_pts.push(sum_ath * 0.25);
-        cluster_ms_pts.push(sum_ms * 0.25);
-        cluster_ml_pts.push(sum_ml * 0.25);
+        cluster_utils.push(sum_u * inv_p);
+        cluster_aivat_utils.push(sum_au * inv_p);
+        cluster_ranks.push(sum_r * inv_p);
+        cluster_th_pts.push(sum_th * inv_p);
+        cluster_aivat_th_pts.push(sum_ath * inv_p);
+        cluster_ms_pts.push(sum_ms * inv_p);
+        cluster_ml_pts.push(sum_ml * inv_p);
     }
 
     let n_f = n as f64;
@@ -2854,7 +3046,7 @@ pub(crate) fn aggregate_duplicate_outcomes(
         challenger_non_forced_decisions: total_cand_non_forced,
         challenger_search_triggered_decisions: total_cand_search_trig,
         search_trigger_rate,
-        challenger_stats: total_cand_accum.finalize(),
-        anchor_stats: total_anchor_accum.finalize(),
+        challenger_stats: total_cand_accum.finalize_for_players(is_sanma),
+        anchor_stats: total_anchor_accum.finalize_for_players(is_sanma),
     }
 }

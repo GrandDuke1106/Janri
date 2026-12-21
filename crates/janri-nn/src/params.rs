@@ -707,6 +707,8 @@ impl JanriWeights {
         let od = config.oracle_dim;
         let oh = config.oracle_heads;
         let ohd = config.oracle_head_dim();
+        let ot_q = config.oracle_temporal_q_dim();
+        let ot_kv = config.oracle_temporal_kv_dim();
         let offn = config.oracle_ffn_dim;
 
         tensors.push(ParamTensor::xavier(
@@ -754,6 +756,30 @@ impl JanriWeights {
             tensors.push(ParamTensor::xavier(
                 format!("{pfx}.spatial.output.weight"),
                 vec![od, od],
+                rng,
+            ));
+
+            // Causal Temporal GQA (`Q = oracle_heads * ohd`, `KV = oracle_temporal_kv_heads * ohd`, QK-RMSNorm + RoPE)
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.temporal.norm.weight"),
+                vec![od],
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.temporal.qkv.weight"),
+                vec![ot_q + 2 * ot_kv, od],
+                rng,
+            ));
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.temporal.q_norm.weight"),
+                vec![ohd],
+            ));
+            tensors.push(ParamTensor::ones(
+                format!("{pfx}.temporal.k_norm.weight"),
+                vec![ohd],
+            ));
+            tensors.push(ParamTensor::xavier(
+                format!("{pfx}.temporal.output.weight"),
+                vec![od, ot_q],
                 rng,
             ));
 
@@ -830,13 +856,57 @@ impl JanriWeights {
         Self::from_tensors(cfg, tensors).expect("filtered unique tensors")
     }
 
-    /// Ensure a `Janri v2` FTT checkpoint carries its training-only `ftt.q_oracle.*` head
-    /// (allowing seamless training resumption even from a deployment-stripped `.safetensors` file).
-    /// Returns `true` if the `Q_oracle` head was newly attached.
+    /// Ensure a `Janri v2` FTT checkpoint carries its full training-only Temporal Mini-FTT `ftt.q_oracle.*` head
+    /// (allowing seamless training resumption from either a deployment-stripped `.safetensors` file OR an older
+    /// non-temporal `Q_oracle` checkpoint while keeping 100% of `48.15M` Actor/TableValue/PubValue/Aux weights intact).
+    /// Returns `true` if `ftt.q_oracle.*` was newly attached or upgraded.
     pub fn ensure_oracle_critic(&mut self, seed: u64) -> bool {
-        if self.config.generation != ModelGeneration::V2 || self.config.has_oracle_critic {
+        if self.config.generation != ModelGeneration::V2 {
             return false;
         }
+        if self.config.oracle_temporal_kv_heads == 0 {
+            self.config.oracle_temporal_kv_heads = 2;
+        }
+        let has_full_temporal_oracle = self.config.has_oracle_critic
+            && (0..self.config.oracle_layers).all(|ol| {
+                self.name_to_idx
+                    .contains_key(&format!("ftt.q_oracle.blocks.{ol}.temporal.qkv.weight"))
+            });
+        if has_full_temporal_oracle {
+            return false;
+        }
+
+        if self.config.has_oracle_critic {
+            // Strip partial/legacy `ftt.q_oracle.*` while preserving any valid existing spatial/ffn/readout tensors!
+            let mut preserved: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+            for pt in &self.tensors {
+                if pt.name.starts_with("ftt.q_oracle.") {
+                    preserved.insert(pt.name.clone(), pt.data.clone());
+                }
+            }
+            self.tensors
+                .retain(|pt| !pt.name.starts_with("ftt.q_oracle."));
+            self.name_to_idx.clear();
+            for (idx, pt) in self.tensors.iter().enumerate() {
+                self.name_to_idx.insert(pt.name.clone(), idx);
+            }
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let base_idx = self.tensors.len();
+            Self::append_ftt_q_oracle(&self.config, &mut self.tensors, &mut rng);
+            for (offset, pt) in self.tensors[base_idx..].iter_mut().enumerate() {
+                if let Some(old_data) = preserved.get(&pt.name) {
+                    if old_data.len() == pt.data.len() {
+                        pt.data.copy_from_slice(old_data);
+                    }
+                } else if pt.name.ends_with(".temporal.output.weight") {
+                    // Zero-init temporal residual output on legacy upgrade so step-0 Q_oracle output is unchanged!
+                    pt.data.fill(0.0);
+                }
+                self.name_to_idx.insert(pt.name.clone(), base_idx + offset);
+            }
+            return true;
+        }
+
         self.config.has_oracle_critic = true;
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let base_idx = self.tensors.len();
@@ -847,45 +917,135 @@ impl JanriWeights {
         true
     }
 
-    /// Identify whether a parameter belongs to the `Muon` group (strictly internal 2D FTT block matrices)
-    /// or `AdamW` (`None`: all embeddings, 1D norms/biases, conditioning projections, and ALL output/critic/aux heads).
+    /// Adapt an isomorphic 4-player `Janri v2` FTT checkpoint (`num_players == 4`) for 3-player Sanma
+    /// warm-start training (`num_players -> 3`):
+    /// - Zeroes row `2` (`682: KITA`, previously unused `DUMMY`) of `ftt.readout.global.weight` (`[4, d_model]`);
+    /// - Sets `ftt.readout.global.bias[2] = +2.5` so `KITA` starts with an active positive logit instead of
+    ///   deadlocking at `0%` extraction under random untrained negative logits;
+    /// - If `ftt.q_oracle.a_global.{weight,bias}` are present, zeroes the 4 rank channels (`rows 8..12`) for `682: KITA`.
+    ///
+    /// Returns `Ok(true)` if `4P -> 3P` adaptation was performed, or `Ok(false)` if `self` is already a 3P Sanma checkpoint.
+    pub fn adapt_4p_to_3p_sanma(&mut self) -> Result<bool> {
+        if self.config.generation != ModelGeneration::V2 {
+            bail!("3-player Sanma is only supported on Janri v2 (FTT) checkpoints");
+        }
+        if self.config.num_players == 3 {
+            return Ok(false);
+        }
+        let d = self.config.d_model;
+        let od = self.config.oracle_dim;
+
+        {
+            let gw = self
+                .get_mut("ftt.readout.global.weight")
+                .ok_or_else(|| anyhow::anyhow!("missing ftt.readout.global.weight"))?;
+            if gw.data.len() != 4 * d {
+                bail!(
+                    "unexpected ftt.readout.global.weight length {} (expected {})",
+                    gw.data.len(),
+                    4 * d
+                );
+            }
+            gw.data[2 * d..3 * d].fill(0.0);
+        }
+        {
+            let gb = self
+                .get_mut("ftt.readout.global.bias")
+                .ok_or_else(|| anyhow::anyhow!("missing ftt.readout.global.bias"))?;
+            if gb.data.len() != 4 {
+                bail!(
+                    "unexpected ftt.readout.global.bias length {} (expected 4)",
+                    gb.data.len()
+                );
+            }
+            gb.data[2] = 2.5;
+        }
+        if let Some(q_gw) = self.get_mut("ftt.q_oracle.a_global.weight")
+            && q_gw.data.len() == 16 * od
+        {
+            q_gw.data[8 * od..12 * od].fill(0.0);
+        }
+        if let Some(q_gb) = self.get_mut("ftt.q_oracle.a_global.bias")
+            && q_gb.data.len() == 16
+        {
+            q_gb.data[8..12].fill(0.0);
+        }
+
+        self.config.num_players = 3;
+        Ok(true)
+    }
+
+    /// Identify whether a parameter belongs to the `Muon` group (strictly internal 2D FTT block matrices
+    /// inside `ftt.blocks.*` for Actor or `ftt.q_oracle.blocks.*` for Temporal Mini-FTT Critic)
+    /// or `AdamW` (`None`: all embeddings, 1D norms/biases, conditioning/stem projections, and ALL output readout heads).
     pub fn muon_param_kind(name: &str, config: &ModelConfig) -> Option<MuonParamKind> {
         if config.generation != ModelGeneration::V2 {
             return None;
         }
-        let rest = name.strip_prefix("ftt.blocks.")?;
-        let (_, sub) = rest.split_once('.')?;
-        if sub == "pre_spatial.qkv.weight" || sub == "post_spatial.qkv.weight" {
-            let s_dim = config.num_heads * config.head_dim();
-            Some(MuonParamKind::QkvChunks {
-                q_rows: s_dim,
-                k_rows: s_dim,
-                v_rows: s_dim,
-            })
-        } else if sub == "temporal.qkv.weight" {
-            let t_q = config.temporal_q_dim();
-            let t_kv = config.temporal_kv_dim();
-            Some(MuonParamKind::QkvChunks {
-                q_rows: t_q,
-                k_rows: t_kv,
-                v_rows: t_kv,
-            })
-        } else if matches!(
-            sub,
-            "pre_spatial.output.weight"
-                | "post_spatial.output.weight"
-                | "temporal.output.weight"
-                | "pre_ffn.up.weight"
-                | "pre_ffn.down.weight"
-                | "mid_ffn.up.weight"
-                | "mid_ffn.down.weight"
-                | "post_ffn.up.weight"
-                | "post_ffn.down.weight"
-        ) {
-            Some(MuonParamKind::SingleMatrix)
-        } else {
-            None
+        if let Some(rest) = name.strip_prefix("ftt.blocks.") {
+            let (_, sub) = rest.split_once('.')?;
+            return if sub == "pre_spatial.qkv.weight" || sub == "post_spatial.qkv.weight" {
+                let s_dim = config.num_heads * config.head_dim();
+                Some(MuonParamKind::QkvChunks {
+                    q_rows: s_dim,
+                    k_rows: s_dim,
+                    v_rows: s_dim,
+                })
+            } else if sub == "temporal.qkv.weight" {
+                let t_q = config.temporal_q_dim();
+                let t_kv = config.temporal_kv_dim();
+                Some(MuonParamKind::QkvChunks {
+                    q_rows: t_q,
+                    k_rows: t_kv,
+                    v_rows: t_kv,
+                })
+            } else if matches!(
+                sub,
+                "pre_spatial.output.weight"
+                    | "post_spatial.output.weight"
+                    | "temporal.output.weight"
+                    | "pre_ffn.up.weight"
+                    | "pre_ffn.down.weight"
+                    | "mid_ffn.up.weight"
+                    | "mid_ffn.down.weight"
+                    | "post_ffn.up.weight"
+                    | "post_ffn.down.weight"
+            ) {
+                Some(MuonParamKind::SingleMatrix)
+            } else {
+                None
+            };
         }
+        if let Some(rest) = name.strip_prefix("ftt.q_oracle.blocks.") {
+            let (_, sub) = rest.split_once('.')?;
+            return if sub == "spatial.qkv.weight" {
+                let od = config.oracle_dim;
+                Some(MuonParamKind::QkvChunks {
+                    q_rows: od,
+                    k_rows: od,
+                    v_rows: od,
+                })
+            } else if sub == "temporal.qkv.weight" {
+                let ot_q = config.oracle_temporal_q_dim();
+                let ot_kv = config.oracle_temporal_kv_dim();
+                Some(MuonParamKind::QkvChunks {
+                    q_rows: ot_q,
+                    k_rows: ot_kv,
+                    v_rows: ot_kv,
+                })
+            } else if matches!(
+                sub,
+                "spatial.output.weight"
+                    | "temporal.output.weight"
+                    | "ffn.up.weight"
+                    | "ffn.down.weight"
+            ) {
+                Some(MuonParamKind::SingleMatrix)
+            } else {
+                None
+            };
+        }
+        None
     }
 
     #[inline]
@@ -948,6 +1108,13 @@ impl JanriWeights {
             t.data.fill(0.0);
         }
         for cand in &normalized {
+            if cand.config.num_players != out.config.num_players {
+                bail!(
+                    "Model Soup player-count mismatch ({}-player vs {}-player)",
+                    cand.config.num_players,
+                    out.config.num_players
+                );
+            }
             if cand.tensors.len() != out.tensors.len() {
                 bail!("Model Soup checkpoint tensor count mismatch");
             }

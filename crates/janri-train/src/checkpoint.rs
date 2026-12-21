@@ -220,6 +220,58 @@ pub fn save_rl_checkpoint(
     Ok(())
 }
 
+fn upgrade_pre_temporal_optimizer_state(
+    master_weights: &JanriWeights,
+    mut exp_avg: JanriWeights,
+    mut exp_avg_sq: JanriWeights,
+    saved_param_steps: &[i64],
+) -> OptimizerState {
+    let is_ora_temporal = |name: &str| -> bool {
+        name.starts_with("ftt.q_oracle.blocks.") && name.contains(".temporal.")
+    };
+    let n_total = master_weights.tensors.len();
+    if saved_param_steps.len() != n_total {
+        let non_temp_count = master_weights
+            .tensors
+            .iter()
+            .filter(|t| !is_ora_temporal(&t.name))
+            .count();
+        if saved_param_steps.len() == non_temp_count && non_temp_count < n_total {
+            for t in &mut exp_avg.tensors {
+                if is_ora_temporal(&t.name) {
+                    t.data.fill(0.0);
+                }
+            }
+            for t in &mut exp_avg_sq.tensors {
+                if is_ora_temporal(&t.name) {
+                    t.data.fill(0.0);
+                }
+            }
+            let mut upgraded_steps = Vec::with_capacity(n_total);
+            let mut cursor = 0usize;
+            for t in &master_weights.tensors {
+                if is_ora_temporal(&t.name) {
+                    upgraded_steps.push(0);
+                } else {
+                    upgraded_steps.push(saved_param_steps[cursor]);
+                    cursor += 1;
+                }
+            }
+            debug_assert_eq!(cursor, saved_param_steps.len());
+            return OptimizerState {
+                exp_avg,
+                exp_avg_sq,
+                param_steps: upgraded_steps,
+            };
+        }
+    }
+    OptimizerState {
+        exp_avg,
+        exp_avg_sq,
+        param_steps: saved_param_steps.to_vec(),
+    }
+}
+
 /// Attempt to load an existing RL training resume checkpoint from `<save_dir>/resume/`.
 /// Returns `Ok(None)` if `resume_state.json` does not exist yet.
 pub fn try_load_rl_checkpoint(save_dir: &Path) -> Result<Option<LoadedRlCheckpoint>> {
@@ -247,11 +299,12 @@ pub fn try_load_rl_checkpoint(save_dir: &Path) -> Result<Option<LoadedRlCheckpoi
     let exp_avg_sq =
         JanriWeights::load_safetensors(&resume_dir.join("optim_exp_avg_sq.safetensors"))?;
 
-    let optim_state = OptimizerState {
+    let optim_state = upgrade_pre_temporal_optimizer_state(
+        &master_weights,
         exp_avg,
         exp_avg_sq,
-        param_steps: meta.param_steps.clone(),
-    };
+        &meta.param_steps,
+    );
 
     let league_dir = resume_dir.join("league");
     let mut league_snapshots = Vec::with_capacity(meta.league_entries.len());
@@ -426,11 +479,12 @@ pub fn try_load_step_checkpoint<M: serde::de::DeserializeOwned>(
     let exp_avg_sq =
         JanriWeights::load_safetensors(&resume_dir.join("optim_exp_avg_sq.safetensors"))?;
 
-    let optim_state = OptimizerState {
+    let optim_state = upgrade_pre_temporal_optimizer_state(
+        &master_weights,
         exp_avg,
         exp_avg_sq,
-        param_steps: meta.param_steps.clone(),
-    };
+        &meta.param_steps,
+    );
 
     Ok(Some(LoadedStepCheckpoint {
         meta,

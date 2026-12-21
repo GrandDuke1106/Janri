@@ -85,6 +85,22 @@ pub struct SoupConfig {
     pub output_path: PathBuf,
 }
 
+impl SoupConfig {
+    /// Default multi-ruleset 3-seat symmetric duplicate Greedy Model Soup configuration for 3-player Sanma.
+    pub fn sanma_default() -> Self {
+        Self {
+            eval_rulesets: vec![
+                RulesetConfig::tenhou_sanma_hanchan(),
+                RulesetConfig::sanma_openskill(),
+                RulesetConfig::mahjong_soul_sanma_hanchan(),
+                RulesetConfig::tenhou_sanma_hanchan().with_tsumo_loss(false),
+            ],
+            output_path: PathBuf::from("janri_v2_sanma_soup.safetensors"),
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for SoupConfig {
     fn default() -> Self {
         Self {
@@ -223,14 +239,27 @@ fn evaluate_weights_multi_ruleset(
     )?);
     let cand_client = BatchClient::direct(eng);
 
+    let default_4p = [RulesetConfig::tenhou_hanchan()];
+    let default_3p = [RulesetConfig::tenhou_sanma_hanchan()];
     let active_rulesets: &[RulesetConfig] = if cfg.eval_rulesets.is_empty() {
-        &[RulesetConfig::tenhou_hanchan()]
+        if weights.config.is_sanma() {
+            &default_3p
+        } else {
+            &default_4p
+        }
     } else {
         &cfg.eval_rulesets
     };
 
     let mut per_rs = Vec::with_capacity(active_rulesets.len());
     for (r_idx, &ruleset) in active_rulesets.iter().enumerate() {
+        if ruleset.num_players != weights.config.num_players {
+            bail!(
+                "soup ruleset num_players ({}) mismatches checkpoint num_players ({})",
+                ruleset.num_players,
+                weights.config.num_players
+            );
+        }
         let dup_cfg = DuplicateConfig {
             num_wall_sets: cfg.num_wall_sets_per_ruleset.max(1),
             ruleset,
@@ -292,6 +321,7 @@ pub fn run_greedy_model_soup(cfg: &SoupConfig) -> Result<SoupReport> {
         Some(ap) => JanriWeights::load_safetensors(ap)?,
         None => JanriWeights::load_safetensors(&cand_paths[0])?,
     };
+    let anchor_num_players = anchor_weights.config.num_players;
     let anchor_eng = Arc::new(InferenceEngine::from_weights_on_device(
         anchor_weights,
         cfg.use_cuda,
@@ -304,11 +334,19 @@ pub fn run_greedy_model_soup(cfg: &SoupConfig) -> Result<SoupReport> {
     let mut indiv_scores: Vec<(f64, Vec<f64>)> = Vec::with_capacity(cand_paths.len());
     for (idx, p) in cand_paths.iter().enumerate() {
         let score = if cfg.anchor_path.is_none() && idx == 0 {
-            // Exact 4-seat duplicate self-symmetry property: anchor vs itself has 0.0 utility on every ruleset!
+            // Exact N-seat duplicate self-symmetry property: anchor vs itself has 0.0 utility on every ruleset!
             let n_rs = cfg.eval_rulesets.len().max(1);
             (0.0, vec![0.0; n_rs])
         } else {
             let w = JanriWeights::load_safetensors(p)?;
+            if w.config.num_players != anchor_num_players {
+                bail!(
+                    "soup candidate {} num_players ({}) mismatches anchor num_players ({})",
+                    p.display(),
+                    w.config.num_players,
+                    anchor_num_players
+                );
+            }
             evaluate_weights_multi_ruleset(&w, &anchor_client, cfg, coordinator.as_ref())?
         };
         eprintln!(

@@ -1593,6 +1593,9 @@ pub(crate) fn replay_mjson_non_forced_decisions<R: BufRead>(
             MjaiEvent::EndGame => {
                 saw_end_game = true;
             }
+            MjaiEvent::Kita { .. } => {
+                bail!("line {line_no}: 3-player Sanma Kita is unsupported in 4-player V1 .jshard");
+            }
             MjaiEvent::None => {}
         }
     }
@@ -1781,6 +1784,7 @@ fn apply_horas_with_emissions(
             is_tenhou: is_first && winner == ks.oya,
             is_chiihou: is_first && winner != ks.oya,
             total_aka_count: p.total_aka_with(false),
+            kita_count: p.kita_count,
             dora_indicators: &ks.dora_indicators,
             ura_dora_indicators: uras,
             rules: ks.rules.scoring,
@@ -1861,6 +1865,7 @@ fn apply_horas_with_emissions(
                 is_tenhou: false,
                 is_chiihou: false,
                 total_aka_count: p.total_aka_with(is_aka),
+                kita_count: p.kita_count,
                 dora_indicators: &ks.dora_indicators,
                 ura_dora_indicators: uras,
                 rules: ks.rules.scoring,

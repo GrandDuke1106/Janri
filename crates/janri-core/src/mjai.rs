@@ -5,9 +5,56 @@ use crate::meld::classify_chi_action;
 use crate::state::KyokuState;
 use anyhow::{Context, Result, bail};
 use janri_shanten::{MjaiTile, Tile34};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-/// Complete `mjai` JSONL protocol event representation.
+fn default_kita_pai() -> String {
+    "N".to_string()
+}
+
+fn deserialize_opt_i32_4<'de, D>(deserializer: D) -> std::result::Result<Option<[i32; 4]>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Vec<i32>>::deserialize(deserializer)?;
+    match opt {
+        Option::None => Ok(Option::None),
+        Some(v) if v.len() == 4 => Ok(Some([v[0], v[1], v[2], v[3]])),
+        Some(v) if v.len() == 3 => Ok(Some([v[0], v[1], v[2], 0])),
+        Some(v) => Err(serde::de::Error::invalid_length(
+            v.len(),
+            &"an array of 3 (Sanma) or 4 (4P) integers",
+        )),
+    }
+}
+
+fn deserialize_tehais_4<'de, D>(deserializer: D) -> std::result::Result<[[String; 13]; 4], D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let rows = Vec::<Vec<String>>::deserialize(deserializer)?;
+    if rows.len() != 3 && rows.len() != 4 {
+        return Err(serde::de::Error::invalid_length(
+            rows.len(),
+            &"3 (Sanma) or 4 (4P) player starting hands",
+        ));
+    }
+    let mut out: [[String; 13]; 4] =
+        std::array::from_fn(|_| std::array::from_fn(|_| String::new()));
+    for (s, row) in rows.into_iter().enumerate() {
+        if row.len() != 13 {
+            return Err(serde::de::Error::invalid_length(
+                row.len(),
+                &"13 starting tiles per player",
+            ));
+        }
+        for (i, tok) in row.into_iter().enumerate() {
+            out[s][i] = tok;
+        }
+    }
+    Ok(out)
+}
+
+/// Complete `mjai` JSONL protocol event representation (4-player Riichi & 3-player Sanma).
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -29,8 +76,13 @@ pub enum MjaiEvent {
         kyotaku: u8,
         oya: u8,
         dora_marker: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_opt_i32_4",
+            skip_serializing_if = "Option::is_none"
+        )]
         scores: Option<[i32; 4]>,
+        #[serde(deserialize_with = "deserialize_tehais_4")]
         tehais: [[String; 13]; 4],
     },
     Tsumo {
@@ -47,9 +99,17 @@ pub enum MjaiEvent {
     },
     ReachAccepted {
         actor: u8,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_opt_i32_4",
+            skip_serializing_if = "Option::is_none"
+        )]
         deltas: Option<[i32; 4]>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_opt_i32_4",
+            skip_serializing_if = "Option::is_none"
+        )]
         scores: Option<[i32; 4]>,
     },
     Chi {
@@ -79,6 +139,13 @@ pub enum MjaiEvent {
         actor: u8,
         consumed: [String; 4],
     },
+    /// 3-player Sanma North extraction (`"type": "kita"` or `"type": "nuki"`, `"pai"` defaults to `"N"`).
+    #[serde(alias = "nuki")]
+    Kita {
+        actor: u8,
+        #[serde(default = "default_kita_pai")]
+        pai: String,
+    },
     Dora {
         dora_marker: String,
     },
@@ -89,17 +156,33 @@ pub enum MjaiEvent {
         pai: Option<String>,
         #[serde(default, alias = "uradora_markers")]
         ura_markers: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_opt_i32_4",
+            skip_serializing_if = "Option::is_none"
+        )]
         deltas: Option<[i32; 4]>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_opt_i32_4",
+            skip_serializing_if = "Option::is_none"
+        )]
         scores: Option<[i32; 4]>,
     },
     Ryukyoku {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_opt_i32_4",
+            skip_serializing_if = "Option::is_none"
+        )]
         deltas: Option<[i32; 4]>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_opt_i32_4",
+            skip_serializing_if = "Option::is_none"
+        )]
         scores: Option<[i32; 4]>,
     },
     EndKyoku,
@@ -322,21 +405,29 @@ impl KyokuState {
         fallback_scores: [i32; 4],
         tehais: &[[String; 13]; 4],
     ) -> Result<Self> {
-        if oya >= 4 {
-            bail!("invalid oya seat {oya} in StartKyoku (expected 0..=3)");
+        let p_cnt = rules.active_players();
+        let p_u8 = p_cnt as u8;
+        if oya >= p_u8 {
+            bail!("invalid oya seat {oya} in StartKyoku (expected 0..{p_u8})");
         }
         let rw = parse_bakaze(bakaze)?;
-        let k_idx = kyoku.checked_sub(1).context("kyoku must be 1..=4")?;
-        if k_idx >= 4 {
-            bail!("invalid kyoku {kyoku} in StartKyoku (expected 1..=4)");
+        let k_idx = kyoku.checked_sub(1).context("kyoku must be >= 1")?;
+        if k_idx >= p_u8 {
+            bail!("invalid kyoku {kyoku} in StartKyoku (expected 1..={p_u8})");
         }
-        let init_scores = scores.unwrap_or(fallback_scores);
+        let mut init_scores = scores.unwrap_or(fallback_scores);
+        if rules.is_sanma() {
+            init_scores[3] = 0;
+        }
         let (dora_t, dora_aka) = parse_known_tile(dora_marker)?;
         let mut players: [crate::state::PlayerState; 4] = Default::default();
-        for (seat, hand_strs) in tehais.iter().enumerate() {
+        for (seat, hand_strs) in tehais.iter().take(p_cnt).enumerate() {
             for ts in hand_strs {
                 match Tile34::parse_mjai(ts) {
                     Some(MjaiTile::Known { tile, is_aka }) => {
+                        if rules.is_sanma() && !tile.is_sanma_tile() {
+                            bail!("illegal Sanma tile '{ts}' in StartKyoku");
+                        }
                         if !players[seat].hand.add(tile, is_aka) {
                             bail!("more than 4 copies of tile '{ts}' in StartKyoku");
                         }
@@ -382,11 +473,13 @@ impl KyokuState {
             self.players[r_actor as usize].is_ippatsu = true;
         }
         if let DecisionPhase::Claim { discarder, .. } = self.phase {
-            for opp in 0..4u8 {
+            let p_u8 = self.rules.active_players() as u8;
+            for opp in 0..p_u8 {
                 if opp == discarder {
                     continue;
                 }
-                let waits = self.players[opp as usize].current_waits_mask();
+                let waits = self.players[opp as usize]
+                    .current_waits_mask_for_players(self.rules.num_players);
                 let in_r = self.players[opp as usize].is_riichi;
                 self.players[opp as usize]
                     .furiten
@@ -399,10 +492,11 @@ impl KyokuState {
     /// Incrementally advance `KyokuState` on an incoming `MjaiEvent` in live `mjai` Bot,
     /// `riichi.dev` WebSocket client, or omniscient game Reviewer mode.
     pub fn apply_live_mjai_event(&mut self, ev: &MjaiEvent) -> Result<()> {
+        let p_u8 = self.rules.active_players() as u8;
         match ev {
             MjaiEvent::StartGame { .. } | MjaiEvent::StartKyoku { .. } | MjaiEvent::None => {}
             MjaiEvent::Tsumo { actor, pai } => {
-                if *actor >= 4 {
+                if *actor >= p_u8 {
                     bail!("invalid actor {actor} in Tsumo");
                 }
                 self.auto_pass_pending_claims();
@@ -421,7 +515,7 @@ impl KyokuState {
                 }
             }
             MjaiEvent::Reach { actor } => {
-                if *actor >= 4 {
+                if *actor >= p_u8 {
                     bail!("invalid actor {actor} in Reach");
                 }
                 self.auto_pass_pending_claims();
@@ -433,7 +527,7 @@ impl KyokuState {
                 pai,
                 tsumogiri,
             } => {
-                if *actor >= 4 {
+                if *actor >= p_u8 {
                     bail!("invalid actor {actor} in Dahai");
                 }
                 if matches!(self.phase, DecisionPhase::Claim { .. }) {
@@ -451,7 +545,7 @@ impl KyokuState {
                 scores,
                 deltas,
             } => {
-                if *actor >= 4 {
+                if *actor >= p_u8 {
                     bail!("invalid actor {actor} in ReachAccepted");
                 }
                 if self.pending_reach_actor == Some(*actor)
@@ -474,6 +568,9 @@ impl KyokuState {
                 }
                 if let Some(sc) = scores {
                     self.scores = *sc;
+                    if self.rules.is_sanma() {
+                        self.scores[3] = 0;
+                    }
                 }
             }
             MjaiEvent::Chi {
@@ -482,7 +579,10 @@ impl KyokuState {
                 pai,
                 consumed,
             } => {
-                if *actor >= 4 || *target >= 4 {
+                if self.rules.is_sanma() {
+                    bail!("Chi is illegal in 3-player Sanma");
+                }
+                if *actor >= p_u8 || *target >= p_u8 {
                     bail!("invalid actor/target ({actor}, {target}) in Chi");
                 }
                 let (called_t, called_aka, chi_act, pairs) = decode_mjai_chi(pai, consumed)?;
@@ -495,7 +595,7 @@ impl KyokuState {
                 pai,
                 consumed,
             } => {
-                if *actor >= 4 || *target >= 4 {
+                if *actor >= p_u8 || *target >= p_u8 {
                     bail!("invalid actor/target ({actor}, {target}) in Pon");
                 }
                 let (called_t, called_aka) = parse_known_tile(pai)?;
@@ -513,7 +613,7 @@ impl KyokuState {
             MjaiEvent::Daiminkan {
                 actor, target, pai, ..
             } => {
-                if *actor >= 4 || *target >= 4 {
+                if *actor >= p_u8 || *target >= p_u8 {
                     bail!("invalid actor/target ({actor}, {target}) in Daiminkan");
                 }
                 let (called_t, called_aka) = parse_known_tile(pai)?;
@@ -521,7 +621,7 @@ impl KyokuState {
                 self.execute_daiminkan(*actor, *target, called_t, called_aka);
             }
             MjaiEvent::Ankan { actor, consumed } => {
-                if *actor >= 4 {
+                if *actor >= p_u8 {
                     bail!("invalid actor {actor} in Ankan");
                 }
                 self.auto_pass_pending_claims();
@@ -533,18 +633,32 @@ impl KyokuState {
                 self.execute_self_kan(*actor, kt, Some((true, has_aka)));
             }
             MjaiEvent::Kakan { actor, pai, .. } => {
-                if *actor >= 4 {
+                if *actor >= p_u8 {
                     bail!("invalid actor {actor} in Kakan");
                 }
                 self.auto_pass_pending_claims();
                 let (kt, add_aka) = parse_known_tile(pai)?;
                 self.execute_self_kan(*actor, kt, Some((false, add_aka)));
             }
+            MjaiEvent::Kita { actor, pai } => {
+                if !self.rules.is_sanma() {
+                    bail!("Kita is illegal in 4-player Riichi");
+                }
+                if *actor >= p_u8 {
+                    bail!("invalid actor {actor} in Kita");
+                }
+                if !pai.is_empty() && pai != "N" && pai != "4z" {
+                    bail!("invalid Kita tile '{pai}' (expected 'N')");
+                }
+                self.auto_pass_pending_claims();
+                self.execute_kita(*actor);
+            }
             MjaiEvent::Dora { dora_marker } => {
                 if matches!(
                     self.phase,
                     DecisionPhase::Claim { is_kakan: true, .. }
                         | DecisionPhase::Claim { is_ankan: true, .. }
+                        | DecisionPhase::Claim { is_kita: true, .. }
                 ) {
                     self.auto_pass_pending_claims();
                 }
@@ -561,16 +675,24 @@ impl KyokuState {
             } => {
                 // If an opponent Ron'd a Riichi declaration tile, `ReachAccepted` never fired so no 1000 stick was paid!
                 self.pending_reach_actor = Option::None;
-                if *actor < 4 {
+                if *actor < p_u8 {
                     self.stream_won_mask |= 1u8 << *actor;
-                    if *actor != *target && *target < 4 {
+                    if *actor != *target && *target < p_u8 {
                         self.stream_dealt_in_mask |= 1u8 << *target;
                     }
                 }
                 if let Some(sc) = scores {
                     self.scores = *sc;
+                    if self.rules.is_sanma() {
+                        self.scores[3] = 0;
+                    }
                 } else if let Some(d) = deltas {
-                    for (s, &dv) in self.scores.iter_mut().zip(d.iter()) {
+                    for (s, &dv) in self
+                        .scores
+                        .iter_mut()
+                        .zip(d.iter())
+                        .take(self.rules.active_players())
+                    {
                         *s += dv;
                     }
                 }
@@ -581,8 +703,16 @@ impl KyokuState {
                 self.pending_reach_actor = Option::None;
                 if let Some(sc) = scores {
                     self.scores = *sc;
+                    if self.rules.is_sanma() {
+                        self.scores[3] = 0;
+                    }
                 } else if let Some(d) = deltas {
-                    for (s, &dv) in self.scores.iter_mut().zip(d.iter()) {
+                    for (s, &dv) in self
+                        .scores
+                        .iter_mut()
+                        .zip(d.iter())
+                        .take(self.rules.active_players())
+                    {
                         *s += dv;
                     }
                 }

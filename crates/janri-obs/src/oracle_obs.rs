@@ -8,7 +8,7 @@ use crate::spec::{
     NUM_TILE_TOKENS, ORACLE_GLOBAL_DIM, ORACLE_SPATIAL_CHANNELS, ORACLE_SPATIAL_FLOATS,
 };
 use janri_core::{FuritenState, KyokuState};
-use janri_shanten::{HandCounts, compute_shanten_and_ukeire};
+use janri_shanten::{HandCounts, compute_shanten_and_ukeire_for_players};
 
 /// Restricted borrow of a single opponent's current private hand state (zero `Wall` access).
 #[derive(Clone, Copy, Debug)]
@@ -18,35 +18,52 @@ pub struct OpponentHandRef<'a> {
     pub furiten: FuritenState,
 }
 
-/// Compile-time wall-free view of the 3 opponents (`Shimocha=0, Toimen=1, Kamicha=2`) plus hero's held tile bitmask.
+/// Compile-time wall-free view of the opponents (`0..3`: in 4P `Shimocha=0, Toimen=1, Kamicha=2`;
+/// in 3P Sanma `Shimocha=0, Kamicha=1, Dummy=2`) plus hero's held tile bitmask.
 #[derive(Clone, Copy, Debug)]
 pub struct OracleHandsView<'a> {
+    pub num_players: u8,
     pub hero_held_mask: u64,
     pub opponents: [OpponentHandRef<'a>; 3],
 }
 
 impl<'a> OracleHandsView<'a> {
-    /// Extract a strictly non-spoiler view of the 3 opponents' hands from `KyokuState`.
+    /// Extract a strictly non-spoiler view of the opponents' hands from `KyokuState`.
     #[inline]
     pub fn from_kyoku(kyoku: &'a KyokuState, hero_seat: u8) -> Self {
-        let h = hero_seat as usize;
+        let p_cnt = kyoku.rules.active_players();
+        let h = (hero_seat as usize) % p_cnt;
         let mut hero_held_mask = 0u64;
         for (t, &c) in kyoku.players[h].hand.counts.iter().enumerate() {
             if c > 0 {
                 hero_held_mask |= 1u64 << t;
             }
         }
-        let opp = |rel: usize| -> OpponentHandRef<'a> {
-            let p = &kyoku.players[(h + rel) % 4];
+        let seat_ref = |s: usize| -> OpponentHandRef<'a> {
+            let p = &kyoku.players[s];
             OpponentHandRef {
                 hand: &p.hand,
                 num_melds: p.melds.len(),
                 furiten: p.furiten,
             }
         };
+        let opponents = if p_cnt == 3 {
+            [
+                seat_ref((h + 1) % 3),
+                seat_ref((h + 2) % 3),
+                seat_ref(3), // permanent dummy seat 3
+            ]
+        } else {
+            [
+                seat_ref((h + 1) % 4),
+                seat_ref((h + 2) % 4),
+                seat_ref((h + 3) % 4),
+            ]
+        };
         Self {
+            num_players: kyoku.rules.num_players,
             hero_held_mask,
-            opponents: [opp(1), opp(2), opp(3)],
+            opponents,
         }
     }
 }
@@ -92,13 +109,21 @@ impl AuxHiddenTargets {
     pub fn extract(view: OracleHandsView<'_>) -> Self {
         let mut opp_owns_tile = [[0.0f32; 34]; 3];
         let mut opp_active_wait = [[0.0f32; 34]; 3];
-        for (i, opp) in view.opponents.iter().enumerate() {
+        let active_opps = if view.num_players == 3 { 2 } else { 3 };
+        for (i, opp) in view.opponents.iter().take(active_opps).enumerate() {
             for t in 0..34usize {
+                if view.num_players == 3 && (1..=7).contains(&t) {
+                    continue;
+                }
                 if opp.hand.counts[t] > 0 {
                     opp_owns_tile[i][t] = 1.0;
                 }
             }
-            let su = compute_shanten_and_ukeire(&opp.hand.counts, opp.num_melds);
+            let su = compute_shanten_and_ukeire_for_players(
+                &opp.hand.counts,
+                opp.num_melds,
+                view.num_players,
+            );
             if su.shanten == 0 && !opp.furiten.is_any_furiten(su.ukeire_mask) {
                 for t in 0..34usize {
                     if (su.ukeire_mask & (1u64 << t)) != 0 {
@@ -128,18 +153,22 @@ pub fn encode_oracle_obs_into(
         buf[ch * NUM_TILE_TOKENS + tile] = val;
     }
 
-    for (opp_idx, opp) in view.opponents.iter().enumerate() {
+    let active_opps = if view.num_players == 3 { 2 } else { 3 };
+    for (opp_idx, opp) in view.opponents.iter().take(active_opps).enumerate() {
         let base_ch = 8 * opp_idx;
         let base_g = 8 * opp_idx;
 
         for (t, &c) in opp.hand.counts.iter().enumerate() {
+            if view.num_players == 3 && (1..=7).contains(&t) {
+                continue;
+            }
             for k in 0..4usize {
                 if c > (k as u8) {
                     set_ora(spatial, base_ch + k, t, 1.0);
                 }
             }
         }
-        if opp.hand.aka[0] {
+        if view.num_players != 3 && opp.hand.aka[0] {
             set_ora(spatial, base_ch + 4, 4, 1.0);
         }
         if opp.hand.aka[1] {
@@ -149,7 +178,11 @@ pub fn encode_oracle_obs_into(
             set_ora(spatial, base_ch + 4, 22, 1.0);
         }
 
-        let su = compute_shanten_and_ukeire(&opp.hand.counts, opp.num_melds);
+        let su = compute_shanten_and_ukeire_for_players(
+            &opp.hand.counts,
+            opp.num_melds,
+            view.num_players,
+        );
         let waits_mask = if su.shanten == 0 { su.ukeire_mask } else { 0 };
         let is_furiten = opp.furiten.is_any_furiten(waits_mask);
 
