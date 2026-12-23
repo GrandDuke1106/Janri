@@ -20,7 +20,7 @@
 | **`B0`: `janri_v1_offline`** | 纯前向 (`0` 搜索) | `0.0000` (Anchor) | `0.00 pt/game` (Anchor) | `25.00% / 25.00%` | 12 层等变骨干 + 独立 `kan_select_head` + 收缩 `AdvHead` |
 | **`M1`: `janri_v1_ppo`** | 纯前向 (`0` 搜索) | **`+0.0772 ± 0.0101`** (`AIVAT +0.0777`) | **`+3.48 ± 0.46 pt/game`** (`AIVAT +3.50 ± 0.45`) | **`25.69% / 23.22%`** | 在线 `KL-PPO` 改善离线分布偏移、副露速度与防守控铳 |
 | **`M2`: `janri_v2_ftt`** | 纯前向 (`α = 0.003`) | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | `684` 原子动作 + `16` 役种容量 DP + `6` 层二维 `FTT (W=128)` + `Soft-VRPO + Muon` |
-| **`M3`: `janri_v2_soup`** | 纯前向 (`α = 0.003`) | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | 尾段 `0.20x` LR + `EMA(0.9999)` 复式验证贪心模型汤 |
+| **`M3`: `janri_v2_soup`** | 纯前向 (`α = 0.003`) | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | `FTT` Eq. (C.3) 退火尾段 + `EMA(0.997)` 复式验证贪心模型汤 |
 | **`M4`: `janri_v2_soup + Search`** | 按需触发盲后验推演 | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | 136 牌守恒后验采样 + `RingHistory::probe` 盲推演与终局精确结算 |
 
 <details>

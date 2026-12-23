@@ -7,7 +7,7 @@
 > - **路线 B（无牌谱环境：用已发布 `janri_v1_ppo.safetensors` 在线蒸馏预热 `Janri v2`）**：跳过牌谱打包，直接按 **`Step 2 (2.3) -> Step 3`** 执行 `train-v2-vrpo` 与 `janri soup`。
 > - **路线 C（复现 `Janri v1` 基座或零先验直训 `Janri v2`）**：`Janri v1` 全链路复现见 **`Step 1`**；`Janri v2` 零先验从随机初始化直训见 **`Step 2 (2.3)`**。
 >
-> **精度说明**：训练时通过 `--cuda --bf16` 开启 `BF16` 混合精度计算（内部保留 `FP32` 主权重、归约与 `AdamW / Muon` 状态）；落盘检查点默认采用 `FP32` 以保留 `EMA(0.9999)` 尾段精度供 `janri soup` 算术平均，若需直接导出半体积 `BF16` 权重可附加 `--save-bf16`。
+> **精度说明**：训练时通过 `--cuda --bf16` 开启 `BF16` 混合精度计算（内部保留 `FP32` 主权重、主残差流、`ReLU²` 平方归约与 `AdamW / Muon` 状态）；落盘检查点默认采用 `FP32` 以保留尾段 `EMA` 精度供 `janri soup` 算术平均，若需直接导出半体积 `BF16` 权重可附加 `--save-bf16`。
 
 ---
 
@@ -240,7 +240,7 @@ mkdir -p checkpoints/v2_vrpo models
 
 ### 2.3 路线 B / C / 三麻迁移：无牌谱在线蒸馏、零先验直训或三人麻将训练
 
-- **三人麻将（Sanma）热迁移与自博弈训练**：可通过 `janri adapt-4p-to-3p-sanma --input models/janri_v2_ftt.safetensors --output checkpoints/v2_sanma_init.safetensors` 将四麻 `Janri v2` 基座热迁移为三麻元数据权重（自动清零多规则调制层 `cond_gb` 防止跨模式外推，或使用 `make-v2-shards --sanma` 打包天凤三麻 `00b9` 牌谱跑 `train-v2-sl --sanma`），随后在 `train-v2-vrpo` 中附加 `--sanma` 启动三麻多赛制自博弈；
+- **三人麻将（Sanma）热迁移与自博弈训练**：直接在 `train-v2-sl` 或 `train-v2-vrpo` 中同时传入 `--sanma --init-weights checkpoints/v2_sl/v2_sl_best.safetensors`（或 `models/janri_v2_ftt.safetensors`），加载器会自动调用 `JanriWeights::adapt_4p_to_3p_sanma()` 将同构四麻 `Janri v2` 基座无损热迁移为三麻权重（切换 `num_players = 3`，初始化拔北槽位 `682: KITA` 读出头，或使用 `make-v2-shards --sanma` 打包天凤三麻 `00b9` 牌谱跑 `train-v2-sl --sanma`），随后运行三麻多赛制自博弈；
 - **无牌谱在线序列蒸馏预热**：将 `2.2` 中的 `--init-weights ... --distill-epochs 0` 替换为 `--distill-teacher models/janri_v1_ppo.safetensors --distill-epochs 54 --distill-muon-lr 1.2e-3`；
 - **直接读取少量 `.mjson(.gz)` 做 Stage A 预热**：使用 `--mjson-bc /path/to/mjson_dir --distill-epochs 8`；
 - **零先验从随机初始化直训**：省略 `--init-weights`、`--distill-teacher` 与 `--mjson-bc`，显式传入 `--distill-epochs 0 --warmup-critic-epochs 0`，并将 `--t-stable` 与 `--epochs` 相应调大。
@@ -257,7 +257,7 @@ mkdir -p checkpoints/v2_vrpo models
 
 ## Step 3：贪心模型汤融合与部署权重导出 (`janri soup`)
 
-在 `train-v2-vrpo` 最后 `15%` 尾段期间生成 `tail_epoch_*.safetensors` 后，运行 `janri soup` 在 4 座对称复式牌山上筛选并算术平均能严格提升跨规则平均顺位效用的检查点，同时默认剥离 `ftt.q_oracle.*` 导出部署权重：
+在 `train-v2-vrpo` 进入 $i > T_{\text{stable}}$ 退火尾段（`--tail-ema-decay 0.997`）并生成 `tail_epoch_*.safetensors` 后，运行 `janri soup` 在 4 座对称复式牌山上筛选并算术平均能严格提升跨规则平均顺位效用的检查点，同时默认剥离 `ftt.q_oracle.*` 导出部署权重：
 
 ```bash
 ./target/release/janri soup \

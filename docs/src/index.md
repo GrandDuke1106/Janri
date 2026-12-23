@@ -11,7 +11,7 @@
 ### 1. 单二进制双代架构并存与双后端执行 (`v1` & `v2`, `libtorch` & `pure-cpu`)
 - **双代模型自动路由**：同一套可执行文件 `janri` 通过读取 `.safetensors` 元数据中的架构标识自动选择执行路径：
   1. **`Janri v1` (`ModelGeneration::V1`, `21.71M` 参数)**：无状态 `PublicObs`（`[96, 34] + [64]`）输入、`46` 维动作空间与 12 层混合卷积-注意力网络，完整保留已发布权重的推理与四阶段复现管线；
-  2. **`Janri v2` (`ModelGeneration::V2`, 部署版 `48.15M` 参数 / 训练态 `50.44M` 参数)**：有状态 `684` 维单步原子动作空间、`K = 39` 持久化实体特征、6 层二维 Field-Time Transformer（`FTT`）与 `W = 128` 环形时序缓存 `RingHistory`；通过 `ModelConfig.num_players`（`4` 或 `3`）在不改动 C++ 算子张量形状的前提下同时支持四人麻将（`136` 张牌）与三人麻将（`108` 张牌，槽位 `682` 对应拔北动作 `V2Action::KITA`，第 4 相对席位实体置零掩码）。
+  2. **`Janri v2` (`ModelGeneration::V2`, `v2_arch_version = 2`, 部署版 `48.15M` 参数 / 训练态 `69.84M` 参数)**：有状态 `684` 维单步原子动作空间、`K = 39` 持久化实体特征、6 层二维 Field-Time Transformer（`FTT`, `D = 512`）Actor、独立 6 层全宽全桌中心化 `Q_oracle` Critic（`OD = 512`）与 `W = 128` 环形时序缓存 `RingHistory`；通过 `ModelConfig.num_players`（`4` 或 `3`）在不改动 C++ 算子张量形状的前提下同时支持四人麻将（`136` 张牌）与三人麻将（`108` 张牌，槽位 `682` 对应拔北动作 `V2Action::KITA`，死牌 `2m..8m` 与第 4 相对席位实体 `37` 施加空间列掩码）。
 - **双计算后端**：
   1. **`--features libtorch`**：通过 C++20 FFI 调用 PyTorch 原生 `scaled_dot_product_attention`、逐块激活重计算（Per-Block Gradient Checkpointing）与 `BF16` 矩阵乘，用于模型训练与 GPU 批量评测；
   2. **`--features pure-cpu`**：100% 纯安全 Rust 前向实现，不依赖 `libtorch.so` 或 CUDA，与 `libtorch` `FP32` 前向输出的逐头数值误差：`v1 < 1e-5`、`v2 < 1e-4`。
@@ -21,15 +21,15 @@
 - `v1` 采用三花色隔离卷积 `SuitCleanConv(k=5)`、字牌 `HonorMixer` 与共享序数嵌入；
 - `v2` 在 `K = 39` 实体（`34` 种牌 + `4` 相对席位 + `1` 全局寄存器）上对 `0..27` 数牌共享 `1..9` 序数键嵌入（严禁在 4 个席位实体中写入具体花色编号，对手染手倾向直接投射在对应数牌实体行上），在 `39×39` 空间注意力中注入同花色有向序数差 `[-8..+8]` 与异花色同数字（三色）结构偏置，并通过 `[34, 20]` 共享牌动作读出头 + `[4]` 全局读出头输出 `684` 维动作 logits。单元测试验证多步 `RingHistory` 推进下的四麻全网 $S_3$ 置换误差与三麻筒/索 $S_2$ 置换误差均 `< 1e-5`。
 
-### 3. 编译期防牌山剧透的非对称训练 Critic (`OracleHandsView<'a>`)
+### 3. 编译期防牌山剧透的非对称全桌中心化 Critic (`V2OracleHandsView<'a>`)
 在麻将强化学习中，若向训练期 Critic 暴露未摸牌山 `Wall`、岭上牌或未翻开里宝牌，一旦桌面发生吃、碰或大明杠改变摸牌模 4 相位，价值目标会产生无法由公开策略解释的跳变噪声。
-- `janri-obs` 定义受限借用视图 `OracleHandsView<'a>`，结构体物理上不持有任何指向 `Wall` 的引用，仅读取三名对手当前的暗手 `HandCounts`、副露数与振听状态 `FuritenState`。
-- 在 `Janri v2` 中，轻量上帝 Critic 直接拼接 `detach(Actor 末层 39 实体表征)` 与三家暗手特征，经过 2 层 `D_ora = 256` 的空间 MHA + 因果时序 GQA（`RoPE`）等变 Mini-FTT 交互层，输出策略加权零均值中心化的 Dueling 四顺位动作价值 $Q_{\text{oracle}}(s_t, a) \in \mathbb{R}^{684 \times 4}$；导出部署权重时自动剥离 `ftt.q_oracle.*` 参数。
+- `janri-obs` 定义受限借用视图 `OracleHandsView<'a>`（`v1`）与容量感知 `V2OracleHandsView<'a>`（`v2`），结构体物理上不持有任何指向 `Wall` 的引用，仅读取活跃对手当前的暗手 `HandCounts`、副露、振听状态 `FuritenState` 与公开死牌计数 `public_dead_counts`。
+- 在 `Janri v2` 中，完全独立无参数共享的 6 层 `OD = 512` 3 子层时空 FTT 中心化 Critic 直接融合独立公开实体嵌入与 `72×34 + 72` 容量感知 16 役种暗手特征 `V2OracleObs`，输出活跃席位与顺位双向零和、策略加权 Dueling 中心化的全桌动作价值 $Q_{\text{oracle}}(s_t, a) \in \mathbb{R}^{684 \times 4_{\text{rel}} \times 4_{\text{rank}}}$；导出部署权重时自动零残留剥离 `ftt.q_oracle.*` 参数。
 
-### 4. 双级降方差回溯与混合正交化优化 (`Soft-VRPO + Q-boosting + TableValueHead + Muon`)
-- **跨轮 `Retrace(λ)` Critic 回放与 `Q-boosting` 优势**：主节点内存中以 `264 B/小局` 紧凑动作流句柄维护跨轮经验池，先冻结 Actor 以离策 `Retrace(λ)` 更新时序 $Q_{\text{oracle}}$，再在当轮序列上计算多步无偏 VRPO 四顺位回溯靶值 $G_{4,t}^{\text{VRPO},\lambda}$（被动单动作帧取 $\gamma_t = 1.0, \lambda_t = 1.0$），融合 $Q_{\text{oracle}}(s_t, a_t)$ 与 $G_{4,t}^{\text{VRPO},\lambda}$ 的凸组合（`Q-boosting`）及采样温度 $\alpha$ 熵正则项更新策略；
-- **跨小局 `TableValueHead` 软截断**：在局间洗牌边界评估严格无手牌的 `48` 维局首记分牌势函数 `TableValueHead`，经行、列双零和中心化后以默认 `0.70` 权重软截断后续小局配牌方差；
-- **Actor / Critic 分离 `Muon + AdamW` 参数分组**：`Muon`（5 步 Newton-Schulz 正交化，拼接 `QKV` 按 `Q/K/V` 分块独立正交化）分别作用于 FTT 骨干内部 `72` 个二维矩阵与 `Q_oracle` 内部 `12` 个二维矩阵；所有嵌入层、一维归一化/偏置、条件调制层及末层输出读出头统一由 `AdamW` 更新。
+### 4. 全桌联合 `Q-boosting` 回溯与混合正交化优化 (`VRPO + Q-boosting + TableValueHead + Muon`)
+- **先更 Actor、后更 Critic 的全桌联合 `VRPO`**：每轮 `100%` 4 席位纯当前策略自博弈采样后，**Step 1 先在更新前旧 $Q_{\text{oracle}}$ 与 $\pi_{\text{old}}$ 下**按同步 `table_tick` 计算全桌无偏 `Q-boosting` 优势（多人同巡鸣牌窗口采用双重稳健反事实基线 $\bar{\rho} = 4.0$），以全轮 `N - 1` 标准差 $\sigma_{\text{epoch}}$ 标准化并结合解析均匀 `KL`（锁定天凤 `0.120 pt_7d/nat` 物理 QRE 温度）与 $\kappa = 0.02$ 反向 `KL` 更新 `1` 轮 Actor（`16` 宏步）；**Step 2 再在最新 $\pi_{\text{new}}$ 下**对当轮新轨迹与 `8,192` 场紧凑整半庄回放池（`~6 KB/半庄`，断点持久化）更新 `2` 遍 Critic；
+- **跨小局 `TableValueHead` 低方差自举**：在局间洗牌边界评估严格无手牌的 `48` 维局首记分牌势函数 `TableValueHead`，经行、列双零和中心化后以默认 $1 - \lambda_{\text{kyoku}} = 0.75$（$\lambda_{\text{kyoku}} = 0.25$）权重滤除下局洗牌运气方差；
+- **Actor / Critic 永远独立裁剪的真 `FP32 Muon + AdamW` 参数分组**：禁用 `TF32` 的 IEEE `FP32` `Muon(match_rms_adamw, wd = 0.01)` 仅作用于 Actor 6 层内部 `72` 个二维矩阵与 `Q_oracle` 6 层内部 `36` 个二维矩阵（拼接 `QKV` 按子块独立正交化）；所有嵌入层、一维归一化/偏置、条件调制层及包括动作读出头在内的全部读出头统一由 `AdamW(wd = 0.0)` 更新，Actor 与 Critic 梯度范数永远各自独立裁剪至 `1.0`。
 
 ---
 
@@ -59,9 +59,9 @@ flowchart LR
         N2["ModelGeneration::V2 (48.15M 部署)
             6 层二维 FTT (D=512) + W=128 RingHistory
             AdaRMSNorm(Δw) + log(α) 温度旋转"]
-        CR["训练旁路: 2 层等变 Q_oracle[684][4]
+        CR["独立训练 Critic: 6 层 OD=512 Q_oracle[684][4][4]
             & 跨小局无手牌 TableValueHead"]
-        N2 -. "detach 融合" .-> CR
+        O2 --> CR
     end
 
     subgraph Out["3. 搜索、评测与终端"]
@@ -92,7 +92,7 @@ flowchart LR
 | **状态机校验** | 天凤凤凰桌半庄 (`00a9`) 全量重放 | `100,000` 半庄 / `1,059,491` 小局 / `65,022,658` 步决策，`0` 掩码误差、`0` 点数偏差 |
 | **底层原语耗时** | `janri-shanten` & `janri-core` (`9950X3D`) | 向听查询 `~41 ns` / 34-bit 进张 `~216 ns` / 高点法结算 `~128 ns` / 状态步进 `~2.34 µs` |
 | **`Janri v1` 规格** | 无状态混合等变骨干 | `L = 12, d_model = 320`，`46` 维动作，总参数量 `21,711,875` (`21.71M`) |
-| **`Janri v2` 规格** | 有状态二维 `FTT` + `RingHistory` | `L = 6, D = 512, FFN = 1536 ReLU², W = 128, K = 39`，`684` 维原子动作（四麻/三麻同构）；部署参数 `48,154,545` (`48.15M`)，含时序 `Q_oracle` 为 `50,436,933` (`50.44M`) |
+| **`Janri v2` 规格** | 有状态二维 `FTT` + `RingHistory` | `L = 6, D = 512, FFN = 1536 ReLU², W = 128, K = 39`，`684` 维原子动作（四麻/三麻同构）；部署参数 `48,154,545` (`48.15M`, `197` 张量)，含独立 6 层 `Q_oracle` 为 `69,839,253` (`69.84M`, `310` 张量) |
 | **多规则条件化** | `AdaRMSNorm(x, Δw)` 单权重支持赛制 | 四麻：天凤 `(2,1,0,-3)`、雀魂 `(1.80,0.95,0.15,-2.90)`、`riichi.dev` `(1.5,0.5,-0.5,-1.5)`、`M-League` `(2.5,0.5,-0.5,-2.5)`；三麻：天凤三麻 `(1.80,0.45,-2.25,0)`、雀魂三麻 `(1.65,0.45,-2.10,0)`、`sanma-openskill` `(1.5,0,-1.5,0)` |
 | **双后端一致性** | `libtorch` (`FP32`) vs `pure-cpu` 前向对齐 | `v1` 全头最大绝对误差 `< 1e-5`；`v2` 序列与增量 `RingHistory` 最大绝对误差 `< 1e-4` |
 | **分布式通信开销** | `v2` 紧凑自博弈轨迹回传包 | 仅传牌山种子、`α`、`u16` 动作流与 `old_log_prob`，实测 `< 2 KB/半庄`（无展开观测张量传输） |

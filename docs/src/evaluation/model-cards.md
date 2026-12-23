@@ -12,8 +12,8 @@
 | :--- | :---: | :--- | :--- | :---: | :--- |
 | **`janri_v1_offline.safetensors`** | `Janri v1` | 离线 `Foundation SL` + `MPO` | 天凤半庄 `(2,1,0,-3)` | 无上帝 Critic | 离线基座评测基准 (`B0`)、`v1` 自博弈置顶考官 |
 | **`janri_v1_ppo.safetensors`** | `Janri v1` | 在线 `KL-PPO` + `EMA` | 天凤半庄 `(2,1,0,-3)` | 无上帝 Critic | 单规则天凤在线权重、`Janri v2` 序列蒸馏 Teacher 与跨代评测锚点 |
-| **`janri_v2_ftt.safetensors`** | `Janri v2` | 在线序列蒸馏 + `Soft-VRPO + Muon` | 全规则单权重通用 (`Tenhou` / `Majsoul` / `riichi.dev` / `M-League`) | **是**（已剥离 `ftt.q_oracle.*`） | `v2` 单检查点参考权重 |
-| **`janri_v2_soup.safetensors`** | `Janri v2` | 尾段 `0.20x` LR + `EMA(0.9999)` 复式验证 `Greedy Model Soup` | 全规则单权重通用 (`Tenhou` / `Majsoul` / `riichi.dev` / `M-League`) | **是**（已剥离 `ftt.q_oracle.*`） | 多规则在线对局、`riichi.dev` 排位与牌谱复盘推荐权重 |
+| **`janri_v2_ftt.safetensors`** | `Janri v2` | 离线凤凰牌谱序列 `SL` + 全桌联合 `VRPO + Muon` | 全规则单权重通用 (`Tenhou` / `Majsoul` / `riichi.dev` / `M-League`) | **是**（已剥离 `ftt.q_oracle.*`） | `v2` 单检查点参考权重 |
+| **`janri_v2_soup.safetensors`** | `Janri v2` | `FTT` Eq. (C.3) 退火尾段 + `EMA(0.997)` 复式验证 `Greedy Model Soup` | 全规则单权重通用 (`Tenhou` / `Majsoul` / `riichi.dev` / `M-League`) | **是**（已剥离 `ftt.q_oracle.*`） | 多规则在线对局、`riichi.dev` 排位与牌谱复盘推荐权重 |
 
 ---
 
@@ -45,7 +45,7 @@
 | :--- | :---: | :---: | :---: | :---: |
 | **`Janri v1`** (`janri_v1_offline` / `janri_v1_ppo`) | `278` | **`21,711,875`** (`21.71M`) | `82.9 MiB` (`86.9 MB`) | `41.4 MiB` (`43.4 MB`) |
 | **`Janri v2` 部署版**（已剥离 `ftt.q_oracle.*`，四麻 / 三麻同构） | `197` | **`48,154,545`** (`48.15M`) | `183.7 MiB` (`192.6 MB`) | `91.9 MiB` (`96.3 MB`) |
-| **`Janri v2` 完整训练态**（含 2 层时序 `ftt.q_oracle.*`） | `240` | **`50,436,933`** (`50.44M`) | `192.4 MiB` (`201.7 MB`) | `96.2 MiB` (`100.9 MB`) |
+| **`Janri v2` 完整训练态**（含独立 6 层全桌 `ftt.q_oracle.*`） | `310` | **`69,839,253`** (`69.84M`) | `266.4 MiB` (`279.4 MB`) | `133.2 MiB` (`139.7 MB`) |
 
 ---
 

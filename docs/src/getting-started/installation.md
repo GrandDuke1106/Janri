@@ -66,14 +66,14 @@ Janri/
 └── models/
     ├── janri_v1_offline.safetensors   # [v1 · 已发布] 离线监督 + MPO 基座权重 (21.71M, Tenhou)
     ├── janri_v1_ppo.safetensors       # [v1 · 已发布] 在线 KL-PPO 强化权重 (21.71M, Tenhou)
-    ├── janri_v2_ftt.safetensors       # [v2 · 训练中] FTT + Soft-VRPO 单检查点权重 (48.15M)
-    └── janri_v2_soup.safetensors      # [v2 · 训练中] 尾段 EMA(0.9999) Greedy Model Soup 权重 (48.15M)
+    ├── janri_v2_ftt.safetensors       # [v2 · 训练中] FTT + 全桌 VRPO 单检查点权重 (48.15M)
+    └── janri_v2_soup.safetensors      # [v2 · 训练中] 退火尾段 EMA(0.997) Greedy Model Soup 权重 (48.15M)
 ```
 
 > **代际使用说明**：在 `v2` 长程自博弈训练完成并正式发布权重前，所有推理命令（`bot`、`riichi-dev`、`review`、`eval-duplicate`）均可直接指定 `--weights models/janri_v1_ppo.safetensors`（或设置环境变量 `JANRI_WEIGHTS=models/janri_v1_ppo.safetensors`）运行。
 
 ### 训练期 `Q_oracle` 参数自动剥离
-在 `Janri v2` 训练阶段，完整检查点（`50,436,933` 参数，`240` 个张量）包含仅训练期使用的 2 层防牌山剧透时序 Dueling 动作价值头 `ftt.q_oracle.*`（`43` 个张量共 `2,282,388` 参数，占 `4.53%`）。当训练收官导出部署权重或运行 `janri soup` 时，默认自动剥离 `ftt.q_oracle.*` 分支，输出 `48,154,545` 参数（`197` 个张量，`FP32` 约 `183.7 MiB`、`BF16` 约 `91.9 MiB`）的纯公开推理权重。
+在 `Janri v2` 训练阶段，完整检查点（`69,839,253` 参数，`310` 个张量，`FP32` 约 `266.4 MiB`、`BF16` 约 `133.2 MiB`）包含仅训练期使用的独立 6 层防牌山剧透全桌 Dueling 动作价值网络 `ftt.q_oracle.*`（`113` 个张量共 `21,684,708` 参数，占 `31.05%`）。当训练收官导出部署权重或运行 `janri soup` 时，默认自动零残留剥离 `ftt.q_oracle.*` 分支，输出 `48,154,545` 参数（`197` 个张量，`FP32` 约 `183.7 MiB`、`BF16` 约 `91.9 MiB`）的纯公开推理权重。
 
 ---
 

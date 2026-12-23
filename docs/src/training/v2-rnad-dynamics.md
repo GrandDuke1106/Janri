@@ -10,7 +10,7 @@ flowchart LR
             全桌 [4_rel,4_rank] % P 靶值 + 72ch V2OracleObs"]
         JSL["JointSl 36,000 步 (96 席位小局/步, α = 0.003)
             全局 (W_active, N_valid, B_table) 等权累加
-            step/(step+10) 冷启动去偏 EMA (0.9992 -> 0.9998)"]
+            (1+9*step)/(10+9*step) 冷启动去偏 EMA (0.9992 -> 0.9998)"]
         CB["2,000 场复式评测熔断门禁 vs v1_ppo
             -5.5 ~ -3.0 pt · 熵 0.60~0.72 · 铳率 12.0%~12.8%"]
         SH --> JSL --> CB
@@ -40,7 +40,7 @@ flowchart LR
 ## 1. 真 IEEE `FP32` `Muon (match_rms_adamw)` 与零过冲参数分组
 
 1. **全程真 IEEE `FP32` 正交化（禁用 `TF32`）**：
-   - 对齐 `marvel/optim/muon.py`（`cast_dtype = torch.float32`, `eps = 1e-7`, `nesterov = true`, 系数 `(3.4445, -4.7750, 2.0315)`），C++ `step_v2_muon_adamw` 入口无条件挂载 `ScopedExactFp32Guard`，在 `--bf16` 混合精度训练下物理封死 cuBLAS `TF32` 降级，并内置 `match_rms_adamw` 尺度因子：
+   - 对齐 `marvel/optim/muon.py`（`cast_dtype = torch.float32`, `eps = 1e-7`, `nesterov = true`, 系数 `(3.4445, -4.7750, 2.0315)`），C++ 引擎在进程初始化阶段永久关闭 cuBLAS/cuDNN `TF32`（`setAllowTF32CuBLAS(false)`，无跨线程全局标志竞争，显式 `BF16` 前向仍正常走 Tensor Core），使 `step_v2_muon_adamw` 在 `--bf16` 混合精度训练下全程保持真 IEEE `FP32` Newton-Schulz 迭代，并内置 `match_rms_adamw` 尺度因子：
      $$\mathrm{scale} = \sqrt{\max(\mathrm{rows}, \mathrm{cols})} \cdot \sqrt{\frac{1 - 0.9}{1 + 0.9}} = \sqrt{\max(\mathrm{rows}, \mathrm{cols})} \cdot \sqrt{\frac{1}{19}}$$
 2. **零过冲参数分组与双组永远独立梯度裁剪**：
    - **`Muon` 组（且仅此组启用解耦权重衰减 `muon_wd = 0.01`）**：严格限定为 Actor 6 层 `ftt.blocks.{0..5}.*`（`72` 个二维矩阵）与 Critic 6 层 `ftt.q_oracle.blocks.{0..5}.*`（`36` 个二维矩阵）内部的全部注意力/FFN 权重矩阵（拼接 `QKV` 按 `Q/K/V` 分块独立正交化）；
@@ -53,7 +53,7 @@ flowchart LR
 
 - **全桌 `[4_rel, 4_rank]` 终局靶值与容量感知 `V2OracleObs`**：重放 `.jv2shard` 时对 `rel in 0..P` 取 `target_g16[rel] = term_v_all[(hero + rel) % P]`（三麻 `rel = 3` 恒为 `0`），按 `P` 席位共享 DP 编码并按 $S_3 / S_2$ 增广 `72` 通道 `V2OracleObs`，固定实战温度 `alpha = 0.003`（`rc[14] = 0.0`）。
 - **跨硬件同构大步（`96` 席位小局/步）与全局分母归一**：双 `RTX 5090` 采用 `--cuda-devices 0,1 --microbatch-kyokus 16 --grad-accum-per-gpu 3`，单卡 `RTX 3090 Ti` 采用 `--cuda-devices 0 --microbatch-kyokus 8 --grad-accum-per-gpu 12`；微批梯度与验证集损失统一除以大步预统计全局分母 $(W_{\text{active}}, N_{\text{valid}}, B_{\text{table\_samples}})$。
-- **冷启动去偏 EMA**：`max_steps = 36,000`，`warmup_steps = 1,000`，余弦退火 `1.5e-3 -> 5.0e-5`；每步调用独立 `janri_torch_v2_update_ema`，有效衰减采用 $\min(\text{target\_decay},\, \frac{\text{step}}{\text{step} + 10})$（前 `75%` 步目标 `0.9992`，后 `25%` 现代高分凤凰 `70/30` 退火期目标 `0.9998`）。
+- **冷启动去偏 EMA**：`max_steps = 36,000`，`warmup_steps = 1,000`，余弦退火 `1.5e-3 -> 5.0e-5`；每步调用独立 `janri_torch_v2_update_ema`，从零初始化时有效衰减采用 $\min\bigl(\text{target\_decay},\, \frac{1 + 9\cdot\text{step}}{10 + 9\cdot\text{step}}\bigr)$（避免第 `0` 步吞入随机初始化权重；`--init-weights` 热启动直接取 `target_decay`；前 `75%` 步目标 `0.9992`，后 `25%` 现代高分凤凰 `70/30` 退火期目标 `0.9998`）。
 
 ---
 

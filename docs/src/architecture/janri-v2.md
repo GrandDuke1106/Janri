@@ -1,6 +1,6 @@
 # `Janri v2`（`v2_arch_version = 2`）：$S_3$ 等变 `FTT`、`RingHistory` 与独立 6 层全桌 $Q_{\text{oracle}}$
 
-`Janri v2`（`ModelGeneration::V2`, `v2_arch_version = 2`）严格对齐 `FTT`（`arXiv:2611.35759v1`）、`VRPO`（`arXiv:2605.19235v2`）与 `Mikiri` 物理温度/回报量纲，采用围绕 `K = 39` 个持久化实体的 6 层 6 子层二维 **Field-Time Transformer (`FTT`, `D = 512`)** Actor 主干、`W = 128` 时序环形缓存 `RingHistory`、以及**完全独立无共享的 6 层 3 子层全宽全桌中心化 `Q_oracle` Critic (`OD = 512`)**，直接输出 `684` 维单步原子动作分布，并在同一张量形状下同时兼容四人麻将（`num_players = 4`）与三人麻将（`num_players = 3`）。完整训练态模型共 **`70.32M`** 参数；剥离仅训练期使用的 `ftt.q_oracle.*` 后，线上部署模型严格保留 `197` 个张量共 **`48,154,545`（`48.15M`）** 参数。在加载权重与 `ensure_oracle_critic` 中强制校验 `v2_arch_version == 2`，直接硬拦截任何旧版 V2 权重。
+`Janri v2`（`ModelGeneration::V2`, `v2_arch_version = 2`）严格对齐 `FTT`（`arXiv:2611.35759v1`）、`VRPO`（`arXiv:2605.19235v2`）与 `Mikiri` 物理温度/回报量纲，采用围绕 `K = 39` 个持久化实体的 6 层 6 子层二维 **Field-Time Transformer (`FTT`, `D = 512`)** Actor 主干、`W = 128` 时序环形缓存 `RingHistory`、以及**完全独立无共享的 6 层 3 子层全宽全桌中心化 `Q_oracle` Critic (`OD = 512`)**，直接输出 `684` 维单步原子动作分布，并在同一张量形状下同时兼容四人麻将（`num_players = 4`）与三人麻将（`num_players = 3`）。完整训练态模型共 `310` 个张量、**`69,839,253`（`69.84M`）** 参数；剥离仅训练期使用的 `ftt.q_oracle.*`（`113` 个张量、`21,684,708` 参数）后，线上部署模型严格保留 `197` 个张量共 **`48,154,545`（`48.15M`）** 参数。在加载权重与 `ensure_oracle_critic` 中强制校验 `v2_arch_version == 2`，直接硬拦截任何旧版 V2 权重。
 
 ---
 

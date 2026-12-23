@@ -15,7 +15,7 @@ $$
 
 对于当前合法候选动作 $a \in \mathcal{A}_{\text{legal}}(s)$：
 - 加载 **`Janri v1`** 权重时，由策略中心化并经经验贝叶斯收缩的 `AdvHead` 给出动作优势 $A(s, a; w)$；
-- 加载 **`Janri v2`** 权重时，`review` 按帧发射契约逐事件推进 `V2RingHistory`，在被复盘玩家的非强制决策帧上基于 `684` 维策略分布（或开启 `--search-worlds` 后经 `V2RingHistory::probe` 盲推演得到的候选评估值）构造零均值中心化动作优势 $A(s, a; w)$，使手切与摸切、原子立直及红五副露差异均能被直接对比。
+- 加载 **`Janri v2`** 权重时，`review` 按帧发射契约逐事件推进 `V2RingHistory`，默认严格仅基于纯公开信息与 `684` 维策略分布（或开启 `--search-worlds` 后经 `V2RingHistory::probe` 盲推演得到的候选评估值；即使传入未剥离 `ftt.q_oracle.*` 的训练态存档也默认保持盲评，仅在显式附加 `--omniscient-oracle` 时读取三家真实暗手做上帝视角诊断）构造零均值中心化动作优势 $A(s, a; w)$，使手切与摸切、原子立直及红五副露差异均能被直接对比。
 
 动作条件价值定义为 $Q(s, a; w) = V(s, w) + A(s, a; w)$。设模型推荐最优动作为 $a^\star = \arg\max_a Q(s, a; w)$，实战动作为 $a_{\text{played}}$，则单步顺位效用损失为：
 
