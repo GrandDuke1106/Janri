@@ -30,7 +30,7 @@ use janri_core::{
 };
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, JanriWeights, ModelConfig, ModelGeneration,
-    SafetensorsDtype, V2_DEFAULT_EVAL_ALPHA, V2MuonAdamwConfig,
+    SafetensorsDtype, V2_DEFAULT_EVAL_ALPHA,
 };
 use janri_obs::{
     ORACLE_GLOBAL_DIM, ORACLE_SPATIAL_FLOATS, OracleHandsView, PUBLIC_GLOBAL_DIM,
@@ -41,8 +41,8 @@ use janri_shanten::{
     compute_shanten_and_ukeire_for_players, compute_shanten_for_players, score_agari,
 };
 use janri_train::{
-    RlCooldownSchedule, ShardPackConfig, SoupConfig, V1MpoConfig, V1PpoConfig, V1SlConfig,
-    V2ShardPackConfig, V2SlConfig, V2VrpoConfig, discover_soup_candidates, pack_mjson_to_jshards,
+    ShardPackConfig, SoupConfig, V1MpoConfig, V1PpoConfig, V1SlConfig, V2ShardPackConfig,
+    V2SlConfig, V2VrpoConfig, discover_soup_candidates, pack_mjson_to_jshards,
     pack_tenhou_to_v2_shards, run_greedy_model_soup, run_v1_mpo, run_v1_ppo, run_v1_sl, run_v2_sl,
     run_v2_vrpo,
 };
@@ -803,31 +803,31 @@ pub struct TrainV2SlArgs {
     /// Optional existing `Janri v2` `.safetensors` weights to initialize from.
     #[arg(long)]
     pub init_weights: Option<PathBuf>,
-    /// Whole-kyoku sequences per GPU micro-batch forward/backward (`16` default on 24GB/32GB GPUs).
+    /// Whole-kyoku sequences per GPU micro-batch forward/backward (`16` default on Dual 5090; use `8` on 24GB 3090 Ti).
     #[arg(long, default_value_t = 16)]
     pub microbatch_kyokus: usize,
-    /// Micro-batches accumulated per GPU per optimizer step (`2` default => `64` kyokus/step across 2 GPUs).
-    #[arg(long, default_value_t = 2)]
+    /// Micro-batches accumulated per GPU per optimizer step (`3` default => `96` kyokus/step across 2 GPUs; use `12` with `--microbatch-kyokus 8` on 1 GPU).
+    #[arg(long, default_value_t = 3)]
     pub grad_accum_per_gpu: usize,
-    #[arg(long, default_value_t = 60_000)]
+    #[arg(long, default_value_t = 36_000)]
     pub max_steps: usize,
-    #[arg(long, default_value_t = 1_500)]
+    #[arg(long, default_value_t = 1_000)]
     pub warmup_steps: usize,
-    #[arg(long, default_value_t = 1.2e-3)]
+    #[arg(long, visible_alias = "peak-lr", default_value_t = 1.5e-3)]
     pub peak_muon_lr: f32,
-    #[arg(long, default_value_t = 5.0e-5)]
+    #[arg(long, visible_alias = "min-lr", default_value_t = 5.0e-5)]
     pub min_muon_lr: f32,
-    #[arg(long, default_value_t = 5.0e-4)]
+    #[arg(long, default_value_t = 1.5e-3)]
     pub peak_lr_actor: f32,
-    #[arg(long, default_value_t = 8.0e-4)]
+    #[arg(long, default_value_t = 1.5e-3)]
     pub peak_lr_critic: f32,
     #[arg(long, default_value_t = 0.95)]
     pub muon_momentum: f32,
-    #[arg(long, default_value_t = 1.0e-2)]
+    #[arg(long, visible_alias = "muon-wd", default_value_t = 0.01)]
     pub wd_actor: f32,
-    #[arg(long, default_value_t = 1.0e-4)]
+    #[arg(long, default_value_t = 0.01)]
     pub wd_critic: f32,
-    #[arg(long, default_value_t = 0.5)]
+    #[arg(long, default_value_t = 1.0)]
     pub q_loss_coef: f32,
     #[arg(long, default_value_t = 0.35)]
     pub aux_loss_coef: f32,
@@ -849,9 +849,9 @@ pub struct TrainV2SlArgs {
     /// Disable `$S_3$` suit permutation augmentation.
     #[arg(long)]
     pub no_suit_augment: bool,
-    #[arg(long, default_value_t = 0.002)]
+    #[arg(long, default_value_t = 0.003)]
     pub alpha_min: f32,
-    #[arg(long, default_value_t = 0.005)]
+    #[arg(long, default_value_t = 0.003)]
     pub alpha_max: f32,
     #[arg(long, default_value_t = 1_500)]
     pub val_interval: usize,
@@ -860,9 +860,9 @@ pub struct TrainV2SlArgs {
     /// Optional fixed `.safetensors` anchor (e.g. `models/janri_v1_ppo.safetensors`) for periodic duplicate evaluation.
     #[arg(long)]
     pub eval_anchor: Option<PathBuf>,
-    #[arg(long, default_value_t = 10_000)]
+    #[arg(long, default_value_t = 9_000)]
     pub eval_interval: usize,
-    #[arg(long, default_value_t = 100)]
+    #[arg(long, default_value_t = 125)]
     pub eval_wall_sets: usize,
     #[arg(long, default_value_t = 50)]
     pub log_interval: usize,
@@ -922,97 +922,95 @@ pub struct TrainV2VrpoArgs {
     /// Disable `$S_3$` suit permutation augmentation during Stage A sequence distillation / BC.
     #[arg(long)]
     pub no_distill_suit_augment: bool,
-    /// Number of Stage B frozen-Actor Critic warmup epochs (`freeze_actor = true`).
+    /// Number of Stage B frozen-Actor Critic warmup epochs (`12` default; `0` when `--tiny-smoke`).
     #[arg(long)]
     pub warmup_critic_epochs: Option<usize>,
-    /// Total training epochs (`Stage A + Stage B + Stage C <= epochs`).
-    #[arg(long, default_value_t = 200)]
+    /// `FTT` Eq. (C.3) plateau epochs `T_stable` (`500` default).
+    #[arg(long, default_value_t = 500)]
+    pub t_stable: usize,
+    /// Total training epochs (`1000` default).
+    #[arg(long, default_value_t = 1_000)]
     pub epochs: usize,
-    /// Self-play (or Teacher distillation) 4-player Hanchan games generated per epoch.
-    #[arg(long, visible_alias = "num-envs", default_value_t = 64)]
+    /// Self-play Hanchan games generated per epoch (`224` default).
+    #[arg(long, visible_alias = "num-envs", default_value_t = 224)]
     pub games_per_epoch: usize,
-    /// Number of whole-kyoku sequences packed per forward/backward micro-batch (`8` default).
+    /// Number of globally shuffled macro-steps per Actor/Critic pass (`16` default).
+    #[arg(long, default_value_t = 16)]
+    pub macro_steps: usize,
+    /// Number of whole-kyoku sequences packed per GPU micro-batch (`8` default on 3090 Ti; `14` on Dual 5090).
     #[arg(long, default_value_t = 8)]
     pub microbatch_kyokus: usize,
-    /// Number of micro-batches accumulated per `Muon + AdamW` optimizer step (`4` default).
-    #[arg(long, default_value_t = 4)]
-    pub grad_accum_steps: usize,
-    /// Number of PPO/VRPO optimization passes over each epoch's collected rollout sequences (`2` default).
-    #[arg(long, default_value_t = 2)]
+    /// Actor optimization passes over Step 1 on-policy advantages (`1` default per `FTT` Appendix C).
+    #[arg(long, default_value_t = 1)]
     pub ppo_epochs: usize,
-    /// Minimum QRE exploration temperature `\alpha` sampled log-uniformly per `(kyoku, seat)`.
-    #[arg(long, default_value_t = 0.002)]
+    /// Minimum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.0024` default).
+    #[arg(long, default_value_t = 0.0024)]
     pub alpha_min: f32,
-    /// Maximum QRE exploration temperature `\alpha` sampled log-uniformly per `(kyoku, seat)`.
-    #[arg(long, default_value_t = 0.040)]
+    /// Maximum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.0038` default).
+    #[arg(long, default_value_t = 0.0038)]
     pub alpha_max: f32,
-    /// Soft cross-kyoku `TableValueHead` bootstrap mix during Stage C RL (`0.70` default).
-    #[arg(long, default_value_t = 0.70)]
-    pub kyoku_bootstrap_mix: f32,
+    /// Fixed cross-kyoku scoreboard bootstrap parameter `\lambda_{kyoku}` (`0.25` default).
+    #[arg(long, visible_alias = "kyoku-bootstrap-mix", default_value_t = 0.25)]
+    pub lambda_kyoku: f32,
     #[arg(long, default_value_t = 1.0)]
     pub gamma: f32,
     #[arg(long, default_value_t = 0.95)]
     pub gae_lambda: f32,
-    #[arg(long, default_value_t = 0.18)]
+    #[arg(long, default_value_t = 0.10)]
     pub clip_eps: f32,
+    /// Reverse-KL penalty `\kappa` inside `c_t = detach(tilde_A_t - \kappa * ln \rho_t)` (`0.02` default).
+    #[arg(long, default_value_t = 0.02)]
+    pub reverse_kl_kappa: f32,
+    /// Simultaneous-claim counterfactual importance ratio cap `\bar{\rho}` (`4.0` default).
+    #[arg(long, default_value_t = 4.0)]
+    pub sim_claim_rho_max: f32,
     #[arg(long, default_value_t = 1.0)]
     pub q_loss_coef: f32,
     #[arg(long, default_value_t = 0.25)]
     pub aux_loss_coef: f32,
-    /// Convex `Q-boosting` blend weight `\beta_q \in [0, 1]` between 0-step Temporal `Q_oracle - V_base` and multi-step `G_4 - V_base` (`0.50` default).
-    #[arg(long, default_value_t = 0.50)]
-    pub q_boost_mix: f32,
-    /// Host-RAM Cross-Epoch Critic Experience Replay Buffer capacity in whole kyokus (`4096` default, `0 MB` GPU VRAM).
-    #[arg(long, default_value_t = 4096)]
-    pub critic_replay_kyokus: usize,
-    /// Frozen-Actor Critic Replay passes per Stage C epoch (`2` default; `0` when `--tiny-smoke`).
-    #[arg(long)]
-    pub critic_epochs: Option<usize>,
-    /// Continuous zero-sum raw-score terminal reward shaping per `10,000` points above table mean (`0.25` default).
-    #[arg(long, default_value_t = 0.25)]
+    /// Host-RAM Cross-Epoch Critic Replay Buffer capacity in whole Hanchans (`8192` default, `< 100 MB` RAM).
+    #[arg(long, visible_alias = "critic-replay-kyokus", default_value_t = 8_192)]
+    pub critic_replay_games: usize,
+    /// Step 2 Critic optimization passes per epoch (`2` default: Pass 1 fresh + Pass 2 replay).
+    #[arg(long, visible_alias = "critic-epochs")]
+    pub critic_passes: Option<usize>,
+    /// Optional raw-score terminal reward shaping per `10,000` points (`0.0` default).
+    #[arg(long, default_value_t = 0.0)]
     pub raw_score_bonus: f32,
-    /// Train 3-player Sanma `Janri v2` (`$S_2$` symmetry, `682: KITA` `+2.5` cross-mode transfer from 4P `--init-weights`, damped self-play defaults).
+    /// Train 3-player Sanma `Janri v2` (`$S_2$` symmetry, `682: KITA` `+2.5` cross-mode transfer from 4P `--init-weights`).
     #[arg(long)]
     pub sanma: bool,
-    /// Stage C `Muon` 5-step Newton-Schulz learning rate on FTT Actor internal 2D matrices (`1.0e-4` 4P default; `4.0e-5` 3P Sanma default).
-    #[arg(long)]
-    pub muon_lr: Option<f32>,
-    /// Stage C `Muon` 5-step Newton-Schulz learning rate on Temporal `Q_oracle` internal 2D matrices (`2.0e-4` 4P default; `1.2e-4` 3P Sanma default).
-    #[arg(long)]
-    pub muon_critic_lr: Option<f32>,
-    /// Stage A Sequence Distillation `Muon` learning rate (`1.2e-3` default).
+    /// Base Actor learning rate (`1.5e-4` default for both Actor `Muon` & `AdamW`).
+    #[arg(long, visible_aliases = ["muon-lr", "lr-actor", "lr-policy"], default_value_t = 1.5e-4)]
+    pub actor_lr: f32,
+    /// Base Critic learning rate (`2.5e-4` default for both Critic `Muon` & `AdamW`).
+    #[arg(long, visible_aliases = ["muon-critic-lr", "lr-critic"], default_value_t = 2.5e-4)]
+    pub critic_lr: f32,
+    /// Optional Stage A Sequence Distillation learning rate (`1.2e-3` default).
     #[arg(long, default_value_t = 1.2e-3)]
     pub distill_muon_lr: f32,
-    /// Stage C `AdamW` learning rate for Actor embeddings, 1D norms, conditioning, and Actor readout heads (`6.0e-5` 4P default; `2.2e-5` 3P Sanma default).
-    #[arg(long, visible_alias = "lr-policy")]
-    pub lr_actor: Option<f32>,
-    /// Stage C `AdamW` learning rate for `Q_oracle`, `TableValueHead`, `pub_value`, and `AuxHidden` (`2.0e-4` default).
-    #[arg(long, default_value_t = 2.0e-4)]
-    pub lr_critic: f32,
-    #[arg(long, visible_alias = "wd-backbone", default_value_t = 1.0e-2)]
-    pub wd_actor: f32,
-    #[arg(long, default_value_t = 1.0e-2)]
-    pub wd_critic: f32,
+    #[arg(long, visible_aliases = ["wd-actor", "wd-backbone"], default_value_t = 0.01)]
+    pub muon_wd: f32,
     #[arg(long, default_value_t = 1.0)]
     pub max_grad_norm: f32,
-    /// Base `EMA` decay rate (`0.999` 4P default; `0.9998` 3P Sanma damped default).
-    #[arg(long)]
-    pub ema_decay: Option<f32>,
-    #[arg(long, default_value_t = 0.15)]
-    pub tail_fraction: f32,
-    #[arg(long, default_value_t = 0.20)]
-    pub tail_lr_scale: f32,
-    #[arg(long, default_value_t = 0.9999)]
+    /// Base per-epoch fixed `EMA` decay (`0.990` default).
+    #[arg(long, default_value_t = 0.990)]
+    pub ema_decay: f32,
+    /// Tail per-epoch fixed `EMA` decay when `i > t_stable` (`0.997` default).
+    #[arg(long, default_value_t = 0.997)]
     pub tail_ema_decay: f32,
-    /// Comma-separated curriculum rulesets (`tenhou-hanchan,tenhou-tonpu,riichi-dev-openskill,mahjong-soul,m-league,dirichlet`).
+    /// Epoch interval for saving `tail_epoch_*.safetensors` when `i > t_stable` (`10` default).
+    #[arg(long, default_value_t = 10)]
+    pub tail_save_interval: usize,
+    /// Comma-separated curriculum rulesets (`tenhou-hanchan,riichi-dev-openskill,mahjong-soul,m-league,dirichlet`).
     #[arg(long)]
     pub rulesets: Option<String>,
     /// Comma-separated sampling probabilities matching `--rulesets`.
     #[arg(long)]
     pub ruleset_probs: Option<String>,
-    /// Fraction of opponent seats assigned to historical PFSP league snapshots (`0.15` 4P default; `0.45` 3P Sanma damped default).
-    #[arg(long)]
-    pub pfsp_ratio: Option<f32>,
+    /// Fraction of opponent seats assigned to historical PFSP league snapshots (`0.0` pure self-play default).
+    #[arg(long, default_value_t = 0.0)]
+    pub pfsp_ratio: f32,
     #[arg(long, default_value_t = 2.0)]
     pub pfsp_power: f64,
     #[arg(long, default_value_t = 1)]
@@ -1069,15 +1067,15 @@ pub struct TrainV2VrpoArgs {
     /// Optional fixed `.safetensors` anchor (e.g. `models/janri_v1_ppo.safetensors`) for periodic cross-gen 4-seat duplicate AIVAT.
     #[arg(long)]
     pub eval_anchor: Option<PathBuf>,
-    /// Run periodic 4-seat duplicate evaluation every N epochs (`0` = disabled; defaults to `0` if `--tiny-smoke`, else `25`).
+    /// Run periodic 4-seat duplicate evaluation every N epochs (`0` = disabled; defaults to `0` if `--tiny-smoke`, else `100`).
     #[arg(long)]
     pub eval_interval: Option<usize>,
-    #[arg(long, default_value_t = 32)]
+    #[arg(long, default_value_t = 125)]
     pub eval_wall_sets: usize,
-    /// Optional comma-separated rulesets for periodic duplicate evaluation (defaults to `tenhou-hanchan,riichi-dev-openskill`).
+    /// Optional comma-separated rulesets for periodic duplicate evaluation (defaults to `tenhou-hanchan,riichi-dev-openskill,mahjong-soul,m-league`).
     #[arg(long)]
     pub eval_rulesets: Option<String>,
-    #[arg(long, default_value_t = 5)]
+    #[arg(long, default_value_t = 10)]
     pub checkpoint_interval: usize,
     #[arg(long)]
     pub resume: bool,
@@ -2289,9 +2287,7 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
             let warmup_critic_epochs = match args.warmup_critic_epochs {
                 Some(n) => n,
                 None if args.tiny_smoke => 0,
-                None if is_sanma => 5,
-                None if has_stage_a_source || args.init_weights.is_some() => 2,
-                None => 1,
+                None => 12,
             };
             let mut eval_rulesets = Vec::new();
             if let Some(ref rs_list) = args.eval_rulesets {
@@ -2331,112 +2327,76 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                     "riichi-dev-openskill".to_string(),
                     RulesetConfig::riichi_dev_openskill(),
                 ));
+                eval_rulesets.push((
+                    "mahjong-soul".to_string(),
+                    RulesetConfig::mahjong_soul_hanchan(),
+                ));
+                eval_rulesets.push(("m-league".to_string(), RulesetConfig::m_league()));
             }
-            let pfsp_ratio = args
-                .pfsp_ratio
-                .unwrap_or(if is_sanma { 0.45 } else { 0.15 });
-            let muon_lr = args
-                .muon_lr
-                .unwrap_or(if is_sanma { 4.0e-5 } else { 1.0e-4 });
-            let muon_critic_lr =
-                args.muon_critic_lr
-                    .unwrap_or(if is_sanma { 1.2e-4 } else { 2.0e-4 });
-            let lr_actor = args
-                .lr_actor
-                .unwrap_or(if is_sanma { 2.2e-5 } else { 6.0e-5 });
-            let ema_decay = args
-                .ema_decay
-                .unwrap_or(if is_sanma { 0.9998 } else { 0.999 });
-            let worker_sync_every = args
-                .worker_sync_every
-                .unwrap_or(if is_sanma { 2 } else { 1 })
-                .max(1);
-            let critic_epochs_per_rollout =
-                args.critic_epochs
-                    .unwrap_or(if args.tiny_smoke { 0 } else { 2 });
+            let pfsp_ratio = args.pfsp_ratio.clamp(0.0, 1.0);
+            let worker_sync_every = args.worker_sync_every.unwrap_or(1).max(1);
+            let critic_passes = args
+                .critic_passes
+                .unwrap_or(if args.tiny_smoke { 1 } else { 2 });
 
             let max_table_seats = if is_sanma { 3 } else { 4 };
             let seat_assignment = SeatAssignmentConfig {
                 self_play_seat_prob: (1.0 - pfsp_ratio).clamp(0.0, 1.0),
                 pfsp_power: args.pfsp_power,
-                min_learner_seats: args.min_learner_seats.clamp(1, max_table_seats),
-                examiner_floor_prob: args.examiner_floor_prob.clamp(0.0, 1.0),
+                min_learner_seats: if pfsp_ratio <= 0.0 {
+                    max_table_seats
+                } else {
+                    args.min_learner_seats.clamp(1, max_table_seats)
+                },
+                examiner_floor_prob: if pfsp_ratio <= 0.0 {
+                    0.0
+                } else {
+                    args.examiner_floor_prob.clamp(0.0, 1.0)
+                },
                 active_cohort_size: args.active_league_cohort,
-            };
-            let distill_optim = V2MuonAdamwConfig {
-                muon_lr: args.distill_muon_lr,
-                muon_critic_lr: args.distill_muon_lr.max(muon_critic_lr),
-                adamw_actor_lr: (args.distill_muon_lr * 0.25).max(lr_actor),
-                adamw_critic_lr: args.lr_critic.max(3.0e-4),
-                actor_weight_decay: 1.0e-2,
-                critic_weight_decay: args.wd_critic,
-                max_grad_norm: args.max_grad_norm,
-                ema_decay: 0.995,
-                freeze_actor: false,
-                ..V2MuonAdamwConfig::distill_warmup()
-            };
-            let critic_optim = V2MuonAdamwConfig {
-                muon_lr: 0.0,
-                muon_critic_lr: muon_critic_lr.max(3.0e-4),
-                adamw_actor_lr: 0.0,
-                adamw_critic_lr: args.lr_critic.max(3.0e-4),
-                actor_weight_decay: 0.0,
-                critic_weight_decay: args.wd_critic,
-                max_grad_norm: args.max_grad_norm,
-                ema_decay,
-                freeze_actor: true,
-                ..V2MuonAdamwConfig::critic_warmup()
-            };
-            let rl_optim = V2MuonAdamwConfig {
-                muon_lr,
-                muon_critic_lr,
-                adamw_actor_lr: lr_actor,
-                adamw_critic_lr: args.lr_critic,
-                actor_weight_decay: args.wd_actor,
-                critic_weight_decay: args.wd_critic,
-                max_grad_norm: args.max_grad_norm,
-                ema_decay,
-                freeze_actor: false,
-                ..V2MuonAdamwConfig::soft_vrpo_rl()
-            };
-            let cooldown = RlCooldownSchedule {
-                tail_fraction: args.tail_fraction.clamp(0.0, 1.0),
-                tail_lr_scale: args.tail_lr_scale,
-                ema_decay,
-                tail_ema_decay: args.tail_ema_decay,
-                ..RlCooldownSchedule::default()
             };
             let cfg = V2VrpoConfig {
                 init_weights_path: args.init_weights,
                 distill_teacher_path: args.distill_teacher,
                 mjson_bc_paths: args.mjson_bc,
                 distill_epochs,
+                distill_suit_augment: !args.no_distill_suit_augment,
                 warmup_critic_epochs,
+                t_stable: args.t_stable.max(1),
                 epochs: args.epochs,
                 games_per_epoch: args.games_per_epoch.max(1),
+                macro_steps: args.macro_steps.max(1),
                 microbatch_kyokus: args.microbatch_kyokus.max(1),
-                grad_accum_steps: args.grad_accum_steps.max(1),
                 ppo_epochs_per_rollout: args.ppo_epochs.max(1),
-                distill_suit_augment: !args.no_distill_suit_augment,
+                critic_passes,
+                critic_replay_games: args.critic_replay_games,
                 alpha_min: args.alpha_min,
                 alpha_max: args.alpha_max,
-                kyoku_bootstrap_mix: args.kyoku_bootstrap_mix.clamp(0.0, 1.0),
+                lambda_kyoku: args.lambda_kyoku.clamp(0.0, 1.0),
                 gamma: args.gamma,
                 gae_lambda: args.gae_lambda,
                 clip_eps: args.clip_eps,
+                reverse_kl_kappa: args.reverse_kl_kappa,
+                sim_claim_rho_max: args.sim_claim_rho_max.max(1.0),
                 q_loss_coef: args.q_loss_coef,
                 aux_loss_coef: args.aux_loss_coef,
-                q_boost_mix: args.q_boost_mix.clamp(0.0, 1.0),
-                critic_replay_kyokus: args.critic_replay_kyokus,
-                critic_epochs_per_rollout,
                 raw_score_bonus_per_10k: args.raw_score_bonus,
-                distill_optim,
-                critic_optim,
-                rl_optim,
-                cooldown,
+                actor_lr: args.actor_lr,
+                critic_lr: args.critic_lr,
+                distill_lr: args.distill_muon_lr,
+                muon_momentum: 0.95,
+                muon_wd: args.muon_wd,
+                max_grad_norm: args.max_grad_norm,
+                ema_decay: args.ema_decay,
+                tail_ema_decay: args.tail_ema_decay,
+                tail_save_interval: args.tail_save_interval.max(1),
                 ruleset_mix,
                 seat_assignment,
-                league_snapshot_interval: args.league_snapshot_interval,
+                league_snapshot_interval: if pfsp_ratio <= 0.0 {
+                    0
+                } else {
+                    args.league_snapshot_interval
+                },
                 max_league_snapshots: args.max_league_snapshots,
                 examiner_weights_path: args.examiner_weights,
                 examiner_retire_epochs: if args.no_examiner_retire {
@@ -2457,14 +2417,13 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 eval_anchor_path: args.eval_anchor,
                 eval_interval: args
                     .eval_interval
-                    .unwrap_or(if args.tiny_smoke { 0 } else { 25 }),
+                    .unwrap_or(if args.tiny_smoke { 0 } else { 100 }),
                 eval_wall_sets: args.eval_wall_sets,
                 eval_rulesets,
                 checkpoint_interval: args.checkpoint_interval,
                 resume: args.resume,
                 resume_dir: args.resume_dir,
                 save_dir: args.save_dir,
-                tail_fraction: args.tail_fraction,
                 output_dtype: if args.save_bf16 {
                     SafetensorsDtype::BF16
                 } else {
@@ -2472,6 +2431,7 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 },
                 strip_oracle_critic_on_output: !args.keep_oracle_critic,
                 output_path: args.output,
+                verify_epoch_state_locks: false,
             };
             let report = run_v2_vrpo(&cfg)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -3500,51 +3460,77 @@ mod tests {
             ],
             &[
                 "janri",
-                "train-v2-vrpo",
-                "--distill-teacher",
-                "models/janri_v1_ppo.safetensors",
-                "--distill-epochs",
-                "8",
-                "--warmup-critic-epochs",
-                "4",
-                "--rulesets",
-                "tenhou-hanchan,tenhou-tonpu,riichi-dev-openskill,mahjong-soul,m-league",
-                "--ruleset-probs",
-                "0.30,0.10,0.25,0.10,0.25",
-                "--games-per-epoch",
-                "64",
+                "train-v2-sl",
+                "--shard-dir",
+                "/root/tenhou_v2_shards/train",
+                "--val-shard-dir",
+                "/root/tenhou_v2_shards/val",
+                "--cuda",
+                "--cuda-devices",
+                "0,1",
+                "--bf16",
                 "--microbatch-kyokus",
-                "8",
-                "--grad-accum-steps",
-                "4",
-                "--muon-lr",
-                "3e-4",
-                "--lr-actor",
-                "4e-5",
-                "--lr-critic",
+                "16",
+                "--grad-accum-per-gpu",
+                "3",
+                "--max-steps",
+                "36000",
+                "--warmup-steps",
+                "1000",
+                "--output",
+                "/root/janri_v2_sl_ckpt/janri_v2_sl.safetensors",
+            ],
+            &[
+                "janri",
+                "train-v2-vrpo",
+                "--init-weights",
+                "/root/janri_v2_sl_ckpt/janri_v2_sl.safetensors",
+                "--warmup-critic-epochs",
+                "12",
+                "--t-stable",
+                "500",
+                "--epochs",
+                "1000",
+                "--rulesets",
+                "tenhou-hanchan,riichi-dev-openskill,mahjong-soul,m-league,dirichlet",
+                "--ruleset-probs",
+                "0.30,0.25,0.25,0.10,0.10",
+                "--games-per-epoch",
+                "224",
+                "--macro-steps",
+                "16",
+                "--microbatch-kyokus",
+                "14",
+                "--actor-lr",
                 "1.5e-4",
-                "--wd-actor",
+                "--critic-lr",
+                "2.5e-4",
+                "--muon-wd",
                 "0.01",
-                "--wd-critic",
-                "1e-4",
+                "--lambda-kyoku",
+                "0.25",
                 "--gae-lambda",
                 "0.95",
                 "--clip-eps",
-                "0.18",
+                "0.10",
+                "--reverse-kl-kappa",
+                "0.02",
+                "--sim-claim-rho-max",
+                "4.0",
+                "--critic-passes",
+                "2",
+                "--critic-replay-games",
+                "8192",
                 "--alpha-min",
-                "0.002",
+                "0.0024",
                 "--alpha-max",
-                "0.04",
+                "0.0038",
                 "--pfsp-ratio",
-                "0.20",
+                "0.0",
                 "--ema-decay",
-                "0.999",
-                "--tail-fraction",
-                "0.15",
-                "--tail-lr-scale",
-                "0.20",
+                "0.990",
                 "--tail-ema-decay",
-                "0.9999",
+                "0.997",
                 "--worker-listen",
                 "127.0.0.1:10100",
                 "--worker-sync-every",
@@ -5423,20 +5409,22 @@ mod tests {
                 "--tiny-smoke",
                 "--init-weights",
                 four_p_v2.to_str().unwrap(),
-                "--epochs",
+                "--t-stable",
                 "1",
-                "--games-per-epoch",
+                "--epochs",
                 "2",
+                "--games-per-epoch",
+                "1",
                 "--microbatch-kyokus",
                 "2",
-                "--grad-accum-steps",
+                "--macro-steps",
                 "1",
                 "--ppo-epochs",
                 "1",
+                "--critic-passes",
+                "1",
                 "--save-dir",
                 ckpt_dir.to_str().unwrap(),
-                "--tail-fraction",
-                "1.0",
                 "--output",
                 vrpo_3p_out.to_str().unwrap(),
             ])
@@ -5843,5 +5831,122 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_hotfix_e3_e4_e5_sanma_review_oracle_kv_continuity_and_live_bot_ankan_ippatsu() {
+        use janri_core::MjaiEvent;
+
+        // 1. `[E-4]` Live non-omniscient `LiveMjaiSession`:
+        //    - Seat 1 (hidden hand `"?"`) declares `Reach` -> `Dahai` -> `ReachAccepted` (`is_ippatsu == true`).
+        //    - Seat 2 (hidden hand `"?"`) declares red-five `Ankan` (`["5mr", "5m", "5m", "5m"]`).
+        //    - Verify the `V2EntityObs` frame captured for `hero_seat = 0` preserves Seat 1's `is_ippatsu == 1`,
+        //      pre-resolution `total_kans == 0`, AND Seat 2's red-five `Ankan` identically to `V2TableStepper`!
+        let mut session = bot::LiveMjaiSession::new(
+            0,
+            RulesetConfig::tenhou_hanchan(),
+            janri_core::RankWeights::TENHOU,
+            InferenceGatingConfig::default(),
+            None,
+        );
+        for ev_json in [
+            r#"{"type":"start_game","names":["H","S1","S2","S3"]}"#,
+            r#"{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"dora_marker":"1z","scores":[25000,25000,25000,25000],"tehais":[["1m","2m","3m","1p","2p","3p","1s","2s","3s","2z","2z","3z","4z"],["?","?","?","?","?","?","?","?","?","?","?","?","?"],["?","?","?","?","?","?","?","?","?","?","?","?","?"],["?","?","?","?","?","?","?","?","?","?","?","?","?"]]}"#,
+            r#"{"type":"tsumo","actor":0,"pai":"6z"}"#,
+            r#"{"type":"dahai","actor":0,"pai":"6z","tsumogiri":true}"#,
+            r#"{"type":"tsumo","actor":1,"pai":"?"}"#,
+            r#"{"type":"reach","actor":1}"#,
+            r#"{"type":"dahai","actor":1,"pai":"9p","tsumogiri":false}"#,
+            r#"{"type":"reach_accepted","actor":1,"scores":[25000,24000,25000,25000]}"#,
+            r#"{"type":"tsumo","actor":2,"pai":"?"}"#,
+            r#"{"type":"ankan","actor":2,"consumed":["5mr","5m","5m","5m"]}"#,
+        ] {
+            let ev: MjaiEvent = serde_json::from_str(ev_json).unwrap();
+            session.ingest_event(&ev).unwrap();
+        }
+        let frames = session.debug_v2_pending_frames();
+        let (ankan_obs, ankan_mask) = frames.last().expect("Ankan must emit a V2 frame for hero");
+        assert_eq!(*ankan_mask, janri_core::V2LegalMask::NOOP_ONLY);
+        // Entity `35` (`rel = 1` = Seat 1), slot `6` (`is_ippatsu`) MUST be `1` (`V2_SEAT_OFFSETS[6] + 1`)!
+        assert_eq!(ankan_obs.cells[35][6], janri_obs::V2_SEAT_OFFSETS[6] + 1);
+        let mut ref_ks = session.kyoku.as_ref().unwrap().clone();
+        assert!(
+            ref_ks.players[1].is_ippatsu,
+            "LiveMjaiSession prematurely cleared Seat 1's is_ippatsu on Seat 2's Ankan!"
+        );
+        assert_eq!(
+            ref_ks.total_kans, 0,
+            "LiveMjaiSession prematurely incremented total_kans before Chankan window resolved!"
+        );
+        assert_eq!(
+            ref_ks.players[2].melds[0].aka_count, 1,
+            "LiveMjaiSession lost red-five aka_count on opponent Ankan!"
+        );
+        let ref_obs = janri_obs::V2EntityObs::encode(
+            &ref_ks,
+            0,
+            janri_core::RankWeights::TENHOU,
+            janri_nn::V2_DEFAULT_EVAL_ALPHA,
+            false,
+        );
+        assert_eq!(ankan_obs.cells, ref_obs.cells);
+        assert_eq!(ankan_obs.cont, ref_obs.cont);
+
+        // Once `Dora` arrives, the un-robbed Ankan resolves (`is_ippatsu` clears and `total_kans` becomes `1`)!
+        let dora_ev: MjaiEvent =
+            serde_json::from_str(r#"{"type":"dora","dora_marker":"2z"}"#).unwrap();
+        session.ingest_event(&dora_ev).unwrap();
+        ref_ks.apply_live_mjai_event(&dora_ev).unwrap();
+        assert!(!session.kyoku.as_ref().unwrap().players[1].is_ippatsu);
+        assert_eq!(session.kyoku.as_ref().unwrap().total_kans, 1);
+
+        // 2. `[E-3 & E-5]` 3P Sanma `evaluate_game_review` with `Q_oracle` + `MjaiEvent::None` + post-Pon `tsumogiri: true`:
+        let mut cfg3 = ModelConfig::tiny_smoke(ModelGeneration::V2);
+        cfg3.num_players = 3;
+        cfg3.has_oracle_critic = true;
+        let w3 = JanriWeights::init(cfg3, 2_026_122_306);
+        let eng3 = InferenceEngine::new_pure_cpu(w3);
+
+        let sanma_log = [
+            r#"{"type":"start_game","id":0,"names":["A","B","C"]}"#,
+            r#"{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"dora_marker":"1m","scores":[35000,35000,35000],"tehais":[["1m","9m","1p","2p","3p","4p","5p","6p","1s","2s","3s","1z","1z"],["9m","9m","2p","3p","4p","5p","6p","7p","2s","3s","4s","2z","3z"],["1m","1m","3p","4p","5p","6p","7p","8p","3s","4s","5s","5z","6z"]]}"#,
+            r#"{"type":"tsumo","actor":0,"pai":"7z"}"#,
+            r#"{"type":"none"}"#,
+            r#"{"type":"dahai","actor":0,"pai":"9m","tsumogiri":false}"#,
+            r#"{"type":"pon","actor":1,"target":0,"pai":"9m","consumed":["9m","9m"]}"#,
+            r#"{"type":"none"}"#,
+            r#"{"type":"dahai","actor":1,"pai":"3z","tsumogiri":true}"#,
+            r#"{"type":"end_kyoku"}"#,
+            r#"{"type":"end_game"}"#,
+        ]
+        .join("\n");
+        let (fmt, events) = review::convert_log_to_mjai_events(&sanma_log).unwrap();
+        let rep = review::evaluate_game_review(
+            fmt,
+            &events,
+            RulesetConfig::tenhou_sanma_hanchan(),
+            "tenhou_sanma",
+            Some(1),
+            &eng3,
+            InferenceGatingConfig::default(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !rep.decisions.is_empty(),
+            "Post-Pon discard with leading MjaiEvent::None and tsumogiri:true must be matched & reviewed!"
+        );
+        for d in &rep.decisions {
+            assert_eq!(
+                d.rank_probs[3], 0.0,
+                "3P Sanma review rank_probs[3] must be strictly 0.0, got {:?}",
+                d.rank_probs
+            );
+            assert!(
+                (d.rank_probs[0] + d.rank_probs[1] + d.rank_probs[2] - 1.0).abs() < 1e-5,
+                "3P Sanma review rank_probs[0..3] must sum to 1.0, got {:?}",
+                d.rank_probs
+            );
+        }
     }
 }

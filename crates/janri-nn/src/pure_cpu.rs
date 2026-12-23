@@ -146,6 +146,9 @@ pub struct PureCpuEngine {
     pub weights: JanriWeights,
     idx_map: HashMap<String, usize>,
     pub(crate) v2_ring_pool: Vec<V2RingHistory>,
+    pub(crate) v2_reserved_user_slots: u32,
+    pub(crate) v2_ephemeral_cursor: u32,
+    pub(crate) v2_ephemeral_free: Vec<(u32, u32)>,
 }
 
 impl PureCpuEngine {
@@ -160,6 +163,9 @@ impl PureCpuEngine {
             weights,
             idx_map,
             v2_ring_pool: Vec::new(),
+            v2_reserved_user_slots: 0,
+            v2_ephemeral_cursor: 0,
+            v2_ephemeral_free: Vec::new(),
         }
     }
 

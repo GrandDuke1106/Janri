@@ -1,10 +1,11 @@
 //! Pure-Rust CPU Backend for `Janri v2` (`$S_3$`-Equivariant 6-Sublayer Field-Time Transformer `FTT`),
 //! `W = 128` Circular `V2RingHistory`, Zero-Copy Speculative `V2RingProbe`, `684`-Action Readout,
-//! Detached `AuxHidden` & `pub_value`, `TableValueHead`, 2-Layer Dueling `Q_oracle`, and Reference `Muon`.
+//! Detached `AuxHidden` & `pub_value`, `TableValueHead`, Independent 6-Layer Whole-Table `Q_oracle`,
+//! and Reference `FP32 Muon(match_rms_adamw)`.
 
 use crate::config::{
-    LN_WAIT_POS_WEIGHT, ModelConfig, ModelGeneration, V2_DEFAULT_EVAL_ALPHA, V2_ENDING_CLASSES,
-    V2InferenceOutput, V2OracleQOutput,
+    LN_WAIT_POS_WEIGHT, ModelConfig, ModelGeneration, V2_ENDING_CLASSES, V2InferenceOutput,
+    V2OracleQOutput,
 };
 use crate::graph_bias::{NUM_V2_SPATIAL_RELATIONS, V2_KEY_ROLE_INDEX, V2_SPATIAL_REL_MATRIX};
 use crate::pure_cpu::{
@@ -13,8 +14,8 @@ use crate::pure_cpu::{
 };
 use janri_core::{NUM_V2_ACTIONS, RankWeights, V2_TILE_ACTIONS, V2_TILE_FAMILIES, V2LegalMask};
 use janri_obs::{
-    HandsOnlyOracleObs, NUM_TILE_TOKENS, ORACLE_SPATIAL_CHANNELS, TABLE_OBS_DIM, V2_CELL_VOCAB,
-    V2_MAX_SLOTS, V2_NUM_ENTITIES, V2EntityObs,
+    NUM_TILE_TOKENS, TABLE_OBS_DIM, V2_CELL_VOCAB, V2_MAX_SLOTS, V2_NUM_ENTITIES,
+    V2_ORACLE_SPATIAL_CHANNELS, V2EntityObs, V2OracleObs,
 };
 use rayon::prelude::*;
 
@@ -372,18 +373,63 @@ fn apply_alpha_rotation_inplace(vec_d: &mut [f32], alpha: f32) {
     let d = vec_d.len();
     let half = d / 2;
     let safe_alpha = alpha.clamp(1e-5, 1.0);
-    let u = 0.5 * (safe_alpha.ln() - V2_DEFAULT_EVAL_ALPHA.ln());
+    let u = safe_alpha.ln();
     if u.abs() < 1e-12 {
         return;
     }
     for i in 0..half {
-        let omega = 100.0_f32.powf(-(2.0 * i as f32) / (d as f32));
+        let omega = 10_000.0_f32.powf(-(2.0 * i as f32) / (d as f32));
         let theta = u * omega;
         let (s, c) = theta.sin_cos();
         let a = vec_d[i];
         let b = vec_d[i + half];
         vec_d[i] = a * c - b * s;
         vec_d[i + half] = a * s + b * c;
+    }
+}
+
+#[inline]
+pub(crate) fn center_active_ranks_1d(raw4: [f32; 4], p_cnt: usize) -> [f32; 4] {
+    if p_cnt == 3 {
+        let m = (raw4[0] + raw4[1] + raw4[2]) / 3.0;
+        [raw4[0] - m, raw4[1] - m, raw4[2] - m, 0.0]
+    } else {
+        let m = 0.25 * (raw4[0] + raw4[1] + raw4[2] + raw4[3]);
+        [raw4[0] - m, raw4[1] - m, raw4[2] - m, raw4[3] - m]
+    }
+}
+
+#[inline]
+#[allow(clippy::needless_range_loop)]
+pub(crate) fn center_active_pp_2d(mat: &mut [[f32; 4]; 4], p_cnt: usize) {
+    let p = p_cnt.clamp(3, 4);
+    let inv_p = 1.0 / (p as f32);
+    for rel in 0..4 {
+        for r in 0..4 {
+            if rel >= p || r >= p {
+                mat[rel][r] = 0.0;
+            }
+        }
+    }
+    for rel in 0..p {
+        let mut row_sum = 0.0f32;
+        for r in 0..p {
+            row_sum += mat[rel][r];
+        }
+        let row_mean = row_sum * inv_p;
+        for r in 0..p {
+            mat[rel][r] -= row_mean;
+        }
+    }
+    for r in 0..p {
+        let mut col_sum = 0.0f32;
+        for rel in 0..p {
+            col_sum += mat[rel][r];
+        }
+        let col_mean = col_sum * inv_p;
+        for rel in 0..p {
+            mat[rel][r] -= col_mean;
+        }
     }
 }
 
@@ -407,14 +453,14 @@ fn apply_rope_inplace(vec_hd: &mut [f32], pos: usize, rope_base: f32) {
 }
 
 /// Reference `FP32` 5-step Quintic Newton-Schulz orthogonalization (`(3.4445, -4.7750, 2.0315)`)
-/// with `sqrt(max(rows, cols))` RMS scaling for `Muon` unit tests and CPU verification.
+/// with `match_rms_adamw` (`sqrt(max(rows, cols)) * sqrt(1 / 19)`) RMS scaling.
 pub fn muon_newton_schulz_orthogonalize_f32(mat: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     assert_eq!(mat.len(), rows * cols);
-    let mut norm_sq = 0.0f64;
+    let mut norm_sq = 0.0f32;
     for &v in mat {
-        norm_sq += (v as f64) * (v as f64);
+        norm_sq += v * v;
     }
-    let inv_norm = (1.0 / (norm_sq.sqrt() + 1e-7)) as f32;
+    let inv_norm = 1.0f32 / (norm_sq.sqrt() + 1e-7f32);
 
     let transposed = rows > cols;
     let (r, c) = if transposed {
@@ -479,7 +525,7 @@ pub fn muon_newton_schulz_orthogonalize_f32(mat: &[f32], rows: usize, cols: usiz
         std::mem::swap(&mut x, &mut next_x);
     }
 
-    let scale = (rows.max(cols) as f32).sqrt();
+    let scale = (rows.max(cols) as f32).sqrt() * (1.0_f32 / 19.0_f32).sqrt();
     if transposed {
         let mut out = vec![0.0f32; rows * cols];
         for i in 0..rows {
@@ -511,6 +557,25 @@ impl PureCpuEngine {
         e_cond
     }
 
+    #[inline]
+    pub(crate) fn v2_compute_ora_e_cond(&self, rank_weights: RankWeights) -> Vec<f32> {
+        let cd = self.weights.config.cond_dim;
+        let mut e_cond = vec![0.0f32; cd];
+        let dw = rank_weights.delta_from_tenhou();
+        let l1 = dw[0].abs() + dw[1].abs() + dw[2].abs() + dw[3].abs();
+        let in5 = [dw[0], dw[1], dw[2], dw[3], l1];
+        linear_into(
+            self.p("ftt.q_oracle.cond.fc1.weight"),
+            None,
+            &in5,
+            &mut e_cond,
+        );
+        for v in &mut e_cond {
+            *v = silu(*v);
+        }
+        e_cond
+    }
+
     /// Scoreboard-only batch evaluation of `ftt.table_value.*` (`V_table(table_obs[48], Δw)` -> `table_v_dp[4]`).
     pub fn v2_forward_table_values(
         &self,
@@ -522,6 +587,7 @@ impl PureCpuEngine {
         let cfg = &self.weights.config;
         let cd = cfg.cond_dim;
         let mid_d = (cfg.d_model / 2).max(32);
+        let p_cnt = cfg.active_players();
 
         table_obs_batch
             .iter()
@@ -568,8 +634,7 @@ impl PureCpuEngine {
                     &h2,
                     &mut raw4,
                 );
-                let m = 0.25 * (raw4[0] + raw4[1] + raw4[2] + raw4[3]);
-                [raw4[0] - m, raw4[1] - m, raw4[2] - m, raw4[3] - m]
+                center_active_ranks_1d(raw4, p_cnt)
             })
             .collect()
     }
@@ -619,6 +684,91 @@ impl PureCpuEngine {
             }
 
             let dst = &mut out_seq[k * d..(k + 1) * d];
+            rmsnorm_into(&raw, in_nw, None, None, eps, dst);
+            apply_alpha_rotation_inplace(dst, obs.alpha);
+        }
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn v2_embed_q_oracle_single_frame(
+        &self,
+        obs: &V2EntityObs,
+        ora: &V2OracleObs,
+        out_seq: &mut [f32],
+    ) {
+        let cfg = &self.weights.config;
+        let od = cfg.oracle_dim;
+        let eps = cfg.rms_eps;
+        let p_cnt = cfg.active_players();
+
+        let cell_emb = self.p("ftt.q_oracle.embed.cell");
+        let key_emb = self.p("ftt.q_oracle.embed.key");
+        let ct_w = self.p("ftt.q_oracle.embed.cont_tile.weight");
+        let ct_b = self.p("ftt.q_oracle.embed.cont_tile.bias");
+        let cs_w = self.p("ftt.q_oracle.embed.cont_seat.weight");
+        let cs_b = self.p("ftt.q_oracle.embed.cont_seat.bias");
+        let cr_w = self.p("ftt.q_oracle.embed.cont_reg.weight");
+        let cr_b = self.p("ftt.q_oracle.embed.cont_reg.bias");
+        let ot_w = self.p("ftt.q_oracle.embed.ora_tile_proj.weight");
+        let ot_b = self.p("ftt.q_oracle.embed.ora_tile_proj.bias");
+        let os_w = self.p("ftt.q_oracle.embed.ora_seat_proj.weight");
+        let in_nw = self.p("ftt.q_oracle.embed.in_norm.weight");
+
+        let mut raw = vec![0.0f32; od];
+        let mut proj = vec![0.0f32; od];
+        let mut tile_ora = [0.0f32; V2_ORACLE_SPATIAL_CHANNELS];
+
+        for k in 0..V2_NUM_ENTITIES {
+            let role = V2_KEY_ROLE_INDEX[k];
+            raw.copy_from_slice(&key_emb[role * od..(role + 1) * od]);
+
+            for s in 0..V2_MAX_SLOTS {
+                let id = obs.cells[k][s];
+                if id >= 0 && (id as usize) < V2_CELL_VOCAB {
+                    let uid = id as usize;
+                    let emb = &cell_emb[uid * od..(uid + 1) * od];
+                    for c in 0..od {
+                        raw[c] += emb[c];
+                    }
+                }
+            }
+
+            if k < 34 {
+                linear_into(ct_w, Some(ct_b), &obs.cont[k], &mut proj);
+                for c in 0..od {
+                    raw[c] += proj[c];
+                }
+                for ch in 0..V2_ORACLE_SPATIAL_CHANNELS {
+                    tile_ora[ch] = ora.spatial[ch * NUM_TILE_TOKENS + k];
+                }
+                linear_into(ot_w, Some(ot_b), &tile_ora, &mut proj);
+                for c in 0..od {
+                    raw[c] += proj[c];
+                }
+            } else if k < 38 {
+                linear_into(cs_w, Some(cs_b), &obs.cont[k], &mut proj);
+                for c in 0..od {
+                    raw[c] += proj[c];
+                }
+                let rel = k - 34;
+                // Add bias-free `ora_seat_proj` ONLY on active opponent seats `rel in 1..P`
+                // (`rel == 0` hero gets 0; Sanma dummy seat `rel >= 3` / entity `37` is strictly masked to 0!).
+                if rel >= 1 && rel < p_cnt {
+                    let opp = rel - 1;
+                    let seat_ora = &ora.global[opp * 24..(opp + 1) * 24];
+                    linear_into(os_w, None, seat_ora, &mut proj);
+                    for c in 0..od {
+                        raw[c] += proj[c];
+                    }
+                }
+            } else {
+                linear_into(cr_w, Some(cr_b), &obs.cont[k], &mut proj);
+                for c in 0..od {
+                    raw[c] += proj[c];
+                }
+            }
+
+            let dst = &mut out_seq[k * od..(k + 1) * od];
             rmsnorm_into(&raw, in_nw, None, None, eps, dst);
             apply_alpha_rotation_inplace(dst, obs.alpha);
         }
@@ -684,6 +834,7 @@ impl PureCpuEngine {
         }
 
         let scale = 1.0 / (head_dim as f32).sqrt();
+        let is_sanma = self.weights.config.is_sanma();
         let mut ctx = vec![0.0f32; V2_NUM_ENTITIES * s_dim];
         let mut scores = [0.0f32; V2_NUM_ENTITIES];
 
@@ -692,9 +843,13 @@ impl PureCpuEngine {
             for i in 0..V2_NUM_ENTITIES {
                 let qi = &q_normed[i * s_dim + h * head_dim..i * s_dim + (h + 1) * head_dim];
                 for j in 0..V2_NUM_ENTITIES {
-                    let kj = &k_normed[j * s_dim + h * head_dim..j * s_dim + (h + 1) * head_dim];
-                    let rel_id = V2_SPATIAL_REL_MATRIX[i][j] as usize;
-                    scores[j] = dot_f32(qi, kj) * scale + rb_h[rel_id];
+                    if is_sanma && ((1..=7).contains(&j) || j == 37) {
+                        scores[j] = -1.0e9;
+                    } else {
+                        let kj = &k_normed[j * s_dim + h * head_dim..j * s_dim + (h + 1) * head_dim];
+                        let rel_id = V2_SPATIAL_REL_MATRIX[i][j] as usize;
+                        scores[j] = dot_f32(qi, kj) * scale + rb_h[rel_id];
+                    }
                 }
                 softmax_inplace(&mut scores);
                 let out_hi = &mut ctx[i * s_dim + h * head_dim..i * s_dim + (h + 1) * head_dim];
@@ -756,9 +911,10 @@ impl PureCpuEngine {
     #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
     fn v2_readout_heads(
         &self,
+        obs: &V2EntityObs,
         x_seq: &[f32],
         e_cond: &[f32],
-        ora_obs: Option<&HandsOnlyOracleObs>,
+        ora_obs: Option<&V2OracleObs>,
         ora_ctx: Option<OracleTemporalCtx<'_, '_>>,
         legal_mask: V2LegalMask,
         old_probs_override: Option<&[f32; NUM_V2_ACTIONS]>,
@@ -768,6 +924,7 @@ impl PureCpuEngine {
         let d = cfg.d_model;
         let eps = cfg.rms_eps;
         let mid_d = (d / 2).max(32);
+        let p_cnt = cfg.active_players();
 
         let mut out_gb = vec![0.0f32; 2 * d];
         linear_into(
@@ -833,13 +990,7 @@ impl PureCpuEngine {
             &pv_h,
             &mut pv_raw,
         );
-        let pv_mean = 0.25 * (pv_raw[0] + pv_raw[1] + pv_raw[2] + pv_raw[3]);
-        let v_dp = [
-            pv_raw[0] - pv_mean,
-            pv_raw[1] - pv_mean,
-            pv_raw[2] - pv_mean,
-            pv_raw[3] - pv_mean,
-        ];
+        let v_dp = center_active_ranks_1d(pv_raw, p_cnt);
         let expected_utility = rank_weights.0[0] * v_dp[0]
             + rank_weights.0[1] * v_dp[1]
             + rank_weights.0[2] * v_dp[2]
@@ -898,13 +1049,18 @@ impl PureCpuEngine {
         );
         softmax_inplace(&mut ending_probs);
 
-        // 4. Optional Non-Spoiler 2-Layer $S_3$-Equivariant Temporal Mini-FTT Dueling `Q_oracle`
+        // 4. Optional Independent 6-Layer $S_3$-Equivariant Whole-Table Dueling `Q_oracle`
         let oracle_q = if cfg.has_oracle_critic {
             match (ora_obs, ora_ctx) {
                 (Some(ora), Some(ctx)) => {
-                    let pi_old = old_probs_override.unwrap_or(&probs);
+                    let pi_eval = old_probs_override.unwrap_or(&probs);
                     Some(Box::new(self.v2_forward_q_oracle(
-                        &h_final, e_cond, ora, ctx, legal_mask, pi_old,
+                        obs,
+                        rank_weights,
+                        ora,
+                        ctx,
+                        legal_mask,
+                        pi_eval,
                     )))
                 }
                 _ => None,
@@ -930,26 +1086,27 @@ impl PureCpuEngine {
     #[allow(clippy::needless_range_loop)]
     fn v2_forward_q_oracle(
         &self,
-        h_final: &[f32],
-        e_cond: &[f32],
-        ora: &HandsOnlyOracleObs,
+        obs: &V2EntityObs,
+        rank_weights: RankWeights,
+        ora: &V2OracleObs,
         mut ora_ctx: OracleTemporalCtx<'_, '_>,
         legal_mask: V2LegalMask,
-        pi_old: &[f32; NUM_V2_ACTIONS],
+        pi_eval: &[f32; NUM_V2_ACTIONS],
     ) -> V2OracleQOutput {
         let cfg = &self.weights.config;
-        let d = cfg.d_model;
         let cd = cfg.cond_dim;
         let od = cfg.oracle_dim;
         let oh = cfg.oracle_heads;
         let ohd = cfg.oracle_head_dim();
+        let ot_heads = cfg.oracle_temporal_heads;
         let okv = cfg.oracle_temporal_kv_heads.max(1);
         let ot_q = cfg.oracle_temporal_q_dim();
         let ot_kv = cfg.oracle_temporal_kv_dim();
-        let gqa_group = (oh / okv).max(1);
+        let gqa_group = (ot_heads / okv).max(1);
         let offn = cfg.oracle_ffn_dim;
         let eps = cfg.rms_eps;
         let ot_scale = 1.0 / (ohd as f32).sqrt();
+        let p_cnt = cfg.active_players();
 
         match &mut ora_ctx {
             OracleTemporalCtx::Ring { ring, .. } => {
@@ -968,44 +1125,11 @@ impl PureCpuEngine {
             }
         }
 
+        let ora_e_cond = self.v2_compute_ora_e_cond(rank_weights);
         let mut z = vec![0.0f32; V2_NUM_ENTITIES * od];
+        self.v2_embed_q_oracle_single_frame(obs, ora, &mut z);
 
-        let in_tw = self.p("ftt.q_oracle.in_tile.weight");
-        let in_tb = self.p("ftt.q_oracle.in_tile.bias");
-        let mut tile_in = vec![0.0f32; d + ORACLE_SPATIAL_CHANNELS];
-        for t in 0..34usize {
-            tile_in[0..d].copy_from_slice(&h_final[t * d..(t + 1) * d]);
-            for ch in 0..ORACLE_SPATIAL_CHANNELS {
-                tile_in[d + ch] = ora.spatial[ch * NUM_TILE_TOKENS + t];
-            }
-            linear_into(in_tw, Some(in_tb), &tile_in, &mut z[t * od..(t + 1) * od]);
-        }
-
-        let in_sw = self.p("ftt.q_oracle.in_seat.weight");
-        let in_sb = self.p("ftt.q_oracle.in_seat.bias");
-        let mut seat_in = vec![0.0f32; d + 8];
-        for rel in 0..4usize {
-            let k = 34 + rel;
-            seat_in[0..d].copy_from_slice(&h_final[k * d..(k + 1) * d]);
-            if rel == 0 {
-                seat_in[d..d + 8].fill(0.0);
-            } else {
-                let opp = rel - 1;
-                seat_in[d..d + 8].copy_from_slice(&ora.global[opp * 8..(opp + 1) * 8]);
-            }
-            linear_into(in_sw, Some(in_sb), &seat_in, &mut z[k * od..(k + 1) * od]);
-        }
-
-        let mut reg_in = vec![0.0f32; d + cd];
-        reg_in[0..d].copy_from_slice(&h_final[38 * d..39 * d]);
-        reg_in[d..d + cd].copy_from_slice(e_cond);
-        linear_into(
-            self.p("ftt.q_oracle.in_reg.weight"),
-            Some(self.p("ftt.q_oracle.in_reg.bias")),
-            &reg_in,
-            &mut z[38 * od..39 * od],
-        );
-
+        let mut ora_gb = vec![0.0f32; 6 * od];
         let mut u_ora = vec![0.0f32; V2_NUM_ENTITIES * od];
         let mut ot_qkv = vec![0.0f32; V2_NUM_ENTITIES * (ot_q + 2 * ot_kv)];
         let mut q_rot = vec![0.0f32; ohd];
@@ -1016,15 +1140,22 @@ impl PureCpuEngine {
 
         for ol in 0..cfg.oracle_layers {
             let pfx = format!("ftt.q_oracle.blocks.{ol}");
-            // 1. Spatial MHA (`4 x 64`)
+            linear_into(
+                self.p(&format!("{pfx}.cond_gb.weight")),
+                None,
+                &ora_e_cond,
+                &mut ora_gb,
+            );
+
+            // 1. Spatial MHA (`8 x 64`, AdaRMSNorm(Δw))
             self.v2_spatial_mha_39_inplace(
                 &mut z,
                 od,
                 oh,
                 ohd,
                 self.p(&format!("{pfx}.spatial.norm.weight")),
-                None,
-                None,
+                Some(&ora_gb[0..od]),
+                Some(&ora_gb[od..2 * od]),
                 self.p(&format!("{pfx}.spatial.qkv.weight")),
                 self.p(&format!("{pfx}.spatial.q_norm.weight")),
                 self.p(&format!("{pfx}.spatial.k_norm.weight")),
@@ -1033,14 +1164,14 @@ impl PureCpuEngine {
                 eps,
             );
 
-            // 2. Causal Temporal GQA (`Q = 4 x 64, KV = 2 x 64`, QK-RMSNorm + RoPE)
+            // 2. Causal Sliding-Window Temporal GQA (`Q = 6 x 64, KV = 2 x 64, W = 128`, AdaRMSNorm(Δw))
             let otn_w = self.p(&format!("{pfx}.temporal.norm.weight"));
             for k in 0..V2_NUM_ENTITIES {
                 rmsnorm_into(
                     &z[k * od..(k + 1) * od],
                     otn_w,
-                    None,
-                    None,
+                    Some(&ora_gb[2 * od..3 * od]),
+                    Some(&ora_gb[3 * od..4 * od]),
                     eps,
                     &mut u_ora[k * od..(k + 1) * od],
                 );
@@ -1083,7 +1214,7 @@ impl PureCpuEngine {
                             }
                         }
 
-                        for hq in 0..oh {
+                        for hq in 0..ot_heads {
                             let hkv = hq / gqa_group;
                             let qs = &row[hq * ohd..(hq + 1) * ohd];
                             rmsnorm_into(qs, otqn_w, None, None, eps, &mut q_rot);
@@ -1146,7 +1277,7 @@ impl PureCpuEngine {
                                 .copy_from_slice(&v_row[hkv * ohd..(hkv + 1) * ohd]);
                         }
 
-                        for hq in 0..oh {
+                        for hq in 0..ot_heads {
                             let hkv = hq / gqa_group;
                             let qs = &row[hq * ohd..(hq + 1) * ohd];
                             rmsnorm_into(qs, otqn_w, None, None, eps, &mut q_rot);
@@ -1224,95 +1355,103 @@ impl PureCpuEngine {
                 z[idx] += ot_proj[idx];
             }
 
-            // 3. ReLU^2 FFN (`256 -> 768 -> 256`)
+            // 3. ReLU^2 FFN (`512 -> 1536 -> 512`, AdaRMSNorm(Δw))
             self.v2_relu2_ffn_39_inplace(
                 &mut z,
                 od,
                 offn,
                 self.p(&format!("{pfx}.ffn.norm.weight")),
-                None,
-                None,
+                Some(&ora_gb[4 * od..5 * od]),
+                Some(&ora_gb[5 * od..6 * od]),
                 self.p(&format!("{pfx}.ffn.up.weight")),
                 self.p(&format!("{pfx}.ffn.down.weight")),
                 eps,
             );
         }
 
+        let mut ora_out_gb = vec![0.0f32; 2 * od];
+        linear_into(
+            self.p("ftt.q_oracle.out_cond_gb.weight"),
+            None,
+            &ora_e_cond,
+            &mut ora_out_gb,
+        );
         let mut z_out = vec![0.0f32; V2_NUM_ENTITIES * od];
         let out_nw = self.p("ftt.q_oracle.out_norm.weight");
         for k in 0..V2_NUM_ENTITIES {
             rmsnorm_into(
                 &z[k * od..(k + 1) * od],
                 out_nw,
-                None,
-                None,
+                Some(&ora_out_gb[0..od]),
+                Some(&ora_out_gb[od..2 * od]),
                 eps,
                 &mut z_out[k * od..(k + 1) * od],
             );
         }
 
-        let mut v_in = vec![0.0f32; 2 * od];
-        v_in[0..od].copy_from_slice(&z_out[34 * od..35 * od]);
+        // 4-seat state value `v_base [4_rel][4_rank]`
+        let vw1 = self.p("ftt.q_oracle.v_fc1.weight");
+        let vb1 = self.p("ftt.q_oracle.v_fc1.bias");
+        let vw2 = self.p("ftt.q_oracle.v_fc2.weight");
+        let vb2 = self.p("ftt.q_oracle.v_fc2.bias");
+        let mut v_in = vec![0.0f32; 2 * od + cd];
         v_in[od..2 * od].copy_from_slice(&z_out[38 * od..39 * od]);
+        v_in[2 * od..2 * od + cd].copy_from_slice(&ora_e_cond);
         let mut v_h = vec![0.0f32; od];
-        linear_into(
-            self.p("ftt.q_oracle.v_fc1.weight"),
-            Some(self.p("ftt.q_oracle.v_fc1.bias")),
-            &v_in,
-            &mut v_h,
-        );
-        for v in &mut v_h {
-            *v = silu(*v);
+        let mut v_base = [[0.0f32; 4]; 4];
+        for rel in 0..4usize {
+            v_in[0..od].copy_from_slice(&z_out[(34 + rel) * od..(35 + rel) * od]);
+            linear_into(vw1, Some(vb1), &v_in, &mut v_h);
+            for v in &mut v_h {
+                *v = silu(*v);
+            }
+            linear_into(vw2, Some(vb2), &v_h, &mut v_base[rel]);
         }
-        let mut v_raw = [0.0f32; 4];
-        linear_into(
-            self.p("ftt.q_oracle.v_fc2.weight"),
-            Some(self.p("ftt.q_oracle.v_fc2.bias")),
-            &v_h,
-            &mut v_raw,
-        );
-        let vm = 0.25 * (v_raw[0] + v_raw[1] + v_raw[2] + v_raw[3]);
-        let v_base = [v_raw[0] - vm, v_raw[1] - vm, v_raw[2] - vm, v_raw[3] - vm];
+        center_active_pp_2d(&mut v_base, p_cnt);
 
-        let mut a_flat = vec![0.0f32; NUM_V2_ACTIONS * 4];
+        // 4-seat action advantages `a_raw [684][4_rel][4_rank]`
+        let mut a_flat = vec![0.0f32; NUM_V2_ACTIONS * 16];
         linear_seq_into(
             self.p("ftt.q_oracle.a_tile.weight"),
             Some(self.p("ftt.q_oracle.a_tile.bias")),
             &z_out[0..34 * od],
             34,
             od,
-            V2_TILE_FAMILIES * 4,
-            &mut a_flat[0..V2_TILE_ACTIONS * 4],
+            V2_TILE_FAMILIES * 16,
+            &mut a_flat[0..V2_TILE_ACTIONS * 16],
         );
         linear_into(
             self.p("ftt.q_oracle.a_global.weight"),
             Some(self.p("ftt.q_oracle.a_global.bias")),
             &z_out[38 * od..39 * od],
-            &mut a_flat[V2_TILE_ACTIONS * 4..NUM_V2_ACTIONS * 4],
+            &mut a_flat[V2_TILE_ACTIONS * 16..NUM_V2_ACTIONS * 16],
         );
 
-        let mut q_actions = [[0.0f32; 4]; NUM_V2_ACTIONS];
+        let mut q_actions = [[[0.0f32; 4]; 4]; NUM_V2_ACTIONS];
         for a in 0..NUM_V2_ACTIONS {
-            let r0 = a_flat[a * 4];
-            let r1 = a_flat[a * 4 + 1];
-            let r2 = a_flat[a * 4 + 2];
-            let r3 = a_flat[a * 4 + 3];
-            let m = 0.25 * (r0 + r1 + r2 + r3);
-            q_actions[a] = [r0 - m, r1 - m, r2 - m, r3 - m];
+            let base = a * 16;
+            for rel in 0..4 {
+                q_actions[a][rel].copy_from_slice(&a_flat[base + rel * 4..base + (rel + 1) * 4]);
+            }
+            center_active_pp_2d(&mut q_actions[a], p_cnt);
         }
 
-        // Exact pi_old-weighted zero-mean Dueling centering over legal actions!
-        let mut pi_mean = [0.0f32; 4];
+        // Exact policy-weighted zero-mean Dueling centering over legal actions!
+        let mut pi_mean = [[0.0f32; 4]; 4];
         for act in legal_mask.iter() {
             let a = act.index();
-            let p = pi_old[a];
-            for r in 0..4 {
-                pi_mean[r] += p * q_actions[a][r];
+            let p = pi_eval[a];
+            for rel in 0..p_cnt {
+                for r in 0..p_cnt {
+                    pi_mean[rel][r] += p * q_actions[a][rel][r];
+                }
             }
         }
         for a in 0..NUM_V2_ACTIONS {
-            for r in 0..4 {
-                q_actions[a][r] = v_base[r] + (q_actions[a][r] - pi_mean[r]);
+            for rel in 0..p_cnt {
+                for r in 0..p_cnt {
+                    q_actions[a][rel][r] = v_base[rel][r] + (q_actions[a][rel][r] - pi_mean[rel][r]);
+                }
             }
         }
 
@@ -1326,7 +1465,7 @@ impl PureCpuEngine {
         &self,
         ring: &mut V2RingHistory,
         obs: &V2EntityObs,
-        ora_obs: Option<&HandsOnlyOracleObs>,
+        ora_obs: Option<&V2OracleObs>,
         legal_mask: V2LegalMask,
         rank_weights: RankWeights,
         commit: bool,
@@ -1533,6 +1672,7 @@ impl PureCpuEngine {
         }
 
         let out = self.v2_readout_heads(
+            obs,
             &seq,
             &e_cond,
             ora_obs,
@@ -1554,7 +1694,7 @@ impl PureCpuEngine {
         &self,
         probe: &mut V2RingProbe<'a>,
         obs: &V2EntityObs,
-        ora_obs: Option<&HandsOnlyOracleObs>,
+        ora_obs: Option<&V2OracleObs>,
         legal_mask: V2LegalMask,
         rank_weights: RankWeights,
     ) -> V2InferenceOutput {
@@ -1760,6 +1900,7 @@ impl PureCpuEngine {
         }
 
         let out = self.v2_readout_heads(
+            obs,
             &seq,
             &e_cond,
             ora_obs,
@@ -1781,7 +1922,7 @@ impl PureCpuEngine {
     pub fn v2_forward_sequence(
         &self,
         frames: &[V2EntityObs],
-        ora_seq: Option<&[HandsOnlyOracleObs]>,
+        ora_seq: Option<&[V2OracleObs]>,
         legal_masks: &[V2LegalMask],
         old_probs_override: Option<&[[f32; NUM_V2_ACTIONS]]>,
         rank_weights: RankWeights,
@@ -1793,10 +1934,10 @@ impl PureCpuEngine {
         if let Some(op) = old_probs_override {
             assert_eq!(op.len(), frames.len());
         }
+        let p_cnt = self.weights.config.active_players();
         let mut ring = V2RingHistory::new(&self.weights.config);
         let mut outs = Vec::with_capacity(frames.len());
         for t in 0..frames.len() {
-            // Note: When `old_probs_override` is supplied, re-center `oracle_q` against `old_probs_override[t]`!
             let mut out = self.v2_forward_with_ring(
                 &mut ring,
                 &frames[t],
@@ -1806,18 +1947,22 @@ impl PureCpuEngine {
                 true,
             );
             if let (Some(op_seq), Some(oq)) = (old_probs_override, out.oracle_q.as_mut()) {
-                let pi_old = &op_seq[t];
-                let mut shift = [0.0f32; 4];
+                let pi_eval = &op_seq[t];
+                let mut shift = [[0.0f32; 4]; 4];
                 for act in legal_masks[t].iter() {
                     let a = act.index();
-                    let p = pi_old[a];
-                    for r in 0..4 {
-                        shift[r] += p * (oq.q_actions[a][r] - oq.v_base[r]);
+                    let p = pi_eval[a];
+                    for rel in 0..p_cnt {
+                        for r in 0..p_cnt {
+                            shift[rel][r] += p * (oq.q_actions[a][rel][r] - oq.v_base[rel][r]);
+                        }
                     }
                 }
                 for q_act in &mut oq.q_actions {
-                    for r in 0..4 {
-                        q_act[r] -= shift[r];
+                    for rel in 0..p_cnt {
+                        for r in 0..p_cnt {
+                            q_act[rel][r] -= shift[rel][r];
+                        }
                     }
                 }
             }
@@ -1826,17 +1971,51 @@ impl PureCpuEngine {
         outs
     }
 
-    pub fn v2_pool_init(&mut self, max_slots: usize) {
-        if self.v2_ring_pool.len() < max_slots {
+    pub(crate) fn v2_ensure_pool_len(&mut self, min_len: usize) {
+        if self.v2_ring_pool.len() < min_len {
             let cfg = self.weights.config.clone();
             self.v2_ring_pool
-                .resize_with(max_slots, || V2RingHistory::new(&cfg));
+                .resize_with(min_len, || V2RingHistory::new(&cfg));
         }
+    }
+
+    pub fn v2_pool_init(&mut self, max_slots: usize) {
+        self.v2_reserved_user_slots = self.v2_reserved_user_slots.max(max_slots as u32);
+        self.v2_ephemeral_cursor = self.v2_ephemeral_cursor.max(self.v2_reserved_user_slots);
+        self.v2_ensure_pool_len(max_slots);
     }
 
     pub fn v2_pool_clear(&mut self) {
         self.v2_ring_pool.clear();
         self.v2_ring_pool.shrink_to_fit();
+        self.v2_reserved_user_slots = 0;
+        self.v2_ephemeral_cursor = 0;
+        self.v2_ephemeral_free.clear();
+    }
+
+    pub(crate) fn v2_alloc_ephemeral_slots(&mut self, count: u32) -> u32 {
+        if let Some(pos) = self
+            .v2_ephemeral_free
+            .iter()
+            .position(|&(_, c)| c >= count)
+        {
+            let (base, cap) = self.v2_ephemeral_free.swap_remove(pos);
+            if cap > count {
+                self.v2_ephemeral_free.push((base + count, cap - count));
+            }
+            self.v2_ensure_pool_len((base + count) as usize);
+            return base;
+        }
+        let base = self.v2_ephemeral_cursor.max(self.v2_reserved_user_slots);
+        self.v2_ephemeral_cursor = base + count;
+        self.v2_ensure_pool_len((base + count) as usize);
+        base
+    }
+
+    pub(crate) fn v2_free_ephemeral_slots(&mut self, base: u32, count: u32) {
+        if count > 0 {
+            self.v2_ephemeral_free.push((base, count));
+        }
     }
 
     pub fn v2_pool_reset_slots(&mut self, slot_ids: &[u32]) {
@@ -1850,6 +2029,10 @@ impl PureCpuEngine {
 
     pub fn v2_pool_clone_slots(&mut self, src_slots: &[u32], dst_slots: &[u32]) {
         assert_eq!(src_slots.len(), dst_slots.len());
+        let max_dst = dst_slots.iter().copied().max().unwrap_or(0) as usize;
+        if !dst_slots.is_empty() {
+            self.v2_ensure_pool_len(max_dst + 1);
+        }
         for (&src, &dst) in src_slots.iter().zip(dst_slots.iter()) {
             let s = src as usize;
             let d = dst as usize;
@@ -1860,12 +2043,18 @@ impl PureCpuEngine {
         }
     }
 
+    pub fn v2_pool_import_slot(&mut self, slot_id: u32, ring: &V2RingHistory) {
+        let sid = slot_id as usize;
+        self.v2_ensure_pool_len(sid + 1);
+        self.v2_ring_pool[sid] = ring.clone();
+    }
+
     pub fn v2_pool_forward_batch(
         &mut self,
         slot_ids: &[u32],
         commit: bool,
         frames: &[V2EntityObs],
-        ora_obs: Option<&[HandsOnlyOracleObs]>,
+        ora_obs: Option<&[V2OracleObs]>,
         legal_masks: &[V2LegalMask],
         rank_weights: &[RankWeights],
     ) -> Vec<V2InferenceOutput> {
@@ -1880,7 +2069,7 @@ impl PureCpuEngine {
             assert_eq!(b, os.len());
         }
         let max_sid = slot_ids.iter().copied().max().unwrap_or(0) as usize;
-        self.v2_pool_init(max_sid + 1);
+        self.v2_ensure_pool_len(max_sid + 1);
 
         if !commit || b <= 2 {
             // Sequential fallback (also safely supports duplicate `slot_ids` when `commit == false`!)

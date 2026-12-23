@@ -42,11 +42,13 @@ use crate::runner::{
 };
 use crate::v2_runner::{
     ActiveV2RolloutSlot, CompactV2SelfPlayGame, CompletedV2CompactGameOutcome,
-    CompletedV2GameOutcome, MAX_CONCURRENT_V2_SELF_PLAY_TABLES, V2CompactSeatKyoku,
-    V2MultiEngineRingPool, V2PlayerEpisode, V2SelfPlayConfig,
-    aggregate_v2_compact_self_play_outcomes, aggregate_v2_self_play_outcomes,
-    replay_compact_v2_self_play_game_compact, run_v2_self_play_compact_kyokus_updating_league,
-    run_v2_self_play_games_updating_league, step_active_v2_rollout_slots,
+    CompletedV2GameOutcome, MAX_CONCURRENT_V2_SELF_PLAY_TABLES, V2CompactHanchanReplay,
+    V2CompactSeatKyoku, V2MultiEngineRingPool, V2PlayerEpisode, V2SelfPlayConfig,
+    aggregate_v2_compact_hanchans_stats, aggregate_v2_compact_self_play_outcomes,
+    aggregate_v2_self_play_outcomes, replay_compact_v2_self_play_game_compact,
+    run_v2_self_play_compact_hanchans_updating_league,
+    run_v2_self_play_compact_kyokus_updating_league, run_v2_self_play_games_updating_league,
+    step_active_v2_rollout_slots,
 };
 use anyhow::{Context, Result, bail};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
@@ -79,7 +81,7 @@ use tungstenite::http::{HeaderValue, StatusCode};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Error as WsError, Message, WebSocket};
 
-pub const DISTRIBUTED_PROTOCOL_VERSION: u32 = 1;
+pub const DISTRIBUTED_PROTOCOL_VERSION: u32 = 2;
 /// `2 MiB` chunk size per WebSocket binary frame (safely below WebSocket reverse-proxy frame caps).
 pub const WEIGHT_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 const WORKER_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
@@ -266,6 +268,7 @@ pub fn hash_janri_weights(weights: &JanriWeights, wire_dtype: SafetensorsDtype) 
 
     let mut root = Sha256::new();
     root.update(weights.config.generation.as_str().as_bytes());
+    root.update(&weights.config.v2_arch_version.to_le_bytes());
     root.update(&[u8::from(weights.config.has_oracle_critic)]);
     if weights.config.num_players != 4 {
         root.update(&[weights.config.num_players]);
@@ -1433,6 +1436,30 @@ impl WorkerCoordinator {
     pub fn set_idle(&self) {
         let (lock, cvar) = &*self.shared;
         let mut st = lock.lock();
+        st.active_job = ActiveJobSpec::Idle;
+        st.broadcast_active_job();
+        cvar.notify_all();
+    }
+
+    /// Strictly drain all Master-side V2 rollout slots & overflow packets, free all Master V2
+    /// `RingHistory` KV pools, clear coordinator V2 inbox/leases, and switch all remote Workers to
+    /// `Idle` (which immediately clears Worker V2 slots & `RingHistory` KV pools as well).
+    pub fn clear_v2_rollout_pool_and_set_idle(&self) {
+        {
+            let mut local_pool = self.local_v2_sp_pool.lock();
+            let drained: Vec<_> = local_pool.slots.drain(..).flatten().collect();
+            for sl in drained {
+                let _ = sl.release_rings_and_into_compact(&mut local_pool.ring_pool);
+            }
+            local_pool.overflow_packets.clear();
+            local_pool.ring_pool.clear_all();
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock();
+        st.v2_sp_inbox.clear();
+        st.v2_sp_contexts.clear();
+        st.sp_leases.clear();
+        st.sp_requeued_seeds.clear();
         st.active_job = ActiveJobSpec::Idle;
         st.broadcast_active_job();
         cvar.notify_all();
@@ -2928,9 +2955,13 @@ fn collect_v2_compact_self_play_outcomes_distributed(
     }
 
     let sync_every = coord.cfg.worker_sync_every.max(1) as u64;
-    let max_lag = sync_every.max(1);
-    let master_participates = coord.cfg.master_participates;
     let allow_rollover = coord.cfg.allow_rollover_overshoot;
+    let max_lag = if allow_rollover {
+        sync_every.max(1)
+    } else {
+        0
+    };
+    let master_participates = coord.cfg.master_participates;
 
     let mut ready_packets: Vec<(CompactV2SelfPlayGame, Arc<V2SelfPlayEpochContext>)> =
         Vec::with_capacity(target_games + 16);
@@ -3363,7 +3394,7 @@ fn collect_v2_compact_self_play_outcomes_distributed(
     }
 
     completed_outcomes.truncate(target_games);
-    completed_outcomes.sort_by_key(|(o, _)| o.episodes.first().map_or(u64::MAX, |e| e.game_id));
+    completed_outcomes.sort_by_key(|(o, _)| o.hanchan.game_id);
 
     if let Some(lg) = league.as_mut() {
         for (out, ctx) in &completed_outcomes {
@@ -3398,6 +3429,33 @@ fn collect_v2_compact_self_play_outcomes_distributed(
     }
 
     Ok(completed_outcomes.into_iter().map(|(o, _)| o).collect())
+}
+
+/// Run `cfg.num_games` `Janri v2` distributed self-play games returning compact whole-Hanchan
+/// [`Arc<V2CompactHanchanReplay>`] trajectories (`~6-12 KB/game`, retaining every occurred table kyoku).
+pub fn run_v2_self_play_compact_hanchans_distributed(
+    learner_eng: &Arc<InferenceEngine>,
+    league: Option<&mut OpponentLeague>,
+    cfg: &V2SelfPlayConfig,
+    epoch_rev: u64,
+    generation_id: u64,
+    coordinator: Option<&WorkerCoordinator>,
+) -> Result<(Vec<Arc<V2CompactHanchanReplay>>, SelfPlayStats)> {
+    let Some(coord) = coordinator else {
+        return run_v2_self_play_compact_hanchans_updating_league(learner_eng, league, cfg);
+    };
+    let outcomes = collect_v2_compact_self_play_outcomes_distributed(
+        learner_eng,
+        league,
+        cfg,
+        epoch_rev,
+        generation_id,
+        coord,
+    )?;
+    let hanchans: Vec<Arc<V2CompactHanchanReplay>> =
+        outcomes.into_iter().map(|o| o.hanchan).collect();
+    let stats = aggregate_v2_compact_hanchans_stats(&hanchans);
+    Ok((hanchans, stats))
 }
 
 /// Run `cfg.num_games` `Janri v2` distributed self-play games returning ultra-compact (`~480 B/kyoku`)
@@ -5398,7 +5456,7 @@ fn run_worker_compute_loop(
                     active_dup_count = 0;
 
                     v2_sp_seed_queue.clear();
-                    let allowed_lag = new_v2_spec.max_epoch_lag.max(1);
+                    let allowed_lag = new_v2_spec.max_epoch_lag;
                     for slot_opt in &mut v2_sp_slots {
                         let keep = slot_opt.as_ref().is_some_and(|sl| {
                             sl.generation_id == new_v2_spec.generation_id

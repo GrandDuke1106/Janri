@@ -1,298 +1,501 @@
-//! `Janri v2` Unified Training Pipeline (`run_v2_vrpo`):
-//! 1. **Stage A (Optional Hot-Start)**: Pure-Rust Online `Teacher (models/janri_v1_ppo.safetensors) -> FTT-Student`
-//!    whole-kyoku sequence distillation warmup (with `$S_3$` suit permutation augmentation and symmetric
-//!    `50% / 50%` `Tedashi / Tsumogiri` priors) or optional `.mjson` sequence BC, before immediately
-//!    cutting to **0% Teacher anchor**!
-//! 2. **Stage B (`warmup_critic_epochs`, `freeze_actor = true`)**: On-policy FTT `RingHistory` self-play
-//!    calibrating the 2-layer `$S_3$`-equivariant Dueling `Q_oracle`, 4-seat doubly-zero-sum `TableValueHead`,
-//!    `pub_value`, and stop-gradient `AuxHidden` heads without perturbing the Actor backbone.
-//! 3. **Stage C (Main Loop)**: 0%-Anchor Closed-Loop **`Soft-VRPO` (`NeurIPS 2026` Multi-Step Unbiased
-//!    Action-Dependent Control Variates + Closed-Loop `log(alpha)` QRE Entropy Regularization)** ×
-//!    **Cross-Kyoku `TableValueHead` Soft Bootstrap** + **Hybrid `Muon + AdamW` Optimizer** +
-//!    **`~20%` PFSP Historical `OpponentLeague`** + **Per-Block Gradient Checkpointing & `BF16`**.
+//! `Janri v2` Paper-Aligned Whole-Table `VRPO` Pure Self-Play Pipeline (`run_v2_vrpo`):
+//! - **Compact Whole-Hanchan Storage (`V2CompactHanchanReplay`, `~6-12 KB/game`)**: Retains every
+//!   occurred table kyoku `0..M` (including `0`-frame idle seats on Turn-1 Tenhou / Kyuushu / Ron)
+//!   with zero full-epoch `Vec<V2KyokuRecord>` residency (`8,192` replay games `< 100 MB` RAM).
+//! - **Fixed Low-Variance Cross-Kyoku Bootstrap ($\lambda_{\text{kyoku}} = 0.25$) & Synchronous
+//!   `table_tick` Doubly-Robust Counterfactual Whole-Table `Q-boosting`**:
+//!   - Single-actor tick ($|M_k| = 1$): log-safe `Retrace(\lambda)` truncation $c_k = \exp(\mathrm{clamp}(\delta\ell_{k,j}, -20.0, 0.0))$;
+//!   - Simultaneous-claim tick ($|M_k| \ge 2$): log-sum doubly-robust counterfactual correction
+//!     with cap $\bar{\rho} = 4.0$;
+//!   - Exact `Mikiri` physical reward projection ($C_{\text{mikiri,4P}} = \frac{9\sqrt{14}}{16}$,
+//!     $C_{\text{mikiri,3P}} = \frac{12\sqrt{14}}{19}$, `1 unit = 40.0 pt_7d` in 4P).
+//! - **`FTT` Appendix C Closed Loop**:
+//!   - **Step 0**: 100% pure current-policy zero-lag self-play (`allow_rollover_overshoot = false`),
+//!     immediately draining Master & Worker `RingHistory` KV pools upon completion;
+//!   - **Step 1 (Actor FIRST)**: Pre-update old `Q_oracle` + $\pi_{\text{old}}$ unbiased targets,
+//!     whole-epoch unbiased `N - 1` $\sigma_{\text{epoch}}$, global cross-Hanchan shuffle into `16`
+//!     macro-steps (`1` Actor pass, `V2TrainMode::ActorOnly`, no `[-4, 4]` advantage clamp);
+//!   - **Step 2 (Critic + Aux SECOND, `2` passes)**: Pass 1 on fresh `224` Hanchans
+//!     (`V2TrainMode::CriticWithPubAux`) and Pass 2 on `224` replay-buffer Hanchans
+//!     (`V2TrainMode::CriticOnlyNoAux`, skipping 6-layer Actor forward), both re-evaluating targets
+//!     and Dueling-centering under latest $\pi_{\text{new}}$ with full $P$-seat `TableValueHead` supervision;
+//!   - **Step 3**: Single per-epoch fixed EMA update (`0.990` normal / `0.997` tail, `include_actor = false`
+//!     in Stage B warmup) and `FTT` Eq. (C.3) annealing ($f(i) = \min(1, T_{\text{stable}}/i)$).
+
+#![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 use crate::checkpoint::{
     fallback_t0_weights_from_checkpoint, restore_league_from_checkpoint_on_device,
-    save_rl_checkpoint, try_load_rl_checkpoint,
+    save_rl_checkpoint, save_v2_critic_replay_atomic, try_load_rl_checkpoint,
+    try_load_v2_critic_replay,
 };
-use crate::optim::RlCooldownSchedule;
 use crate::shard::{collect_mjson_candidates, save_safetensors_atomic};
 use crate::telemetry::{TelemetryLogger, TelemetryRecord, resolve_telemetry_dir};
 use crate::trim_process_heap;
+use crate::v2_sl::compute_v2_microbatches_global_denoms;
 use anyhow::{Context, Result, bail};
 use janri_arena::{
-    BatchClient, DuplicateConfig, OpponentLeague, RulesetMixConfig, SeatAssignmentConfig,
-    V2CompactSeatKyoku, V2FrameRecord, V2KyokuRecord, V2SelfPlayConfig, WorkerCoordinator,
-    WorkerCoordinatorConfig, classify_v2_kyoku_ending, compute_terminal_v_dp,
-    evaluate_duplicate_4seat_distributed, extract_v2_aux_targets,
-    generate_v1_teacher_distill_episodes, run_v2_self_play_compact_kyokus_distributed,
+    BatchClient, DuplicateConfig, MaterializedV2TableKyoku, OpponentLeague, RulesetMixConfig,
+    SeatAssignmentConfig, V2CompactHanchanReplay, V2FrameRecord, V2KyokuRecord, V2SelfPlayConfig,
+    V2TableTickRecord, WorkerCoordinator, WorkerCoordinatorConfig, classify_v2_kyoku_ending,
+    compute_terminal_v_dp, evaluate_duplicate_4seat_distributed, extract_v2_aux_targets,
+    generate_v1_teacher_distill_episodes, rotate_abs_g16_to_rel, rotate_rel_g16_to_abs,
+    run_v2_self_play_compact_hanchans_distributed, sha256_hex,
 };
 use janri_core::{
     DecisionPhase, KyokuState, MjaiEvent, NUM_V2_ACTIONS, PlayerState, RankWeights, RulesetConfig,
-    V2Action, V2LegalMask, V2MjaiFrameDisposition, V2TileFamily, classify_v2_mjai_frame_emission,
-    open_mjai_reader,
+    V2Action, V2LegalMask, V2TileFamily, open_mjai_reader,
 };
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, JanriWeights, ModelConfig, ModelGeneration,
     OptimGroupConfig, RlStepMetrics, SafetensorsDtype, TrainEngine, V2_DEFAULT_EVAL_ALPHA,
-    V2MuonAdamwConfig, V2SeqEvalMicroBatch, V2SeqTrainMicroBatch, V2TrainMetrics,
+    V2GlobalDenoms, V2MuonAdamwConfig, V2SeqEvalMicroBatch, V2SeqTrainMicroBatch, V2TrainMetrics,
+    V2TrainMode,
 };
 use janri_obs::{
-    HandsOnlyOracleObs, NUM_TILE_TOKENS, ORACLE_GLOBAL_DIM, ORACLE_SPATIAL_FLOATS, OracleHandsView,
-    TABLE_OBS_DIM, V2_CONT_DIM, V2_MAX_SLOTS, V2_NUM_ENTITIES, V2EntityObs, encode_table_obs,
-    suit_permutations_for_players,
+    NUM_TILE_TOKENS, TABLE_OBS_DIM, V2_ABSENT_CELL, V2_CONT_DIM, V2_MAX_SLOTS, V2_NUM_ENTITIES,
+    V2_ORACLE_GLOBAL_DIM, V2_ORACLE_SPATIAL_FLOATS, V2EntityObs, V2OracleHandsView, V2OracleObs,
+    encode_table_obs, suit_permutations_for_players,
 };
 use janri_shanten::{HandCounts, MjaiTile, Tile34};
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Minimum clamp on `\ln \pi_{old}(a_t | I_t)` inside closed-loop `Soft-VRPO` advantages (`>= -12.0`).
-pub const SOFT_VRPO_MIN_LOG_PROB: f32 = -12.0;
-
-/// Compute multi-step unbiased **`Soft-VRPO`** (`NeurIPS 2026`) 4-rank control-variate return targets
-/// $G_{4,t}^{\text{VRPO},\lambda}$ and closed-loop temperature-coupled scalar advantages
-/// $\tilde{A}(s_t, a_t; \alpha)$ across a single kyoku's frame sequence (`T >= 1`).
-///
-/// ### Mathematical Invariants (Verified in Gate 3 Unit Tests)
-/// 1. **Zero Strategy-Fusion Bias**: $Q_{\text{oracle}}(s_{t+k}, a_{t+k}) - V_{\text{base}}(s_{t+k})$
-///    enters ONLY at strictly future steps $t + k \ge t + 1$, where conditional independence of
-///    $\pi_{\text{old}}(\cdot \mid I_{t+k})$ from hidden opponent hands + $\pi_{\text{old}}$-weighted
-///    Dueling centering guarantees $\mathbb{E}_{a \sim \pi_{\text{old}}}[Q_{\text{oracle}} - V_{\text{base}} \mid s_{t+k}] \equiv \mathbf{0}$.
-/// 2. **Exact Passive-Frame Telescoping**: Whenever frame $t + 1$ has `is_forced[t + 1] == true`
-///    (`legal_count == 1`, e.g. passive `NOOP` or forced Riichi `TSUMOGIRI`), $\gamma_t = 1.0$ and
-///    $\lambda_t = 1.0$ are enforced so $V_{\text{base}}(s_{t+1}) + 1.0 \cdot (G_{t+1} - V_{\text{base}}(s_{t+1})) \equiv G_{t+1}$
-///    cancels $V_{\text{base}}(s_{t+1})$ to zero floating-point drift with zero spurious decay.
-/// 3. **Exact GAE($\gamma, \lambda$) Degeneration**: When $A_{\text{raw}} \equiv 0$
-///    ($Q_{\text{oracle}}(s, a) \equiv V_{\text{base}}(s)$), $G_{4,t}^{\text{VRPO},\lambda} - V_{\text{base}}(s_t)$
-///    equals standard multi-step GAE($\gamma, \lambda$) identically.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_soft_vrpo_kyoku_targets(
-    rank_weights: RankWeights,
-    alpha: f32,
-    is_forced: &[bool],
-    v_base: &[[f32; 4]],
-    q_exec: &[[f32; 4]],
-    exec_log_probs: &[f32],
-    entropies: &[f32],
-    terminal_v_dp: [f32; 4],
-    post_kyoku_table_v_dp: Option<[f32; 4]>,
-    kyoku_bootstrap_mix: f32,
-    gamma: f32,
-    gae_lambda: f32,
-) -> (Vec<[f32; 4]>, Vec<f32>) {
-    compute_soft_vrpo_kyoku_targets_qboost(
-        rank_weights,
-        alpha,
-        is_forced,
-        v_base,
-        q_exec,
-        exec_log_probs,
-        entropies,
-        terminal_v_dp,
-        post_kyoku_table_v_dp,
-        kyoku_bootstrap_mix,
-        gamma,
-        gae_lambda,
-        0.0,
-        None,
-    )
+/// Exact `Mikiri` physical reward projection scale $C_{\text{mikiri}}(P)$:
+/// - 4-player Riichi (`P = 4`): $\frac{9\sqrt{14}}{16} \approx 2.1046827$ (`1 unit = 40.0 pt_7d`,
+///   so `alpha = 0.003` equals `0.120 pt_7d / nat`).
+/// - 3-player Sanma (`P = 3`): $\frac{12\sqrt{14}}{19} \approx 2.3627524$.
+#[inline]
+pub fn mikiri_reward_scale(num_players: u8) -> f32 {
+    let s14 = 14.0_f32.sqrt();
+    if num_players == 3 {
+        12.0 * s14 / 19.0
+    } else {
+        9.0 * s14 / 16.0
+    }
 }
 
-/// Compute step-$t$ **`Q-boosting` `Soft-VRPO`** (`arXiv:2611.35759` FTT + `NeurIPS 2026` VRPO)
-/// multi-step 4-rank return targets $G_{4,t}^{\text{VRPO},\lambda}$ (with optional off-policy
-/// Retrace($\lambda$) truncation $\rho_{t+1} = \min(1, \pi_{\text{now}}(a_{t+1}) / \pi_{\text{beh}}(a_{t+1}))$
-/// when `beh_log_probs` is supplied) and convex `Q-boosted` closed-loop QRE scalar advantages:
-/// $$\hat{A}_{4,t}^{\text{Q-boost}} = \beta_q \bigl(Q_{\text{oracle}}(s_t, a_t) - V_{\text{base}}(s_t)\bigr) + (1 - \beta_q)\bigl(G_{4,t}^{\text{VRPO},\lambda} - V_{\text{base}}(s_t)\bigr)$$
-/// $$\tilde{A}(s_t, a_t; \alpha) = \frac{\langle w, \hat{A}_{4,t}^{\text{Q-boost}}\rangle}{\text{rms}(w)} - \alpha\bigl(\max(\ln \pi_{\text{old}}(a_t \mid I_t), -12.0) + \mathcal{H}_t\bigr)$$
-#[allow(clippy::too_many_arguments)]
-pub fn compute_soft_vrpo_kyoku_targets_qboost(
+/// Project a 4-rank zero-sum advantage vector $\hat{A}_{4} \in \mathbb{R}^4$ into `Mikiri` physical
+/// scalar reward units:
+/// $$\hat{A} = C_{\text{mikiri}}(P) \cdot \frac{\langle w,\, \hat{A}_{4}\rangle}{\mathrm{rms}_P(w)}$$
+#[inline]
+pub fn project_mikiri_scalar_advantage(
     rank_weights: RankWeights,
-    alpha: f32,
-    is_forced: &[bool],
-    v_base: &[[f32; 4]],
-    q_exec: &[[f32; 4]],
-    exec_log_probs: &[f32],
-    entropies: &[f32],
-    terminal_v_dp: [f32; 4],
-    post_kyoku_table_v_dp: Option<[f32; 4]>,
-    kyoku_bootstrap_mix: f32,
+    num_players: u8,
+    adv4: &[f32; 4],
+) -> f32 {
+    let p_cnt = if num_players == 3 { 3 } else { 4 };
+    let mut dot = 0.0f32;
+    for r in 0..p_cnt {
+        dot += rank_weights.0[r] * adv4[r];
+    }
+    let rms = rank_weights.rms_for_players(num_players).max(1e-6);
+    mikiri_reward_scale(num_players) * (dot / rms)
+}
+
+/// Per-seat neural evaluation outputs across one kyoku (`T_s` frames) in seat-relative `[4_rel, 4_rank]` order.
+#[derive(Clone, Copy, Debug)]
+pub struct V2SeatKyokuEval<'a> {
+    pub v_base_rel: &'a [[[f32; 4]; 4]],
+    pub q_exec_rel: &'a [[[f32; 4]; 4]],
+    pub eval_log_probs: &'a [f32],
+    pub beh_log_probs: &'a [f32],
+}
+
+/// Whole-table neural evaluation inputs for one occurred kyoku `m` (`0..M`).
+#[derive(Clone, Copy, Debug)]
+pub struct V2TableKyokuEval<'a> {
+    /// Doubly zero-sum centered $V_{\text{table}}(S_{m+1}) \in \mathbb{R}^{4\times 4}$ for `m < M - 1` (`None` on final kyoku `m = M - 1`).
+    pub next_kyoku_table_v_all: Option<[[f32; 4]; 4]>,
+    pub ticks: &'a [V2TableTickRecord],
+    pub seat_evals: [V2SeatKyokuEval<'a>; 4],
+}
+
+/// Computed whole-table `Q-boosting` targets (`target_g16` in seat-relative `[4_rel, 4_rank]` coordinates)
+/// and projected `Mikiri`-unit raw scalar advantages (`seat_raw_advantages`) for one kyoku `m`.
+#[derive(Clone, Debug)]
+pub struct V2TableKyokuTargets {
+    pub seat_target_g16: [Vec<[[f32; 4]; 4]>; 4],
+    pub seat_raw_advantages: [Vec<f32>; 4],
+    pub g_before_tick0_abs: [[f32; 4]; 4],
+}
+
+/// Compute whole-Hanchan (`m = M - 1, ..., 0`) synchronous `table_tick` (`k = K_m - 1, ..., 0`)
+/// doubly-robust counterfactual `Q-boosting` targets (`Section 4.2.1 & 4.2.2`).
+pub fn compute_whole_table_vrpo_hanchan_targets(
+    num_players: u8,
+    rank_weights: RankWeights,
+    terminal_v_dp_all: [[f32; 4]; 4],
+    kyokus: &[V2TableKyokuEval<'_>],
+    lambda_kyoku: f32,
     gamma: f32,
     gae_lambda: f32,
-    q_boost_mix: f32,
-    beh_log_probs: Option<&[f32]>,
-) -> (Vec<[f32; 4]>, Vec<f32>) {
-    let n = is_forced.len();
-    assert_eq!(n, v_base.len());
-    assert_eq!(n, q_exec.len());
-    assert_eq!(n, exec_log_probs.len());
-    assert_eq!(n, entropies.len());
-    if let Some(blp) = beh_log_probs {
-        assert_eq!(n, blp.len());
+    sim_claim_rho_max: f32,
+    is_off_policy: bool,
+) -> Vec<V2TableKyokuTargets> {
+    let m_total = kyokus.len();
+    if m_total == 0 {
+        return Vec::new();
     }
+    let p_cnt = if num_players == 3 { 3usize } else { 4usize };
+    let lam_ky = lambda_kyoku.clamp(0.0, 1.0);
+    let ln_rho_max = sim_claim_rho_max.max(1.0).ln();
+
+    let mut out_rev: Vec<V2TableKyokuTargets> = Vec::with_capacity(m_total);
+    let mut g_before_next_kyoku_tick0 = terminal_v_dp_all;
+
+    for (m_idx, ky) in kyokus.iter().enumerate().rev() {
+        // 1. Kyoku-end boundary (`Section 4.2.1`):
+        let mut g_after = [[0.0f32; 4]; 4];
+        if m_idx + 1 == m_total {
+            for s in 0..p_cnt {
+                for r in 0..p_cnt {
+                    g_after[s][r] = terminal_v_dp_all[s][r];
+                }
+            }
+        } else if let Some(v_tbl_next) = ky.next_kyoku_table_v_all {
+            let one_minus = 1.0 - lam_ky;
+            for s in 0..p_cnt {
+                for r in 0..p_cnt {
+                    g_after[s][r] =
+                        one_minus * v_tbl_next[s][r] + lam_ky * g_before_next_kyoku_tick0[s][r];
+                }
+            }
+        } else {
+            for s in 0..p_cnt {
+                for r in 0..p_cnt {
+                    g_after[s][r] = g_before_next_kyoku_tick0[s][r];
+                }
+            }
+        }
+
+        let mut seat_target_g16: [Vec<[[f32; 4]; 4]>; 4] = std::array::from_fn(|s| {
+            let n_f = ky.seat_evals[s].v_base_rel.len();
+            vec![[[0.0f32; 4]; 4]; n_f]
+        });
+        let mut seat_raw_advantages: [Vec<f32>; 4] = std::array::from_fn(|s| {
+            let n_f = ky.seat_evals[s].v_base_rel.len();
+            vec![0.0f32; n_f]
+        });
+
+        // 2. Synchronous `table_tick` reverse trace (`k = K_m - 1 .. 0`, `Section 4.2.2`):
+        for tick in ky.ticks.iter().rev() {
+            let mut active_seats = [0usize; 4];
+            let mut m_cnt = 0usize;
+            for s in 0..p_cnt {
+                if let Some(fref) = tick.seat_frames[s]
+                    && !fref.is_forced
+                {
+                    active_seats[m_cnt] = s;
+                    m_cnt += 1;
+                }
+            }
+
+            if m_cnt == 0 {
+                // M_k == \varnothing: passive / forced frames take rotated G_after, advantage = 0.0, G_before = G_after.
+                for i in 0..p_cnt {
+                    if let Some(fref) = tick.seat_frames[i] {
+                        seat_target_g16[i][fref.frame_idx] =
+                            rotate_abs_g16_to_rel(&g_after, i as u8, p_cnt);
+                        seat_raw_advantages[i][fref.frame_idx] = 0.0;
+                    }
+                }
+                continue;
+            }
+
+            let mut v_bar_abs = [[[0.0f32; 4]; 4]; 4];
+            let mut q_exec_abs = [[[0.0f32; 4]; 4]; 4];
+            let mut delta_abs = [[[0.0f32; 4]; 4]; 4];
+            let mut delta_ll = [0.0f32; 4];
+
+            for &j in &active_seats[..m_cnt] {
+                let fi = tick.seat_frames[j].expect("active seat frame").frame_idx;
+                v_bar_abs[j] =
+                    rotate_rel_g16_to_abs(&ky.seat_evals[j].v_base_rel[fi], j as u8, p_cnt);
+                q_exec_abs[j] =
+                    rotate_rel_g16_to_abs(&ky.seat_evals[j].q_exec_rel[fi], j as u8, p_cnt);
+                for s in 0..p_cnt {
+                    for r in 0..p_cnt {
+                        delta_abs[j][s][r] = q_exec_abs[j][s][r] - v_bar_abs[j][s][r];
+                    }
+                }
+                delta_ll[j] = if is_off_policy {
+                    ky.seat_evals[j].eval_log_probs[fi] - ky.seat_evals[j].beh_log_probs[fi]
+                } else {
+                    0.0
+                };
+            }
+
+            let mut y_abs_per_seat = [[[0.0f32; 4]; 4]; 4];
+            let mut g_before = [[0.0f32; 4]; 4];
+
+            if m_cnt == 1 {
+                // Branch A: Single-player decision frame `|M_k| == 1` (`M_k = {j}`)
+                let j = active_seats[0];
+                let c_k = if is_off_policy {
+                    delta_ll[j].clamp(-20.0, 0.0).exp()
+                } else {
+                    1.0
+                };
+                y_abs_per_seat[j] = g_after;
+                for s in 0..p_cnt {
+                    for r in 0..p_cnt {
+                        g_before[s][r] = gamma
+                            * (v_bar_abs[j][s][r]
+                                + gae_lambda * c_k * (g_after[s][r] - q_exec_abs[j][s][r]));
+                    }
+                }
+            } else {
+                // Branch B: Simultaneous claim frame `|M_k| >= 2` (log-sum doubly-robust counterfactual correction)
+                let mut sum_dll = 0.0f32;
+                let mut sum_delta = [[0.0f32; 4]; 4];
+                let mut v_avg = [[0.0f32; 4]; 4];
+                let inv_m = 1.0f32 / (m_cnt as f32);
+
+                for &j in &active_seats[..m_cnt] {
+                    sum_dll += delta_ll[j];
+                    for s in 0..p_cnt {
+                        for r in 0..p_cnt {
+                            sum_delta[s][r] += delta_abs[j][s][r];
+                            v_avg[s][r] += inv_m * v_bar_abs[j][s][r];
+                        }
+                    }
+                }
+
+                for &j in &active_seats[..m_cnt] {
+                    let rho_minus_j = if is_off_policy {
+                        (sum_dll - delta_ll[j]).clamp(-20.0, ln_rho_max).exp()
+                    } else {
+                        1.0
+                    };
+                    for s in 0..p_cnt {
+                        for r in 0..p_cnt {
+                            let other_deltas = sum_delta[s][r] - delta_abs[j][s][r];
+                            y_abs_per_seat[j][s][r] = q_exec_abs[j][s][r]
+                                + rho_minus_j
+                                    * (g_after[s][r] - q_exec_abs[j][s][r] - other_deltas);
+                        }
+                    }
+                }
+
+                let rho_all = if is_off_policy {
+                    sum_dll.clamp(-20.0, ln_rho_max).exp()
+                } else {
+                    1.0
+                };
+                for s in 0..p_cnt {
+                    for r in 0..p_cnt {
+                        g_before[s][r] = gamma
+                            * (v_avg[s][r]
+                                + gae_lambda
+                                    * rho_all
+                                    * (g_after[s][r] - v_avg[s][r] - sum_delta[s][r]));
+                    }
+                }
+            }
+
+            // Store rotated `Y_{k,j}` and `Mikiri`-unit projected scalar advantages for active `j in M_k`,
+            // and store rotated `G_{before k}` for passive `i notin M_k` with a `NOOP` frame on tick `k`.
+            let mut is_in_mk = [false; 4];
+            for &j in &active_seats[..m_cnt] {
+                is_in_mk[j] = true;
+                let fi = tick.seat_frames[j].expect("active seat frame").frame_idx;
+                seat_target_g16[j][fi] = rotate_abs_g16_to_rel(&y_abs_per_seat[j], j as u8, p_cnt);
+                let mut adv4 = [0.0f32; 4];
+                for r in 0..p_cnt {
+                    adv4[r] = y_abs_per_seat[j][j][r] - v_bar_abs[j][j][r];
+                }
+                seat_raw_advantages[j][fi] =
+                    project_mikiri_scalar_advantage(rank_weights, num_players, &adv4);
+            }
+
+            for i in 0..p_cnt {
+                if !is_in_mk[i]
+                    && let Some(fref) = tick.seat_frames[i]
+                {
+                    seat_target_g16[i][fref.frame_idx] =
+                        rotate_abs_g16_to_rel(&g_before, i as u8, p_cnt);
+                    seat_raw_advantages[i][fref.frame_idx] = 0.0;
+                }
+            }
+
+            g_after = g_before;
+        }
+
+        g_before_next_kyoku_tick0 = g_after;
+        out_rev.push(V2TableKyokuTargets {
+            seat_target_g16,
+            seat_raw_advantages,
+            g_before_tick0_abs: g_after,
+        });
+    }
+
+    out_rev.reverse();
+    out_rev
+}
+
+/// Compute whole-epoch unbiased sample mean & standard deviation (`N - 1` denominator, matching
+/// PyTorch `Tensor.std(unbiased=True)`), returning `(mu_epoch, sigma_epoch, raw_std_n1)`.
+pub fn compute_unbiased_epoch_mean_std(values: &[f32]) -> (f32, f32, f32) {
+    let n = values.len();
     if n == 0 {
-        return (Vec::new(), Vec::new());
+        return (0.0, 1.0, 0.0);
     }
-
-    let mix = kyoku_bootstrap_mix.clamp(0.0, 1.0);
-    let v_end = match post_kyoku_table_v_dp {
-        Some(vt) => [
-            mix * vt[0] + (1.0 - mix) * terminal_v_dp[0],
-            mix * vt[1] + (1.0 - mix) * terminal_v_dp[1],
-            mix * vt[2] + (1.0 - mix) * terminal_v_dp[2],
-            mix * vt[3] + (1.0 - mix) * terminal_v_dp[3],
-        ],
-        None => terminal_v_dp,
-    };
-
-    let mut target_g4 = vec![[0.0f32; 4]; n];
-    target_g4[n - 1] = v_end;
-
-    for t in (0..n - 1).rev() {
-        let (gt, lt) = if is_forced[t + 1] {
-            (1.0f32, 1.0f32)
-        } else {
-            let rho_next = match beh_log_probs {
-                Some(blp) => (exec_log_probs[t + 1] - blp[t + 1]).clamp(-20.0, 0.0).exp(),
-                None => 1.0f32,
-            };
-            (gamma, gae_lambda * rho_next)
-        };
-        let next_v = v_base[t + 1];
-        let next_g = target_g4[t + 1];
-        let next_q = if is_forced[t + 1] {
-            next_v
-        } else {
-            q_exec[t + 1]
-        };
-        let mut g_cur = [0.0f32; 4];
-        for r in 0..4 {
-            g_cur[r] = gt * (next_v[r] + lt * (next_g[r] - next_q[r]));
-        }
-        target_g4[t] = g_cur;
+    let mut mean = 0.0f64;
+    let mut m2 = 0.0f64;
+    for (idx, &v) in values.iter().enumerate() {
+        let x = v as f64;
+        let delta = x - mean;
+        mean += delta / ((idx + 1) as f64);
+        let delta2 = x - mean;
+        m2 += delta * delta2;
     }
-
-    let w = rank_weights.0;
-    let rms_w = rank_weights.rms().max(1e-4);
-    let qb = q_boost_mix.clamp(0.0, 1.0);
-    let mut soft_advantages = vec![0.0f32; n];
-
-    for t in 0..n {
-        if is_forced[t] {
-            soft_advantages[t] = 0.0;
-            continue;
-        }
-        let g = target_g4[t];
-        let q = q_exec[t];
-        let vb = v_base[t];
-        let mut adv4 = [0.0f32; 4];
-        for r in 0..4 {
-            adv4[r] = qb * (q[r] - vb[r]) + (1.0 - qb) * (g[r] - vb[r]);
-        }
-        let raw_u = w[0] * adv4[0] + w[1] * adv4[1] + w[2] * adv4[2] + w[3] * adv4[3];
-        let lp_clamped = exec_log_probs[t].max(SOFT_VRPO_MIN_LOG_PROB);
-        let ent = entropies[t];
-        soft_advantages[t] = (raw_u / rms_w) - alpha * (lp_clamped + ent);
-    }
-
-    (target_g4, soft_advantages)
+    let var_n1 = if n > 1 { m2 / ((n - 1) as f64) } else { 0.0 };
+    let raw_std = var_n1.max(0.0).sqrt() as f32;
+    let sigma = raw_std.max(1e-6) + 1e-8;
+    (mean as f32, sigma, raw_std)
 }
 
-const fn default_q_boost_mix() -> f32 {
-    0.50
+const fn default_t_stable() -> usize {
+    500
 }
-
-const fn default_critic_replay_kyokus() -> usize {
-    4096
+const fn default_macro_steps() -> usize {
+    16
 }
-
-const fn default_critic_epochs_per_rollout() -> usize {
+const fn default_critic_passes() -> usize {
     2
 }
-
-const fn default_raw_score_bonus_per_10k() -> f32 {
+const fn default_critic_replay_games() -> usize {
+    8_192
+}
+const fn default_lambda_kyoku() -> f32 {
     0.25
 }
+const fn default_reverse_kl_kappa() -> f32 {
+    0.02
+}
+const fn default_sim_claim_rho_max() -> f32 {
+    4.0
+}
+const fn default_actor_lr() -> f32 {
+    1.5e-4
+}
+const fn default_critic_lr() -> f32 {
+    2.5e-4
+}
+const fn default_distill_lr() -> f32 {
+    1.2e-3
+}
+const fn default_muon_momentum() -> f32 {
+    0.95
+}
+const fn default_muon_wd() -> f32 {
+    0.01
+}
+const fn default_max_grad_norm() -> f32 {
+    1.0
+}
+const fn default_ema_decay() -> f32 {
+    0.990
+}
+const fn default_tail_ema_decay() -> f32 {
+    0.997
+}
+const fn default_tail_save_interval() -> usize {
+    10
+}
 
-/// Full configuration for `Janri v2` (`FTT + RingHistory + Soft-VRPO + TableValueHead + Muon/AdamW`).
+/// Full configuration for `Janri v2` Stage 2 Whole-Table Pure Self-Play `VRPO` (`train-v2-vrpo`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct V2VrpoConfig {
-    /// Optional `Janri v2` `.safetensors` checkpoint to initialize weights directly.
     pub init_weights_path: Option<PathBuf>,
-    /// Optional `Janri v1` Teacher `.safetensors` (e.g. `models/janri_v1_ppo.safetensors`) for
-    /// Stage A Online `Teacher -> FTT-Student` Sequence Distillation Warmup.
     pub distill_teacher_path: Option<PathBuf>,
-    /// Optional `.mjson` / `.mjson.gz` files or directories for Stage A offline sequence BC warmup.
     pub mjson_bc_paths: Vec<PathBuf>,
-    /// Number of Stage A Online Sequence Distillation / `.mjson` BC warmup epochs (`0` = skip Stage A;
-    /// immediately enters 0%-Teacher-anchor training after `epoch > distill_epochs`).
     pub distill_epochs: usize,
-    /// Number of Stage B frozen-Actor Critic warmup epochs (`freeze_actor = true`, calibrating
-    /// `Q_oracle`, `TableValueHead`, `pub_value`, and `AuxHidden` on pure FTT self-play).
-    pub warmup_critic_epochs: usize,
-    /// Total training epochs (`Stage A + Stage B + Stage C <= epochs`).
-    pub epochs: usize,
-    /// Self-play (or Teacher distillation) 4-player Hanchan games generated per epoch.
-    pub games_per_epoch: usize,
-    /// Number of whole-kyoku sequences packed per forward/backward micro-batch (`8` default on 24GB/32GB GPUs).
-    pub microbatch_kyokus: usize,
-    /// Number of micro-batches accumulated per `Muon + AdamW` optimizer step (`4` default => `32` kyokus/step).
-    pub grad_accum_steps: usize,
-    /// Number of PPO/VRPO optimization passes over each epoch's collected rollout sequences (`2` default).
-    pub ppo_epochs_per_rollout: usize,
-    /// Apply random `$S_3$` suit permutation augmentation to whole-kyoku sequences during Stage A distillation/BC.
     pub distill_suit_augment: bool,
-    /// Minimum QRE exploration temperature `\alpha` sampled log-uniformly per `(kyoku, seat)` (`0.002` default).
+    /// Stage B frozen-Actor Critic warmup epochs (`12` default).
+    pub warmup_critic_epochs: usize,
+    /// `FTT` Eq. (C.3) plateau length $T_{\text{stable}}$ (`500` default; $f(i) = \min(1, T_{\text{stable}} / i)$).
+    #[serde(default = "default_t_stable")]
+    pub t_stable: usize,
+    /// Total training epochs (`1000` default).
+    pub epochs: usize,
+    /// Self-play Hanchan games generated per epoch (`224` default).
+    pub games_per_epoch: usize,
+    /// Number of globally shuffled macro-steps per Actor/Critic pass (`16` default).
+    #[serde(default = "default_macro_steps")]
+    pub macro_steps: usize,
+    /// Number of seat-kyoku sequences packed per GPU micro-batch (`8` default on 24GB 3090 Ti; `14` on Dual 5090).
+    pub microbatch_kyokus: usize,
+    /// Actor optimization passes over Step 1 on-policy advantages (`1` default per `FTT` Appendix C).
+    pub ppo_epochs_per_rollout: usize,
+    /// Critic optimization passes in Step 2 (`2` default: Pass 1 `CriticWithPubAux`, Pass 2 `CriticOnlyNoAux`).
+    #[serde(default = "default_critic_passes")]
+    pub critic_passes: usize,
+    /// Host-RAM `V2CompactHanchanReplay` buffer capacity in full Hanchans (`8192` default, `< 100 MB` RAM).
+    #[serde(default = "default_critic_replay_games")]
+    pub critic_replay_games: usize,
+    /// Minimum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.0024` default).
     pub alpha_min: f32,
-    /// Maximum QRE exploration temperature `\alpha` sampled log-uniformly per `(kyoku, seat)` (`0.040` default).
+    /// Maximum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.0038` default).
     pub alpha_max: f32,
-    /// Soft cross-kyoku `TableValueHead` bootstrap mix during Stage C RL (`0.70` default; `0.0` during Stages A & B).
-    pub kyoku_bootstrap_mix: f32,
+    /// Fixed cross-kyoku scoreboard bootstrap parameter $\lambda_{\text{kyoku}}$ (`0.25` default, never annealed to `1.0`).
+    #[serde(default = "default_lambda_kyoku")]
+    pub lambda_kyoku: f32,
     pub gamma: f32,
     pub gae_lambda: f32,
+    /// Base PPO clipping epsilon $\varepsilon_0$ (`0.10` default, annealed as $\varepsilon_0 f(i)$).
     pub clip_eps: f32,
+    /// Reverse-KL trust-region penalty $\kappa$ inside $c_t = \mathrm{detach}(\widetilde{A}_t - \kappa \log \rho_t)$ (`0.02` default).
+    #[serde(default = "default_reverse_kl_kappa")]
+    pub reverse_kl_kappa: f32,
+    /// Simultaneous-claim counterfactual importance ratio cap $\bar{\rho}$ (`4.0` default).
+    #[serde(default = "default_sim_claim_rho_max")]
+    pub sim_claim_rho_max: f32,
     pub q_loss_coef: f32,
     pub aux_loss_coef: f32,
-    /// Convex `Q-boosting` blend weight `\beta_q \in [0, 1]` between 0-step Temporal `Q_oracle - V_base`
-    /// and multi-step `G_4^{VRPO,\lambda} - V_base` (`0.50` default).
-    #[serde(default = "default_q_boost_mix")]
-    pub q_boost_mix: f32,
-    /// Host-RAM Cross-Epoch Critic Experience Replay Buffer capacity in whole kyokus (`4096` default, `0 MB` GPU VRAM).
-    #[serde(default = "default_critic_replay_kyokus")]
-    pub critic_replay_kyokus: usize,
-    /// Frozen-Actor Critic Replay passes executed per Stage C epoch before refreshing on-policy `Q-boosting` advantages (`2` default).
-    #[serde(default = "default_critic_epochs_per_rollout")]
-    pub critic_epochs_per_rollout: usize,
-    /// Continuous zero-sum raw-score terminal reward shaping per `10,000` points above table mean (`0.25` default).
-    #[serde(default = "default_raw_score_bonus_per_10k")]
+    #[serde(default)]
     pub raw_score_bonus_per_10k: f32,
-    /// Stage A (`distill_warmup`) optimizer config.
-    pub distill_optim: V2MuonAdamwConfig,
-    /// Stage B (`critic_warmup`, `freeze_actor = true`) optimizer config.
-    pub critic_optim: V2MuonAdamwConfig,
-    /// Stage C (`soft_vrpo_rl`) optimizer config.
-    pub rl_optim: V2MuonAdamwConfig,
-    pub cooldown: RlCooldownSchedule,
+    /// Base Actor learning rate $\eta_{\text{actor}, 0}$ (`1.5e-4` default for both Actor `Muon` & `AdamW`).
+    #[serde(default = "default_actor_lr")]
+    pub actor_lr: f32,
+    /// Base Critic learning rate $\eta_{\text{critic}, 0}$ (`2.5e-4` default for both Critic `Muon` & `AdamW`).
+    #[serde(default = "default_critic_lr")]
+    pub critic_lr: f32,
+    #[serde(default = "default_distill_lr")]
+    pub distill_lr: f32,
+    #[serde(default = "default_muon_momentum")]
+    pub muon_momentum: f32,
+    /// Weight decay applied strictly to `Muon` internal block 2D matrices (`0.01` default; `AdamW` forced `0.0`).
+    #[serde(default = "default_muon_wd")]
+    pub muon_wd: f32,
+    #[serde(default = "default_max_grad_norm")]
+    pub max_grad_norm: f32,
+    /// Per-epoch fixed EMA decay during $i \le T_{\text{stable}}$ (`0.990` default).
+    #[serde(default = "default_ema_decay")]
+    pub ema_decay: f32,
+    /// Per-epoch fixed EMA decay during $i > T_{\text{stable}}$ annealing tail (`0.997` default).
+    #[serde(default = "default_tail_ema_decay")]
+    pub tail_ema_decay: f32,
+    /// Epoch interval for exporting `tail_epoch_*.safetensors` when $i > T_{\text{stable}}$ (`10` default).
+    #[serde(default = "default_tail_save_interval")]
+    pub tail_save_interval: usize,
     pub ruleset_mix: RulesetMixConfig,
-    /// `OpponentLeague` PFSP seat assignment (`self_play_seat_prob = 0.80` -> `~20%` PFSP historical snapshots).
     pub seat_assignment: SeatAssignmentConfig,
     pub league_snapshot_interval: usize,
     pub max_league_snapshots: usize,
-    /// Optional baseline examiner `.safetensors` (e.g. `models/janri_v1_ppo.safetensors`) placed in `OpponentLeague`.
     pub examiner_weights_path: Option<PathBuf>,
     pub examiner_retire_epochs: Option<usize>,
     pub model_config: ModelConfig,
     pub use_cuda: bool,
     pub cuda_device: usize,
-    /// Optional multi-GPU device list (e.g. `[0, 1]`) for synchronous data-parallel `no_grad`
-    /// VRPO target evaluation and `v2_accum_seq_microbatch` gradient accumulation.
     #[serde(default)]
     pub cuda_devices: Vec<usize>,
     pub use_bf16: bool,
@@ -301,7 +504,6 @@ pub struct V2VrpoConfig {
     pub worker_sync_every: usize,
     pub allow_pure_cpu_smoke: bool,
     pub seed: u64,
-    /// Optional fixed `.safetensors` anchor (e.g. `models/janri_v1_ppo.safetensors`) for periodic cross-gen `eval-duplicate`.
     pub eval_anchor_path: Option<PathBuf>,
     pub eval_interval: usize,
     pub eval_wall_sets: usize,
@@ -310,40 +512,19 @@ pub struct V2VrpoConfig {
     pub resume: bool,
     pub resume_dir: Option<PathBuf>,
     pub save_dir: Option<PathBuf>,
-    pub tail_fraction: f32,
     pub output_dtype: SafetensorsDtype,
     pub strip_oracle_critic_on_output: bool,
     pub output_path: PathBuf,
+    /// Optional Gate 4 state-lock verification toggle recording `Q_oracle` SHA-256 hashes before/after Step 1.
+    #[serde(default)]
+    pub verify_epoch_state_locks: bool,
 }
 
 impl V2VrpoConfig {
-    /// Damped 3-player Sanma `Soft-VRPO` default configuration designed for `4P -> 3P` cross-mode
-    /// transfer (`muon_lr = 4.0e-5`, `adamw_actor_lr = 2.2e-5`, `45%` PFSP historical league cohort `4`,
-    /// `ema_decay = 0.9998`, `worker_sync_every = 2`, and `warmup_critic_epochs = 5`).
+    /// 3-player Sanma Whole-Table `VRPO` default configuration.
     pub fn sanma_damped_default() -> Self {
-        let mut rl_optim = V2MuonAdamwConfig::soft_vrpo_rl();
-        rl_optim.muon_lr = 4.0e-5;
-        rl_optim.muon_critic_lr = 1.2e-4;
-        rl_optim.adamw_actor_lr = 2.2e-5;
-        rl_optim.ema_decay = 0.9998;
-
-        let cooldown = RlCooldownSchedule {
-            ema_decay: 0.9998,
-            ..RlCooldownSchedule::default()
-        };
-
-        let mut seat_assignment = SeatAssignmentConfig::v2_vrpo();
-        seat_assignment.self_play_seat_prob = 0.55; // 45% PFSP historical snapshots
-        seat_assignment.active_cohort_size = 4;
-
         Self {
-            warmup_critic_epochs: 5,
-            rl_optim,
-            cooldown,
             ruleset_mix: RulesetMixConfig::v2_sanma_multi_ruleset(),
-            seat_assignment,
-            max_league_snapshots: 24,
-            worker_sync_every: 2,
             model_config: ModelConfig::v2_sanma_default(),
             eval_rulesets: vec![
                 (
@@ -367,40 +548,54 @@ impl V2VrpoConfig {
 
 impl Default for V2VrpoConfig {
     fn default() -> Self {
+        let pure_self_play_seats = SeatAssignmentConfig {
+            self_play_seat_prob: 1.0,
+            pfsp_power: 2.0,
+            min_learner_seats: 4,
+            examiner_floor_prob: 0.0,
+            active_cohort_size: 2,
+        };
         Self {
             init_weights_path: None,
             distill_teacher_path: None,
             mjson_bc_paths: Vec::new(),
             distill_epochs: 0,
-            warmup_critic_epochs: 1,
-            epochs: 100,
-            games_per_epoch: 32,
-            microbatch_kyokus: 8,
-            grad_accum_steps: 4,
-            ppo_epochs_per_rollout: 2,
             distill_suit_augment: true,
-            alpha_min: 0.002,
-            alpha_max: 0.040,
-            kyoku_bootstrap_mix: 0.70,
+            warmup_critic_epochs: 12,
+            t_stable: 500,
+            epochs: 1_000,
+            games_per_epoch: 224,
+            macro_steps: 16,
+            microbatch_kyokus: 8,
+            ppo_epochs_per_rollout: 1,
+            critic_passes: 2,
+            critic_replay_games: 8_192,
+            alpha_min: 0.0024,
+            alpha_max: 0.0038,
+            lambda_kyoku: 0.25,
             gamma: 1.0,
             gae_lambda: 0.95,
-            clip_eps: 0.18,
+            clip_eps: 0.10,
+            reverse_kl_kappa: 0.02,
+            sim_claim_rho_max: 4.0,
             q_loss_coef: 1.0,
             aux_loss_coef: 0.25,
-            q_boost_mix: 0.50,
-            critic_replay_kyokus: 4096,
-            critic_epochs_per_rollout: 2,
-            raw_score_bonus_per_10k: 0.25,
-            distill_optim: V2MuonAdamwConfig::distill_warmup(),
-            critic_optim: V2MuonAdamwConfig::critic_warmup(),
-            rl_optim: V2MuonAdamwConfig::soft_vrpo_rl(),
-            cooldown: RlCooldownSchedule::default(),
+            raw_score_bonus_per_10k: 0.0,
+            actor_lr: 1.5e-4,
+            critic_lr: 2.5e-4,
+            distill_lr: 1.2e-3,
+            muon_momentum: 0.95,
+            muon_wd: 0.01,
+            max_grad_norm: 1.0,
+            ema_decay: 0.990,
+            tail_ema_decay: 0.997,
+            tail_save_interval: 10,
             ruleset_mix: RulesetMixConfig::v2_multi_ruleset(),
-            seat_assignment: SeatAssignmentConfig::v2_vrpo(),
-            league_snapshot_interval: 10,
+            seat_assignment: pure_self_play_seats,
+            league_snapshot_interval: 0,
             max_league_snapshots: 10,
             examiner_weights_path: None,
-            examiner_retire_epochs: Some(80),
+            examiner_retire_epochs: None,
             model_config: ModelConfig::v2_default(),
             use_cuda: false,
             cuda_device: 0,
@@ -412,23 +607,31 @@ impl Default for V2VrpoConfig {
             allow_pure_cpu_smoke: false,
             seed: 20261218,
             eval_anchor_path: None,
-            eval_interval: 25,
-            eval_wall_sets: 32,
+            eval_interval: 100,
+            eval_wall_sets: 125,
             eval_rulesets: vec![
                 (
                     "tenhou-hanchan".to_string(),
                     RulesetConfig::tenhou_hanchan(),
                 ),
+                (
+                    "riichi-dev-openskill".to_string(),
+                    RulesetConfig::riichi_dev_openskill(),
+                ),
+                (
+                    "mahjong-soul".to_string(),
+                    RulesetConfig::mahjong_soul_hanchan(),
+                ),
                 ("m-league".to_string(), RulesetConfig::m_league()),
             ],
-            checkpoint_interval: 5,
+            checkpoint_interval: 10,
             resume: false,
             resume_dir: None,
             save_dir: None,
-            tail_fraction: 0.15,
-            output_dtype: SafetensorsDtype::BF16,
+            output_dtype: SafetensorsDtype::F32,
             strip_oracle_critic_on_output: true,
             output_path: PathBuf::from("models/janri_v2_ftt.safetensors"),
+            verify_epoch_state_locks: false,
         }
     }
 }
@@ -445,10 +648,14 @@ pub struct V2VrpoReport {
     pub total_optim_steps: usize,
     pub initial_metrics: V2TrainMetrics,
     pub final_metrics: V2TrainMetrics,
-    /// Mean policy entropy on low-`\alpha` kyokus (`\alpha < \sqrt{\alpha_{min}\alpha_{max}}`) in the latest RL epoch.
+    pub last_adv_std_raw: f32,
+    pub last_adv_std_norm: f32,
+    pub last_macro_step1_clip_frac: f32,
+    pub last_macro_steps_2_to_m_clip_frac: f32,
     pub low_alpha_entropy: f32,
-    /// Mean policy entropy on high-`\alpha` kyokus (`\alpha >= \sqrt{\alpha_{min}\alpha_{max}}`) in the latest RL epoch.
     pub high_alpha_entropy: f32,
+    pub last_pre_step1_q_oracle_hash: Option<String>,
+    pub last_post_step1_q_oracle_hash: Option<String>,
     pub tail_checkpoints_saved: Vec<PathBuf>,
     pub output_path: PathBuf,
 }
@@ -478,12 +685,31 @@ fn from_legacy_rl_metrics(m: RlStepMetrics) -> V2TrainMetrics {
         clip_fraction: m.clip_fraction,
         top1_acc: 0.0,
         grad_norm: m.grad_norm,
+        critic_grad_norm: 0.0,
     }
 }
 
-/// Evaluate `P`-seat (`4`-seat × `4`-rank in 4P; `3`-seat × `3`-rank with `r=3` locked `0.0` in 3P Sanma)
+/// Compute a deterministic SHA-256 digest over all `ftt.q_oracle.*` tensor names, shapes, and raw
+/// IEEE-754 `f32` bytes (used by Gate 4 state-lock assertions).
+pub fn hash_v2_q_oracle_tensors(weights: &JanriWeights) -> String {
+    let mut raw_bytes: Vec<u8> = Vec::with_capacity(1024 * 1024);
+    for pt in &weights.tensors {
+        if pt.name.starts_with("ftt.q_oracle.") {
+            raw_bytes.extend_from_slice(pt.name.as_bytes());
+            for &d in &pt.shape {
+                raw_bytes.extend_from_slice(&(d as u64).to_le_bytes());
+            }
+            for &v in &pt.data {
+                raw_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    sha256_hex(&raw_bytes)
+}
+
+/// Evaluate `P`-seat (`4`-seat × `4`-rank in 4P; `3`-seat × `3`-rank with `abs=3` & `r=3` locked `0.0` in 3P Sanma)
 /// doubly-zero-sum centered `TableValueHead` predictions across inter-kyoku scoreboard boundaries.
-fn eval_centered_4seat_table_boundaries(
+pub fn eval_centered_4seat_table_boundaries(
     engine: &InferenceEngine,
     quads: &[[[f32; TABLE_OBS_DIM]; 4]],
     rws: &[RankWeights],
@@ -504,7 +730,6 @@ fn eval_centered_4seat_table_boundaries(
         for chunk in raw.as_chunks::<3>().0 {
             let mut centered = [[0.0f32; 4]; 4];
             let inv3 = 1.0f32 / 3.0f32;
-            // 1) Zero-sum each active seat's first 3 ranks and lock 4th rank `r=3` to `0.0`.
             for s in 0..3 {
                 let row_mean = (chunk[s][0] + chunk[s][1] + chunk[s][2]) * inv3;
                 centered[s][0] = chunk[s][0] - row_mean;
@@ -512,7 +737,6 @@ fn eval_centered_4seat_table_boundaries(
                 centered[s][2] = chunk[s][2] - row_mean;
                 centered[s][3] = 0.0;
             }
-            // 2) Zero-sum each of the 3 active ranks across the 3 active seats (`0..3`).
             for r in 0..3 {
                 let col_mean = (centered[0][r] + centered[1][r] + centered[2][r]) * inv3;
                 for row in &mut centered[..3] {
@@ -533,21 +757,18 @@ fn eval_centered_4seat_table_boundaries(
     let raw = engine.forward_table_values(&flat_obs, &flat_rws);
     let mut out = Vec::with_capacity(quads.len());
     for chunk in raw.as_chunks::<4>().0 {
-        let mut col_mean = [0.0f32; 4];
-        for row in chunk {
-            for r in 0..4 {
-                col_mean[r] += 0.25 * row[r];
-            }
-        }
         let mut centered = [[0.0f32; 4]; 4];
         for s in 0..4 {
+            let row_mean = 0.25 * (chunk[s][0] + chunk[s][1] + chunk[s][2] + chunk[s][3]);
             for r in 0..4 {
-                centered[s][r] = chunk[s][r] - col_mean[r];
+                centered[s][r] = chunk[s][r] - row_mean;
             }
-            let row_mean =
-                0.25 * (centered[s][0] + centered[s][1] + centered[s][2] + centered[s][3]);
-            for cell in &mut centered[s] {
-                *cell -= row_mean;
+        }
+        for r in 0..4 {
+            let col_mean =
+                0.25 * (centered[0][r] + centered[1][r] + centered[2][r] + centered[3][r]);
+            for s in 0..4 {
+                centered[s][r] -= col_mean;
             }
         }
         out.push(centered);
@@ -555,7 +776,39 @@ fn eval_centered_4seat_table_boundaries(
     out
 }
 
-/// Pack a slice of `[&V2KyokuRecord]` into a padded `[B_seq, T_pad]` [`V2SeqEvalMicroBatch`].
+/// Partition a length-sorted sequence slice (`0..total`) into `(start, end)` microbatch ranges
+/// bounded by BOTH `max_seqs` (`mb_size`) AND `max_padded_frames` (`mb_size * 96`) so ultra-long
+/// `140+`-frame multi-claim kyokus never blow up GPU VRAM while `V2GlobalDenoms` keeps gradients exact.
+fn bounded_seq_microbatch_ranges<F: Fn(usize) -> usize>(
+    total: usize,
+    frame_len_at: F,
+    max_seqs: usize,
+) -> Vec<(usize, usize)> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let cap_seqs = max_seqs.max(1);
+    let cap_frames = cap_seqs.saturating_mul(96).max(96);
+    let mut ranges = Vec::with_capacity(total.div_ceil(cap_seqs));
+    let mut start = 0usize;
+    while start < total {
+        let mut end = start + 1;
+        let mut max_t = frame_len_at(start).max(1);
+        while end < total && (end - start) < cap_seqs {
+            let cand_max_t = max_t.max(frame_len_at(end).max(1));
+            if (end - start + 1).saturating_mul(cand_max_t) > cap_frames {
+                break;
+            }
+            max_t = cand_max_t;
+            end += 1;
+        }
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
+}
+
+/// Pack a slice of non-empty `[&V2KyokuRecord]` into a padded `[B_seq, T_pad]` [`V2SeqEvalMicroBatch`].
 fn pack_v2_seq_eval_microbatch(kyokus: &[&V2KyokuRecord]) -> V2SeqEvalMicroBatch {
     let b = kyokus.len();
     let t_max = kyokus
@@ -569,14 +822,17 @@ fn pack_v2_seq_eval_microbatch(kyokus: &[&V2KyokuRecord]) -> V2SeqEvalMicroBatch
     let cont_stride = V2_NUM_ENTITIES * V2_CONT_DIM;
 
     let mut seq_lens = Vec::with_capacity(b);
-    let mut cells_i16 = vec![-1i16; bt * cells_stride];
+    let mut cells_i16 = vec![V2_ABSENT_CELL; bt * cells_stride];
     let mut cont_f32 = vec![0.0f32; bt * cont_stride];
     let mut alphas_f32 = vec![V2_DEFAULT_EVAL_ALPHA; bt];
     let mut delta_w_f32 = Vec::with_capacity(b * 4);
     let mut legal_masks_u64 = vec![0u64; bt * 11];
+    for i in 0..bt {
+        legal_masks_u64[i * 11 + 10] = 1u64 << (683 - 640);
+    }
     let mut executed_actions = vec![V2Action::NOOP.0 as i64; bt];
-    let mut ora_sp = vec![0.0f32; bt * ORACLE_SPATIAL_FLOATS];
-    let mut ora_gl = vec![0.0f32; bt * ORACLE_GLOBAL_DIM];
+    let mut ora_sp = vec![0.0f32; bt * V2_ORACLE_SPATIAL_FLOATS];
+    let mut ora_gl = vec![0.0f32; bt * V2_ORACLE_GLOBAL_DIM];
 
     for (bi, ky) in kyokus.iter().enumerate() {
         seq_lens.push(ky.frames.len() as i32);
@@ -595,9 +851,9 @@ fn pack_v2_seq_eval_microbatch(kyokus: &[&V2KyokuRecord]) -> V2SeqEvalMicroBatch
             legal_masks_u64[idx * 11..(idx + 1) * 11].copy_from_slice(&fr.legal_mask.0);
             executed_actions[idx] = fr.executed_action.0 as i64;
             if let Some(ref ora) = fr.ora_obs {
-                ora_sp[idx * ORACLE_SPATIAL_FLOATS..(idx + 1) * ORACLE_SPATIAL_FLOATS]
+                ora_sp[idx * V2_ORACLE_SPATIAL_FLOATS..(idx + 1) * V2_ORACLE_SPATIAL_FLOATS]
                     .copy_from_slice(&ora.spatial);
-                ora_gl[idx * ORACLE_GLOBAL_DIM..(idx + 1) * ORACLE_GLOBAL_DIM]
+                ora_gl[idx * V2_ORACLE_GLOBAL_DIM..(idx + 1) * V2_ORACLE_GLOBAL_DIM]
                     .copy_from_slice(&ora.global);
             }
         }
@@ -618,160 +874,435 @@ fn pack_v2_seq_eval_microbatch(kyokus: &[&V2KyokuRecord]) -> V2SeqEvalMicroBatch
     }
 }
 
-/// Unified kyoku trajectory handle stored in `epoch_kyokus` and `critic_replay_buf`:
-/// - `Compact`: `264 B` action-stream handle ([`V2CompactSeatKyoku`]) materialized on the fly
-///   across multi-core Rayon threads per micro-batch sub-window (`> 900x` RAM reduction).
-/// - `CachedCompact`: transient intra-epoch materialized record paired with its `264 B` compact
-///   handle so multi-pass Step ①/②/③ optimization reuses the 16-yaku shanten DP features with zero
-///   redundant CPU work, then strips `record` in O(1) before entering `critic_replay_buf`.
-/// - `Expanded`: pre-materialized [`V2KyokuRecord`] used only for Stage A teacher distillation / `.mjson` BC.
-#[allow(clippy::large_enum_variant)]
-enum V2ReplayableKyoku {
-    Compact(V2CompactSeatKyoku),
-    CachedCompact {
-        compact: V2CompactSeatKyoku,
-        record: Box<V2KyokuRecord>,
-    },
-    Expanded(Box<V2KyokuRecord>),
+/// Flat scalar targets for Step 1 (`ActorOnly`): stores strictly `old_log_probs` and standardized
+/// `tilde_advantages` (`~0.5 KB/seat-kyoku`, `< 5 MB` across `224` Hanchans).
+struct FlatActorSeatTargets {
+    is_forced: Box<[bool]>,
+    old_log_probs: Box<[f32]>,
+    tilde_advantages: Box<[f32]>,
 }
 
-impl V2ReplayableKyoku {
-    #[inline]
-    fn frame_len(&self) -> usize {
-        match self {
-            Self::Compact(c) | Self::CachedCompact { compact: c, .. } => c.frame_count as usize,
-            Self::Expanded(e) => e.frames.len(),
-        }
-    }
-
-    #[inline]
-    fn game_id(&self) -> u64 {
-        match self {
-            Self::Compact(c) | Self::CachedCompact { compact: c, .. } => c.game_id,
-            Self::Expanded(e) => e.game_id,
-        }
-    }
-
-    #[inline]
-    fn seat(&self) -> u8 {
-        match self {
-            Self::Compact(c) | Self::CachedCompact { compact: c, .. } => c.seat,
-            Self::Expanded(e) => e.seat,
-        }
-    }
-
-    #[inline]
-    fn kyoku_seq(&self) -> u16 {
-        match self {
-            Self::Compact(c) | Self::CachedCompact { compact: c, .. } => c.kyoku_seq,
-            Self::Expanded(e) => e.kyoku_seq,
-        }
-    }
-
-    #[inline]
-    fn rank_weights(&self) -> RankWeights {
-        match self {
-            Self::Compact(c) | Self::CachedCompact { compact: c, .. } => c.rank_weights,
-            Self::Expanded(e) => e.rank_weights,
-        }
-    }
-
-    #[inline]
-    fn post_kyoku_table_obs_4seat(&self) -> Option<[[f32; TABLE_OBS_DIM]; 4]> {
-        match self {
-            Self::Compact(c) | Self::CachedCompact { compact: c, .. } => {
-                c.post_kyoku_table_obs_4seat.as_deref().copied()
-            }
-            Self::Expanded(e) => e.post_kyoku_table_obs_4seat,
-        }
-    }
-
-    #[inline]
-    fn materialize_cow(&self) -> Cow<'_, V2KyokuRecord> {
-        match self {
-            Self::Compact(c) => Cow::Owned(c.materialize()),
-            Self::CachedCompact { record, .. } => Cow::Borrowed(record.as_ref()),
-            Self::Expanded(e) => Cow::Borrowed(e.as_ref()),
-        }
-    }
-
-    fn populate_transient_cache(&mut self) {
-        if let Self::Compact(c) = self {
-            let rec = Box::new(c.materialize());
-            let compact = c.clone();
-            *self = Self::CachedCompact {
-                compact,
-                record: rec,
-            };
-        }
-    }
-
-    fn clone_with_transient_cache(&self) -> Self {
-        match self {
-            Self::Compact(c) => Self::CachedCompact {
-                compact: c.clone(),
-                record: Box::new(c.materialize()),
-            },
-            Self::CachedCompact { compact, record } => Self::CachedCompact {
-                compact: compact.clone(),
-                record: record.clone(),
-            },
-            Self::Expanded(e) => Self::Expanded(e.clone()),
-        }
-    }
-
-    #[inline]
-    fn into_compact_storage(self) -> Self {
-        match self {
-            Self::CachedCompact { compact, .. } => Self::Compact(compact),
-            other => other,
-        }
-    }
+/// Flat scalar targets for Step 2 (`CriticWithPubAux` / `CriticOnlyNoAux`): stores `target_g16`
+/// and sparse legal-only $\pi_{\text{new}}$ (`~3 KB/seat-kyoku`, `< 25 MB` across `224` Hanchans).
+struct FlatCriticSeatTargets {
+    target_g16: Box<[[[f32; 4]; 4]]>,
+    legal_pi_new: Box<[f32]>,
 }
 
-/// Bound the transient intra-epoch materialized-kyoku cache to `<= 25%` of currently available
-/// physical host RAM (`/proc/meminfo` `MemAvailable`, `~450 KB/kyoku`, clamped to `[2_048, 24_576]`):
-/// eliminates redundant CPU 16-yaku shanten DP replays across Step ①/②/③ while ensuring large
-/// paper-scale `2,500`-Hanchan epochs (`85,500` kyokus) never exceed `~6–7 GiB` transient RAM.
-fn intra_epoch_materialization_budget_kyokus() -> usize {
-    if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
-        for line in meminfo.lines() {
-            if let Some(rest) = line.strip_prefix("MemAvailable:")
-                && let Some(kb_str) = rest.split_whitespace().next()
-                && let Ok(avail_kb) = kb_str.parse::<u64>()
-            {
-                let budget_kb = avail_kb / 4;
-                let max_kyokus = (budget_kb / 450) as usize;
-                return max_kyokus.clamp(2_048, 24_576);
-            }
-        }
-    }
-    8_192
+#[derive(Clone, Copy, Debug)]
+struct SeatKyokuRef {
+    h_idx: usize,
+    k_idx: usize,
+    seat: u8,
+    frame_count: u16,
 }
 
-struct EvalKyokuMeta {
-    alpha: f32,
+#[derive(Clone, Copy, Debug)]
+struct TableScoreboardSample {
+    table_obs: [f32; TABLE_OBS_DIM],
+    delta_w: [f32; 4],
     terminal_v_dp: [f32; 4],
-    is_forced: Vec<bool>,
-    legal_masks: Vec<V2LegalMask>,
-    worker_old_lps: Vec<f32>,
 }
 
-/// Sparse per-kyoku VRPO target bundle (`~2.8 KB/kyoku` instead of `150.5 KB/kyoku`):
-/// stores `old_probs` strictly for legal actions (`fr.legal_mask.iter()`) since illegal entries are exact `0.0`.
-struct PreparedKyokuTargets {
-    legal_old_probs: Vec<f32>,
-    old_log_probs: Vec<f32>,
-    target_g4: Vec<[f32; 4]>,
-    soft_advantages: Vec<f32>,
+enum EvaluatedPassTargets {
+    Actor {
+        per_hanchan: Vec<Vec<[Option<FlatActorSeatTargets>; 4]>>,
+        sigma_epoch: f32,
+        raw_adv_std: f32,
+        norm_adv_std: f32,
+        low_alpha_ent: Option<f32>,
+        high_alpha_ent: Option<f32>,
+    },
+    Critic {
+        per_hanchan: Vec<Vec<[Option<FlatCriticSeatTargets>; 4]>>,
+    },
 }
 
-/// Pack a slice of `(kyoku, Option<&PreparedKyokuTargets>)` into a [`V2SeqTrainMicroBatch`].
-/// When `is_distill_mode == true`, populates `target_policy_probs` from `frame.teacher_policy_probs`;
-/// otherwise scatters sparse `legal_old_probs` and populates `old_log_probs`, `target_g4`, and `soft_advantages` for `Soft-VRPO`.
-fn pack_v2_seq_train_microbatch(
-    items: &[(&V2KyokuRecord, Option<&PreparedKyokuTargets>)],
-    is_distill_mode: bool,
+/// Stream-evaluate `hanchans` in bounded `16`-Hanchan chunks (`< 250 MB` transient RAM),
+/// running `v2_eval_sequences_no_grad` across all GPUs and executing synchronous whole-table
+/// `compute_whole_table_vrpo_hanchan_targets` (`is_off_policy = false` only for pure 4-seat
+/// synchronous on-policy Step 1 Actor; automatically upgrades to `is_off_policy = true` for
+/// Step 2 Critic, `worker_sync_every > 1`, or any Hanchan containing `!is_learner` seats).
+fn evaluate_hanchans_vrpo_streaming(
+    hanchans: &[Arc<V2CompactHanchanReplay>],
+    table_value_eng: &InferenceEngine,
+    trainer: &TrainEngine,
+    replicas: &[TrainEngine],
+    all_train_engines: &[&TrainEngine],
+    num_players: u8,
+    mb_size: usize,
+    lambda_kyoku: f32,
+    gamma: f32,
+    gae_lambda: f32,
+    sim_claim_rho_max: f32,
+    for_critic_pass: bool,
+    force_off_policy: bool,
+    alpha_split: f32,
+) -> EvaluatedPassTargets {
+    let n_games = hanchans.len();
+    let p_cnt = if num_players == 3 { 3usize } else { 4usize };
+
+    // 1. Batch-evaluate all inter-kyoku scoreboard boundaries `S_{m+1}` (`m + 1 in 1..M`) in one fast call!
+    let mut boundary_quads: Vec<[[f32; TABLE_OBS_DIM]; 4]> = Vec::with_capacity(n_games * 11);
+    let mut boundary_rws: Vec<RankWeights> = Vec::with_capacity(n_games * 11);
+    let mut game_boundary_offsets: Vec<usize> = Vec::with_capacity(n_games);
+
+    for hc in hanchans {
+        game_boundary_offsets.push(boundary_quads.len());
+        for nk in hc.kyokus.iter().skip(1) {
+            boundary_quads.push(nk.start_table_obs_4seat);
+            boundary_rws.push(hc.rules.rank_weights);
+        }
+    }
+    let centered_boundaries = eval_centered_4seat_table_boundaries(
+        table_value_eng,
+        &boundary_quads,
+        &boundary_rws,
+        num_players,
+    );
+
+    for rep in replicas {
+        rep.v2_sync_weights_from(trainer);
+    }
+    let num_gpus = all_train_engines.len().max(1);
+
+    let mut actor_storage: Vec<Vec<[Option<FlatActorSeatTargets>; 4]>> = if !for_critic_pass {
+        hanchans
+            .iter()
+            .map(|hc| (0..hc.kyokus.len()).map(|_| [None, None, None, None]).collect())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut critic_storage: Vec<Vec<[Option<FlatCriticSeatTargets>; 4]>> = if for_critic_pass {
+        hanchans
+            .iter()
+            .map(|hc| (0..hc.kyokus.len()).map(|_| [None, None, None, None]).collect())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut all_active_raw_advs: Vec<f32> = Vec::new();
+    let mut lo_ent_sum = 0.0f64;
+    let mut lo_ent_cnt = 0usize;
+    let mut hi_ent_sum = 0.0f64;
+    let mut hi_ent_cnt = 0usize;
+
+    // 2. Process Hanchans in bounded 16-game chunks so expanded `MaterializedV2TableKyoku`s are freed immediately!
+    const HANCHAN_EVAL_CHUNK: usize = 16;
+    for chunk_start in (0..n_games).step_by(HANCHAN_EVAL_CHUNK) {
+        let chunk_end = (chunk_start + HANCHAN_EVAL_CHUNK).min(n_games);
+        let chunk_slice = &hanchans[chunk_start..chunk_end];
+
+        // Materialize all table-kyokus in this 16-game chunk in parallel (strictly 1 DP per active seat per tick!)
+        let mut jobs: Vec<(usize, usize)> = Vec::with_capacity(chunk_slice.len() * 12);
+        for (local_h, hc) in chunk_slice.iter().enumerate() {
+            for m in 0..hc.kyokus.len() {
+                jobs.push((local_h, m));
+            }
+        }
+        let materialized_flat: Vec<(usize, usize, MaterializedV2TableKyoku)> = jobs
+            .into_par_iter()
+            .map(|(lh, m)| {
+                let mat = chunk_slice[lh].materialize_table_kyoku(m, true, false);
+                (lh, m, mat)
+            })
+            .collect();
+
+        let mut chunk_mats: Vec<Vec<Option<MaterializedV2TableKyoku>>> = chunk_slice
+            .iter()
+            .map(|hc| (0..hc.kyokus.len()).map(|_| None).collect())
+            .collect();
+        for (lh, m, mat) in materialized_flat {
+            chunk_mats[lh][m] = Some(mat);
+        }
+
+        // Collect all non-empty active V2 seat sequences `(lh, m, s)` sorted by frame length for tight GPU eval
+        let mut seq_keys: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (lh, hc) in chunk_slice.iter().enumerate() {
+            let p_h = hc.rules.active_players();
+            for m in 0..hc.kyokus.len() {
+                let mat = chunk_mats[lh][m].as_ref().unwrap();
+                for s in 0..p_h {
+                    if hc.is_v2_seat[s] {
+                        let flen = mat.seat_kyokus[s].frames.len();
+                        if flen > 0 {
+                            seq_keys.push((lh, m, s, flen));
+                        }
+                    }
+                }
+            }
+        }
+        seq_keys.sort_by_key(|&(_, _, _, flen)| flen);
+
+        let eval_mb_ranges =
+            bounded_seq_microbatch_ranges(seq_keys.len(), |i| seq_keys[i].3, mb_size.max(1));
+        let key_chunks: Vec<&[(usize, usize, usize, usize)]> = eval_mb_ranges
+            .into_iter()
+            .map(|(a, b)| &seq_keys[a..b])
+            .collect();
+        let eval_mbs: Vec<V2SeqEvalMicroBatch> = key_chunks
+            .par_iter()
+            .map(|kc| {
+                let refs: Vec<&V2KyokuRecord> = kc
+                    .iter()
+                    .map(|&(lh, m, s, _)| &chunk_mats[lh][m].as_ref().unwrap().seat_kyokus[s])
+                    .collect();
+                pack_v2_seq_eval_microbatch(&refs)
+            })
+            .collect();
+
+        let eval_outs: Vec<_> = if num_gpus == 1 || eval_mbs.len() <= 1 {
+            eval_mbs
+                .iter()
+                .map(|mb| trainer.v2_eval_sequences_no_grad(mb))
+                .collect()
+        } else {
+            let per_gpu: Vec<Vec<(usize, _)>> = std::thread::scope(|sc| {
+                let mut handles = Vec::with_capacity(num_gpus);
+                for (g_idx, &eng) in all_train_engines.iter().enumerate() {
+                    let mbs_ref = &eval_mbs;
+                    handles.push(sc.spawn(move || {
+                        let mut local = Vec::new();
+                        for (mb_i, mb) in mbs_ref.iter().enumerate() {
+                            if mb_i % num_gpus == g_idx {
+                                local.push((mb_i, eng.v2_eval_sequences_no_grad(mb)));
+                            }
+                        }
+                        local
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut ordered: Vec<Option<_>> = (0..eval_mbs.len()).map(|_| None).collect();
+            for glist in per_gpu {
+                for (mb_i, out) in glist {
+                    ordered[mb_i] = Some(out);
+                }
+            }
+            ordered.into_iter().map(|x| x.unwrap()).collect()
+        };
+
+        // Unpack per-seat `[T_s, 4, 4]` `v_base`, `q_exec`, `eval_log_probs`, and sparse `legal_pi`
+        struct UnpackedSeatEval {
+            v_base_rel: Vec<[[f32; 4]; 4]>,
+            q_exec_rel: Vec<[[f32; 4]; 4]>,
+            eval_log_probs: Vec<f32>,
+            beh_log_probs: Vec<f32>,
+            legal_pi_new: Vec<f32>,
+        }
+        let mut unpacked: Vec<Vec<[Option<UnpackedSeatEval>; 4]>> = chunk_slice
+            .iter()
+            .map(|hc| (0..hc.kyokus.len()).map(|_| [None, None, None, None]).collect())
+            .collect();
+
+        for ((kc, mb), out) in key_chunks.iter().zip(eval_mbs.iter()).zip(eval_outs.iter()) {
+            let t_max = mb.max_seq_len;
+            for (bi, &(lh, m, s, flen)) in kc.iter().enumerate() {
+                let ky_rec = &chunk_mats[lh][m].as_ref().unwrap().seat_kyokus[s];
+                let mut v_base_rel = Vec::with_capacity(flen);
+                let mut q_exec_rel = Vec::with_capacity(flen);
+                let mut eval_log_probs = Vec::with_capacity(flen);
+                let mut beh_log_probs = Vec::with_capacity(flen);
+                let mut legal_pi_new = if for_critic_pass {
+                    Vec::with_capacity(flen * 12)
+                } else {
+                    Vec::new()
+                };
+
+                for (ti, fr) in ky_rec.frames.iter().enumerate() {
+                    let flat_i = bi * t_max + ti;
+                    let mut vb = [[0.0f32; 4]; 4];
+                    let mut qe = [[0.0f32; 4]; 4];
+                    let vb_src = &out.v_base[flat_i * 16..(flat_i + 1) * 16];
+                    let qe_src = &out.q_exec[flat_i * 16..(flat_i + 1) * 16];
+                    for rel in 0..4 {
+                        vb[rel].copy_from_slice(&vb_src[rel * 4..(rel + 1) * 4]);
+                        qe[rel].copy_from_slice(&qe_src[rel * 4..(rel + 1) * 4]);
+                    }
+                    v_base_rel.push(vb);
+                    q_exec_rel.push(qe);
+                    eval_log_probs.push(out.exec_log_probs[flat_i]);
+                    beh_log_probs.push(fr.worker_old_log_prob);
+
+                    if for_critic_pass {
+                        let pi_slice =
+                            &out.old_probs[flat_i * NUM_V2_ACTIONS..(flat_i + 1) * NUM_V2_ACTIONS];
+                        for a in fr.legal_mask.iter() {
+                            legal_pi_new.push(pi_slice[a.index()]);
+                        }
+                    } else if !fr.is_forced {
+                        let ent = out.entropies[flat_i];
+                        if ky_rec.alpha < alpha_split {
+                            lo_ent_sum += ent as f64;
+                            lo_ent_cnt += 1;
+                        } else {
+                            hi_ent_sum += ent as f64;
+                            hi_ent_cnt += 1;
+                        }
+                    }
+                }
+
+                unpacked[lh][m][s] = Some(UnpackedSeatEval {
+                    v_base_rel,
+                    q_exec_rel,
+                    eval_log_probs,
+                    beh_log_probs,
+                    legal_pi_new,
+                });
+            }
+        }
+
+        // Run synchronous whole-table backward trace per Hanchan in this chunk!
+        let empty_g16: &[[[f32; 4]; 4]] = &[];
+        let empty_f32: &[f32] = &[];
+        for (lh, hc) in chunk_slice.iter().enumerate() {
+            let global_h = chunk_start + lh;
+            let b_off = game_boundary_offsets[global_h];
+            let m_len = hc.kyokus.len();
+
+            let mut ky_evals: Vec<V2TableKyokuEval<'_>> = Vec::with_capacity(m_len);
+            for m in 0..m_len {
+                let next_v = if m + 1 < m_len {
+                    Some(centered_boundaries[b_off + m])
+                } else {
+                    None
+                };
+                let ticks = chunk_mats[lh][m].as_ref().unwrap().ticks.as_slice();
+                let seat_evals: [V2SeatKyokuEval<'_>; 4] = std::array::from_fn(|s| {
+                    if let Some(ref u) = unpacked[lh][m][s] {
+                        V2SeatKyokuEval {
+                            v_base_rel: u.v_base_rel.as_slice(),
+                            q_exec_rel: u.q_exec_rel.as_slice(),
+                            eval_log_probs: u.eval_log_probs.as_slice(),
+                            beh_log_probs: u.beh_log_probs.as_slice(),
+                        }
+                    } else {
+                        V2SeatKyokuEval {
+                            v_base_rel: empty_g16,
+                            q_exec_rel: empty_g16,
+                            eval_log_probs: empty_f32,
+                            beh_log_probs: empty_f32,
+                        }
+                    }
+                });
+                ky_evals.push(V2TableKyokuEval {
+                    next_kyoku_table_v_all: next_v,
+                    ticks,
+                    seat_evals,
+                });
+            }
+
+            let has_non_learner_seat =
+                (0..p_cnt).any(|s| !hc.is_learner[s] || !hc.is_v2_seat[s]);
+            let is_off_policy = for_critic_pass || force_off_policy || has_non_learner_seat;
+            let ky_targets = compute_whole_table_vrpo_hanchan_targets(
+                hc.rules.num_players,
+                hc.rules.rank_weights,
+                hc.terminal_v_dp_all,
+                &ky_evals,
+                lambda_kyoku,
+                gamma,
+                gae_lambda,
+                sim_claim_rho_max,
+                is_off_policy,
+            );
+
+            for (m, kt) in ky_targets.into_iter().enumerate() {
+                let mat = chunk_mats[lh][m].as_ref().unwrap();
+                if for_critic_pass {
+                    let mut tg_arr = kt.seat_target_g16;
+                    for s in 0..p_cnt {
+                        if !hc.is_learner[s] || !hc.is_v2_seat[s] {
+                            continue;
+                        }
+                        if let Some(u) = unpacked[lh][m][s].take() {
+                            critic_storage[global_h][m][s] = Some(FlatCriticSeatTargets {
+                                target_g16: std::mem::take(&mut tg_arr[s]).into_boxed_slice(),
+                                legal_pi_new: u.legal_pi_new.into_boxed_slice(),
+                            });
+                        }
+                    }
+                } else {
+                    let mut adv_arr = kt.seat_raw_advantages;
+                    for s in 0..p_cnt {
+                        if !hc.is_learner[s] || !hc.is_v2_seat[s] {
+                            continue;
+                        }
+                        if let Some(u) = unpacked[lh][m][s].take() {
+                            let is_forced: Vec<bool> = mat.seat_kyokus[s]
+                                .frames
+                                .iter()
+                                .map(|f| f.is_forced)
+                                .collect();
+                            let raw_adv = std::mem::take(&mut adv_arr[s]);
+                            for (&forced, &a_val) in is_forced.iter().zip(raw_adv.iter()) {
+                                if !forced {
+                                    all_active_raw_advs.push(a_val);
+                                }
+                            }
+                            // Use behavior policy `beh_log_probs` (identical to current policy under zero-lag Step 0)
+                            actor_storage[global_h][m][s] = Some(FlatActorSeatTargets {
+                                is_forced: is_forced.into_boxed_slice(),
+                                old_log_probs: u.beh_log_probs.into_boxed_slice(),
+                                tilde_advantages: raw_adv.into_boxed_slice(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // `chunk_mats` drops here, keeping peak materialized RAM strictly bounded to <= 16 Hanchans!
+    }
+
+    if for_critic_pass {
+        EvaluatedPassTargets::Critic {
+            per_hanchan: critic_storage,
+        }
+    } else {
+        // Whole-epoch unbiased `N - 1` advantage standardization (`Section 4.3.2`) — ZERO `[-4, 4]` clamping!
+        let (mu_epoch, sigma_epoch, raw_adv_std) =
+            compute_unbiased_epoch_mean_std(&all_active_raw_advs);
+        let mut norm_active_vals = Vec::with_capacity(all_active_raw_advs.len());
+        for game_vec in &mut actor_storage {
+            for ky_seats in game_vec {
+                for slot in ky_seats.iter_mut().flatten() {
+                    for (forced, adv) in slot
+                        .is_forced
+                        .iter()
+                        .copied()
+                        .zip(slot.tilde_advantages.iter_mut())
+                    {
+                        if forced {
+                            *adv = 0.0;
+                        } else {
+                            let z = (*adv - mu_epoch) / sigma_epoch;
+                            *adv = z;
+                            norm_active_vals.push(z);
+                        }
+                    }
+                }
+            }
+        }
+        let (_, _, norm_adv_std) = compute_unbiased_epoch_mean_std(&norm_active_vals);
+        let low_alpha_ent = (lo_ent_cnt > 0).then(|| (lo_ent_sum / (lo_ent_cnt as f64)) as f32);
+        let high_alpha_ent = (hi_ent_cnt > 0).then(|| (hi_ent_sum / (hi_ent_cnt as f64)) as f32);
+
+        EvaluatedPassTargets::Actor {
+            per_hanchan: actor_storage,
+            sigma_epoch,
+            raw_adv_std,
+            norm_adv_std,
+            low_alpha_ent,
+            high_alpha_ent,
+        }
+    }
+}
+
+/// Pack a Step 1 `ActorOnly` micro-batch (`table_batch_size == 0`, zero `ora_sp`/`ora_gl`/`old_probs` allocation).
+fn pack_v2_actor_only_microbatch(
+    items: &[(&V2KyokuRecord, &FlatActorSeatTargets)],
 ) -> V2SeqTrainMicroBatch {
     let b = items.len();
     let t_max = items
@@ -783,52 +1314,146 @@ fn pack_v2_seq_train_microbatch(
     let bt = b * t_max;
     let cells_stride = V2_NUM_ENTITIES * V2_MAX_SLOTS;
     let cont_stride = V2_NUM_ENTITIES * V2_CONT_DIM;
-    let aux_stride = 3 * NUM_TILE_TOKENS;
 
     let mut seq_lens = Vec::with_capacity(b);
-    let mut cells_i16 = vec![-1i16; bt * cells_stride];
+    let mut cells_i16 = vec![V2_ABSENT_CELL; bt * cells_stride];
     let mut cont_f32 = vec![0.0f32; bt * cont_stride];
     let mut alphas_f32 = vec![V2_DEFAULT_EVAL_ALPHA; bt];
     let mut delta_w_f32 = Vec::with_capacity(b * 4);
-    let mut table_obs_f32 = Vec::with_capacity(b * TABLE_OBS_DIM);
-    let mut terminal_v_dp = Vec::with_capacity(b * 4);
     let mut legal_masks_u64 = vec![0u64; bt * 11];
+    for i in 0..bt {
+        legal_masks_u64[i * 11 + 10] = 1u64 << (683 - 640);
+    }
     let mut executed_actions = vec![V2Action::NOOP.0 as i64; bt];
     let mut valid_frame_mask = vec![0.0f32; bt];
     let mut actor_active_mask = vec![0.0f32; bt];
-    let mut target_g4 = vec![0.0f32; bt * 4];
-    let mut ora_sp = vec![0.0f32; bt * ORACLE_SPATIAL_FLOATS];
-    let mut ora_gl = vec![0.0f32; bt * ORACLE_GLOBAL_DIM];
-    let mut aux_wait_targets = vec![0.0f32; bt * aux_stride];
-    let mut aux_own_targets = vec![0.0f32; bt * aux_stride];
-    let mut aux_danger_targets = vec![0.0f32; bt * aux_stride];
-    let mut ending_targets = Vec::with_capacity(b);
+    let mut old_log_probs = vec![0.0f32; bt];
+    let mut tilde_advantages = vec![0.0f32; bt];
 
-    let mut target_policy_probs = is_distill_mode.then(|| vec![0.0f32; bt * NUM_V2_ACTIONS]);
-    let mut old_probs = if is_distill_mode {
-        Vec::new()
-    } else {
-        vec![0.0f32; bt * NUM_V2_ACTIONS]
-    };
-    let mut old_log_probs = if is_distill_mode {
-        Vec::new()
-    } else {
-        vec![0.0f32; bt]
-    };
-    let mut soft_advantages = if is_distill_mode {
-        Vec::new()
-    } else {
-        vec![0.0f32; bt]
-    };
-
-    for (bi, &(ky, prep_opt)) in items.iter().enumerate() {
+    for (bi, &(ky, tgt)) in items.iter().enumerate() {
         seq_lens.push(ky.frames.len() as i32);
         delta_w_f32.extend_from_slice(&ky.rank_weights.delta_from_tenhou());
-        table_obs_f32.extend_from_slice(&ky.start_table_obs);
-        terminal_v_dp.extend_from_slice(&ky.terminal_v_dp);
-        ending_targets.push(ky.ending_class as i64);
-        let mut legal_prob_cursor = 0usize;
+        for (ti, fr) in ky.frames.iter().enumerate() {
+            let idx = bi * t_max + ti;
+            valid_frame_mask[idx] = 1.0;
+            if !fr.is_forced {
+                actor_active_mask[idx] = 1.0;
+            }
+            for ent in 0..V2_NUM_ENTITIES {
+                let c_dst = &mut cells_i16[idx * cells_stride + ent * V2_MAX_SLOTS
+                    ..idx * cells_stride + (ent + 1) * V2_MAX_SLOTS];
+                c_dst.copy_from_slice(&fr.obs.cells[ent]);
+                let f_dst = &mut cont_f32[idx * cont_stride + ent * V2_CONT_DIM
+                    ..idx * cont_stride + (ent + 1) * V2_CONT_DIM];
+                f_dst.copy_from_slice(&fr.obs.cont[ent]);
+            }
+            alphas_f32[idx] = fr.obs.alpha;
+            legal_masks_u64[idx * 11..(idx + 1) * 11].copy_from_slice(&fr.legal_mask.0);
+            executed_actions[idx] = fr.executed_action.0 as i64;
+            old_log_probs[idx] = tgt.old_log_probs[ti];
+            tilde_advantages[idx] = tgt.tilde_advantages[ti];
+        }
+    }
 
+    V2SeqTrainMicroBatch {
+        batch_seqs: b,
+        max_seq_len: t_max,
+        seq_lens,
+        cells_i16,
+        cont_f32,
+        alphas_f32,
+        delta_w_f32,
+        table_batch_size: 0,
+        table_obs_f32: Vec::new(),
+        table_delta_w_f32: Vec::new(),
+        terminal_v_dp: Vec::new(),
+        legal_masks_u64,
+        executed_actions,
+        valid_frame_mask,
+        actor_active_mask,
+        target_g16: Vec::new(),
+        ora_sp: Vec::new(),
+        ora_gl: Vec::new(),
+        aux_wait_targets: Vec::new(),
+        aux_own_targets: Vec::new(),
+        aux_danger_targets: Vec::new(),
+        ending_targets: Vec::new(),
+        target_policy_probs: None,
+        old_probs: Vec::new(),
+        old_log_probs,
+        tilde_advantages,
+    }
+}
+
+/// Pack a Step 2 Critic micro-batch (`CriticWithPubAux` or `CriticOnlyNoAux`), with decoupled
+/// `table_samples` (`B_tbl` independent of `B`, supporting `B_tbl > B` and `B_tbl == 0`) and
+/// scattering latest $\pi_{\text{new}}$ into `old_probs` for `Q_oracle` Dueling centering.
+fn pack_v2_critic_microbatch(
+    items: &[(&V2KyokuRecord, &FlatCriticSeatTargets)],
+    table_samples: &[TableScoreboardSample],
+    include_aux: bool,
+) -> V2SeqTrainMicroBatch {
+    let b = items.len();
+    let t_max = if b == 0 {
+        0
+    } else {
+        items
+            .iter()
+            .map(|(k, _)| k.frames.len())
+            .max()
+            .unwrap_or(1)
+            .max(1)
+    };
+    let bt = b * t_max;
+    let cells_stride = V2_NUM_ENTITIES * V2_MAX_SLOTS;
+    let cont_stride = V2_NUM_ENTITIES * V2_CONT_DIM;
+    let aux_stride = 3 * NUM_TILE_TOKENS;
+
+    let mut seq_lens = Vec::with_capacity(b);
+    let mut cells_i16 = vec![V2_ABSENT_CELL; bt * cells_stride];
+    let mut cont_f32 = vec![0.0f32; bt * cont_stride];
+    let mut alphas_f32 = vec![V2_DEFAULT_EVAL_ALPHA; bt];
+    let mut delta_w_f32 = Vec::with_capacity(b * 4);
+    let mut legal_masks_u64 = vec![0u64; bt * 11];
+    for i in 0..bt {
+        legal_masks_u64[i * 11 + 10] = 1u64 << (683 - 640);
+    }
+    let mut executed_actions = vec![V2Action::NOOP.0 as i64; bt];
+    let mut valid_frame_mask = vec![0.0f32; bt];
+    let mut actor_active_mask = vec![0.0f32; bt];
+    let mut target_g16 = vec![0.0f32; bt * 16];
+    let mut ora_sp = vec![0.0f32; bt * V2_ORACLE_SPATIAL_FLOATS];
+    let mut ora_gl = vec![0.0f32; bt * V2_ORACLE_GLOBAL_DIM];
+    let mut old_probs = vec![0.0f32; bt * NUM_V2_ACTIONS];
+
+    let mut aux_wait_targets = if include_aux {
+        vec![0.0f32; bt * aux_stride]
+    } else {
+        Vec::new()
+    };
+    let mut aux_own_targets = if include_aux {
+        vec![0.0f32; bt * aux_stride]
+    } else {
+        Vec::new()
+    };
+    let mut aux_danger_targets = if include_aux {
+        vec![0.0f32; bt * aux_stride]
+    } else {
+        Vec::new()
+    };
+    let mut ending_targets = if include_aux {
+        Vec::with_capacity(b)
+    } else {
+        Vec::new()
+    };
+
+    for (bi, &(ky, tgt)) in items.iter().enumerate() {
+        seq_lens.push(ky.frames.len() as i32);
+        delta_w_f32.extend_from_slice(&ky.rank_weights.delta_from_tenhou());
+        if include_aux {
+            ending_targets.push(ky.ending_class as i64);
+        }
+        let mut pi_cursor = 0usize;
         for (ti, fr) in ky.frames.iter().enumerate() {
             let idx = bi * t_max + ti;
             valid_frame_mask[idx] = 1.0;
@@ -847,9 +1472,160 @@ fn pack_v2_seq_train_microbatch(
             legal_masks_u64[idx * 11..(idx + 1) * 11].copy_from_slice(&fr.legal_mask.0);
             executed_actions[idx] = fr.executed_action.0 as i64;
             if let Some(ref ora) = fr.ora_obs {
-                ora_sp[idx * ORACLE_SPATIAL_FLOATS..(idx + 1) * ORACLE_SPATIAL_FLOATS]
+                ora_sp[idx * V2_ORACLE_SPATIAL_FLOATS..(idx + 1) * V2_ORACLE_SPATIAL_FLOATS]
                     .copy_from_slice(&ora.spatial);
-                ora_gl[idx * ORACLE_GLOBAL_DIM..(idx + 1) * ORACLE_GLOBAL_DIM]
+                ora_gl[idx * V2_ORACLE_GLOBAL_DIM..(idx + 1) * V2_ORACLE_GLOBAL_DIM]
+                    .copy_from_slice(&ora.global);
+            }
+            let g16_src = &tgt.target_g16[ti];
+            for rel in 0..4 {
+                target_g16[idx * 16 + rel * 4..idx * 16 + (rel + 1) * 4]
+                    .copy_from_slice(&g16_src[rel]);
+            }
+            let dst_pi = &mut old_probs[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
+            for a in fr.legal_mask.iter() {
+                dst_pi[a.index()] = tgt.legal_pi_new[pi_cursor];
+                pi_cursor += 1;
+            }
+            if include_aux {
+                for opp in 0..3 {
+                    let dst_base = idx * aux_stride + opp * NUM_TILE_TOKENS;
+                    aux_wait_targets[dst_base..dst_base + NUM_TILE_TOKENS]
+                        .copy_from_slice(&fr.aux_wait[opp]);
+                    aux_own_targets[dst_base..dst_base + NUM_TILE_TOKENS]
+                        .copy_from_slice(&fr.aux_own[opp]);
+                    aux_danger_targets[dst_base..dst_base + NUM_TILE_TOKENS]
+                        .copy_from_slice(&fr.aux_danger[opp]);
+                }
+            }
+        }
+        debug_assert_eq!(pi_cursor, tgt.legal_pi_new.len());
+    }
+
+    let b_tbl = table_samples.len();
+    let mut table_obs_f32 = Vec::with_capacity(b_tbl * TABLE_OBS_DIM);
+    let mut table_delta_w_f32 = Vec::with_capacity(b_tbl * 4);
+    let mut terminal_v_dp = Vec::with_capacity(b_tbl * 4);
+    for ts in table_samples {
+        table_obs_f32.extend_from_slice(&ts.table_obs);
+        table_delta_w_f32.extend_from_slice(&ts.delta_w);
+        terminal_v_dp.extend_from_slice(&ts.terminal_v_dp);
+    }
+
+    V2SeqTrainMicroBatch {
+        batch_seqs: b,
+        max_seq_len: t_max,
+        seq_lens,
+        cells_i16,
+        cont_f32,
+        alphas_f32,
+        delta_w_f32,
+        table_batch_size: b_tbl,
+        table_obs_f32,
+        table_delta_w_f32,
+        terminal_v_dp,
+        legal_masks_u64,
+        executed_actions,
+        valid_frame_mask,
+        actor_active_mask,
+        target_g16,
+        ora_sp,
+        ora_gl,
+        aux_wait_targets,
+        aux_own_targets,
+        aux_danger_targets,
+        ending_targets,
+        target_policy_probs: None,
+        old_probs,
+        old_log_probs: Vec::new(),
+        tilde_advantages: Vec::new(),
+    }
+}
+
+/// Pack an optional Stage A sequence distillation / `.mjson` BC micro-batch (`V2TrainMode::JointSl`).
+fn pack_v2_distill_joint_microbatch(items: &[&V2KyokuRecord]) -> V2SeqTrainMicroBatch {
+    let b = items.len();
+    let t_max = items
+        .iter()
+        .map(|k| k.frames.len())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let bt = b * t_max;
+    let cells_stride = V2_NUM_ENTITIES * V2_MAX_SLOTS;
+    let cont_stride = V2_NUM_ENTITIES * V2_CONT_DIM;
+    let aux_stride = 3 * NUM_TILE_TOKENS;
+
+    let mut seq_lens = vec![0i32; b];
+    let mut cells_i16 = vec![V2_ABSENT_CELL; bt * cells_stride];
+    let mut cont_f32 = vec![0.0f32; bt * cont_stride];
+    let mut alphas_f32 = vec![V2_DEFAULT_EVAL_ALPHA; bt];
+    let mut delta_w_f32 = vec![0.0f32; b * 4];
+    let mut table_obs_f32 = vec![0.0f32; b * TABLE_OBS_DIM];
+    let mut terminal_v_dp = vec![0.0f32; b * 4];
+    let mut legal_masks_u64 = vec![0u64; bt * 11];
+    for i in 0..bt {
+        legal_masks_u64[i * 11 + 10] = 1u64 << (683 - 640);
+    }
+    let mut executed_actions = vec![V2Action::NOOP.0 as i64; bt];
+    let mut valid_frame_mask = vec![0.0f32; bt];
+    let mut actor_active_mask = vec![0.0f32; bt];
+    let mut target_g16 = vec![0.0f32; bt * 16];
+    let mut ora_sp = vec![0.0f32; bt * V2_ORACLE_SPATIAL_FLOATS];
+    let mut ora_gl = vec![0.0f32; bt * V2_ORACLE_GLOBAL_DIM];
+    let mut aux_wait_targets = vec![0.0f32; bt * aux_stride];
+    let mut aux_own_targets = vec![0.0f32; bt * aux_stride];
+    let mut aux_danger_targets = vec![0.0f32; bt * aux_stride];
+    let mut ending_targets = vec![6i64; b];
+
+    let has_soft_teacher = items.iter().any(|ky| {
+        ky.frames
+            .iter()
+            .take(t_max)
+            .any(|fr| !fr.is_forced && fr.teacher_policy_probs.is_some())
+    });
+    let mut soft_teacher_probs = has_soft_teacher.then(|| vec![0.0f32; bt * NUM_V2_ACTIONS]);
+
+    for (bi, ky) in items.iter().enumerate() {
+        let slen = ky.frames.len().min(t_max);
+        seq_lens[bi] = slen as i32;
+        delta_w_f32[bi * 4..(bi + 1) * 4].copy_from_slice(&ky.rank_weights.delta_from_tenhou());
+        table_obs_f32[bi * TABLE_OBS_DIM..(bi + 1) * TABLE_OBS_DIM]
+            .copy_from_slice(&ky.start_table_obs);
+        terminal_v_dp[bi * 4..(bi + 1) * 4].copy_from_slice(&ky.terminal_v_dp);
+        ending_targets[bi] = ky.ending_class as i64;
+        let mut flat_g16 = [0.0f32; 16];
+        for rel in 0..4 {
+            flat_g16[rel * 4..(rel + 1) * 4].copy_from_slice(&ky.terminal_g16_rel[rel]);
+        }
+        for (ti, fr) in ky.frames.iter().take(slen).enumerate() {
+            let idx = bi * t_max + ti;
+            valid_frame_mask[idx] = 1.0;
+            if !fr.is_forced {
+                actor_active_mask[idx] = 1.0;
+            }
+            for ent in 0..V2_NUM_ENTITIES {
+                let c_dst = idx * cells_stride + ent * V2_MAX_SLOTS;
+                cells_i16[c_dst..c_dst + V2_MAX_SLOTS].copy_from_slice(&fr.obs.cells[ent]);
+                let f_dst = idx * cont_stride + ent * V2_CONT_DIM;
+                cont_f32[f_dst..f_dst + V2_CONT_DIM].copy_from_slice(&fr.obs.cont[ent]);
+            }
+            alphas_f32[idx] = fr.obs.alpha;
+            legal_masks_u64[idx * 11..(idx + 1) * 11].copy_from_slice(&fr.legal_mask.0);
+            executed_actions[idx] = fr.executed_action.0 as i64;
+            target_g16[idx * 16..(idx + 1) * 16].copy_from_slice(&flat_g16);
+            if let Some(ref mut tp_buf) = soft_teacher_probs {
+                let dst_tp = &mut tp_buf[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
+                if let Some(ref tp) = fr.teacher_policy_probs {
+                    dst_tp.copy_from_slice(tp.as_slice());
+                } else {
+                    dst_tp[fr.executed_action.index()] = 1.0;
+                }
+            }
+            if let Some(ref ora) = fr.ora_obs {
+                ora_sp[idx * V2_ORACLE_SPATIAL_FLOATS..(idx + 1) * V2_ORACLE_SPATIAL_FLOATS]
+                    .copy_from_slice(&ora.spatial);
+                ora_gl[idx * V2_ORACLE_GLOBAL_DIM..(idx + 1) * V2_ORACLE_GLOBAL_DIM]
                     .copy_from_slice(&ora.global);
             }
             for opp in 0..3 {
@@ -861,31 +1637,10 @@ fn pack_v2_seq_train_microbatch(
                 aux_danger_targets[dst_base..dst_base + NUM_TILE_TOKENS]
                     .copy_from_slice(&fr.aux_danger[opp]);
             }
-
-            if let Some(ref mut t_pol) = target_policy_probs {
-                target_g4[idx * 4..(idx + 1) * 4].copy_from_slice(&ky.terminal_v_dp);
-                let dst = &mut t_pol[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
-                if let Some(ref tp) = fr.teacher_policy_probs {
-                    dst.copy_from_slice(tp.as_slice());
-                } else {
-                    dst[fr.executed_action.index()] = 1.0;
-                }
-            } else if let Some(prep) = prep_opt {
-                target_g4[idx * 4..(idx + 1) * 4].copy_from_slice(&prep.target_g4[ti]);
-                let dst_probs = &mut old_probs[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
-                for a in fr.legal_mask.iter() {
-                    dst_probs[a.index()] = prep.legal_old_probs[legal_prob_cursor];
-                    legal_prob_cursor += 1;
-                }
-                old_log_probs[idx] = prep.old_log_probs[ti];
-                soft_advantages[idx] = prep.soft_advantages[ti];
-            }
-        }
-        if !is_distill_mode && let Some(prep) = prep_opt {
-            debug_assert_eq!(legal_prob_cursor, prep.legal_old_probs.len());
         }
     }
 
+    let table_delta_w_f32 = delta_w_f32.clone();
     V2SeqTrainMicroBatch {
         batch_seqs: b,
         max_seq_len: t_max,
@@ -894,408 +1649,445 @@ fn pack_v2_seq_train_microbatch(
         cont_f32,
         alphas_f32,
         delta_w_f32,
+        table_batch_size: b,
         table_obs_f32,
+        table_delta_w_f32,
         terminal_v_dp,
         legal_masks_u64,
         executed_actions,
         valid_frame_mask,
         actor_active_mask,
-        target_g4,
+        target_g16,
         ora_sp,
         ora_gl,
         aux_wait_targets,
         aux_own_targets,
         aux_danger_targets,
         ending_targets,
-        target_policy_probs,
-        old_probs,
-        old_log_probs,
-        soft_advantages,
+        target_policy_probs: soft_teacher_probs,
+        old_probs: Vec::new(),
+        old_log_probs: Vec::new(),
+        tilde_advantages: Vec::new(),
     }
 }
 
-/// Evaluate `no_grad` whole-kyoku sequences + `P`-seat doubly-zero-sum `TableValueHead` boundaries
-/// across `kyokus` in bounded streaming micro-batch windows (`16 * num_gpus`), computing multi-step
-/// VRPO / Retrace(`\lambda`) return targets `target_g4` and convex `Q-boosted` closed-loop QRE
-/// scalar advantages `soft_advantages` without ever pre-expanding all kyokus in host RAM.
-#[allow(clippy::too_many_arguments)]
-fn evaluate_vrpo_targets_for_kyokus(
-    kyokus: &[&V2ReplayableKyoku],
-    rollout_eng: &InferenceEngine,
+/// Run one pre-packed macro-step (`Vec<V2SeqTrainMicroBatch>`) across `all_train_engines`,
+/// dividing by the exact macro-step `V2GlobalDenoms` and executing one `v2_step_muon_adamw`.
+fn execute_v2_macro_step(
+    mbs: &[V2SeqTrainMicroBatch],
+    mode: V2TrainMode,
+    denoms: V2GlobalDenoms,
+    clip_eps: f32,
+    reverse_kl_kappa: f32,
+    adv_std: f32,
+    q_loss_coef: f32,
+    aux_loss_coef: f32,
+    opt_cfg: &V2MuonAdamwConfig,
     trainer: &TrainEngine,
     replicas: &[TrainEngine],
     all_train_engines: &[&TrainEngine],
-    num_players: u8,
-    mb_size: usize,
-    bootstrap_mix: f32,
-    gamma: f32,
-    gae_lambda: f32,
-    q_boost_mix: f32,
-    use_off_policy_retrace: bool,
-    alpha_split: f32,
-) -> (Vec<Option<PreparedKyokuTargets>>, Option<f32>, Option<f32>) {
-    let n_seq = kyokus.len();
-    let mut prepared_targets: Vec<Option<PreparedKyokuTargets>> =
-        (0..n_seq).map(|_| None).collect();
-    if n_seq == 0 {
-        return (prepared_targets, None, None);
+) -> V2TrainMetrics {
+    if mbs.is_empty() {
+        return V2TrainMetrics::default();
     }
-
-    let mut boundary_map: HashMap<(u64, u16, u32, u32), usize> = HashMap::new();
-    let mut boundary_quads: Vec<[[f32; TABLE_OBS_DIM]; 4]> = Vec::new();
-    let mut boundary_rws: Vec<RankWeights> = Vec::new();
-
-    for ky in kyokus {
-        if let Some(quad) = ky.post_kyoku_table_obs_4seat() {
-            let key = (
-                ky.game_id(),
-                ky.kyoku_seq(),
-                quad[0][0].to_bits(),
-                quad[0][1].to_bits(),
-            );
-            if let std::collections::hash_map::Entry::Vacant(e) = boundary_map.entry(key) {
-                let b_idx = boundary_quads.len();
-                e.insert(b_idx);
-                boundary_quads.push(quad);
-                boundary_rws.push(ky.rank_weights());
-            }
-        }
-    }
-    let centered_boundaries = eval_centered_4seat_table_boundaries(
-        rollout_eng,
-        &boundary_quads,
-        &boundary_rws,
-        num_players,
-    );
-
-    let mut eval_order: Vec<usize> = (0..n_seq).collect();
-    eval_order.sort_by_key(|&i| kyokus[i].frame_len());
-
-    let mut lo_ent_sum = 0.0f64;
-    let mut lo_ent_cnt = 0usize;
-    let mut hi_ent_sum = 0.0f64;
-    let mut hi_ent_cnt = 0usize;
-
-    for rep in replicas {
-        rep.v2_sync_weights_from(trainer);
-    }
-
     let num_gpus = all_train_engines.len().max(1);
-    let window_mbs = 16 * num_gpus;
-    let eval_chunks: Vec<&[usize]> = eval_order.chunks(mb_size).collect();
+    let use_multi_gpu = num_gpus > 1 && mbs.len() > 1;
 
-    for sub_chunks in eval_chunks.chunks(window_mbs) {
-        let packed_sub: Vec<(V2SeqEvalMicroBatch, Vec<EvalKyokuMeta>)> = sub_chunks
-            .par_iter()
-            .map(|chunk_idxs| {
-                let ky_cows: Vec<Cow<'_, V2KyokuRecord>> = chunk_idxs
-                    .iter()
-                    .map(|&i| kyokus[i].materialize_cow())
-                    .collect();
-                let ky_refs: Vec<&V2KyokuRecord> = ky_cows.iter().map(|c| c.as_ref()).collect();
-                let eval_mb = pack_v2_seq_eval_microbatch(&ky_refs);
-                let metas: Vec<EvalKyokuMeta> = ky_refs
-                    .iter()
-                    .map(|ky| EvalKyokuMeta {
-                        alpha: ky.alpha,
-                        terminal_v_dp: ky.terminal_v_dp,
-                        is_forced: ky.frames.iter().map(|f| f.is_forced).collect(),
-                        legal_masks: ky.frames.iter().map(|f| f.legal_mask).collect(),
-                        worker_old_lps: if use_off_policy_retrace {
-                            ky.frames.iter().map(|f| f.worker_old_log_prob).collect()
-                        } else {
-                            Vec::new()
-                        },
-                    })
-                    .collect();
-                (eval_mb, metas)
-            })
-            .collect();
-
-        let eval_outputs: Vec<_> = if num_gpus == 1 || packed_sub.len() <= 1 {
-            packed_sub
-                .iter()
-                .map(|(mb, _)| trainer.v2_eval_sequences_no_grad(mb))
-                .collect()
-        } else {
-            let per_gpu_outs: Vec<Vec<(usize, _)>> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(num_gpus);
-                for (g_idx, &eng) in all_train_engines.iter().enumerate() {
-                    let mbs_ref = &packed_sub;
-                    handles.push(s.spawn(move || {
-                        let mut local = Vec::new();
-                        for (mb_i, (mb, _)) in mbs_ref.iter().enumerate() {
-                            if mb_i % num_gpus == g_idx {
-                                local.push((mb_i, eng.v2_eval_sequences_no_grad(mb)));
-                            }
-                        }
-                        local
-                    }));
-                }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            let mut ordered: Vec<Option<_>> = (0..packed_sub.len()).map(|_| None).collect();
-            for gpu_list in per_gpu_outs {
-                for (mb_i, out) in gpu_list {
-                    ordered[mb_i] = Some(out);
-                }
-            }
-            ordered.into_iter().map(|x| x.unwrap()).collect()
-        };
-
-        for ((chunk_idxs, (eval_mb, metas)), eval_out) in sub_chunks
-            .iter()
-            .zip(packed_sub.iter())
-            .zip(eval_outputs.iter())
-        {
-            let t_max = eval_mb.max_seq_len;
-
-            for (bi, (&orig_idx, meta)) in chunk_idxs.iter().zip(metas.iter()).enumerate() {
-                let ky_handle = kyokus[orig_idx];
-                let slen = meta.is_forced.len();
-                let mut legal_old_probs = Vec::with_capacity(slen * 10);
-                let mut old_log_probs = Vec::with_capacity(slen);
-                let mut entropies = Vec::with_capacity(slen);
-                let mut v_base = Vec::with_capacity(slen);
-                let mut q_exec = Vec::with_capacity(slen);
-
-                for (ti, &mask) in meta.legal_masks.iter().enumerate() {
-                    let flat_i = bi * t_max + ti;
-                    let pi_slice =
-                        &eval_out.old_probs[flat_i * NUM_V2_ACTIONS..(flat_i + 1) * NUM_V2_ACTIONS];
-                    for a in mask.iter() {
-                        legal_old_probs.push(pi_slice[a.index()]);
-                    }
-                    old_log_probs.push(eval_out.exec_log_probs[flat_i]);
-                    let ent = eval_out.entropies[flat_i];
-                    entropies.push(ent);
-                    if !meta.is_forced[ti] {
-                        if meta.alpha < alpha_split {
-                            lo_ent_sum += ent as f64;
-                            lo_ent_cnt += 1;
-                        } else {
-                            hi_ent_sum += ent as f64;
-                            hi_ent_cnt += 1;
-                        }
-                    }
-                    let mut vb = [0.0f32; 4];
-                    vb.copy_from_slice(&eval_out.v_base[flat_i * 4..(flat_i + 1) * 4]);
-                    v_base.push(vb);
-                    let mut qe = [0.0f32; 4];
-                    qe.copy_from_slice(&eval_out.q_exec[flat_i * 4..(flat_i + 1) * 4]);
-                    q_exec.push(qe);
-                }
-
-                let post_tv = ky_handle.post_kyoku_table_obs_4seat().and_then(|quad| {
-                    let key = (
-                        ky_handle.game_id(),
-                        ky_handle.kyoku_seq(),
-                        quad[0][0].to_bits(),
-                        quad[0][1].to_bits(),
-                    );
-                    boundary_map
-                        .get(&key)
-                        .map(|&b_idx| centered_boundaries[b_idx][(ky_handle.seat() as usize) & 3])
-                });
-
-                let (target_g4, soft_advantages) = compute_soft_vrpo_kyoku_targets_qboost(
-                    ky_handle.rank_weights(),
-                    meta.alpha,
-                    &meta.is_forced,
-                    &v_base,
-                    &q_exec,
-                    &old_log_probs,
-                    &entropies,
-                    meta.terminal_v_dp,
-                    post_tv,
-                    bootstrap_mix,
-                    gamma,
-                    gae_lambda,
-                    q_boost_mix,
-                    use_off_policy_retrace.then_some(meta.worker_old_lps.as_slice()),
-                );
-
-                prepared_targets[orig_idx] = Some(PreparedKyokuTargets {
-                    legal_old_probs,
-                    old_log_probs,
-                    target_g4,
-                    soft_advantages,
-                });
+    trainer.v2_zero_grad();
+    if use_multi_gpu {
+        for (r_idx, rep) in replicas.iter().enumerate() {
+            if r_idx + 1 < mbs.len() {
+                rep.v2_sync_weights_from(trainer);
+                rep.v2_zero_grad();
             }
         }
     }
 
-    let lo_ent = (lo_ent_cnt > 0).then(|| (lo_ent_sum / (lo_ent_cnt as f64)) as f32);
-    let hi_ent = (hi_ent_cnt > 0).then(|| (hi_ent_sum / (hi_ent_cnt as f64)) as f32);
-    (prepared_targets, lo_ent, hi_ent)
+    let mb_metrics: Vec<V2TrainMetrics> = if !use_multi_gpu {
+        mbs.iter()
+            .map(|mb| {
+                trainer.v2_accum_seq_microbatch(
+                    mb,
+                    mode,
+                    denoms,
+                    clip_eps,
+                    adv_std,
+                    reverse_kl_kappa,
+                    q_loss_coef,
+                    aux_loss_coef,
+                )
+            })
+            .collect()
+    } else {
+        let per_gpu: Vec<Vec<V2TrainMetrics>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(num_gpus);
+            for (g_idx, &eng) in all_train_engines.iter().enumerate() {
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    for (mb_i, mb) in mbs.iter().enumerate() {
+                        let owner = if (mb_i / num_gpus).is_multiple_of(2) {
+                            mb_i % num_gpus
+                        } else {
+                            num_gpus - 1 - (mb_i % num_gpus)
+                        };
+                        if owner == g_idx {
+                            local.push(eng.v2_accum_seq_microbatch(
+                                mb,
+                                mode,
+                                denoms,
+                                clip_eps,
+                                adv_std,
+                                reverse_kl_kappa,
+                                q_loss_coef,
+                                aux_loss_coef,
+                            ));
+                        }
+                    }
+                    local
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        per_gpu.into_iter().flatten().collect()
+    };
+
+    if use_multi_gpu {
+        for (r_idx, rep) in replicas.iter().enumerate() {
+            if r_idx + 1 < mbs.len() {
+                trainer.v2_add_grads_from(rep);
+            }
+        }
+    }
+
+    let gnorms = trainer.v2_step_muon_adamw(opt_cfg);
+
+    let mut sum_m = V2TrainMetrics {
+        grad_norm: gnorms.actor_grad_norm,
+        critic_grad_norm: gnorms.critic_grad_norm,
+        ..V2TrainMetrics::default()
+    };
+    for m in mb_metrics {
+        sum_m.policy_loss += m.policy_loss;
+        sum_m.q_oracle_loss += m.q_oracle_loss;
+        sum_m.pub_value_loss += m.pub_value_loss;
+        sum_m.table_value_loss += m.table_value_loss;
+        sum_m.aux_loss += m.aux_loss;
+        sum_m.policy_entropy += m.policy_entropy;
+        sum_m.clip_fraction += m.clip_fraction;
+        sum_m.top1_acc += m.top1_acc;
+    }
+    sum_m
 }
 
-/// Execute `passes` large-batch (`mb_size * accum_k`) sequence optimization passes over `kyokus`,
-/// streaming on-the-fly Rayon kyoku materialization in bounded `16 * num_gpus` micro-batch windows.
-#[allow(clippy::too_many_arguments)]
-fn run_v2_optimization_passes(
-    kyokus: &[&V2ReplayableKyoku],
-    prepared_targets: &[Option<PreparedKyokuTargets>],
-    is_distill: bool,
-    passes: usize,
-    mb_size: usize,
-    accum_k: usize,
-    opt_cfg: &V2MuonAdamwConfig,
+/// Partition `n` items evenly into `m` non-empty macro-step ranges `(start, end)`.
+fn even_macro_step_ranges(n: usize, requested_m: usize) -> Vec<(usize, usize)> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let m = requested_m.max(1).min(n);
+    let base = n / m;
+    let rem = n % m;
+    let mut out = Vec::with_capacity(m);
+    let mut cur = 0usize;
+    for k in 0..m {
+        let len = base + usize::from(k < rem);
+        out.push((cur, cur + len));
+        cur += len;
+    }
+    out
+}
+
+/// Run Step 1 (`ActorOnly`, globally shuffled across all Hanchans into `cfg.macro_steps` macro-steps).
+/// Returns `(mean_actor_metrics, steps_run, step1_clip_frac, steps_2_to_m_clip_frac)`.
+fn run_step1_actor_macro_steps(
+    hanchans: &[Arc<V2CompactHanchanReplay>],
+    actor_targets: &[Vec<[Option<FlatActorSeatTargets>; 4]>],
+    sigma_epoch: f32,
+    cur_clip_eps: f32,
+    actor_opt_cfg: &V2MuonAdamwConfig,
+    cfg: &V2VrpoConfig,
+    trainer: &TrainEngine,
+    replicas: &[TrainEngine],
+    all_train_engines: &[&TrainEngine],
+    rng: &mut ChaCha8Rng,
+) -> (V2TrainMetrics, usize, f32, f32) {
+    let mut seq_refs: Vec<SeatKyokuRef> = Vec::with_capacity(hanchans.len() * 40);
+    for (h_idx, hc) in hanchans.iter().enumerate() {
+        let p_cnt = hc.rules.active_players();
+        for (k_idx, tk) in hc.kyokus.iter().enumerate() {
+            for s in 0..p_cnt {
+                if tk.seat_frame_counts[s] > 0 && actor_targets[h_idx][k_idx][s].is_some() {
+                    seq_refs.push(SeatKyokuRef {
+                        h_idx,
+                        k_idx,
+                        seat: s as u8,
+                        frame_count: tk.seat_frame_counts[s],
+                    });
+                }
+            }
+        }
+    }
+    if seq_refs.is_empty() {
+        return (V2TrainMetrics::default(), 0, 0.0, 0.0);
+    }
+
+    let mb_size = cfg.microbatch_kyokus.max(1);
+    let passes = cfg.ppo_epochs_per_rollout.max(1);
+    let mut agg = V2TrainMetrics::default();
+    let mut steps_executed = 0usize;
+    let mut first_step_clip = 0.0f32;
+    let mut later_clip_sum = 0.0f64;
+    let mut later_clip_cnt = 0usize;
+
+    for pass_i in 0..passes {
+        seq_refs.shuffle(rng);
+        let ranges = even_macro_step_ranges(seq_refs.len(), cfg.macro_steps);
+
+        for (ms_idx, (st, en)) in ranges.into_iter().enumerate() {
+            let mut ms_seqs = seq_refs[st..en].to_vec();
+            ms_seqs.sort_by_key(|r| r.frame_count);
+
+            // Compute exact macro-step global `(W_active, N_valid)` from flat metadata before materialization!
+            let mut w_act_sum = 0.0f64;
+            let mut n_val_sum = 0.0f64;
+            for sr in &ms_seqs {
+                let tgt = actor_targets[sr.h_idx][sr.k_idx][sr.seat as usize]
+                    .as_ref()
+                    .unwrap();
+                n_val_sum += tgt.is_forced.len() as f64;
+                w_act_sum += tgt.is_forced.iter().filter(|&&f| !f).count() as f64;
+            }
+            let denoms = V2GlobalDenoms {
+                w_active: (w_act_sum as f32).max(1e-6),
+                n_valid: (n_val_sum as f32).max(1.0),
+                b_table_samples: 1.0,
+            };
+
+            // Materialize ONLY this macro-step's seat-kyokus (`~530` sequences, `include_oracle = false, include_aux = false`)!
+            let materialized: Vec<V2KyokuRecord> = ms_seqs
+                .par_iter()
+                .map(|sr| {
+                    hanchans[sr.h_idx].materialize_single_seat_kyoku(
+                        sr.k_idx,
+                        sr.seat,
+                        false,
+                        false,
+                    )
+                })
+                .collect();
+
+            let paired: Vec<(&V2KyokuRecord, &FlatActorSeatTargets)> = materialized
+                .iter()
+                .zip(ms_seqs.iter())
+                .map(|(rec, sr)| {
+                    let tgt = actor_targets[sr.h_idx][sr.k_idx][sr.seat as usize]
+                        .as_ref()
+                        .unwrap();
+                    (rec, tgt)
+                })
+                .collect();
+            let mb_ranges = bounded_seq_microbatch_ranges(
+                paired.len(),
+                |i| paired[i].0.frames.len(),
+                mb_size,
+            );
+            let mb_slices: Vec<&[(&V2KyokuRecord, &FlatActorSeatTargets)]> = mb_ranges
+                .into_iter()
+                .map(|(a, b)| &paired[a..b])
+                .collect();
+            let packed_mbs: Vec<V2SeqTrainMicroBatch> = mb_slices
+                .par_iter()
+                .map(|c| pack_v2_actor_only_microbatch(c))
+                .collect();
+
+            let m = execute_v2_macro_step(
+                &packed_mbs,
+                V2TrainMode::ActorOnly,
+                denoms,
+                cur_clip_eps,
+                cfg.reverse_kl_kappa,
+                sigma_epoch,
+                cfg.q_loss_coef,
+                cfg.aux_loss_coef,
+                actor_opt_cfg,
+                trainer,
+                replicas,
+                all_train_engines,
+            );
+            if pass_i == 0 && ms_idx == 0 {
+                first_step_clip = m.clip_fraction;
+            } else {
+                later_clip_sum += m.clip_fraction as f64;
+                later_clip_cnt += 1;
+            }
+
+            agg.policy_loss += m.policy_loss;
+            agg.policy_entropy += m.policy_entropy;
+            agg.clip_fraction += m.clip_fraction;
+            agg.top1_acc += m.top1_acc;
+            agg.grad_norm += m.grad_norm;
+            steps_executed += 1;
+        }
+    }
+
+    let inv = 1.0f32 / (steps_executed.max(1) as f32);
+    agg.policy_loss *= inv;
+    agg.policy_entropy *= inv;
+    agg.clip_fraction *= inv;
+    agg.top1_acc *= inv;
+    agg.grad_norm *= inv;
+    let later_clip = if later_clip_cnt > 0 {
+        (later_clip_sum / (later_clip_cnt as f64)) as f32
+    } else {
+        first_step_clip
+    };
+
+    (agg, steps_executed, first_step_clip, later_clip)
+}
+
+/// Run one Step 2 Critic pass (`CriticWithPubAux` on Pass 1, `CriticOnlyNoAux` on Pass 2),
+/// globally shuffling all `seat_frame_count > 0` sequences AND all $P$-seat occurred-kyoku
+/// scoreboard samples independently into `cfg.macro_steps` macro-steps!
+fn run_step2_critic_macro_steps(
+    hanchans: &[Arc<V2CompactHanchanReplay>],
+    critic_targets: &[Vec<[Option<FlatCriticSeatTargets>; 4]>],
+    mode: V2TrainMode,
+    critic_opt_cfg: &V2MuonAdamwConfig,
     cfg: &V2VrpoConfig,
     trainer: &TrainEngine,
     replicas: &[TrainEngine],
     all_train_engines: &[&TrainEngine],
     rng: &mut ChaCha8Rng,
 ) -> (V2TrainMetrics, usize) {
-    let mut ep_pol_loss = 0.0f64;
-    let mut ep_q_loss = 0.0f64;
-    let mut ep_pv_loss = 0.0f64;
-    let mut ep_tbl_loss = 0.0f64;
-    let mut ep_aux_loss = 0.0f64;
-    let mut ep_ent = 0.0f64;
-    let mut ep_clip = 0.0f64;
-    let mut ep_top1 = 0.0f64;
-    let mut ep_gnorm = 0.0f64;
-    let mut mb_executed = 0usize;
-    let mut step_executed = 0usize;
+    let include_aux = mode == V2TrainMode::CriticWithPubAux;
+    let mut seq_refs: Vec<SeatKyokuRef> = Vec::with_capacity(hanchans.len() * 40);
+    let mut tbl_samples: Vec<TableScoreboardSample> = Vec::with_capacity(hanchans.len() * 44);
 
-    let num_gpus = all_train_engines.len().max(1);
-    let window_mbs = 16 * num_gpus;
-    let mut perm_indices: Vec<usize> = (0..kyokus.len()).collect();
-    for _pass in 0..passes {
-        perm_indices.shuffle(rng);
-        for macro_window in perm_indices.chunks_mut(mb_size * accum_k) {
-            macro_window.sort_by_key(|&i| kyokus[i].frame_len());
-        }
-
-        let all_mbs: Vec<&[usize]> = perm_indices.chunks(mb_size).collect();
-        for step_group in all_mbs.chunks(accum_k) {
-            let total_step_mbs = step_group.len();
-            if total_step_mbs == 0 {
-                continue;
-            }
-            let micro_scale = 1.0f32 / (total_step_mbs as f32);
-            let use_multi_gpu = num_gpus > 1 && total_step_mbs > 1;
-
-            trainer.v2_zero_grad();
-            if use_multi_gpu {
-                for (r_idx, rep) in replicas.iter().enumerate() {
-                    if r_idx + 1 < total_step_mbs {
-                        rep.v2_sync_weights_from(trainer);
-                        rep.v2_zero_grad();
-                    }
+    for (h_idx, hc) in hanchans.iter().enumerate() {
+        let p_cnt = hc.rules.active_players();
+        let dw = hc.rules.rank_weights.delta_from_tenhou();
+        for (k_idx, tk) in hc.kyokus.iter().enumerate() {
+            for s in 0..p_cnt {
+                if !hc.is_learner[s] || !hc.is_v2_seat[s] {
+                    continue;
                 }
-            }
-
-            for (sub_idx, sub_group) in step_group.chunks(window_mbs).enumerate() {
-                let global_mb_base = sub_idx * window_mbs;
-                let packed_train_mbs: Vec<V2SeqTrainMicroBatch> = sub_group
-                    .par_iter()
-                    .map(|mb_idxs| {
-                        let ky_cows: Vec<Cow<'_, V2KyokuRecord>> = mb_idxs
-                            .iter()
-                            .map(|&i| kyokus[i].materialize_cow())
-                            .collect();
-                        let items: Vec<(&V2KyokuRecord, Option<&PreparedKyokuTargets>)> = ky_cows
-                            .iter()
-                            .zip(mb_idxs.iter())
-                            .map(|(c, &i)| (c.as_ref(), prepared_targets[i].as_ref()))
-                            .collect();
-                        pack_v2_seq_train_microbatch(&items, is_distill)
-                    })
-                    .collect();
-
-                let sub_metrics: Vec<V2TrainMetrics> = if !use_multi_gpu {
-                    packed_train_mbs
-                        .iter()
-                        .map(|train_mb| {
-                            trainer.v2_accum_seq_microbatch(
-                                train_mb,
-                                cfg.clip_eps,
-                                cfg.q_loss_coef,
-                                cfg.aux_loss_coef,
-                                micro_scale,
-                                opt_cfg.freeze_actor,
-                            )
-                        })
-                        .collect()
-                } else {
-                    let clip_eps = cfg.clip_eps;
-                    let q_coef = cfg.q_loss_coef;
-                    let a_coef = cfg.aux_loss_coef;
-                    let freeze = opt_cfg.freeze_actor;
-                    let per_gpu_m: Vec<Vec<V2TrainMetrics>> = std::thread::scope(|s| {
-                        let mut handles = Vec::with_capacity(num_gpus);
-                        for (g_idx, &eng) in all_train_engines.iter().enumerate() {
-                            let mbs_ref = &packed_train_mbs;
-                            handles.push(s.spawn(move || {
-                                let mut local = Vec::new();
-                                for (local_i, train_mb) in mbs_ref.iter().enumerate() {
-                                    let mb_i = global_mb_base + local_i;
-                                    let owner = if (mb_i / num_gpus).is_multiple_of(2) {
-                                        mb_i % num_gpus
-                                    } else {
-                                        num_gpus - 1 - (mb_i % num_gpus)
-                                    };
-                                    if owner == g_idx {
-                                        local.push(eng.v2_accum_seq_microbatch(
-                                            train_mb,
-                                            clip_eps,
-                                            q_coef,
-                                            a_coef,
-                                            micro_scale,
-                                            freeze,
-                                        ));
-                                    }
-                                }
-                                local
-                            }));
-                        }
-                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                // Full P-seat `TableValueHead` supervision across EVERY occurred kyoku (even `0`-frame idle seats!)
+                tbl_samples.push(TableScoreboardSample {
+                    table_obs: tk.start_table_obs_4seat[s],
+                    delta_w: dw,
+                    terminal_v_dp: hc.terminal_v_dp_all[s],
+                });
+                if tk.seat_frame_counts[s] > 0 && critic_targets[h_idx][k_idx][s].is_some() {
+                    seq_refs.push(SeatKyokuRef {
+                        h_idx,
+                        k_idx,
+                        seat: s as u8,
+                        frame_count: tk.seat_frame_counts[s],
                     });
-                    per_gpu_m.into_iter().flatten().collect()
-                };
-
-                for m in sub_metrics {
-                    ep_pol_loss += m.policy_loss as f64;
-                    ep_q_loss += m.q_oracle_loss as f64;
-                    ep_pv_loss += m.pub_value_loss as f64;
-                    ep_tbl_loss += m.table_value_loss as f64;
-                    ep_aux_loss += m.aux_loss as f64;
-                    ep_ent += m.policy_entropy as f64;
-                    ep_clip += m.clip_fraction as f64;
-                    ep_top1 += m.top1_acc as f64;
-                    mb_executed += 1;
                 }
             }
-
-            if use_multi_gpu {
-                for (r_idx, rep) in replicas.iter().enumerate() {
-                    if r_idx + 1 < total_step_mbs {
-                        trainer.v2_add_grads_from(rep);
-                    }
-                }
-            }
-            let gn = trainer.v2_step_muon_adamw(opt_cfg);
-            ep_gnorm += gn as f64;
-            step_executed += 1;
         }
     }
 
-    let inv_mb = 1.0 / (mb_executed.max(1) as f64);
-    let inv_st = 1.0 / (step_executed.max(1) as f64);
-    let metrics = V2TrainMetrics {
-        policy_loss: (ep_pol_loss * inv_mb) as f32,
-        q_oracle_loss: (ep_q_loss * inv_mb) as f32,
-        pub_value_loss: (ep_pv_loss * inv_mb) as f32,
-        table_value_loss: (ep_tbl_loss * inv_mb) as f32,
-        aux_loss: (ep_aux_loss * inv_mb) as f32,
-        policy_entropy: (ep_ent * inv_mb) as f32,
-        clip_fraction: (ep_clip * inv_mb) as f32,
-        top1_acc: (ep_top1 * inv_mb) as f32,
-        grad_norm: (ep_gnorm * inv_st) as f32,
-    };
-    (metrics, step_executed)
+    if seq_refs.is_empty() {
+        return (V2TrainMetrics::default(), 0);
+    }
+
+    seq_refs.shuffle(rng);
+    tbl_samples.shuffle(rng);
+
+    let seq_ranges = even_macro_step_ranges(seq_refs.len(), cfg.macro_steps);
+    let tbl_ranges = even_macro_step_ranges(tbl_samples.len(), seq_ranges.len());
+    let mb_size = cfg.microbatch_kyokus.max(1);
+
+    let mut agg = V2TrainMetrics::default();
+    let mut steps_executed = 0usize;
+
+    for (ms_i, (s_st, s_en)) in seq_ranges.into_iter().enumerate() {
+        let mut ms_seqs = seq_refs[s_st..s_en].to_vec();
+        ms_seqs.sort_by_key(|r| r.frame_count);
+        let ms_tbl: &[TableScoreboardSample] = tbl_ranges
+            .get(ms_i)
+            .map(|&(t_st, t_en)| &tbl_samples[t_st..t_en])
+            .unwrap_or(&[]);
+
+        let materialized: Vec<V2KyokuRecord> = ms_seqs
+            .par_iter()
+            .map(|sr| {
+                hanchans[sr.h_idx].materialize_single_seat_kyoku(
+                    sr.k_idx,
+                    sr.seat,
+                    true,
+                    include_aux,
+                )
+            })
+            .collect();
+
+        let paired: Vec<(&V2KyokuRecord, &FlatCriticSeatTargets)> = materialized
+            .iter()
+            .zip(ms_seqs.iter())
+            .map(|(rec, sr)| {
+                let tgt = critic_targets[sr.h_idx][sr.k_idx][sr.seat as usize]
+                    .as_ref()
+                    .unwrap();
+                (rec, tgt)
+            })
+            .collect();
+        let mb_ranges = bounded_seq_microbatch_ranges(
+            paired.len(),
+            |i| paired[i].0.frames.len(),
+            mb_size,
+        );
+        let mb_slices: Vec<&[(&V2KyokuRecord, &FlatCriticSeatTargets)]> = mb_ranges
+            .into_iter()
+            .map(|(a, b)| &paired[a..b])
+            .collect();
+        let n_mbs = mb_slices.len().max(1);
+        let tbl_sub_ranges = even_macro_step_ranges(ms_tbl.len(), n_mbs);
+
+        let packed_mbs: Vec<V2SeqTrainMicroBatch> = mb_slices
+            .par_iter()
+            .enumerate()
+            .map(|(mb_i, c)| {
+                let t_sub = tbl_sub_ranges
+                    .get(mb_i)
+                    .map(|&(a, b)| &ms_tbl[a..b])
+                    .unwrap_or(&[]);
+                pack_v2_critic_microbatch(c, t_sub, include_aux)
+            })
+            .collect();
+
+        let denoms = compute_v2_microbatches_global_denoms(&packed_mbs);
+        let m = execute_v2_macro_step(
+            &packed_mbs,
+            mode,
+            denoms,
+            cfg.clip_eps,
+            cfg.reverse_kl_kappa,
+            1.0,
+            cfg.q_loss_coef,
+            cfg.aux_loss_coef,
+            critic_opt_cfg,
+            trainer,
+            replicas,
+            all_train_engines,
+        );
+
+        agg.q_oracle_loss += m.q_oracle_loss;
+        agg.pub_value_loss += m.pub_value_loss;
+        agg.table_value_loss += m.table_value_loss;
+        agg.aux_loss += m.aux_loss;
+        agg.critic_grad_norm += m.critic_grad_norm;
+        steps_executed += 1;
+    }
+
+    let inv = 1.0f32 / (steps_executed.max(1) as f32);
+    agg.q_oracle_loss *= inv;
+    agg.pub_value_loss *= inv;
+    agg.table_value_loss *= inv;
+    agg.aux_loss *= inv;
+    agg.critic_grad_norm *= inv;
+    (agg, steps_executed)
 }
 
 /// Optional offline `.mjson` / `.mjson.gz` whole-kyoku V2 sequence BC extractor.
@@ -1356,7 +2148,6 @@ fn parse_bakaze_idx(s: &str) -> u8 {
     }
 }
 
-/// Replay a verified omniscient `MjaiEvent` game stream into active-seat (`0..P`) `V2KyokuRecord` BC sequences.
 fn replay_mjai_events_into_v2_kyokus(
     events: &[MjaiEvent],
     rules: RulesetConfig,
@@ -1439,8 +2230,7 @@ fn replay_mjai_events_into_v2_kyokus(
                     ks.live_remaining = ks.live_remaining.saturating_sub(1);
                     ks.phase = DecisionPhase::SelfTurn { actor: *actor };
 
-                    // Look ahead to `actor`'s turn action event (`Reach + Dahai`, `Dahai`, `Ankan`, `Kakan`, `Hora`, `Ryukyoku`)
-                    if let Some((v2_act, skip_extra)) =
+                    if let Some((v2_act, _)) =
                         match_next_self_turn_v2_action(&events[idx + 1..], *actor)
                     {
                         let mask = ks.legal_v2_actions(*actor);
@@ -1453,8 +2243,7 @@ fn replay_mjai_events_into_v2_kyokus(
                                 V2_DEFAULT_EVAL_ALPHA,
                                 false,
                             );
-                            let ora =
-                                HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(ks, *actor));
+                            let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, *actor));
                             let (aw, ao, ad) = extract_v2_aux_targets(ks, *actor);
                             let mut dist = Box::new([0.0f32; NUM_V2_ACTIONS]);
                             dist[v2_act.index()] = 1.0;
@@ -1471,9 +2260,7 @@ fn replay_mjai_events_into_v2_kyokus(
                                 teacher_policy_probs: (!is_forced).then_some(dist),
                             });
                         }
-                        let _ = skip_extra;
                     }
-                    ks.is_rinshan_turn = false;
                 }
             }
             MjaiEvent::Reach { actor } => {
@@ -1543,8 +2330,7 @@ fn replay_mjai_events_into_v2_kyokus(
                                 V2_DEFAULT_EVAL_ALPHA,
                                 true,
                             );
-                            let ora =
-                                HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(ks, seat));
+                            let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, seat));
                             let (aw, ao, ad) = extract_v2_aux_targets(ks, seat);
                             cur_frames[seat as usize].push(V2FrameRecord {
                                 obs,
@@ -1699,7 +2485,13 @@ fn replay_mjai_events_into_v2_kyokus(
                 }
             }
             MjaiEvent::EndKyoku => {
+                let mut ending_classes = [6u8; 4];
                 if let Some(mut finished_ks) = cur_ks.take() {
+                    if let Some(ref out) = finished_ks.outcome {
+                        for s in 0..p_cnt {
+                            ending_classes[s] = classify_v2_kyoku_ending(out, s as u8);
+                        }
+                    }
                     finished_ks.record_completed_into_history(&mut table_history);
                 }
                 for s in 0..p_cnt {
@@ -1714,18 +2506,15 @@ fn replay_mjai_events_into_v2_kyokus(
                             start_table_obs: cur_start_tbl[s],
                             post_kyoku_table_obs_4seat: None,
                             terminal_v_dp: [0.0; 4],
-                            ending_class: 6,
+                            terminal_g16_rel: [[0.0; 4]; 4],
+                            ending_class: ending_classes[s],
                             frames,
                         });
                     }
                 }
                 kyoku_seq = kyoku_seq.saturating_add(1);
             }
-            _ => {
-                let _ = classify_v2_mjai_frame_emission;
-                let _ = V2MjaiFrameDisposition::EmitNone;
-                let _ = classify_v2_kyoku_ending;
-            }
+            _ => {}
         }
         idx += 1;
     }
@@ -1733,8 +2522,10 @@ fn replay_mjai_events_into_v2_kyokus(
     let term_v = compute_terminal_v_dp(&rules, latest_scores, latest_kyotaku);
     let mut flat = Vec::new();
     for s in 0..p_cnt {
+        let rel_g16 = rotate_abs_g16_to_rel(&term_v, s as u8, p_cnt);
         for mut ky in kyokus_by_seat[s].drain(..) {
-            ky.terminal_v_dp = term_v[s];
+            ky.terminal_v_dp = rel_g16[0];
+            ky.terminal_g16_rel = rel_g16;
             flat.push(ky);
         }
     }
@@ -1889,7 +2680,7 @@ fn record_mjai_claim_window_frames(
         };
 
         let obs = V2EntityObs::encode(ks, seat, rw, V2_DEFAULT_EVAL_ALPHA, false);
-        let ora = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(ks, seat));
+        let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, seat));
         let (aw, ao, ad) = extract_v2_aux_targets(ks, seat);
         let mut dist = Box::new([0.0f32; NUM_V2_ACTIONS]);
         dist[chosen.index()] = 1.0;
@@ -1919,7 +2710,7 @@ fn record_mjai_meld_discard_frames(
     for seat in 0..p_u8 {
         if seat != caller {
             let obs = V2EntityObs::encode(ks, seat, rw, V2_DEFAULT_EVAL_ALPHA, false);
-            let ora = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(ks, seat));
+            let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, seat));
             let (aw, ao, ad) = extract_v2_aux_targets(ks, seat);
             cur_frames[seat as usize].push(V2FrameRecord {
                 obs,
@@ -1938,7 +2729,7 @@ fn record_mjai_meld_discard_frames(
             if mask.contains(v2_act) {
                 let is_forced = mask.is_forced();
                 let obs = V2EntityObs::encode(ks, caller, rw, V2_DEFAULT_EVAL_ALPHA, false);
-                let ora = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(ks, caller));
+                let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, caller));
                 let (aw, ao, ad) = extract_v2_aux_targets(ks, caller);
                 let mut dist = Box::new([0.0f32; NUM_V2_ACTIONS]);
                 dist[v2_act.index()] = 1.0;
@@ -1959,8 +2750,7 @@ fn record_mjai_meld_discard_frames(
     }
 }
 
-/// Run the full `Janri v2` (`FTT + W=128 RingHistory + 684 Actions + Soft-VRPO + TableValueHead + Muon/AdamW`)
-/// training pipeline (`Online Sequence Distillation -> Critic Warmup -> 0%-Anchor Soft-VRPO RL`).
+/// Run the paper-aligned `Janri v2` Stage 2 Whole-Table Pure Self-Play `VRPO` training pipeline.
 pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     if cfg.epochs == 0 {
         bail!("epochs must be >= 1");
@@ -2008,7 +2798,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 w.config.generation
             );
         }
-        w.ensure_oracle_critic(cfg.seed);
+        w.ensure_oracle_critic(cfg.seed)?;
         if is_sanma {
             w.adapt_4p_to_3p_sanma()?;
         } else if w.config.is_sanma() {
@@ -2076,17 +2866,15 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     for rep in &replicas {
         all_train_engines.push(rep);
     }
-    let num_gpus = all_train_engines.len();
 
-    // Live rollout engine on Master (keeps weights synced with `trainer` every epoch)
+    // `rollout_eng` loads strictly `Q_oracle`-stripped weights (`Section 4.1.3`: saves ~22M Critic params on rollout/workers while keeping `TableValueHead`)!
     let rollout_eng = Arc::new(InferenceEngine::from_weights_on_device(
-        init_weights.clone(),
+        init_weights.strip_oracle_critic(),
         cfg.use_cuda,
         primary_gpu,
         cfg.use_bf16,
     )?);
 
-    // Optional Stage A V1 Teacher engine (loaded only when `distill_epochs > start_epoch`)
     let teacher_eng: Option<Arc<InferenceEngine>> = if let Some(ref tp) = cfg.distill_teacher_path {
         if is_sanma {
             bail!(
@@ -2097,7 +2885,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             .with_context(|| format!("failed loading --distill-teacher {}", tp.display()))?;
         if tw.config.generation != ModelGeneration::V1 {
             bail!(
-                "--distill-teacher '{}' must be a ModelGeneration::V1 checkpoint (e.g. models/janri_v1_ppo.safetensors)",
+                "--distill-teacher '{}' must be a ModelGeneration::V1 checkpoint",
                 tp.display()
             );
         }
@@ -2111,7 +2899,6 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         None
     };
 
-    // Fixed evaluation anchor engine (`--eval-anchor` > `--distill-teacher` > `t=0` initial stripped weights)
     let eval_anchor_weights = if let Some(ref ep) = cfg.eval_anchor_path {
         let mut aw = JanriWeights::load_safetensors(ep)?.strip_oracle_critic();
         if is_sanma && !aw.config.is_sanma() {
@@ -2129,27 +2916,29 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     } else {
         init_weights.strip_oracle_critic()
     };
+    let eval_on_gpu = cfg.use_cuda && cfg.eval_interval > 0;
     let eval_anchor_eng = Arc::new(InferenceEngine::from_weights_on_device(
         eval_anchor_weights,
-        cfg.use_cuda,
+        eval_on_gpu,
         primary_gpu,
-        cfg.use_bf16,
+        cfg.use_bf16 && eval_on_gpu,
     )?);
     let eval_anchor_client = BatchClient::direct(Arc::clone(&eval_anchor_eng));
 
-    // Optional distributed WebSocket WorkerCoordinator (`--worker-listen 0.0.0.0:10100`)
+    // Distributed WebSocket Coordinator with STRICT zero-lag (`allow_rollover_overshoot = false`, `Section 4.1.3`)!
     let coordinator = match &cfg.worker_listen {
         Some(addr) => Some(WorkerCoordinator::bind(WorkerCoordinatorConfig {
             listen_addr: addr.clone(),
             auth_token: cfg.worker_token.clone(),
             wire_bf16: cfg.use_bf16,
+            allow_rollover_overshoot: false,
             worker_sync_every: cfg.worker_sync_every.max(1),
             ..WorkerCoordinatorConfig::default()
         })?),
         None => None,
     };
 
-    // Historical PFSP OpponentLeague (~20% PFSP historical seats)
+    let use_league = cfg.seat_assignment.self_play_seat_prob < 0.999_999;
     let mut league = OpponentLeague::new(cfg.max_league_snapshots.max(2), cfg.seat_assignment);
     if let Some(ref ckpt) = loaded_resume {
         restore_league_from_checkpoint_on_device(
@@ -2159,27 +2948,49 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             primary_gpu,
             cfg.use_bf16,
         )?;
-    } else if let Some(ref ex_p) = cfg.examiner_weights_path {
-        let mut ex_w = JanriWeights::load_safetensors(ex_p)?.strip_oracle_critic();
-        if is_sanma && !ex_w.config.is_sanma() {
-            if ex_w.config.generation == ModelGeneration::V2 {
-                ex_w.adapt_4p_to_3p_sanma()?;
-            } else {
-                bail!("3-player Sanma --examiner-weights must be ModelGeneration::V2");
+        if use_league {
+            for entry in league.entries() {
+                let entry_gen = entry.client.engine().config().generation;
+                if entry_gen != ModelGeneration::V2 {
+                    bail!(
+                        "Stage 2 whole-table VRPO OpponentLeague requires ModelGeneration::V2 snapshots (found '{}' with {:?})",
+                        entry.id,
+                        entry_gen
+                    );
+                }
             }
         }
-        let ex_eng = Arc::new(InferenceEngine::from_weights_on_device(
-            ex_w,
-            cfg.use_cuda,
-            primary_gpu,
-            cfg.use_bf16,
-        )?);
-        league.add_examiner_snapshot("baseline_examiner", ex_eng);
-    } else if let Some(ref te) = teacher_eng {
-        league.add_examiner_snapshot("v1_ppo_examiner", Arc::clone(te));
+    } else if use_league {
+        if let Some(ref ex_p) = cfg.examiner_weights_path {
+            let mut ex_w = JanriWeights::load_safetensors(ex_p)?.strip_oracle_critic();
+            if ex_w.config.generation != ModelGeneration::V2 {
+                bail!(
+                    "Stage 2 whole-table VRPO --examiner-weights must be ModelGeneration::V2 (found {:?} at {})",
+                    ex_w.config.generation,
+                    ex_p.display()
+                );
+            }
+            if is_sanma && !ex_w.config.is_sanma() {
+                ex_w.adapt_4p_to_3p_sanma()?;
+            }
+            let ex_eng = Arc::new(InferenceEngine::from_weights_on_device(
+                ex_w,
+                cfg.use_cuda,
+                primary_gpu,
+                cfg.use_bf16,
+            )?);
+            league.add_examiner_snapshot("baseline_examiner", ex_eng);
+        } else if let Some(ref te) = teacher_eng {
+            if te.config().generation != ModelGeneration::V2 {
+                bail!(
+                    "Stage 2 whole-table VRPO league cannot seat {:?} teacher as table examiner; provide a V2 --examiner-weights or keep pure self-play (--pfsp-ratio 0.0)",
+                    te.config().generation
+                );
+            }
+            league.add_examiner_snapshot("v2_teacher_examiner", Arc::clone(te));
+        }
     }
 
-    // Optional preloaded `.mjson` BC sequences for Stage A if `mjson_bc_paths` was supplied
     let offline_bc_kyokus = if !cfg.mjson_bc_paths.is_empty() && cfg.distill_epochs > 0 {
         extract_v2_mjson_kyoku_sequences(
             &cfg.mjson_bc_paths,
@@ -2217,45 +3028,6 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         .as_ref()
         .map_or_else(Vec::new, |c| c.meta.tail_checkpoints_saved.clone());
 
-    let tail_start_epoch = if cfg.tail_fraction <= 0.0 {
-        usize::MAX
-    } else {
-        let tail_n = ((cfg.epochs as f32) * cfg.tail_fraction.clamp(0.0, 1.0))
-            .ceil()
-            .max(1.0) as usize;
-        cfg.epochs.saturating_sub(tail_n) + 1
-    };
-    let parse_tail_ep = |p: &std::path::Path| -> Option<usize> {
-        p.file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_prefix("tail_epoch_"))
-            .and_then(|n| n.parse::<usize>().ok())
-    };
-    if !tail_checkpoints_saved.is_empty() {
-        tail_checkpoints_saved.retain(|p| {
-            let keep = parse_tail_ep(p).is_some_and(|ep| ep >= tail_start_epoch);
-            if !keep {
-                let _ = std::fs::remove_file(p);
-            }
-            keep
-        });
-        if let Some(ref sdir) = cfg.save_dir
-            && let Ok(rd) = std::fs::read_dir(sdir)
-        {
-            for item in rd.flatten() {
-                let path = item.path();
-                if let Some(ep) = parse_tail_ep(&path)
-                    && ep < tail_start_epoch
-                {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
-        if tail_checkpoints_saved.is_empty() {
-            entered_tail_logged = false;
-        }
-    }
-
     if let Some(ref sdir) = cfg.save_dir {
         std::fs::create_dir_all(sdir)?;
     }
@@ -2269,7 +3041,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     let mut telemetry = TelemetryLogger::open_or_resume(
         &telem_dir,
         run_name,
-        "v2-ftt-soft-vrpo",
+        "v2-ftt-whole-table-vrpo",
         cfg.epochs,
         loaded_resume.as_ref().map(|c| c.meta.completed_epochs),
     )?;
@@ -2288,15 +3060,26 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     let mut vrpo_rl_epochs_run = 0usize;
     let mut latest_low_alpha_ent = 0.0f32;
     let mut latest_high_alpha_ent = 0.0f32;
+    let mut last_adv_std_raw = 0.0f32;
+    let mut last_adv_std_norm = 0.0f32;
+    let mut last_macro_step1_clip_frac = 0.0f32;
+    let mut last_macro_steps_2_to_m_clip_frac = 0.0f32;
+    let mut last_pre_step1_q_oracle_hash: Option<String> = None;
+    let mut last_post_step1_q_oracle_hash: Option<String> = None;
     let alpha_split = (cfg.alpha_min.max(1e-5) * cfg.alpha_max.max(cfg.alpha_min.max(1e-5))).sqrt();
 
     let wall_start = Instant::now();
     let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed ^ ((start_epoch_done as u64) * 0x9E37_79B9));
-    let _ = num_gpus;
 
-    // Host-RAM Cross-Epoch Critic Experience Replay Buffer (`~0.5 KB/kyoku`, `0 MB` GPU VRAM)
-    let mut critic_replay_buf: VecDeque<V2ReplayableKyoku> =
-        VecDeque::with_capacity(cfg.critic_replay_kyokus.min(32_768));
+    // Compact whole-Hanchan Cross-Epoch Critic Replay Buffer (`~6-12 KB/game`, `8,192` games `< 100 MB` RAM)
+    let mut critic_replay_buf: VecDeque<Arc<V2CompactHanchanReplay>> =
+        if loaded_resume.is_some()
+            && let Some(ref sdir) = cfg.save_dir
+        {
+            try_load_v2_critic_replay(sdir, cfg.critic_replay_games)?
+        } else {
+            VecDeque::with_capacity(cfg.critic_replay_games.min(32_768))
+        };
 
     for epoch in (start_epoch_done + 1)..=cfg.epochs {
         let ep_t0 = Instant::now();
@@ -2320,28 +3103,14 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             vrpo_rl_epochs_run += 1;
         }
 
-        // Retire initial V1 examiner cleanly once `examiner_retire_epochs` is reached and >= 2 V2 snapshots exist
-        if let Some(retire_ep) = cfg.examiner_retire_epochs
+        if use_league
+            && let Some(retire_ep) = cfg.examiner_retire_epochs
             && retire_ep > 0
             && epoch > cfg.distill_epochs + retire_ep
             && league.has_retirable_examiner()
             && league.non_pinned_count() >= 2
         {
-            let retired = league.retire_examiners();
-            if retired > 0 {
-                let elapsed_now = elapsed_offset + wall_start.elapsed().as_secs_f64();
-                let _ = telemetry.log(
-                    TelemetryRecord::Event {
-                        step: total_optim_steps,
-                        epoch: Some(epoch),
-                        elapsed_sec: elapsed_now,
-                        event_type: "examiner_retired".to_string(),
-                        label: format!("Retired {retired} baseline examiner(s)"),
-                        value: None,
-                    },
-                    1,
-                );
-            }
+            let _ = league.retire_examiners();
         }
 
         if !is_distill && !is_critic_warmup && !warmup_unfreeze_logged {
@@ -2353,14 +3122,13 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                     epoch: Some(epoch),
                     elapsed_sec: elapsed_now,
                     event_type: "warmup_unfreeze".to_string(),
-                    label: "Entered 0%-Anchor Soft-VRPO + Muon Self-Play".to_string(),
+                    label: "Entered Paper-Aligned Whole-Table VRPO + Muon Self-Play".to_string(),
                     value: None,
                 },
                 1,
             );
         }
 
-        // 1. Collect whole-kyoku sequences (Stage A: Teacher distillation / BC; Stage B & C: FTT self-play)
         let sp_t0 = Instant::now();
         let v2_sp_cfg = V2SelfPlayConfig {
             num_games: cfg.games_per_epoch,
@@ -2380,9 +3148,27 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             },
         };
 
-        let suit_perms = suit_permutations_for_players(num_players);
-        let mut epoch_kyokus: Vec<V2ReplayableKyoku> = if is_distill {
-            if let Some(ref te) = teacher_eng {
+        let mb_size = cfg.microbatch_kyokus.max(1);
+        let stage_c_idx = epoch
+            .saturating_sub(cfg.distill_epochs + cfg.warmup_critic_epochs)
+            .max(1);
+        let t_stable_n = cfg.t_stable.max(1);
+        let f_anneal = if is_distill || is_critic_warmup {
+            1.0f32
+        } else {
+            ((t_stable_n as f32) / (stage_c_idx as f32)).min(1.0)
+        };
+        let cur_actor_lr = cfg.actor_lr * f_anneal;
+        let cur_critic_lr = cfg.critic_lr * f_anneal.sqrt();
+        let cur_clip_eps = cfg.clip_eps * f_anneal;
+
+        let sp_secs: f64;
+        let grad_t0: Instant;
+
+        let cur_metrics: V2TrainMetrics = if is_distill {
+            // Optional Stage A sequence distillation / `.mjson` BC (`JointSl`)
+            let suit_perms = suit_permutations_for_players(num_players);
+            let mut distill_kyokus: Vec<V2KyokuRecord> = if let Some(ref te) = teacher_eng {
                 let (eps, stats) = generate_v1_teacher_distill_episodes(te, &v2_sp_cfg)?;
                 total_games += stats.games_completed;
                 let mut ks = Vec::new();
@@ -2394,7 +3180,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                         } else {
                             ky
                         };
-                        ks.push(V2ReplayableKyoku::Expanded(Box::new(rec)));
+                        ks.push(rec);
                     }
                 }
                 ks
@@ -2410,281 +3196,323 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                     } else {
                         [0, 1, 2]
                     };
-                    ks.push(V2ReplayableKyoku::Expanded(Box::new(src.permute_s3(&perm))));
+                    ks.push(src.permute_s3(&perm));
                 }
                 total_games += cfg.games_per_epoch;
                 ks
+            };
+            sp_secs = sp_t0.elapsed().as_secs_f64();
+            grad_t0 = Instant::now();
+            total_kyokus += distill_kyokus.len();
+
+            distill_kyokus.shuffle(&mut rng);
+            let ranges = even_macro_step_ranges(distill_kyokus.len(), cfg.macro_steps);
+            let distill_opt = V2MuonAdamwConfig {
+                muon_lr: cfg.distill_lr,
+                muon_critic_lr: cfg.distill_lr,
+                muon_momentum: cfg.muon_momentum,
+                adamw_actor_lr: cfg.distill_lr,
+                adamw_critic_lr: cfg.distill_lr,
+                actor_weight_decay: cfg.muon_wd,
+                critic_weight_decay: cfg.muon_wd,
+                max_grad_norm: cfg.max_grad_norm,
+            };
+            let mut d_agg = V2TrainMetrics::default();
+            let mut d_steps = 0usize;
+            for (st, en) in ranges {
+                let mut sub: Vec<&V2KyokuRecord> = distill_kyokus[st..en].iter().collect();
+                sub.sort_by_key(|k| k.frames.len());
+                let chunks: Vec<&[&V2KyokuRecord]> = sub.chunks(mb_size).collect();
+                let mbs: Vec<V2SeqTrainMicroBatch> = chunks
+                    .par_iter()
+                    .map(|c| pack_v2_distill_joint_microbatch(c))
+                    .collect();
+                let denoms = compute_v2_microbatches_global_denoms(&mbs);
+                let m = execute_v2_macro_step(
+                    &mbs,
+                    V2TrainMode::JointSl,
+                    denoms,
+                    cfg.clip_eps,
+                    cfg.reverse_kl_kappa,
+                    1.0,
+                    cfg.q_loss_coef,
+                    cfg.aux_loss_coef,
+                    &distill_opt,
+                    &trainer,
+                    &replicas,
+                    &all_train_engines,
+                );
+                d_agg.policy_loss += m.policy_loss;
+                d_agg.q_oracle_loss += m.q_oracle_loss;
+                d_agg.pub_value_loss += m.pub_value_loss;
+                d_agg.table_value_loss += m.table_value_loss;
+                d_agg.aux_loss += m.aux_loss;
+                d_agg.policy_entropy += m.policy_entropy;
+                d_agg.top1_acc += m.top1_acc;
+                d_agg.grad_norm += m.grad_norm;
+                d_agg.critic_grad_norm += m.critic_grad_norm;
+                d_steps += 1;
             }
+            total_optim_steps += d_steps;
+            let inv = 1.0f32 / (d_steps.max(1) as f32);
+            d_agg.policy_loss *= inv;
+            d_agg.q_oracle_loss *= inv;
+            d_agg.pub_value_loss *= inv;
+            d_agg.table_value_loss *= inv;
+            d_agg.aux_loss *= inv;
+            d_agg.policy_entropy *= inv;
+            d_agg.top1_acc *= inv;
+            d_agg.grad_norm *= inv;
+            d_agg.critic_grad_norm *= inv;
+            trainer.v2_update_ema(cfg.ema_decay, true);
+            d_agg
         } else {
-            league.refresh_epoch_cohort(&mut rng);
-            let (compact_kyokus, stats) = run_v2_self_play_compact_kyokus_distributed(
+            // =========================================================================
+            // Step 0: 100% Pure Current-Policy Zero-Lag Self-Play + Immediate KV Pool Clear
+            // =========================================================================
+            if use_league {
+                league.refresh_epoch_cohort(&mut rng);
+            }
+            let (epoch_hanchans, stats) = run_v2_self_play_compact_hanchans_distributed(
                 &rollout_eng,
-                Some(&mut league),
+                use_league.then_some(&mut league),
                 &v2_sp_cfg,
                 epoch as u64,
                 stage_gen_id,
                 coordinator.as_ref(),
             )?;
+            if let Some(ref coord) = coordinator {
+                coord.clear_v2_rollout_pool_and_set_idle();
+            }
+            rollout_eng.v2_pool_clear();
+
+            sp_secs = sp_t0.elapsed().as_secs_f64();
+            grad_t0 = Instant::now();
+            if epoch_hanchans.is_empty() {
+                continue;
+            }
             total_games += stats.games_completed;
-            compact_kyokus
-                .into_iter()
-                .map(V2ReplayableKyoku::Compact)
-                .collect()
-        };
-        let sp_secs = sp_t0.elapsed().as_secs_f64();
+            total_kyokus += stats.kyokus_completed;
 
-        if epoch_kyokus.is_empty() {
-            continue;
-        }
-        total_kyokus += epoch_kyokus.len();
+            let pre_step1_hash = cfg
+                .verify_epoch_state_locks
+                .then(|| hash_v2_q_oracle_tensors(&trainer.export_weights()));
 
-        // Pause remote Workers during GPU backward/Muon if no rollover needed, or let rollover continue!
-        let grad_t0 = Instant::now();
-        let mb_size = cfg.microbatch_kyokus.max(1);
-        let accum_k = cfg.grad_accum_steps.max(1);
+            // =========================================================================
+            // Step 1: Update Actor FIRST (skipped in Stage B `is_critic_warmup`)
+            // =========================================================================
+            let mut actor_m = V2TrainMetrics::default();
+            if !is_critic_warmup {
+                let EvaluatedPassTargets::Actor {
+                    per_hanchan: actor_targets,
+                    sigma_epoch,
+                    raw_adv_std,
+                    norm_adv_std,
+                    low_alpha_ent,
+                    high_alpha_ent,
+                } = evaluate_hanchans_vrpo_streaming(
+                    &epoch_hanchans,
+                    &rollout_eng,
+                    &trainer,
+                    &replicas,
+                    &all_train_engines,
+                    num_players,
+                    mb_size,
+                    cfg.lambda_kyoku,
+                    cfg.gamma,
+                    cfg.gae_lambda,
+                    cfg.sim_claim_rho_max,
+                    /*for_critic_pass=*/ false,
+                    /*force_off_policy=*/ cfg.worker_sync_every > 1,
+                    alpha_split,
+                )
+                else {
+                    unreachable!();
+                };
+                rollout_eng.v2_pool_clear();
 
-        // 2. Select stage optimizer schedule (applying tail cooldown scaling in Stage C!)
-        let progress = (epoch.saturating_sub(1) as f32) / (cfg.epochs.max(1) as f32);
-        let lr_scale = if is_distill || is_critic_warmup {
-            1.0
-        } else {
-            cfg.cooldown.lr_scale_at(progress)
-        };
-        let mut opt_cfg = if is_distill {
-            cfg.distill_optim
-        } else if is_critic_warmup {
-            cfg.critic_optim
-        } else {
-            let mut rl_o = cfg.rl_optim;
-            rl_o.muon_lr *= lr_scale;
-            rl_o.muon_critic_lr *= lr_scale;
-            rl_o.adamw_actor_lr *= lr_scale;
-            rl_o.adamw_critic_lr *= lr_scale;
-            rl_o.ema_decay = cfg.cooldown.ema_decay_at(progress);
-            rl_o
-        };
-        if is_critic_warmup {
-            opt_cfg.freeze_actor = true;
-        }
-
-        // 3. Execute Stage Optimization:
-        //    - Stage A (`is_distill`): 1 sequence distillation / BC pass.
-        //    - Stage B (`is_critic_warmup`): frozen-Actor Critic calibration + pre-warm `critic_replay_buf`.
-        //    - Stage C (`Soft-VRPO` RL): 3-Step VRPO Update Loop:
-        //        Step ① Cross-Epoch Critic Replay (`freeze_actor = true`, off-policy Retrace(`\lambda`), Critic `Muon + AdamW`),
-        //        Step ② Refresh On-Policy `Q-boosting` Advantages under the freshly updated Temporal `Q_oracle`,
-        //        Step ③ Large-Batch On-Policy Actor + Critic Update (`freeze_actor = false`).
-        let mut rem_cache_budget = if is_distill {
-            0
-        } else {
-            let b = intra_epoch_materialization_budget_kyokus();
-            let cache_on_policy = epoch_kyokus.len().min(b);
-            epoch_kyokus[..cache_on_policy]
-                .par_iter_mut()
-                .for_each(V2ReplayableKyoku::populate_transient_cache);
-            b.saturating_sub(cache_on_policy)
-        };
-
-        let cur_metrics = if is_distill {
-            let _ = rem_cache_budget;
-            let ky_refs: Vec<&V2ReplayableKyoku> = epoch_kyokus.iter().collect();
-            let empty_targets: Vec<Option<PreparedKyokuTargets>> =
-                (0..ky_refs.len()).map(|_| None).collect();
-            let (m, st) = run_v2_optimization_passes(
-                &ky_refs,
-                &empty_targets,
-                true,
-                1,
-                mb_size,
-                accum_k,
-                &opt_cfg,
-                cfg,
-                &trainer,
-                &replicas,
-                &all_train_engines,
-                &mut rng,
-            );
-            total_optim_steps += st;
-            m
-        } else if is_critic_warmup {
-            let _ = rem_cache_budget;
-            let ky_refs: Vec<&V2ReplayableKyoku> = epoch_kyokus.iter().collect();
-            let (prep, lo_e, hi_e) = evaluate_vrpo_targets_for_kyokus(
-                &ky_refs,
-                &rollout_eng,
-                &trainer,
-                &replicas,
-                &all_train_engines,
-                num_players,
-                mb_size,
-                0.0,
-                cfg.gamma,
-                cfg.gae_lambda,
-                0.0,
-                false,
-                alpha_split,
-            );
-            if let Some(le) = lo_e {
-                latest_low_alpha_ent = le;
-            }
-            if let Some(he) = hi_e {
-                latest_high_alpha_ent = he;
-            }
-            let (m, st) = run_v2_optimization_passes(
-                &ky_refs,
-                &prep,
-                false,
-                cfg.ppo_epochs_per_rollout.max(1),
-                mb_size,
-                accum_k,
-                &opt_cfg,
-                cfg,
-                &trainer,
-                &replicas,
-                &all_train_engines,
-                &mut rng,
-            );
-            total_optim_steps += st;
-            m
-        } else {
-            // Step ①: Cross-Epoch Critic Replay (`freeze_actor = true`)
-            if cfg.critic_epochs_per_rollout > 0 {
-                let mut replay_idxs: Vec<usize> = (0..critic_replay_buf.len()).collect();
-                replay_idxs.shuffle(&mut rng);
-                replay_idxs.truncate(epoch_kyokus.len());
-
-                let cache_replay_n = replay_idxs.len().min(rem_cache_budget);
-                rem_cache_budget = 0;
-                let _ = rem_cache_budget;
-                let transient_replay_cached: Vec<V2ReplayableKyoku> = replay_idxs[..cache_replay_n]
-                    .par_iter()
-                    .map(|&ri| critic_replay_buf[ri].clone_with_transient_cache())
-                    .collect();
-
-                let mut critic_refs: Vec<&V2ReplayableKyoku> =
-                    Vec::with_capacity(epoch_kyokus.len() + replay_idxs.len());
-                critic_refs.extend(epoch_kyokus.iter());
-                critic_refs.extend(transient_replay_cached.iter());
-                for &ri in &replay_idxs[cache_replay_n..] {
-                    critic_refs.push(&critic_replay_buf[ri]);
+                last_adv_std_raw = raw_adv_std;
+                last_adv_std_norm = norm_adv_std;
+                if let Some(le) = low_alpha_ent {
+                    latest_low_alpha_ent = le;
+                }
+                if let Some(he) = high_alpha_ent {
+                    latest_high_alpha_ent = he;
                 }
 
-                let critic_replay_opt = V2MuonAdamwConfig {
-                    muon_lr: 0.0,
-                    muon_critic_lr: if opt_cfg.muon_critic_lr > 0.0 {
-                        opt_cfg.muon_critic_lr
-                    } else {
-                        opt_cfg.adamw_critic_lr
-                    },
-                    muon_momentum: opt_cfg.muon_momentum,
-                    adamw_actor_lr: 0.0,
-                    adamw_critic_lr: opt_cfg.adamw_critic_lr,
-                    actor_weight_decay: 0.0,
-                    critic_weight_decay: opt_cfg.critic_weight_decay,
-                    max_grad_norm: opt_cfg.max_grad_norm,
-                    ema_decay: opt_cfg.ema_decay,
-                    freeze_actor: true,
+                let actor_opt_cfg = V2MuonAdamwConfig {
+                    muon_lr: cur_actor_lr,
+                    adamw_actor_lr: cur_actor_lr,
+                    muon_momentum: cfg.muon_momentum,
+                    actor_weight_decay: cfg.muon_wd,
+                    max_grad_norm: cfg.max_grad_norm,
+                    ..V2MuonAdamwConfig::vrpo_actor_only(cur_actor_lr)
+                };
+                let (am, a_steps, clip1, clip_rest) = run_step1_actor_macro_steps(
+                    &epoch_hanchans,
+                    &actor_targets,
+                    sigma_epoch,
+                    cur_clip_eps,
+                    &actor_opt_cfg,
+                    cfg,
+                    &trainer,
+                    &replicas,
+                    &all_train_engines,
+                    &mut rng,
+                );
+                total_optim_steps += a_steps;
+                last_macro_step1_clip_frac = clip1;
+                last_macro_steps_2_to_m_clip_frac = clip_rest;
+                actor_m = am;
+                rollout_eng.v2_pool_clear();
+            }
+
+            if cfg.verify_epoch_state_locks {
+                let post_step1_hash = hash_v2_q_oracle_tensors(&trainer.export_weights());
+                if let Some(ref pre_h) = pre_step1_hash
+                    && pre_h != &post_step1_hash
+                {
+                    bail!(
+                        "Gate 4 state-lock violation: Q_oracle mutated during Step 1 Actor update ({pre_h} != {post_step1_hash})"
+                    );
+                }
+                last_pre_step1_q_oracle_hash = pre_step1_hash;
+                last_post_step1_q_oracle_hash = Some(post_step1_hash);
+            }
+
+            // =========================================================================
+            // Step 2: Update Critic + Aux SECOND (`CriticWithPubAux` Pass 1 + `CriticOnlyNoAux` Pass 2)
+            // =========================================================================
+            if cfg.critic_replay_games > 0 {
+                for hc in &epoch_hanchans {
+                    if critic_replay_buf.len() >= cfg.critic_replay_games {
+                        critic_replay_buf.pop_front();
+                    }
+                    critic_replay_buf.push_back(Arc::clone(hc));
+                }
+            }
+
+            let critic_opt_cfg = V2MuonAdamwConfig {
+                muon_critic_lr: cur_critic_lr,
+                adamw_critic_lr: cur_critic_lr,
+                muon_momentum: cfg.muon_momentum,
+                critic_weight_decay: cfg.muon_wd,
+                max_grad_norm: cfg.max_grad_norm,
+                ..V2MuonAdamwConfig::vrpo_critic_only(cur_critic_lr)
+            };
+            let mut critic_m = V2TrainMetrics::default();
+            let n_c_passes = cfg.critic_passes;
+            let mut c_passes_ran = 0usize;
+
+            for c_pass in 0..n_c_passes {
+                let pass_hanchans: Vec<Arc<V2CompactHanchanReplay>> = if c_pass == 0 {
+                    epoch_hanchans.clone()
+                } else {
+                    if critic_replay_buf.is_empty() {
+                        break;
+                    }
+                    let take_n = epoch_hanchans.len().min(critic_replay_buf.len());
+                    let mut idxs: Vec<usize> = (0..critic_replay_buf.len()).collect();
+                    idxs.shuffle(&mut rng);
+                    idxs.truncate(take_n);
+                    idxs.into_iter()
+                        .map(|i| Arc::clone(&critic_replay_buf[i]))
+                        .collect()
                 };
 
-                for c_pass in 0..cfg.critic_epochs_per_rollout {
-                    if c_pass > 0 {
-                        let cw = trainer.export_weights();
-                        rollout_eng.import_weights(&cw)?;
-                    }
-                    let (c_prep, _, _) = evaluate_vrpo_targets_for_kyokus(
-                        &critic_refs,
-                        &rollout_eng,
-                        &trainer,
-                        &replicas,
-                        &all_train_engines,
-                        num_players,
-                        mb_size,
-                        cfg.kyoku_bootstrap_mix,
-                        cfg.gamma,
-                        cfg.gae_lambda,
-                        cfg.q_boost_mix,
-                        true,
-                        alpha_split,
-                    );
-                    let (_cm, c_st) = run_v2_optimization_passes(
-                        &critic_refs,
-                        &c_prep,
-                        false,
-                        1,
-                        mb_size,
-                        accum_k,
-                        &critic_replay_opt,
-                        cfg,
-                        &trainer,
-                        &replicas,
-                        &all_train_engines,
-                        &mut rng,
-                    );
-                    total_optim_steps += c_st;
+                // Sync latest `TableValueHead` (and Actor) onto `rollout_eng` before target evaluation!
+                if c_pass > 0 || !is_critic_warmup {
+                    let stripped_now = trainer.export_weights().strip_oracle_critic();
+                    rollout_eng.import_weights(&stripped_now)?;
                 }
-                let post_critic_w = trainer.export_weights();
-                rollout_eng.import_weights(&post_critic_w)?;
+
+                let EvaluatedPassTargets::Critic {
+                    per_hanchan: critic_targets,
+                } = evaluate_hanchans_vrpo_streaming(
+                    &pass_hanchans,
+                    &rollout_eng,
+                    &trainer,
+                    &replicas,
+                    &all_train_engines,
+                    num_players,
+                    mb_size,
+                    cfg.lambda_kyoku,
+                    cfg.gamma,
+                    cfg.gae_lambda,
+                    cfg.sim_claim_rho_max,
+                    /*for_critic_pass=*/ true,
+                    /*force_off_policy=*/ true,
+                    alpha_split,
+                )
+                else {
+                    unreachable!();
+                };
+                rollout_eng.v2_pool_clear();
+
+                let pass_mode = if c_pass == 0 {
+                    V2TrainMode::CriticWithPubAux
+                } else {
+                    V2TrainMode::CriticOnlyNoAux
+                };
+                let (cm, c_steps) = run_step2_critic_macro_steps(
+                    &pass_hanchans,
+                    &critic_targets,
+                    pass_mode,
+                    &critic_opt_cfg,
+                    cfg,
+                    &trainer,
+                    &replicas,
+                    &all_train_engines,
+                    &mut rng,
+                );
+                total_optim_steps += c_steps;
+                if c_pass == 0 {
+                    critic_m.pub_value_loss = cm.pub_value_loss;
+                    critic_m.aux_loss = cm.aux_loss;
+                }
+                critic_m.q_oracle_loss += cm.q_oracle_loss;
+                critic_m.table_value_loss += cm.table_value_loss;
+                critic_m.critic_grad_norm += cm.critic_grad_norm;
+                c_passes_ran += 1;
+            }
+            if c_passes_ran > 1 {
+                let inv_cp = 1.0f32 / (c_passes_ran as f32);
+                critic_m.q_oracle_loss *= inv_cp;
+                critic_m.table_value_loss *= inv_cp;
+                critic_m.critic_grad_norm *= inv_cp;
             }
 
-            // Step ②: Refresh On-Policy `Q-boosting` Advantages under freshly updated Temporal `Q_oracle`
-            let ky_refs: Vec<&V2ReplayableKyoku> = epoch_kyokus.iter().collect();
-            let (prep, lo_e, hi_e) = evaluate_vrpo_targets_for_kyokus(
-                &ky_refs,
-                &rollout_eng,
-                &trainer,
-                &replicas,
-                &all_train_engines,
-                num_players,
-                mb_size,
-                cfg.kyoku_bootstrap_mix,
-                cfg.gamma,
-                cfg.gae_lambda,
-                cfg.q_boost_mix,
-                false,
-                alpha_split,
-            );
-            if let Some(le) = lo_e {
-                latest_low_alpha_ent = le;
-            }
-            if let Some(he) = hi_e {
-                latest_high_alpha_ent = he;
+            // =========================================================================
+            // Step 3: Single Per-Epoch Fixed EMA Update (NO cold-start ramp in Stage 2!)
+            // =========================================================================
+            if is_critic_warmup {
+                trainer.v2_update_ema(cfg.ema_decay, /*include_actor=*/ false);
+            } else {
+                let cur_ema = if stage_c_idx <= t_stable_n {
+                    cfg.ema_decay
+                } else {
+                    cfg.tail_ema_decay
+                };
+                trainer.v2_update_ema(cur_ema, /*include_actor=*/ true);
             }
 
-            // Step ③: Large-Batch On-Policy Actor + Critic Update (`freeze_actor = false`)
-            let (m, st) = run_v2_optimization_passes(
-                &ky_refs,
-                &prep,
-                false,
-                cfg.ppo_epochs_per_rollout.max(1),
-                mb_size,
-                accum_k,
-                &opt_cfg,
-                cfg,
-                &trainer,
-                &replicas,
-                &all_train_engines,
-                &mut rng,
-            );
-            total_optim_steps += st;
-            m
+            V2TrainMetrics {
+                policy_loss: actor_m.policy_loss,
+                q_oracle_loss: critic_m.q_oracle_loss,
+                pub_value_loss: critic_m.pub_value_loss,
+                table_value_loss: critic_m.table_value_loss,
+                aux_loss: critic_m.aux_loss,
+                policy_entropy: actor_m.policy_entropy,
+                clip_fraction: actor_m.clip_fraction,
+                top1_acc: actor_m.top1_acc,
+                grad_norm: actor_m.grad_norm,
+                critic_grad_norm: critic_m.critic_grad_norm,
+            }
         };
 
-        // Strip transient intra-epoch `Box<V2KyokuRecord>` caches and store strictly `264 B` compact
-        // handles in the cross-epoch Host-RAM Critic Replay Buffer (`0 MB` GPU VRAM)
-        if !is_distill && cfg.critic_replay_kyokus > 0 {
-            for ky in epoch_kyokus.drain(..) {
-                if critic_replay_buf.len() >= cfg.critic_replay_kyokus {
-                    critic_replay_buf.pop_front();
-                }
-                critic_replay_buf.push_back(ky.into_compact_storage());
-            }
-        }
-
-        // Sync updated live weights back to `rollout_eng` and release rollout sequence heap immediately
-        let updated_live_w = trainer.export_weights();
-        rollout_eng.import_weights(&updated_live_w)?;
-        epoch_kyokus.clear();
-        drop(epoch_kyokus);
+        // Sync stripped live weights back to `rollout_eng` for next epoch and return freed pages to OS
+        let stripped_live = trainer.export_weights().strip_oracle_critic();
+        rollout_eng.import_weights(&stripped_live)?;
         trim_process_heap();
 
         let grad_secs = grad_t0.elapsed().as_secs_f64();
@@ -2693,12 +3521,12 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         }
         final_metrics = cur_metrics;
 
-        // 4. Push historical EMA snapshot into `OpponentLeague` on schedule during Stage C
-        if !is_distill
+        // Optional historical EMA snapshot into `OpponentLeague` only if PFSP league is enabled
+        if use_league
+            && !is_distill
             && !is_critic_warmup
             && cfg.league_snapshot_interval > 0
-            && (epoch - cfg.distill_epochs - cfg.warmup_critic_epochs)
-                .is_multiple_of(cfg.league_snapshot_interval)
+            && stage_c_idx.is_multiple_of(cfg.league_snapshot_interval)
         {
             let ema_stripped = trainer.export_ema_weights().strip_oracle_critic();
             let snap_eng = Arc::new(InferenceEngine::from_weights_on_device(
@@ -2710,8 +3538,10 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             league.add_snapshot(format!("v2_ema_ep{epoch:04}"), snap_eng);
         }
 
-        // 5. Tail checkpoint export for Greedy Model Soup
-        if epoch >= tail_start_epoch
+        // Export tail checkpoints during `FTT` Eq. (C.3) annealing tail (`i > T_stable`)
+        if !is_distill
+            && !is_critic_warmup
+            && stage_c_idx > t_stable_n
             && let Some(ref sdir) = cfg.save_dir
         {
             if !entered_tail_logged {
@@ -2723,17 +3553,23 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                         epoch: Some(epoch),
                         elapsed_sec: elapsed_now,
                         event_type: "tail_cooldown_start".to_string(),
-                        label: format!("Entered EMA(0.9999) Soup Tail at epoch {epoch}"),
+                        label: format!(
+                            "Entered FTT Eq.(C.3) Annealing Tail (EMA={}) at epoch {epoch}",
+                            cfg.tail_ema_decay
+                        ),
                         value: None,
                     },
                     1,
                 );
             }
-            let tail_p = sdir.join(format!("tail_epoch_{epoch:04}.safetensors"));
-            let ema_w = trainer.export_ema_weights();
-            save_safetensors_atomic(&ema_w, &tail_p, SafetensorsDtype::F32, false)?;
-            if !tail_checkpoints_saved.contains(&tail_p) {
-                tail_checkpoints_saved.push(tail_p);
+            let interval = cfg.tail_save_interval.max(1);
+            if (stage_c_idx - t_stable_n - 1).is_multiple_of(interval) || epoch == cfg.epochs {
+                let tail_p = sdir.join(format!("tail_epoch_{epoch:04}.safetensors"));
+                let ema_w = trainer.export_ema_weights();
+                save_safetensors_atomic(&ema_w, &tail_p, SafetensorsDtype::F32, false)?;
+                if !tail_checkpoints_saved.contains(&tail_p) {
+                    tail_checkpoints_saved.push(tail_p);
+                }
             }
         }
 
@@ -2746,11 +3582,11 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         } else if is_critic_warmup {
             "CRITIC_WARMUP"
         } else {
-            "SOFT_VRPO"
+            "VRPO"
         };
 
         eprintln!(
-            "[v2-vrpo] ep {epoch}/{} ({stage_tag}) | sp={sp_secs:.2}s grad={grad_secs:.2}s | pol={:.4} q_ora={:.4} pub_v={:.4} tbl_v={:.4} aux={:.4} | ent={:.3} (lo_a={:.3} hi_a={:.3}) clip={:.2}% top1={:.1}% gnorm={:.3} | elo={:.0}",
+            "[v2-vrpo] ep {epoch}/{} ({stage_tag}, f={f_anneal:.3}) | sp={sp_secs:.2}s grad={grad_secs:.2}s | pol={:.4} q_ora={:.4} pub_v={:.4} tbl_v={:.4} aux={:.4} | ent={:.3} adv_std={:.4} (raw={:.4}) clip1={:.2}% clip2+={:.2}% gn_a={:.3} gn_c={:.3}",
             cfg.epochs,
             cur_metrics.policy_loss,
             cur_metrics.q_oracle_loss,
@@ -2758,18 +3594,20 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             cur_metrics.table_value_loss,
             cur_metrics.aux_loss,
             cur_metrics.policy_entropy,
-            latest_low_alpha_ent,
-            latest_high_alpha_ent,
-            cur_metrics.clip_fraction * 100.0,
-            cur_metrics.top1_acc * 100.0,
+            last_adv_std_norm,
+            last_adv_std_raw,
+            last_macro_step1_clip_frac * 100.0,
+            last_macro_steps_2_to_m_clip_frac * 100.0,
             cur_metrics.grad_norm,
-            league.learner_elo(),
+            cur_metrics.critic_grad_norm,
         );
 
-        let effective_lr = if is_critic_warmup {
-            opt_cfg.adamw_critic_lr
+        let effective_lr = if is_distill {
+            cfg.distill_lr
+        } else if is_critic_warmup {
+            cur_critic_lr
         } else {
-            opt_cfg.muon_lr.max(opt_cfg.adamw_actor_lr)
+            cur_actor_lr
         };
         telemetry.log(
             TelemetryRecord::Train {
@@ -2793,13 +3631,13 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 grad_norm: cur_metrics.grad_norm,
                 top1_acc: Some(cur_metrics.top1_acc),
                 val_policy_loss: None,
-                learner_elo: Some(league.learner_elo()),
+                learner_elo: use_league.then(|| league.learner_elo()),
                 in_warmup: is_distill || is_critic_warmup,
             },
             1,
         )?;
 
-        // 6. Periodic N-seat symmetric cross-gen / same-gen duplicate AIVAT evaluation
+        // Periodic N-seat symmetric cross-gen / same-gen duplicate AIVAT evaluation
         if cfg.eval_interval > 0 && epoch.is_multiple_of(cfg.eval_interval) {
             let ema_eval_w = trainer.export_ema_weights().strip_oracle_critic();
             let ema_eval_eng = Arc::new(InferenceEngine::from_weights_on_device(
@@ -2836,13 +3674,14 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                     coordinator.as_ref(),
                 );
                 eprintln!(
-                    "[v2-vrpo-eval] ep {epoch} ({r_name}, {} games) | AIVAT_u={:+.4} (±{:.4}) raw_u={:+.4} | 7dan_AIVAT={:+.1}pt rank={:.3}",
+                    "[v2-vrpo-eval] ep {epoch} ({r_name}, {} games) | AIVAT_u={:+.4} (±{:.4}) raw_u={:+.4} | 7dan_AIVAT={:+.1}pt rank={:.3} | dealin={:.1}%",
                     rep.total_games,
                     rep.aivat_utility,
                     1.96 * rep.paired_se_aivat_utility,
                     rep.mean_utility,
                     rep.aivat_tenhou_7dan_pt_ev,
                     rep.mean_rank,
+                    rep.challenger_stats.deal_in_rate * 100.0,
                 );
                 let elapsed_eval = elapsed_offset + wall_start.elapsed().as_secs_f64();
                 telemetry.log(
@@ -2856,9 +3695,12 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                     1,
                 )?;
             }
+            if let Some(ref coord) = coordinator {
+                coord.clear_v2_rollout_pool_and_set_idle();
+            }
         }
 
-        // 7. Atomic checkpoint save (`latest_ema.safetensors`, `latest_deploy_bf16.safetensors`, + full `resume/`)
+        // Atomic checkpoint save (`latest_ema.safetensors`, `latest_deploy_bf16.safetensors`, + full `resume/`)
         if let Some(ref sdir) = cfg.save_dir
             && ((cfg.checkpoint_interval > 0 && epoch.is_multiple_of(cfg.checkpoint_interval))
                 || epoch == cfg.epochs)
@@ -2877,9 +3719,12 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 true,
             )?;
             let elapsed_ckpt = elapsed_offset + wall_start.elapsed().as_secs_f64();
+            if cfg.critic_replay_games > 0 {
+                save_v2_critic_replay_atomic(sdir, &critic_replay_buf)?;
+            }
             save_rl_checkpoint(
                 sdir,
-                "v2-ftt-soft-vrpo",
+                "v2-ftt-whole-table-vrpo",
                 &trainer,
                 Some(&ema_w),
                 &eval_anchor_eng,
@@ -2901,8 +3746,9 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     }
 
     if let Some(ref coord) = coordinator {
-        coord.set_idle();
+        coord.clear_v2_rollout_pool_and_set_idle();
     }
+    rollout_eng.v2_pool_clear();
 
     let final_ema = trainer.export_ema_weights();
     save_safetensors_atomic(
@@ -2923,8 +3769,14 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         total_optim_steps,
         initial_metrics: initial_metrics.unwrap_or(final_metrics),
         final_metrics,
+        last_adv_std_raw,
+        last_adv_std_norm,
+        last_macro_step1_clip_frac,
+        last_macro_steps_2_to_m_clip_frac,
         low_alpha_entropy: latest_low_alpha_ent,
         high_alpha_entropy: latest_high_alpha_ent,
+        last_pre_step1_q_oracle_hash,
+        last_post_step1_q_oracle_hash,
         tail_checkpoints_saved,
         output_path: cfg.output_path.clone(),
     })

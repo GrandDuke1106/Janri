@@ -8,14 +8,18 @@
 //! - Full `OpponentLeague` historical snapshot weights (`league/*.safetensors`), `games_played`, `win_score_ema`, `elo`, `pinned`, `is_examiner`, and `learner_elo`.
 
 use crate::shard::save_safetensors_atomic;
-use anyhow::{Context, Result};
-use janri_arena::OpponentLeague;
+use anyhow::{Context, Result, bail};
+use janri_arena::{
+    OpponentLeague, V2CompactHanchanReplay, read_v2_critic_replay_stream,
+    write_v2_critic_replay_stream,
+};
 use janri_nn::{
     InferenceEngine, JanriWeights, OptimizerState, RlStepMetrics, SafetensorsDtype, TrainEngine,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -80,6 +84,62 @@ fn sanitize_snapshot_filename(id: &str) -> String {
 /// Return `<save_dir>/resume/resume_state.json`.
 pub fn rl_resume_meta_path(save_dir: &Path) -> PathBuf {
     save_dir.join("resume").join("resume_state.json")
+}
+
+/// Return `<save_dir>/resume/critic_replay.bin`.
+pub fn v2_critic_replay_path(save_dir: &Path) -> PathBuf {
+    save_dir.join("resume").join("critic_replay.bin")
+}
+
+/// Atomically persist the Stage 2 `critic_replay_buf` (`VecDeque<Arc<V2CompactHanchanReplay>>`)
+/// to `<save_dir>/resume/critic_replay.bin`.
+pub fn save_v2_critic_replay_atomic(
+    save_dir: &Path,
+    replay_buf: &VecDeque<Arc<V2CompactHanchanReplay>>,
+) -> Result<()> {
+    let resume_dir = save_dir.join("resume");
+    fs::create_dir_all(&resume_dir)
+        .with_context(|| format!("failed to create {}", resume_dir.display()))?;
+    let dst_path = resume_dir.join("critic_replay.bin");
+    let tmp_path = resume_dir.join("critic_replay.bin.tmp");
+    {
+        let file = fs::File::create(&tmp_path)
+            .with_context(|| format!("failed creating {}", tmp_path.display()))?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        write_v2_critic_replay_stream(
+            &mut writer,
+            replay_buf.len(),
+            replay_buf.iter().map(Arc::as_ref),
+        )?;
+        writer.flush()?;
+    }
+    fs::rename(&tmp_path, &dst_path)
+        .with_context(|| format!("failed renaming {} -> {}", tmp_path.display(), dst_path.display()))?;
+    Ok(())
+}
+
+/// Restore `<save_dir>/resume/critic_replay.bin` into a bounded `VecDeque`.
+/// Smoothly returns an empty `VecDeque` when resuming from an older checkpoint without `critic_replay.bin`.
+pub fn try_load_v2_critic_replay(
+    save_dir: &Path,
+    max_games: usize,
+) -> Result<VecDeque<Arc<V2CompactHanchanReplay>>> {
+    let path = v2_critic_replay_path(save_dir);
+    if !path.is_file() || max_games == 0 {
+        return Ok(VecDeque::with_capacity(max_games.min(32_768)));
+    }
+    let file = fs::File::open(&path)
+        .with_context(|| format!("failed opening {}", path.display()))?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut games = read_v2_critic_replay_stream(&mut reader)
+        .with_context(|| format!("failed decoding {}", path.display()))?;
+    if games.len() > max_games {
+        let drop_n = games.len() - max_games;
+        games.drain(0..drop_n);
+    }
+    let mut dq = VecDeque::with_capacity(max_games.min(32_768).max(games.len()));
+    dq.extend(games);
+    Ok(dq)
 }
 
 /// Save a complete, atomic RL training resume checkpoint under `<save_dir>/resume/`.
@@ -220,58 +280,6 @@ pub fn save_rl_checkpoint(
     Ok(())
 }
 
-fn upgrade_pre_temporal_optimizer_state(
-    master_weights: &JanriWeights,
-    mut exp_avg: JanriWeights,
-    mut exp_avg_sq: JanriWeights,
-    saved_param_steps: &[i64],
-) -> OptimizerState {
-    let is_ora_temporal = |name: &str| -> bool {
-        name.starts_with("ftt.q_oracle.blocks.") && name.contains(".temporal.")
-    };
-    let n_total = master_weights.tensors.len();
-    if saved_param_steps.len() != n_total {
-        let non_temp_count = master_weights
-            .tensors
-            .iter()
-            .filter(|t| !is_ora_temporal(&t.name))
-            .count();
-        if saved_param_steps.len() == non_temp_count && non_temp_count < n_total {
-            for t in &mut exp_avg.tensors {
-                if is_ora_temporal(&t.name) {
-                    t.data.fill(0.0);
-                }
-            }
-            for t in &mut exp_avg_sq.tensors {
-                if is_ora_temporal(&t.name) {
-                    t.data.fill(0.0);
-                }
-            }
-            let mut upgraded_steps = Vec::with_capacity(n_total);
-            let mut cursor = 0usize;
-            for t in &master_weights.tensors {
-                if is_ora_temporal(&t.name) {
-                    upgraded_steps.push(0);
-                } else {
-                    upgraded_steps.push(saved_param_steps[cursor]);
-                    cursor += 1;
-                }
-            }
-            debug_assert_eq!(cursor, saved_param_steps.len());
-            return OptimizerState {
-                exp_avg,
-                exp_avg_sq,
-                param_steps: upgraded_steps,
-            };
-        }
-    }
-    OptimizerState {
-        exp_avg,
-        exp_avg_sq,
-        param_steps: saved_param_steps.to_vec(),
-    }
-}
-
 /// Attempt to load an existing RL training resume checkpoint from `<save_dir>/resume/`.
 /// Returns `Ok(None)` if `resume_state.json` does not exist yet.
 pub fn try_load_rl_checkpoint(save_dir: &Path) -> Result<Option<LoadedRlCheckpoint>> {
@@ -299,12 +307,18 @@ pub fn try_load_rl_checkpoint(save_dir: &Path) -> Result<Option<LoadedRlCheckpoi
     let exp_avg_sq =
         JanriWeights::load_safetensors(&resume_dir.join("optim_exp_avg_sq.safetensors"))?;
 
-    let optim_state = upgrade_pre_temporal_optimizer_state(
-        &master_weights,
+    if meta.param_steps.len() != master_weights.tensors.len() {
+        bail!(
+            "RL checkpoint param_steps len ({}) mismatches master_weights tensor count ({})",
+            meta.param_steps.len(),
+            master_weights.tensors.len()
+        );
+    }
+    let optim_state = OptimizerState {
         exp_avg,
         exp_avg_sq,
-        &meta.param_steps,
-    );
+        param_steps: meta.param_steps.clone(),
+    };
 
     let league_dir = resume_dir.join("league");
     let mut league_snapshots = Vec::with_capacity(meta.league_entries.len());
@@ -479,12 +493,18 @@ pub fn try_load_step_checkpoint<M: serde::de::DeserializeOwned>(
     let exp_avg_sq =
         JanriWeights::load_safetensors(&resume_dir.join("optim_exp_avg_sq.safetensors"))?;
 
-    let optim_state = upgrade_pre_temporal_optimizer_state(
-        &master_weights,
+    if meta.param_steps.len() != master_weights.tensors.len() {
+        bail!(
+            "Step checkpoint param_steps len ({}) mismatches master_weights tensor count ({})",
+            meta.param_steps.len(),
+            master_weights.tensors.len()
+        );
+    }
+    let optim_state = OptimizerState {
         exp_avg,
         exp_avg_sq,
-        &meta.param_steps,
-    );
+        param_steps: meta.param_steps.clone(),
+    };
 
     Ok(Some(LoadedStepCheckpoint {
         meta,

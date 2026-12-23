@@ -294,13 +294,33 @@ impl V2EntityObs {
         alpha: f32,
         awaiting_daiminkan_noop: bool,
     ) -> Self {
-        let mut obs = Self::default();
-        encode_v2_entity_obs_into(
+        Self::encode_with_dp(
             kyoku,
             viewer_seat,
             rank_weights,
             alpha,
             awaiting_daiminkan_noop,
+            None,
+        )
+    }
+
+    #[inline]
+    pub fn encode_with_dp(
+        kyoku: &KyokuState,
+        viewer_seat: u8,
+        rank_weights: RankWeights,
+        alpha: f32,
+        awaiting_daiminkan_noop: bool,
+        precomputed_dist: Option<&PrivateDistanceResult>,
+    ) -> Self {
+        let mut obs = Self::default();
+        encode_v2_entity_obs_with_dp_into(
+            kyoku,
+            viewer_seat,
+            rank_weights,
+            alpha,
+            awaiting_daiminkan_noop,
+            precomputed_dist,
             &mut obs,
         );
         obs
@@ -339,14 +359,85 @@ fn tile_flag_class(opt: Option<(Tile34, bool)>, t: usize, red_val: i32) -> i32 {
     }
 }
 
+/// Compute viewer-independent public dead tile counts `[u8; 34]` across uncalled rivers,
+/// exposed melds / closed kans, extracted Sanma Kitas (`4z`), Sanma `2m..8m`, and revealed Dora indicators.
+pub fn compute_public_dead_counts(kyoku: &KyokuState) -> [u8; 34] {
+    let is_sanma = kyoku.rules.is_sanma();
+    let p_cnt = kyoku.rules.active_players();
+    let mut dead = [0u8; 34];
+    if is_sanma {
+        dead[1..=7].fill(4);
+    }
+    for pl in &kyoku.players[..p_cnt] {
+        for d in &pl.discards {
+            if !d.was_called {
+                let tt = d.tile.index();
+                dead[tt] = dead[tt].saturating_add(1);
+            }
+        }
+        if is_sanma && pl.kita_count > 0 {
+            dead[30] = dead[30].saturating_add(pl.kita_count);
+        }
+        for mi in pl.melds.iter().take(4) {
+            match mi.kind {
+                MeldKind::Chi => {
+                    let base = mi.base_tile.index();
+                    for off in 0..3 {
+                        let t = base + off;
+                        if t < 27 {
+                            dead[t] = dead[t].saturating_add(1);
+                        }
+                    }
+                }
+                MeldKind::Pon => {
+                    let t = mi.base_tile.index();
+                    dead[t] = dead[t].saturating_add(3);
+                }
+                MeldKind::Daiminkan | MeldKind::Kakan | MeldKind::Ankan => {
+                    let t = mi.base_tile.index();
+                    dead[t] = dead[t].saturating_add(4);
+                }
+            }
+        }
+    }
+    for &ind in kyoku.dora_indicators.iter().take(5) {
+        let tt = ind.index();
+        dead[tt] = dead[tt].saturating_add(1);
+    }
+    dead
+}
+
 /// Zero-allocation encoder writing a single `K = 39` FTT frame into `out`.
-#[allow(clippy::too_many_lines, clippy::needless_range_loop)]
+#[inline]
 pub fn encode_v2_entity_obs_into(
     kyoku: &KyokuState,
     viewer_u8: u8,
     rank_weights: RankWeights,
     alpha: f32,
     awaiting_daiminkan_noop: bool,
+    out: &mut V2EntityObs,
+) {
+    encode_v2_entity_obs_with_dp_into(
+        kyoku,
+        viewer_u8,
+        rank_weights,
+        alpha,
+        awaiting_daiminkan_noop,
+        None,
+        out,
+    );
+}
+
+/// Zero-allocation encoder writing a single `K = 39` FTT frame into `out`, optionally reusing
+/// a precomputed `PrivateDistanceResult` for `viewer_u8` during whole-table tick expansion.
+#[allow(clippy::too_many_lines, clippy::needless_range_loop)]
+pub fn encode_v2_entity_obs_with_dp_into(
+    kyoku: &KyokuState,
+    viewer_u8: u8,
+    rank_weights: RankWeights,
+    alpha: f32,
+    awaiting_daiminkan_noop: bool,
+    precomputed_dist: Option<&PrivateDistanceResult>,
     out: &mut V2EntityObs,
 ) {
     out.cells = [[V2_ABSENT_CELL; V2_MAX_SLOTS]; V2_NUM_ENTITIES];
@@ -610,13 +701,20 @@ pub fn encode_v2_entity_obs_into(
     }
 
     let vs = &kyoku.players[viewer];
-    let dist: PrivateDistanceResult = compute_private_distances_public_capped(
-        &vs.hand.counts,
-        &vs.melds,
-        &dead_outside_viewer_hand,
-        kyoku.seat_wind(viewer_u8),
-        kyoku.round_wind,
-    );
+    let local_dist;
+    let dist: &PrivateDistanceResult = match precomputed_dist {
+        Some(d) => d,
+        None => {
+            local_dist = compute_private_distances_public_capped(
+                &vs.hand.counts,
+                &vs.melds,
+                &dead_outside_viewer_hand,
+                kyoku.seat_wind(viewer_u8),
+                kyoku.round_wind,
+            );
+            &local_dist
+        }
+    };
 
     let v_hand_size = vs.hand.total_tiles() as i32;
     let v_kind = i32::from(v_hand_size % 3 == 2);
@@ -1220,7 +1318,7 @@ pub fn encode_v2_entity_obs_into(
     rc[11] = (kyoku.kyotaku as f32) / 4.0;
     rc[12] = ((min_score as f32) - start_center) / 25_000.0;
     rc[13] = ((max_score as f32) - ret_score) / 25_000.0;
-    rc[14] = safe_alpha.ln();
+    rc[14] = safe_alpha.ln() - crate::spec::V2_DEFAULT_ALPHA_OBS.ln();
     rc[15] = if is_sanma {
         if kyoku.rules.tsumo_loss { -1.0 } else { 0.0 }
     } else {

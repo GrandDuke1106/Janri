@@ -15,8 +15,8 @@ use crate::pure_cpu::{
 };
 use crate::train_types::{
     MpoBatch, MpoStepMetrics, OptimGroupConfig, OptimizerState, RlBatch, RlStepMetrics, SlBatch,
-    SlStepMetrics, V2MuonAdamwConfig, V2SeqEvalMicroBatch, V2SeqEvalOutput, V2SeqTrainMicroBatch,
-    V2TrainMetrics,
+    SlStepMetrics, V2GlobalDenoms, V2MuonAdamwConfig, V2SeqEvalMicroBatch, V2SeqEvalOutput,
+    V2SeqTrainMicroBatch, V2StepGradNorms, V2TrainMetrics, V2TrainMode,
 };
 use anyhow::{Result, bail};
 use janri_core::{
@@ -25,7 +25,8 @@ use janri_core::{
 use janri_obs::{
     HandsOnlyOracleObs, NUM_TILE_TOKENS, ORACLE_GLOBAL_DIM, ORACLE_SPATIAL_FLOATS,
     PUBLIC_GLOBAL_DIM, PUBLIC_SPATIAL_FLOATS, PublicObs, TABLE_OBS_DIM, V2_CONT_DIM,
-    V2_EXTRA_GLOBAL_DIM, V2_EXTRA_SPATIAL_FLOATS, V2_MAX_SLOTS, V2_NUM_ENTITIES, V2EntityObs,
+    V2_EXTRA_GLOBAL_DIM, V2_EXTRA_SPATIAL_FLOATS, V2_MAX_SLOTS, V2_NUM_ENTITIES,
+    V2_ORACLE_GLOBAL_DIM, V2_ORACLE_SPATIAL_FLOATS, V2EntityObs, V2OracleObs,
 };
 use parking_lot::Mutex;
 use std::ffi::{CString, c_char, c_void};
@@ -50,12 +51,14 @@ unsafe extern "C" {
         rope_base: f32,
         oracle_layers: i32,
         oracle_heads: i32,
+        oracle_temporal_heads: i32,
         oracle_temporal_kv_heads: i32,
         oracle_ffn_dim: i32,
         rms_eps: f32,
         eb_lambda_shrink: f32,
         wait_pos_weight: f32,
         is_v2: i32,
+        num_players: i32,
         has_oracle_critic: i32,
         use_cuda: i32,
         cuda_devices: *const i32,
@@ -275,8 +278,8 @@ unsafe extern "C" {
         out_own102: *mut f32,
         out_danger102: *mut f32,
         out_ending8: *mut f32,
-        out_ora_v_base4_nullable: *mut f32,
-        out_ora_q2736_nullable: *mut f32,
+        out_ora_v_base16_nullable: *mut f32,
+        out_ora_q10944_nullable: *mut f32,
     );
 
     fn janri_torch_v2_eval_sequences_no_grad(
@@ -305,32 +308,39 @@ unsafe extern "C" {
         handle: *mut c_void,
         b: i64,
         t: i64,
-        cells_i16: *const i16,
-        cont_f32: *const f32,
-        alphas_f32: *const f32,
-        delta_w_f32: *const f32,
-        table_obs_f32: *const f32,
-        terminal_v_dp_f32: *const f32,
-        legal_masks_u64: *const u64,
-        executed_actions: *const i64,
-        valid_frame_mask: *const f32,
-        actor_active_mask: *const f32,
-        target_g4: *const f32,
+        b_tbl: i64,
+        train_mode: i32,
+        use_checkpointing: i32,
+        cells_i16_nullable: *const i16,
+        cont_f32_nullable: *const f32,
+        alphas_f32_nullable: *const f32,
+        delta_w_f32_nullable: *const f32,
+        table_obs_f32_nullable: *const f32,
+        table_delta_w_f32_nullable: *const f32,
+        terminal_v_dp_f32_nullable: *const f32,
+        legal_masks_u64_nullable: *const u64,
+        executed_actions_nullable: *const i64,
+        valid_frame_mask_nullable: *const f32,
+        actor_active_mask_nullable: *const f32,
+        target_g16_nullable: *const f32,
         ora_sp_nullable: *const f32,
         ora_gl_nullable: *const f32,
-        aux_wait_targets: *const f32,
-        aux_own_targets: *const f32,
-        aux_danger_targets: *const f32,
-        ending_targets: *const i64,
+        aux_wait_targets_nullable: *const f32,
+        aux_own_targets_nullable: *const f32,
+        aux_danger_targets_nullable: *const f32,
+        ending_targets_nullable: *const i64,
         target_policy_probs_nullable: *const f32,
         old_probs_nullable: *const f32,
         old_log_probs_nullable: *const f32,
-        soft_advantages_nullable: *const f32,
+        tilde_advantages_nullable: *const f32,
+        global_w_active: f32,
+        global_n_valid: f32,
+        global_b_table: f32,
         clip_eps: f32,
+        sigma_epoch: f32,
+        reverse_kl_kappa: f32,
         q_loss_coef: f32,
         aux_loss_coef: f32,
-        micro_scale: f32,
-        freeze_actor: i32,
         out_metrics8: *mut f32,
     );
 
@@ -344,31 +354,49 @@ unsafe extern "C" {
         actor_wd: f32,
         critic_wd: f32,
         max_grad_norm: f32,
-        ema_decay: f32,
-        freeze_actor: i32,
-    ) -> f32;
+        out_grad_norms2: *mut f32,
+    );
+
+    fn janri_torch_v2_update_ema(handle: *mut c_void, decay: f32, include_actor: i32);
+
+    fn janri_torch_v2_export_grads(
+        handle: *mut c_void,
+        out_ptrs: *const *mut f32,
+        numels: *const i64,
+    );
+
+    fn janri_torch_v2_import_grads(
+        handle: *mut c_void,
+        in_ptrs: *const *const f32,
+        numels: *const i64,
+    );
 
     fn janri_torch_v2_eval_seq_sl_no_grad(
         handle: *mut c_void,
         b: i64,
         t: i64,
-        cells_i16: *const i16,
-        cont_f32: *const f32,
-        alphas_f32: *const f32,
-        delta_w_f32: *const f32,
-        table_obs_f32: *const f32,
-        terminal_v_dp_f32: *const f32,
-        legal_masks_u64: *const u64,
-        executed_actions: *const i64,
-        valid_frame_mask: *const f32,
-        actor_active_mask: *const f32,
-        target_g4: *const f32,
+        b_tbl: i64,
+        cells_i16_nullable: *const i16,
+        cont_f32_nullable: *const f32,
+        alphas_f32_nullable: *const f32,
+        delta_w_f32_nullable: *const f32,
+        table_obs_f32_nullable: *const f32,
+        table_delta_w_f32_nullable: *const f32,
+        terminal_v_dp_f32_nullable: *const f32,
+        legal_masks_u64_nullable: *const u64,
+        executed_actions_nullable: *const i64,
+        valid_frame_mask_nullable: *const f32,
+        actor_active_mask_nullable: *const f32,
+        target_g16_nullable: *const f32,
         ora_sp_nullable: *const f32,
         ora_gl_nullable: *const f32,
-        aux_wait_targets: *const f32,
-        aux_own_targets: *const f32,
-        aux_danger_targets: *const f32,
-        ending_targets: *const i64,
+        aux_wait_targets_nullable: *const f32,
+        aux_own_targets_nullable: *const f32,
+        aux_danger_targets_nullable: *const f32,
+        ending_targets_nullable: *const i64,
+        global_w_active: f32,
+        global_n_valid: f32,
+        global_b_table: f32,
         use_ema: i32,
         out_metrics8: *mut f32,
     );
@@ -398,6 +426,8 @@ pub struct TorchEngine {
     handle: Mutex<RawTorchHandle>,
     skeleton: JanriWeights,
     using_cuda: bool,
+    v2_reserved_user_slots: std::sync::atomic::AtomicU32,
+    v2_ephemeral_lock: Mutex<()>,
 }
 
 impl TorchEngine {
@@ -571,12 +601,14 @@ impl TorchEngine {
                 cfg.rope_base,
                 cfg.oracle_layers as i32,
                 cfg.oracle_heads as i32,
+                cfg.oracle_temporal_heads as i32,
                 cfg.oracle_temporal_kv_heads as i32,
                 cfg.oracle_ffn_dim as i32,
                 cfg.rms_eps,
                 cfg.eb_lambda_shrink,
                 cfg.wait_pos_weight,
                 i32::from(cfg.generation == ModelGeneration::V2),
+                cfg.num_players as i32,
                 i32::from(cfg.has_oracle_critic),
                 i32::from(allow_cuda),
                 dev_ids_i32.as_ptr(),
@@ -610,6 +642,8 @@ impl TorchEngine {
             handle: Mutex::new(RawTorchHandle(ptr)),
             skeleton: weights.clone(),
             using_cuda: allow_cuda,
+            v2_reserved_user_slots: std::sync::atomic::AtomicU32::new(0),
+            v2_ephemeral_lock: Mutex::new(()),
         })
     }
 
@@ -1295,6 +1329,8 @@ impl TorchEngine {
 
     pub fn v2_pool_init(&self, max_slots: usize) {
         assert_eq!(self.skeleton.config.generation, ModelGeneration::V2);
+        self.v2_reserved_user_slots
+            .fetch_max(max_slots as u32, std::sync::atomic::Ordering::AcqRel);
         let guard = self.handle.lock();
         unsafe {
             janri_torch_v2_pool_init(guard.0, (max_slots as i32) + Self::V2_POOL_USER_SLOT_OFFSET);
@@ -1305,10 +1341,31 @@ impl TorchEngine {
         if self.skeleton.config.generation != ModelGeneration::V2 {
             return;
         }
+        self.v2_reserved_user_slots
+            .store(0, std::sync::atomic::Ordering::Release);
         let guard = self.handle.lock();
         unsafe {
             janri_torch_v2_pool_clear(guard.0);
         }
+    }
+
+    pub(crate) fn v2_lock_ephemeral_slots(
+        &self,
+        count: u32,
+    ) -> (parking_lot::MutexGuard<'_, ()>, u32) {
+        assert_eq!(self.skeleton.config.generation, ModelGeneration::V2);
+        let ephem_guard = self.v2_ephemeral_lock.lock();
+        let base = self
+            .v2_reserved_user_slots
+            .load(std::sync::atomic::Ordering::Acquire);
+        let needed_raw = ((base + count) as i32) + Self::V2_POOL_USER_SLOT_OFFSET;
+        {
+            let guard = self.handle.lock();
+            unsafe {
+                janri_torch_v2_pool_init(guard.0, needed_raw);
+            }
+        }
+        (ephem_guard, base)
     }
 
     pub fn v2_pool_reset_slots(&self, slot_ids: &[u32]) {
@@ -1340,13 +1397,45 @@ impl TorchEngine {
             .iter()
             .map(|&d| (d as i32) + Self::V2_POOL_USER_SLOT_OFFSET)
             .collect();
+        let max_raw = s_vec
+            .iter()
+            .chain(d_vec.iter())
+            .copied()
+            .max()
+            .unwrap_or(0);
         let guard = self.handle.lock();
         unsafe {
+            janri_torch_v2_pool_init(guard.0, max_raw + 1);
             janri_torch_v2_pool_clone_slots(
                 guard.0,
                 s_vec.as_ptr(),
                 d_vec.as_ptr(),
                 s_vec.len() as i32,
+            );
+        }
+    }
+
+    pub fn v2_pool_import_slot(&self, slot_id: u32, ring: &V2RingHistory) {
+        assert_eq!(self.skeleton.config.generation, ModelGeneration::V2);
+        let raw_sid = (slot_id as i32) + Self::V2_POOL_USER_SLOT_OFFSET;
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_v2_pool_import_slot(
+                guard.0,
+                raw_sid,
+                ring.total_steps as i32,
+                ring.k_cache.as_ptr(),
+                ring.v_cache.as_ptr(),
+                if ring.ora_k_cache.is_empty() {
+                    std::ptr::null()
+                } else {
+                    ring.ora_k_cache.as_ptr()
+                },
+                if ring.ora_v_cache.is_empty() {
+                    std::ptr::null()
+                } else {
+                    ring.ora_v_cache.as_ptr()
+                },
             );
         }
     }
@@ -1357,7 +1446,7 @@ impl TorchEngine {
         raw_slot_ids: &[i32],
         commit: bool,
         frames: &[V2EntityObs],
-        ora_obs: Option<&[HandsOnlyOracleObs]>,
+        ora_obs: Option<&[V2OracleObs]>,
         legal_masks: &[V2LegalMask],
         rank_weights: &[RankWeights],
     ) -> Vec<V2InferenceOutput> {
@@ -1390,8 +1479,8 @@ impl TorchEngine {
         let (mut ora_sp, mut ora_gl) = (Vec::new(), Vec::new());
         if let (true, Some(oras)) = (eval_ora, ora_obs) {
             assert_eq!(b, oras.len());
-            ora_sp.reserve(b * ORACLE_SPATIAL_FLOATS);
-            ora_gl.reserve(b * ORACLE_GLOBAL_DIM);
+            ora_sp.reserve(b * V2_ORACLE_SPATIAL_FLOATS);
+            ora_gl.reserve(b * V2_ORACLE_GLOBAL_DIM);
             for o in oras {
                 ora_sp.extend_from_slice(&o.spatial);
                 ora_gl.extend_from_slice(&o.global);
@@ -1407,12 +1496,12 @@ impl TorchEngine {
         let mut out_danger = vec![0.0f32; b * 3 * NUM_TILE_TOKENS];
         let mut out_ending = vec![0.0f32; b * V2_ENDING_CLASSES];
         let mut out_ora_v = if eval_ora {
-            vec![0.0f32; b * 4]
+            vec![0.0f32; b * 16]
         } else {
             Vec::new()
         };
         let mut out_ora_q = if eval_ora {
-            vec![0.0f32; b * NUM_V2_ACTIONS * 4]
+            vec![0.0f32; b * NUM_V2_ACTIONS * 16]
         } else {
             Vec::new()
         };
@@ -1494,12 +1583,19 @@ impl TorchEngine {
             let expected_utility =
                 rw[0] * v_dp[0] + rw[1] * v_dp[1] + rw[2] * v_dp[2] + rw[3] * v_dp[3];
             let oracle_q = eval_ora.then(|| {
-                let mut v_base = [0.0f32; 4];
-                v_base.copy_from_slice(&out_ora_v[i * 4..(i + 1) * 4]);
-                let mut q_actions = [[0.0f32; 4]; NUM_V2_ACTIONS];
-                let q_src = &out_ora_q[i * NUM_V2_ACTIONS * 4..(i + 1) * NUM_V2_ACTIONS * 4];
+                let mut v_base = [[0.0f32; 4]; 4];
+                for rel in 0..4 {
+                    v_base[rel].copy_from_slice(
+                        &out_ora_v[i * 16 + rel * 4..i * 16 + (rel + 1) * 4],
+                    );
+                }
+                let mut q_actions = [[[0.0f32; 4]; 4]; NUM_V2_ACTIONS];
+                let q_src = &out_ora_q[i * NUM_V2_ACTIONS * 16..(i + 1) * NUM_V2_ACTIONS * 16];
                 for a in 0..NUM_V2_ACTIONS {
-                    q_actions[a].copy_from_slice(&q_src[a * 4..(a + 1) * 4]);
+                    for rel in 0..4 {
+                        q_actions[a][rel]
+                            .copy_from_slice(&q_src[a * 16 + rel * 4..a * 16 + (rel + 1) * 4]);
+                    }
                 }
                 Box::new(V2OracleQOutput { v_base, q_actions })
             });
@@ -1525,7 +1621,7 @@ impl TorchEngine {
         slot_ids: &[u32],
         commit: bool,
         frames: &[V2EntityObs],
-        ora_obs: Option<&[HandsOnlyOracleObs]>,
+        ora_obs: Option<&[V2OracleObs]>,
         legal_masks: &[V2LegalMask],
         rank_weights: &[RankWeights],
     ) -> Vec<V2InferenceOutput> {
@@ -1547,7 +1643,7 @@ impl TorchEngine {
         &self,
         ring: &mut V2RingHistory,
         obs: &V2EntityObs,
-        ora_obs: Option<&HandsOnlyOracleObs>,
+        ora_obs: Option<&V2OracleObs>,
         legal_mask: V2LegalMask,
         rank_weights: RankWeights,
         commit: bool,
@@ -1616,7 +1712,7 @@ impl TorchEngine {
         &self,
         probe: &mut V2RingProbe<'a>,
         obs: &V2EntityObs,
-        ora_obs: Option<&HandsOnlyOracleObs>,
+        ora_obs: Option<&V2OracleObs>,
         legal_mask: V2LegalMask,
         rank_weights: RankWeights,
     ) -> V2InferenceOutput {
@@ -1689,16 +1785,16 @@ impl TorchEngine {
             old_probs: vec![0.0; bt * NUM_V2_ACTIONS],
             exec_log_probs: vec![0.0; bt],
             entropies: vec![0.0; bt],
-            v_base: vec![0.0; bt * 4],
-            q_exec: vec![0.0; bt * 4],
+            v_base: vec![0.0; bt * 16],
+            q_exec: vec![0.0; bt * 16],
             pub_v_dp: vec![0.0; bt * 4],
         };
         if bt == 0 {
             return out;
         }
         let has_ora = self.skeleton.config.has_oracle_critic
-            && batch.ora_sp.len() == bt * ORACLE_SPATIAL_FLOATS
-            && batch.ora_gl.len() == bt * ORACLE_GLOBAL_DIM;
+            && batch.ora_sp.len() == bt * V2_ORACLE_SPATIAL_FLOATS
+            && batch.ora_gl.len() == bt * V2_ORACLE_GLOBAL_DIM;
 
         let guard = self.handle.lock();
         unsafe {
@@ -1741,24 +1837,52 @@ impl TorchEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn v2_accum_seq_microbatch(
+    pub fn v2_accum_seq_microbatch_with_ckpt(
         &self,
         batch: &V2SeqTrainMicroBatch,
+        mode: V2TrainMode,
+        denoms: V2GlobalDenoms,
         clip_eps: f32,
+        sigma_epoch: f32,
+        reverse_kl_kappa: f32,
         q_loss_coef: f32,
         aux_loss_coef: f32,
-        micro_scale: f32,
-        freeze_actor: bool,
+        use_checkpointing: bool,
     ) -> V2TrainMetrics {
         assert_eq!(self.skeleton.config.generation, ModelGeneration::V2);
         let b = batch.batch_seqs;
         let t = batch.max_seq_len;
         let bt = b * t;
-        assert!(bt > 0, "empty V2SeqTrainMicroBatch");
+        let b_tbl = batch.table_batch_size;
+        if bt == 0 && b_tbl == 0 {
+            return V2TrainMetrics::default();
+        }
+        if b_tbl > 0 {
+            assert_eq!(batch.table_obs_f32.len(), b_tbl * TABLE_OBS_DIM);
+            assert_eq!(batch.table_delta_w_f32.len(), b_tbl * 4);
+            assert_eq!(batch.terminal_v_dp.len(), b_tbl * 4);
+        }
 
-        let has_ora = self.skeleton.config.has_oracle_critic
-            && batch.ora_sp.len() == bt * ORACLE_SPATIAL_FLOATS
-            && batch.ora_gl.len() == bt * ORACLE_GLOBAL_DIM;
+        let has_ora = bt > 0
+            && mode != V2TrainMode::ActorOnly
+            && self.skeleton.config.has_oracle_critic
+            && batch.ora_sp.len() == bt * V2_ORACLE_SPATIAL_FLOATS
+            && batch.ora_gl.len() == bt * V2_ORACLE_GLOBAL_DIM;
+
+        let has_aux = bt > 0
+            && matches!(mode, V2TrainMode::JointSl | V2TrainMode::CriticWithPubAux)
+            && batch.aux_wait_targets.len() == bt * 3 * NUM_TILE_TOKENS
+            && batch.aux_own_targets.len() == bt * 3 * NUM_TILE_TOKENS
+            && batch.aux_danger_targets.len() == bt * 3 * NUM_TILE_TOKENS
+            && batch.ending_targets.len() == b;
+
+        let ptr_or_null = |cond: bool, v: &[f32]| -> *const f32 {
+            if cond && !v.is_empty() {
+                v.as_ptr()
+            } else {
+                std::ptr::null()
+            }
+        };
 
         let mut m8 = [0.0f32; 8];
         let guard = self.handle.lock();
@@ -1767,55 +1891,65 @@ impl TorchEngine {
                 guard.0,
                 b as i64,
                 t as i64,
-                batch.cells_i16.as_ptr(),
-                batch.cont_f32.as_ptr(),
-                batch.alphas_f32.as_ptr(),
-                batch.delta_w_f32.as_ptr(),
-                batch.table_obs_f32.as_ptr(),
-                batch.terminal_v_dp.as_ptr(),
-                batch.legal_masks_u64.as_ptr(),
-                batch.executed_actions.as_ptr(),
-                batch.valid_frame_mask.as_ptr(),
-                batch.actor_active_mask.as_ptr(),
-                batch.target_g4.as_ptr(),
-                if has_ora {
-                    batch.ora_sp.as_ptr()
+                b_tbl as i64,
+                mode as i32,
+                i32::from(use_checkpointing),
+                if bt > 0 {
+                    batch.cells_i16.as_ptr()
                 } else {
                     std::ptr::null()
                 },
-                if has_ora {
-                    batch.ora_gl.as_ptr()
+                ptr_or_null(bt > 0, &batch.cont_f32),
+                ptr_or_null(bt > 0, &batch.alphas_f32),
+                ptr_or_null(b > 0, &batch.delta_w_f32),
+                ptr_or_null(b_tbl > 0, &batch.table_obs_f32),
+                ptr_or_null(b_tbl > 0, &batch.table_delta_w_f32),
+                ptr_or_null(b_tbl > 0, &batch.terminal_v_dp),
+                if bt > 0 {
+                    batch.legal_masks_u64.as_ptr()
                 } else {
                     std::ptr::null()
                 },
-                batch.aux_wait_targets.as_ptr(),
-                batch.aux_own_targets.as_ptr(),
-                batch.aux_danger_targets.as_ptr(),
-                batch.ending_targets.as_ptr(),
+                if bt > 0 {
+                    batch.executed_actions.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                ptr_or_null(bt > 0, &batch.valid_frame_mask),
+                ptr_or_null(bt > 0, &batch.actor_active_mask),
+                ptr_or_null(bt > 0 && batch.target_g16.len() == bt * 16, &batch.target_g16),
+                ptr_or_null(has_ora, &batch.ora_sp),
+                ptr_or_null(has_ora, &batch.ora_gl),
+                ptr_or_null(has_aux, &batch.aux_wait_targets),
+                ptr_or_null(has_aux, &batch.aux_own_targets),
+                ptr_or_null(has_aux, &batch.aux_danger_targets),
+                if has_aux {
+                    batch.ending_targets.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
                 batch
                     .target_policy_probs
                     .as_ref()
+                    .filter(|v| bt > 0 && v.len() == bt * NUM_V2_ACTIONS)
                     .map_or(std::ptr::null(), |v| v.as_ptr()),
-                if batch.target_policy_probs.is_none() && !batch.old_probs.is_empty() {
-                    batch.old_probs.as_ptr()
-                } else {
-                    std::ptr::null()
-                },
-                if batch.target_policy_probs.is_none() && !batch.old_log_probs.is_empty() {
-                    batch.old_log_probs.as_ptr()
-                } else {
-                    std::ptr::null()
-                },
-                if batch.target_policy_probs.is_none() && !batch.soft_advantages.is_empty() {
-                    batch.soft_advantages.as_ptr()
-                } else {
-                    std::ptr::null()
-                },
+                ptr_or_null(
+                    bt > 0 && batch.old_probs.len() == bt * NUM_V2_ACTIONS,
+                    &batch.old_probs,
+                ),
+                ptr_or_null(bt > 0 && batch.old_log_probs.len() == bt, &batch.old_log_probs),
+                ptr_or_null(
+                    bt > 0 && batch.tilde_advantages.len() == bt,
+                    &batch.tilde_advantages,
+                ),
+                denoms.w_active,
+                denoms.n_valid,
+                denoms.b_table_samples,
                 clip_eps,
+                sigma_epoch,
+                reverse_kl_kappa,
                 q_loss_coef,
                 aux_loss_coef,
-                micro_scale,
-                i32::from(freeze_actor),
                 m8.as_mut_ptr(),
             );
         }
@@ -1829,11 +1963,13 @@ impl TorchEngine {
             clip_fraction: m8[6],
             top1_acc: m8[7],
             grad_norm: 0.0,
+            critic_grad_norm: 0.0,
         }
     }
 
-    pub fn v2_step_muon_adamw(&self, cfg: &V2MuonAdamwConfig) -> f32 {
+    pub fn v2_step_muon_adamw(&self, cfg: &V2MuonAdamwConfig) -> V2StepGradNorms {
         assert_eq!(self.skeleton.config.generation, ModelGeneration::V2);
+        let mut gn2 = [0.0f32; 2];
         let guard = self.handle.lock();
         unsafe {
             janri_torch_v2_step_muon_adamw(
@@ -1846,27 +1982,91 @@ impl TorchEngine {
                 cfg.actor_weight_decay,
                 cfg.critic_weight_decay,
                 cfg.max_grad_norm,
-                cfg.ema_decay,
-                i32::from(cfg.freeze_actor),
-            )
+                gn2.as_mut_ptr(),
+            );
+        }
+        V2StepGradNorms {
+            actor_grad_norm: gn2[0],
+            critic_grad_norm: gn2[1],
+        }
+    }
+
+    pub fn v2_update_ema(&self, decay: f32, include_actor: bool) {
+        assert_eq!(self.skeleton.config.generation, ModelGeneration::V2);
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_v2_update_ema(guard.0, decay, i32::from(include_actor));
+        }
+    }
+
+    pub fn v2_export_grads(&self) -> JanriWeights {
+        let mut out = self.skeleton.clone();
+        let mut ptrs = Vec::with_capacity(out.tensors.len());
+        let mut numels = Vec::with_capacity(out.tensors.len());
+        for pt in &mut out.tensors {
+            pt.data.fill(0.0);
+            ptrs.push(pt.data.as_mut_ptr());
+            numels.push(pt.data.len() as i64);
+        }
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_v2_export_grads(guard.0, ptrs.as_ptr(), numels.as_ptr());
+        }
+        out
+    }
+
+    pub fn v2_import_grads(&self, grads: &JanriWeights) {
+        assert_eq!(grads.tensors.len(), self.skeleton.tensors.len());
+        let mut ptrs = Vec::with_capacity(grads.tensors.len());
+        let mut numels = Vec::with_capacity(grads.tensors.len());
+        for (gt, st) in grads.tensors.iter().zip(self.skeleton.tensors.iter()) {
+            assert_eq!(gt.name, st.name);
+            assert_eq!(gt.data.len(), st.data.len());
+            ptrs.push(gt.data.as_ptr());
+            numels.push(gt.data.len() as i64);
+        }
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_v2_import_grads(guard.0, ptrs.as_ptr(), numels.as_ptr());
         }
     }
 
     pub fn v2_eval_seq_sl_no_grad(
         &self,
         batch: &V2SeqTrainMicroBatch,
+        denoms: V2GlobalDenoms,
         use_ema: bool,
     ) -> V2TrainMetrics {
         assert_eq!(self.skeleton.config.generation, ModelGeneration::V2);
         let b = batch.batch_seqs;
         let t = batch.max_seq_len;
         let bt = b * t;
-        if bt == 0 {
+        let b_tbl = batch.table_batch_size;
+        if bt == 0 && b_tbl == 0 {
             return V2TrainMetrics::default();
         }
-        let has_ora = self.skeleton.config.has_oracle_critic
-            && batch.ora_sp.len() == bt * ORACLE_SPATIAL_FLOATS
-            && batch.ora_gl.len() == bt * ORACLE_GLOBAL_DIM;
+        if b_tbl > 0 {
+            assert_eq!(batch.table_obs_f32.len(), b_tbl * TABLE_OBS_DIM);
+            assert_eq!(batch.table_delta_w_f32.len(), b_tbl * 4);
+            assert_eq!(batch.terminal_v_dp.len(), b_tbl * 4);
+        }
+        let has_ora = bt > 0
+            && self.skeleton.config.has_oracle_critic
+            && batch.ora_sp.len() == bt * V2_ORACLE_SPATIAL_FLOATS
+            && batch.ora_gl.len() == bt * V2_ORACLE_GLOBAL_DIM;
+        let has_aux = bt > 0
+            && batch.aux_wait_targets.len() == bt * 3 * NUM_TILE_TOKENS
+            && batch.aux_own_targets.len() == bt * 3 * NUM_TILE_TOKENS
+            && batch.aux_danger_targets.len() == bt * 3 * NUM_TILE_TOKENS
+            && batch.ending_targets.len() == b;
+        let ptr_or_null = |cond: bool, v: &[f32]| -> *const f32 {
+            if cond && !v.is_empty() {
+                v.as_ptr()
+            } else {
+                std::ptr::null()
+            }
+        };
+
         let mut m8 = [0.0f32; 8];
         let guard = self.handle.lock();
         unsafe {
@@ -1874,31 +2074,44 @@ impl TorchEngine {
                 guard.0,
                 b as i64,
                 t as i64,
-                batch.cells_i16.as_ptr(),
-                batch.cont_f32.as_ptr(),
-                batch.alphas_f32.as_ptr(),
-                batch.delta_w_f32.as_ptr(),
-                batch.table_obs_f32.as_ptr(),
-                batch.terminal_v_dp.as_ptr(),
-                batch.legal_masks_u64.as_ptr(),
-                batch.executed_actions.as_ptr(),
-                batch.valid_frame_mask.as_ptr(),
-                batch.actor_active_mask.as_ptr(),
-                batch.target_g4.as_ptr(),
-                if has_ora {
-                    batch.ora_sp.as_ptr()
+                b_tbl as i64,
+                if bt > 0 {
+                    batch.cells_i16.as_ptr()
                 } else {
                     std::ptr::null()
                 },
-                if has_ora {
-                    batch.ora_gl.as_ptr()
+                ptr_or_null(bt > 0, &batch.cont_f32),
+                ptr_or_null(bt > 0, &batch.alphas_f32),
+                ptr_or_null(b > 0, &batch.delta_w_f32),
+                ptr_or_null(b_tbl > 0, &batch.table_obs_f32),
+                ptr_or_null(b_tbl > 0, &batch.table_delta_w_f32),
+                ptr_or_null(b_tbl > 0, &batch.terminal_v_dp),
+                if bt > 0 {
+                    batch.legal_masks_u64.as_ptr()
                 } else {
                     std::ptr::null()
                 },
-                batch.aux_wait_targets.as_ptr(),
-                batch.aux_own_targets.as_ptr(),
-                batch.aux_danger_targets.as_ptr(),
-                batch.ending_targets.as_ptr(),
+                if bt > 0 {
+                    batch.executed_actions.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                ptr_or_null(bt > 0, &batch.valid_frame_mask),
+                ptr_or_null(bt > 0, &batch.actor_active_mask),
+                ptr_or_null(bt > 0 && batch.target_g16.len() == bt * 16, &batch.target_g16),
+                ptr_or_null(has_ora, &batch.ora_sp),
+                ptr_or_null(has_ora, &batch.ora_gl),
+                ptr_or_null(has_aux, &batch.aux_wait_targets),
+                ptr_or_null(has_aux, &batch.aux_own_targets),
+                ptr_or_null(has_aux, &batch.aux_danger_targets),
+                if has_aux {
+                    batch.ending_targets.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                denoms.w_active,
+                denoms.n_valid,
+                denoms.b_table_samples,
                 i32::from(use_ema),
                 m8.as_mut_ptr(),
             );
@@ -1913,6 +2126,7 @@ impl TorchEngine {
             clip_fraction: m8[6],
             top1_acc: m8[7],
             grad_norm: 0.0,
+            critic_grad_norm: 0.0,
         }
     }
 

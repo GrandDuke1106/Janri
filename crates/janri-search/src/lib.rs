@@ -1366,4 +1366,146 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_hotfix_e1_v2_search_batched_ring_pool_riichi_candidate_opp_context_and_no_slot_collision()
+     {
+        use janri_core::{GameState, V2DecodedAction, V2LegalMask};
+        use janri_nn::V2_DEFAULT_EVAL_ALPHA;
+        use janri_obs::V2EntityObs;
+
+        let weights =
+            JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 2_026_122_305);
+        let engine = InferenceEngine::from_weights(weights, true, true).unwrap();
+
+        // Pre-allocate and populate user pool slot `0` (simulating `eval-duplicate` active table slots)
+        // to prove `search_v2_with_context`'s ephemeral lease never overwrites user slots!
+        engine.v2_pool_init(4);
+        let gs = GameState::new(RulesetConfig::tenhou_hanchan(), 31415);
+        let mut ks = gs.kyoku.clone();
+        // Give seat 0 a 14-tile tenpai hand (`123m 456p 789s 23p 55z` + `9m` drawn) so `Riichi*` is legal!
+        ks.players[0].hand = HandCounts::from_tenhou_str("1239m23456p789s55z").unwrap();
+        ks.players[0].last_drawn = Some((Tile34(8), false));
+        ks.phase = DecisionPhase::SelfTurn { actor: 0 };
+        let legal = ks.legal_v2_actions(0);
+        assert!(
+            legal.iter().any(|a| matches!(
+                a.decode(),
+                Some(V2DecodedAction::Tile { family, .. }) if family.is_riichi_discard()
+            )),
+            "expected at least one legal atomic Riichi candidate"
+        );
+
+        let user_obs = V2EntityObs::encode(
+            &ks,
+            0,
+            RankWeights::TENHOU,
+            V2_DEFAULT_EVAL_ALPHA,
+            false,
+        );
+        let _ = engine.v2_pool_forward_batch(
+            &[0],
+            true,
+            &[user_obs],
+            None,
+            &[legal],
+            &[RankWeights::TENHOU],
+        );
+        let before_peek = engine.v2_pool_forward_batch(
+            &[0],
+            false,
+            &[user_obs],
+            None,
+            &[legal],
+            &[RankWeights::TENHOU],
+        );
+
+        let scfg = SearchConfig {
+            force_trigger: true,
+            horizon_decisions: 6,
+            top_k_candidates: 2,
+            sampler: BeliefSamplerConfig {
+                num_worlds: 4,
+                gibbs_sweeps: 1,
+                prior_temperature: 1.0,
+                riichi_resample_tries: 8,
+            },
+            seed: 2026,
+            ..Default::default()
+        };
+
+        let mut hero_ring = engine.v2_new_ring();
+        let opp_r1 = engine.v2_new_ring();
+        let opp_r2 = engine.v2_new_ring();
+        let opp_r3 = engine.v2_new_ring();
+
+        let t0 = std::time::Instant::now();
+        let res = PosteriorSearchEngine::search_v2_with_context(
+            &engine,
+            &mut hero_ring,
+            [Some(&opp_r1), Some(&opp_r2), Some(&opp_r3)],
+            &ks,
+            0,
+            legal,
+            false,
+            RankWeights::TENHOU,
+            V2_DEFAULT_EVAL_ALPHA,
+            InferenceGatingConfig {
+                deal_in_risk_penalty: 0.25,
+                enable_all_last_minogashi_gate: true,
+            },
+            &scfg,
+        );
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(res.num_worlds_evaluated, 4);
+        assert_eq!(hero_ring.total_steps, 1);
+        assert!(legal.contains(res.chosen_action));
+        assert!(
+            res.candidates.iter().any(|c| matches!(
+                c.action.decode(),
+                Some(V2DecodedAction::Tile { family, .. }) if family.is_riichi_discard()
+            )),
+            "select_v2_root_candidates must always preserve at least one legal Riichi* action (got {:?}, {:.1}ms)",
+            res.candidates,
+            elapsed_ms
+        );
+
+        // Also verify `opp_parent_rings = [None, None, None]` (sampled root opponent context seeding)
+        let mut hero_ring_blind = engine.v2_new_ring();
+        let res_blind = PosteriorSearchEngine::search_v2_with_context(
+            &engine,
+            &mut hero_ring_blind,
+            [None, None, None],
+            &ks,
+            0,
+            legal,
+            false,
+            RankWeights::TENHOU,
+            V2_DEFAULT_EVAL_ALPHA,
+            InferenceGatingConfig::default(),
+            &scfg,
+        );
+        assert_eq!(res_blind.num_worlds_evaluated, 4);
+        assert!(legal.contains(res_blind.chosen_action));
+
+        // Verify user slot `0` was 100% untouched by ephemeral search slots!
+        let after_peek = engine.v2_pool_forward_batch(
+            &[0],
+            false,
+            &[user_obs],
+            None,
+            &[V2LegalMask::NOOP_ONLY],
+            &[RankWeights::TENHOU],
+        );
+        let before_noop = engine.v2_pool_forward_batch(
+            &[0],
+            false,
+            &[user_obs],
+            None,
+            &[V2LegalMask::NOOP_ONLY],
+            &[RankWeights::TENHOU],
+        );
+        assert_eq!(after_peek[0].v_dp, before_peek[0].v_dp);
+        assert_eq!(after_peek[0].v_dp, before_noop[0].v_dp);
+    }
 }

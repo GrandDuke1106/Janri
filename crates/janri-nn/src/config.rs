@@ -1,7 +1,10 @@
 //! Neural network hyperparameters, generation tags (`V1` and `V2` FTT),
 //! and inference output contracts.
 
-use janri_core::{Action, LegalActionMask, NUM_ACTIONS, NUM_V2_ACTIONS, V2Action, V2LegalMask};
+use janri_core::{
+    Action, GameState, KyokuState, LegalActionMask, NUM_ACTIONS, NUM_V2_ACTIONS, V2Action,
+    V2DecodedAction, V2LegalMask, V2TileFamily,
+};
 use janri_obs::{
     NUM_SEQ_TOKENS, NUM_TILE_TOKENS, ORACLE_GLOBAL_DIM, ORACLE_SPATIAL_CHANNELS, PUBLIC_GLOBAL_DIM,
     PUBLIC_SPATIAL_CHANNELS,
@@ -72,16 +75,19 @@ const fn default_rope_base() -> f32 {
     10_000.0
 }
 const fn default_oracle_layers() -> usize {
-    2
+    6
 }
 const fn default_oracle_heads() -> usize {
-    4
+    8
+}
+const fn default_oracle_temporal_heads() -> usize {
+    6
 }
 const fn default_oracle_temporal_kv_heads() -> usize {
     2
 }
 const fn default_oracle_ffn_dim() -> usize {
-    768
+    1536
 }
 const fn default_num_players_4() -> u8 {
     4
@@ -93,6 +99,9 @@ pub struct ModelConfig {
     pub generation: ModelGeneration,
     #[serde(default)]
     pub is_ftt_v2: bool,
+    /// Architecture schema version for `ModelGeneration::V2` (`2` for paper-aligned dual-6-layer FTT + centralized `Q_oracle`; `0` on legacy checkpoints).
+    #[serde(default)]
+    pub v2_arch_version: u32,
     /// Active table player count (`4` for 4-player Riichi default; `3` for 3-player Sanma `Janri v2`).
     #[serde(default = "default_num_players_4")]
     pub num_players: u8,
@@ -128,6 +137,8 @@ pub struct ModelConfig {
     pub oracle_layers: usize,
     #[serde(default = "default_oracle_heads")]
     pub oracle_heads: usize,
+    #[serde(default = "default_oracle_temporal_heads")]
+    pub oracle_temporal_heads: usize,
     #[serde(default = "default_oracle_temporal_kv_heads")]
     pub oracle_temporal_kv_heads: usize,
     #[serde(default = "default_oracle_ffn_dim")]
@@ -147,6 +158,7 @@ impl ModelConfig {
         Self {
             generation: ModelGeneration::V1,
             is_ftt_v2: false,
+            v2_arch_version: 0,
             num_players: 4,
             d_model: 320,
             num_layers: 12,
@@ -167,6 +179,7 @@ impl ModelConfig {
             rope_base: 10_000.0,
             oracle_layers: 2,
             oracle_heads: 4,
+            oracle_temporal_heads: 4,
             oracle_temporal_kv_heads: 2,
             oracle_ffn_dim: 768,
             rms_eps: 1e-6,
@@ -177,14 +190,15 @@ impl ModelConfig {
         }
     }
 
-    /// Production `Janri v2` FTT specification:
-    /// `L = 6` symmetric 6-sublayer FTT blocks (`D = 512, FFN = 1536 ReLU²`),
+    /// Production `Janri v2` FTT specification (`v2_arch_version = 2`):
+    /// `L = 6` symmetric 6-sublayer FTT Actor blocks (`D = 512, FFN = 1536 ReLU²`),
     /// Spatial MHA `8 × 64`, Temporal GQA `Q = 6 × 64, KV = 2 × 64`, `W = 128` full-kyoku window,
-    /// `684` `$S_3$`-equivariant actions + `TableValueHead` + 2-layer `D_ora = 256` Temporal Mini-FTT `Q_oracle`.
+    /// `684` `$S_3$`-equivariant actions + `TableValueHead` + independent 6-layer `OD = 512` 3-sublayer whole-table `Q_oracle`.
     pub const fn v2_default() -> Self {
         Self {
             generation: ModelGeneration::V2,
             is_ftt_v2: true,
+            v2_arch_version: 2,
             num_players: 4,
             d_model: 512,
             num_layers: 6,
@@ -194,7 +208,7 @@ impl ModelConfig {
             pool_value_dim: 0,
             pool_dim: 512,
             cond_dim: 64,
-            oracle_dim: 256,
+            oracle_dim: 512,
             event_dim: 0,
             num_event_layers: 0,
             num_event_heads: 1,
@@ -203,10 +217,11 @@ impl ModelConfig {
             ftt_temporal_kv_heads: 2,
             ftt_window: 128,
             rope_base: 10_000.0,
-            oracle_layers: 2,
-            oracle_heads: 4,
+            oracle_layers: 6,
+            oracle_heads: 8,
+            oracle_temporal_heads: 6,
             oracle_temporal_kv_heads: 2,
-            oracle_ffn_dim: 768,
+            oracle_ffn_dim: 1536,
             rms_eps: 1e-6,
             layer_scale_init: 0.1,
             wait_pos_weight: 6.0,
@@ -227,12 +242,18 @@ impl ModelConfig {
         self.num_players == 3
     }
 
+    #[inline]
+    pub const fn active_players(&self) -> usize {
+        if self.num_players == 3 { 3 } else { 4 }
+    }
+
     /// Compact smoke-test configuration for fast CPU & GPU unit tests.
     pub const fn tiny_smoke(generation: ModelGeneration) -> Self {
         match generation {
             ModelGeneration::V1 => Self {
                 generation: ModelGeneration::V1,
                 is_ftt_v2: false,
+                v2_arch_version: 0,
                 num_players: 4,
                 d_model: 64,
                 num_layers: 2,
@@ -253,6 +274,7 @@ impl ModelConfig {
                 rope_base: 10_000.0,
                 oracle_layers: 2,
                 oracle_heads: 4,
+                oracle_temporal_heads: 4,
                 oracle_temporal_kv_heads: 2,
                 oracle_ffn_dim: 96,
                 rms_eps: 1e-6,
@@ -264,6 +286,7 @@ impl ModelConfig {
             ModelGeneration::V2 => Self {
                 generation: ModelGeneration::V2,
                 is_ftt_v2: true,
+                v2_arch_version: 2,
                 num_players: 4,
                 d_model: 64,
                 num_layers: 2,
@@ -273,7 +296,7 @@ impl ModelConfig {
                 pool_value_dim: 0,
                 pool_dim: 64,
                 cond_dim: 16,
-                oracle_dim: 32,
+                oracle_dim: 64,
                 event_dim: 0,
                 num_event_layers: 0,
                 num_event_heads: 1,
@@ -283,9 +306,10 @@ impl ModelConfig {
                 ftt_window: 128,
                 rope_base: 10_000.0,
                 oracle_layers: 2,
-                oracle_heads: 4,
+                oracle_heads: 8,
+                oracle_temporal_heads: 6,
                 oracle_temporal_kv_heads: 2,
-                oracle_ffn_dim: 96,
+                oracle_ffn_dim: 192,
                 rms_eps: 1e-6,
                 layer_scale_init: 0.1,
                 wait_pos_weight: 6.0,
@@ -329,7 +353,7 @@ impl ModelConfig {
 
     #[inline]
     pub const fn oracle_temporal_q_dim(&self) -> usize {
-        self.oracle_heads * self.oracle_head_dim()
+        self.oracle_temporal_heads * self.oracle_head_dim()
     }
 
     #[inline]
@@ -433,6 +457,32 @@ impl InferenceOutput {
     }
 
     pub fn rank_probabilities(&self) -> [f32; 4] {
+        self.rank_probabilities_for_players(4)
+    }
+
+    /// Reconstruct normalized final-rank probabilities `[p_1st, p_2nd, p_3rd, p_4th]` from
+    /// zero-sum mean-centered `v_dp`:
+    /// - 4-player Mahjong (`num_players != 3`): uniform baseline `1/4` across `0..4`;
+    /// - 3-player Sanma (`num_players == 3`): uniform baseline `1/3` across active ranks `0..3`,
+    ///   with dummy 4th rank `p[3]` strictly `0.0`.
+    pub fn rank_probabilities_for_players(&self, num_players: u8) -> [f32; 4] {
+        if num_players == 3 {
+            let base = 1.0f32 / 3.0f32;
+            let mut p = [0.0f32; 4];
+            let mut sum = 0.0f32;
+            for i in 0..3 {
+                p[i] = (base + self.v_dp[i]).clamp(0.0, 1.0);
+                sum += p[i];
+            }
+            if sum > 1e-8 {
+                for val in &mut p[..3] {
+                    *val /= sum;
+                }
+            } else {
+                p = [base, base, base, 0.0];
+            }
+            return p;
+        }
         let mut p = [0.0f32; 4];
         let mut sum = 0.0f32;
         for (dst, &dv) in p.iter_mut().zip(self.v_dp.iter()) {
@@ -471,14 +521,14 @@ pub struct V2InferenceOutput {
     pub opp_danger_probs: [[f32; NUM_TILE_TOKENS]; 3],
     /// Detached `AuxHidden` 8-class kyoku ending probability distribution.
     pub ending_probs: [f32; V2_ENDING_CLASSES],
-    /// Training-only non-spoiler `V_base(s_t)` (`[4]`) and $\pi_{\text{old}}$-centered Dueling `Q_oracle(s_t, a)` (`[684][4]`).
+    /// Training-only whole-table non-spoiler `V_base(s_t)` (`[4_rel][4_rank]`) and $\pi$-centered Dueling `Q_oracle(s_t, a)` (`[684][4_rel][4_rank]`).
     pub oracle_q: Option<Box<V2OracleQOutput>>,
 }
 
 #[derive(Clone, Debug)]
 pub struct V2OracleQOutput {
-    pub v_base: [f32; 4],
-    pub q_actions: [[f32; 4]; NUM_V2_ACTIONS],
+    pub v_base: [[f32; 4]; 4],
+    pub q_actions: [[[f32; 4]; 4]; NUM_V2_ACTIONS],
 }
 
 impl V2InferenceOutput {
@@ -508,6 +558,32 @@ impl V2InferenceOutput {
     }
 
     pub fn rank_probabilities(&self) -> [f32; 4] {
+        self.rank_probabilities_for_players(4)
+    }
+
+    /// Reconstruct normalized final-rank probabilities `[p_1st, p_2nd, p_3rd, p_4th]` from
+    /// zero-sum mean-centered `v_dp`:
+    /// - 4-player Mahjong (`num_players != 3`): uniform baseline `1/4` across `0..4`;
+    /// - 3-player Sanma (`num_players == 3`): uniform baseline `1/3` across active ranks `0..3`,
+    ///   with dummy 4th rank `p[3]` strictly `0.0`.
+    pub fn rank_probabilities_for_players(&self, num_players: u8) -> [f32; 4] {
+        if num_players == 3 {
+            let base = 1.0f32 / 3.0f32;
+            let mut p = [0.0f32; 4];
+            let mut sum = 0.0f32;
+            for i in 0..3 {
+                p[i] = (base + self.v_dp[i]).clamp(0.0, 1.0);
+                sum += p[i];
+            }
+            if sum > 1e-8 {
+                for val in &mut p[..3] {
+                    *val /= sum;
+                }
+            } else {
+                p = [base, base, base, 0.0];
+            }
+            return p;
+        }
         let mut p = [0.0f32; 4];
         let mut sum = 0.0f32;
         for (dst, &dv) in p.iter_mut().zip(self.v_dp.iter()) {
@@ -523,4 +599,93 @@ impl V2InferenceOutput {
         }
         p
     }
+}
+
+/// Select the highest-scoring legal 684-dim `V2Action` after applying optional inference-time
+/// [`InferenceGatingConfig`] tactical guards (`deal_in_risk_penalty` using `AuxHiddenHead`
+/// `opp_danger_probs` and All-Last last-place `Minogashi` safety suppression).
+///
+/// When `gating` is `InferenceGatingConfig::default()`, this reduces identically to
+/// [`V2InferenceOutput::greedy_action`].
+pub fn select_v2_greedy_with_gating(
+    ks: &KyokuState,
+    hero_seat: u8,
+    legal: V2LegalMask,
+    out: &V2InferenceOutput,
+    gating: InferenceGatingConfig,
+) -> V2Action {
+    if gating.deal_in_risk_penalty <= 0.0 && !gating.enable_all_last_minogashi_gate {
+        return out.greedy_action(legal);
+    }
+    let p_cnt = ks.rules.active_players();
+    let p_u8 = p_cnt as u8;
+    let round_num = ks.round_wind * p_u8 + ks.kyoku_idx;
+    let is_all_last = round_num >= ks.rules.base_rounds.saturating_sub(1);
+    let (cur_ranks, _) = ks.rules.settle_final_game(ks.scores, ks.kyotaku);
+    let is_last_place = (hero_seat as usize) < p_cnt && cur_ranks[hero_seat as usize] == p_u8 - 1;
+
+    let mut best_act = legal.first_action().unwrap_or(V2Action::NOOP);
+    let mut best_score = f32::NEG_INFINITY;
+    for act in legal.iter() {
+        let mut score = out.masked_log_probs[act.index()];
+        if let Some(V2DecodedAction::Tile { tile, family }) = act.decode() {
+            if matches!(
+                family,
+                V2TileFamily::Tedashi
+                    | V2TileFamily::TedashiRed
+                    | V2TileFamily::Tsumogiri
+                    | V2TileFamily::TsumogiriRed
+                    | V2TileFamily::RiichiTedashi
+                    | V2TileFamily::RiichiTedashiRed
+                    | V2TileFamily::RiichiTsumogiri
+                    | V2TileFamily::RiichiTsumogiriRed
+            ) && gating.deal_in_risk_penalty > 0.0
+            {
+                let mut p_safe = 1.0f32;
+                for opp_d in &out.opp_danger_probs[..p_cnt - 1] {
+                    p_safe *= 1.0 - opp_d[tile.index()].clamp(0.0, 1.0);
+                }
+                let risk = (1.0 - p_safe).clamp(0.0, 1.0);
+                score -= gating.deal_in_risk_penalty * risk;
+            } else if family == V2TileFamily::Ron
+                && gating.enable_all_last_minogashi_gate
+                && is_all_last
+                && is_last_place
+                && legal.contains(V2Action::PASS)
+            {
+                // All-Last last-place Minogashi safety gate: ONLY suppress Ron if winning actually
+                // terminates the game (non-renchan & no West extension) AND locks `hero_seat` in last place!
+                let mut sim = ks.clone();
+                for opp in 0..p_u8 {
+                    if opp != hero_seat && sim.claim_responses[opp as usize].is_none() {
+                        sim.claim_responses[opp as usize] = Some(Action::PASS);
+                    }
+                }
+                if sim.apply_action(hero_seat, Action::HORA)
+                    && let Some(ref outcome) = sim.outcome
+                {
+                    let terminates_game = GameState::compute_next_kyoku_params(
+                        &ks.rules,
+                        round_num,
+                        ks.honba,
+                        sim.kyotaku,
+                        sim.scores,
+                        outcome,
+                    )
+                    .is_none();
+                    if terminates_game {
+                        let (post_ranks, _) = ks.rules.settle_final_game(sim.scores, sim.kyotaku);
+                        if post_ranks[hero_seat as usize] == p_u8 - 1 {
+                            score -= 100.0;
+                        }
+                    }
+                }
+            }
+        }
+        if score > best_score {
+            best_score = score;
+            best_act = act;
+        }
+    }
+    best_act
 }

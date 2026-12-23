@@ -182,6 +182,8 @@ fn compile_libtorch_bridge() {
 
     let has_cuda_lib =
         lib_dir.join("libtorch_cuda.so").exists() || lib_dir.join("torch_cuda.lib").exists();
+    let has_cuda_allocator =
+        has_cuda_lib && inc_base.join("c10/cuda/CUDACachingAllocator.h").exists();
     let has_cuda_graph = has_cuda_lib
         && inc_base.join("ATen/cuda/CUDAGraph.h").exists()
         && cuda_rt_inc.is_some()
@@ -195,6 +197,9 @@ fn compile_libtorch_bridge() {
         .include(&inc_base)
         .include(&inc_api)
         .define("JANRI_TORCH_LIB_DIR", lib_dir_define.as_str());
+    if has_cuda_allocator {
+        build.define("JANRI_HAS_CUDA_ALLOCATOR", "1");
+    }
     if has_cuda_graph {
         if let Some(ref cinc) = cuda_rt_inc {
             build.include(cinc);

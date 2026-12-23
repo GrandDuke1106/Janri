@@ -13,8 +13,9 @@ use janri_core::{
 };
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, ModelGeneration, V2_DEFAULT_EVAL_ALPHA, V2RingHistory,
+    select_v2_greedy_with_gating,
 };
-use janri_obs::{HandsOnlyOracleObs, NUM_TILE_TOKENS, OracleHandsView, PublicObs, V2EntityObs};
+use janri_obs::{NUM_TILE_TOKENS, PublicObs, V2EntityObs, V2OracleHandsView, V2OracleObs};
 use janri_search::{PosteriorSearchEngine, SearchConfig};
 use janri_shanten::{HandCounts, MeldInfo, MeldKind, Tile34, Tile136};
 use serde::{Deserialize, Serialize};
@@ -2959,7 +2960,7 @@ pub fn evaluate_game_review(
             dora_indicators: doras,
             scores: ks.scores,
             v_dp: out.v_dp,
-            rank_probs: out.rank_probabilities(),
+            rank_probs: out.rank_probabilities_for_players(rules.num_players),
             expected_utility: out.expected_utility,
             player_action_id: u16::from(cap.player_action.0),
             player_action_label: format_action_label(ks, cap.seat, cap.player_action),
@@ -3064,25 +3065,41 @@ fn format_v2_action_label(ks: &KyokuState, seat: u8, act: V2Action) -> String {
     }
 }
 
-fn match_v2_self_turn_action_in_log(tail: &[MjaiEvent], actor: u8) -> Option<V2Action> {
-    let first = tail.first()?;
+fn match_v2_self_turn_action_in_log(
+    tail: &[MjaiEvent],
+    actor: u8,
+    legal: V2LegalMask,
+) -> Option<V2Action> {
+    let mut non_none = tail.iter().filter(|ev| !matches!(ev, MjaiEvent::None));
+    let first = non_none.next()?;
     match first {
         MjaiEvent::Reach { actor: a } if *a == actor => {
             if let Some(MjaiEvent::Dahai {
                 actor: a2,
                 pai,
                 tsumogiri,
-            }) = tail.get(1)
+            }) = non_none.next()
                 && *a2 == actor
             {
                 let (t, is_aka) = parse_known_tile(pai).ok()?;
-                let fam = match (*tsumogiri, is_aka) {
+                let primary_fam = match (*tsumogiri, is_aka) {
                     (false, false) => V2TileFamily::RiichiTedashi,
                     (false, true) => V2TileFamily::RiichiTedashiRed,
                     (true, false) => V2TileFamily::RiichiTsumogiri,
                     (true, true) => V2TileFamily::RiichiTsumogiriRed,
                 };
-                return Some(V2Action::from_tile_family(t, fam));
+                let primary = V2Action::from_tile_family(t, primary_fam);
+                if legal.contains(primary) {
+                    return Some(primary);
+                }
+                let alt_fam = match (!*tsumogiri, is_aka) {
+                    (false, false) => V2TileFamily::RiichiTedashi,
+                    (false, true) => V2TileFamily::RiichiTedashiRed,
+                    (true, false) => V2TileFamily::RiichiTsumogiri,
+                    (true, true) => V2TileFamily::RiichiTsumogiriRed,
+                };
+                let alt = V2Action::from_tile_family(t, alt_fam);
+                return Some(if legal.contains(alt) { alt } else { primary });
             }
             None
         }
@@ -3092,13 +3109,25 @@ fn match_v2_self_turn_action_in_log(tail: &[MjaiEvent], actor: u8) -> Option<V2A
             tsumogiri,
         } if *a == actor => {
             let (t, is_aka) = parse_known_tile(pai).ok()?;
-            let fam = match (*tsumogiri, is_aka) {
+            let primary_fam = match (*tsumogiri, is_aka) {
                 (false, false) => V2TileFamily::Tedashi,
                 (false, true) => V2TileFamily::TedashiRed,
                 (true, false) => V2TileFamily::Tsumogiri,
                 (true, true) => V2TileFamily::TsumogiriRed,
             };
-            Some(V2Action::from_tile_family(t, fam))
+            let primary = V2Action::from_tile_family(t, primary_fam);
+            if legal.contains(primary) {
+                return Some(primary);
+            }
+            // Post-meld `Chi/Pon` discards logged with `tsumogiri: true` map legally to `Tedashi*` (`last_drawn == None`).
+            let alt_fam = match (!*tsumogiri, is_aka) {
+                (false, false) => V2TileFamily::Tedashi,
+                (false, true) => V2TileFamily::TedashiRed,
+                (true, false) => V2TileFamily::Tsumogiri,
+                (true, true) => V2TileFamily::TsumogiriRed,
+            };
+            let alt = V2Action::from_tile_family(t, alt_fam);
+            Some(if legal.contains(alt) { alt } else { primary })
         }
         MjaiEvent::Ankan {
             actor: a, consumed, ..
@@ -3145,7 +3174,7 @@ fn match_v2_claim_action_in_log(
             MjaiEvent::Kita { .. } => {
                 break;
             }
-            MjaiEvent::ReachAccepted { .. } | MjaiEvent::Dora { .. } => {
+            MjaiEvent::ReachAccepted { .. } | MjaiEvent::Dora { .. } | MjaiEvent::None => {
                 scan_idx += 1;
             }
             MjaiEvent::Hora { actor, target, .. } if *target == discarder && *actor != *target => {
@@ -3241,16 +3270,20 @@ fn evaluate_game_review_v2(
     gating: InferenceGatingConfig,
     search_cfg: Option<&SearchConfig>,
 ) -> Result<ReviewReport> {
-    let _ = gating;
     let p_cnt = rules.active_players();
     let p_u8 = p_cnt as u8;
-    let active_seats: [bool; 4] = std::array::from_fn(|s| {
+    let review_seats: [bool; 4] = std::array::from_fn(|s| {
         s < p_cnt
             && match reviewed_seat {
                 Some(rs) => rs as usize == s,
                 None => true,
             }
     });
+    let track_rings: [bool; 4] = if search_cfg.is_some() {
+        std::array::from_fn(|s| s < p_cnt)
+    } else {
+        review_seats
+    };
     let mut rings: [V2RingHistory; 4] = std::array::from_fn(|_| engine.v2_new_ring());
 
     let mut player_names: Vec<String> = (0..p_cnt).map(|s| format!("Player{s}")).collect();
@@ -3280,11 +3313,16 @@ fn evaluate_game_review_v2(
                                   player_action_opt: Option<V2Action>,
                                   kyoku_index: usize,
                                   kyoku_label: &str,
-                                  ring: &mut V2RingHistory| {
-        if !active_seats[seat as usize] || ks.players[seat as usize].unknown_tiles > 0 {
+                                  rings: &mut [V2RingHistory; 4]| {
+        if !track_rings[seat as usize] || ks.players[seat as usize].unknown_tiles > 0 {
             return;
         }
-        let is_reviewable = !awaiting_dmk
+        let all_known = ks.players[..p_cnt].iter().all(|p| p.unknown_tiles == 0);
+        let ora_opt = (all_known && engine.config().has_oracle_critic)
+            .then(|| V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, seat)));
+
+        let is_reviewable = review_seats[seat as usize]
+            && !awaiting_dmk
             && legal.count() >= 2
             && player_action_opt.is_some_and(|pa| legal.contains(pa));
 
@@ -3296,42 +3334,135 @@ fn evaluate_game_review_v2(
                 V2_DEFAULT_EVAL_ALPHA,
                 awaiting_dmk,
             );
-            let _ = engine.v2_forward_with_ring(ring, &obs, None, legal, rules.rank_weights, true);
+            let _ = engine.v2_forward_with_ring(
+                &mut rings[seat as usize],
+                &obs,
+                ora_opt.as_ref(),
+                legal,
+                rules.rank_weights,
+                true,
+            );
             return;
         }
 
         let player_act = player_action_opt.unwrap();
-        let all_known = ks.players[..p_cnt].iter().all(|p| p.unknown_tiles == 0);
-        let ora_opt = (all_known && engine.config().has_oracle_critic)
-            .then(|| HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(ks, seat)));
 
         let mut search_worlds_evaluated = 0usize;
         let mut search_override_top: Option<V2Action> = None;
         let mut search_cands = Vec::new();
 
         let out = if let Some(scfg) = search_cfg {
-            let s_res = PosteriorSearchEngine::search_v2_with_ring(
-                engine,
-                ring,
-                ks,
-                seat,
-                legal,
-                false,
-                rules.rank_weights,
-                V2_DEFAULT_EVAL_ALPHA,
-                scfg,
-            );
-            if s_res.num_worlds_evaluated > 0 && !s_res.candidates.is_empty() {
-                search_worlds_evaluated = s_res.num_worlds_evaluated;
-                search_override_top = Some(s_res.chosen_action);
-                search_cands = s_res.candidates;
+            let [r0, r1, r2, r3] = rings;
+            let opp_ok = |s: usize| track_rings[s] && ks.players[s].unknown_tiles == 0;
+            let (hero_ring, opp_refs): (&mut V2RingHistory, [Option<&V2RingHistory>; 3]) =
+                match (p_cnt, seat) {
+                    (3, 0) => (r0, [opp_ok(1).then_some(&*r1), opp_ok(2).then_some(&*r2), None]),
+                    (3, 1) => (r1, [opp_ok(2).then_some(&*r2), opp_ok(0).then_some(&*r0), None]),
+                    (3, _) => (r2, [opp_ok(0).then_some(&*r0), opp_ok(1).then_some(&*r1), None]),
+                    (_, 0) => (
+                        r0,
+                        [
+                            opp_ok(1).then_some(&*r1),
+                            opp_ok(2).then_some(&*r2),
+                            opp_ok(3).then_some(&*r3),
+                        ],
+                    ),
+                    (_, 1) => (
+                        r1,
+                        [
+                            opp_ok(2).then_some(&*r2),
+                            opp_ok(3).then_some(&*r3),
+                            opp_ok(0).then_some(&*r0),
+                        ],
+                    ),
+                    (_, 2) => (
+                        r2,
+                        [
+                            opp_ok(3).then_some(&*r3),
+                            opp_ok(0).then_some(&*r0),
+                            opp_ok(1).then_some(&*r1),
+                        ],
+                    ),
+                    _ => (
+                        r3,
+                        [
+                            opp_ok(0).then_some(&*r0),
+                            opp_ok(1).then_some(&*r1),
+                            opp_ok(2).then_some(&*r2),
+                        ],
+                    ),
+                };
+
+            let oracle_q_override = if ora_opt.is_some() {
+                let obs = V2EntityObs::encode(
+                    ks,
+                    seat,
+                    rules.rank_weights,
+                    V2_DEFAULT_EVAL_ALPHA,
+                    false,
+                );
+                let mut search_ring = hero_ring.clone();
+                let full_out = engine.v2_forward_with_ring(
+                    hero_ring,
+                    &obs,
+                    ora_opt.as_ref(),
+                    legal,
+                    rules.rank_weights,
+                    true,
+                );
+                let s_res = PosteriorSearchEngine::search_v2_with_context(
+                    engine,
+                    &mut search_ring,
+                    opp_refs,
+                    ks,
+                    seat,
+                    legal,
+                    false,
+                    rules.rank_weights,
+                    V2_DEFAULT_EVAL_ALPHA,
+                    gating,
+                    scfg,
+                );
+                if s_res.num_worlds_evaluated > 0 && !s_res.candidates.is_empty() {
+                    search_worlds_evaluated = s_res.num_worlds_evaluated;
+                    search_override_top = Some(s_res.chosen_action);
+                    search_cands = s_res.candidates;
+                }
+                let mut bout = *s_res.base_output;
+                bout.oracle_q = full_out.oracle_q;
+                Some(bout)
+            } else {
+                None
+            };
+
+            if let Some(bout) = oracle_q_override {
+                bout
+            } else {
+                let s_res = PosteriorSearchEngine::search_v2_with_context(
+                    engine,
+                    hero_ring,
+                    opp_refs,
+                    ks,
+                    seat,
+                    legal,
+                    false,
+                    rules.rank_weights,
+                    V2_DEFAULT_EVAL_ALPHA,
+                    gating,
+                    scfg,
+                );
+                if s_res.num_worlds_evaluated > 0 && !s_res.candidates.is_empty() {
+                    search_worlds_evaluated = s_res.num_worlds_evaluated;
+                    search_override_top = Some(s_res.chosen_action);
+                    search_cands = s_res.candidates;
+                }
+                *s_res.base_output
             }
-            *s_res.base_output
         } else {
             let obs =
                 V2EntityObs::encode(ks, seat, rules.rank_weights, V2_DEFAULT_EVAL_ALPHA, false);
             engine.v2_forward_with_ring(
-                ring,
+                &mut rings[seat as usize],
                 &obs,
                 ora_opt.as_ref(),
                 legal,
@@ -3344,10 +3475,10 @@ fn evaluate_game_review_v2(
         let w = rules.rank_weights.0;
         let mut advs = vec![0.0f32; NUM_V2_ACTIONS];
         if let Some(ref oq) = out.oracle_q {
-            let vb = oq.v_base;
+            let vb = oq.v_base[0];
             let v_u = w[0] * vb[0] + w[1] * vb[1] + w[2] * vb[2] + w[3] * vb[3];
             for &a in &legal_acts {
-                let qa = oq.q_actions[a.index()];
+                let qa = oq.q_actions[a.index()][0];
                 let q_u = w[0] * qa[0] + w[1] * qa[1] + w[2] * qa[2] + w[3] * qa[3];
                 advs[a.index()] = q_u - v_u;
             }
@@ -3401,15 +3532,20 @@ fn evaluate_game_review_v2(
                         .then_with(|| a.0.cmp(&b.0)),
                 }
             });
-        } else {
+        }
+        let gated_top = select_v2_greedy_with_gating(ks, seat, legal, &out, gating);
+        if search_cands.is_empty() {
             legal_acts.sort_by(|&a, &b| {
-                out.probs[b.index()]
-                    .total_cmp(&out.probs[a.index()])
+                let a_top = a == gated_top;
+                let b_top = b == gated_top;
+                b_top
+                    .cmp(&a_top)
+                    .then_with(|| out.probs[b.index()].total_cmp(&out.probs[a.index()]))
                     .then_with(|| a.0.cmp(&b.0))
             });
         }
 
-        let top_ai_act = search_override_top.unwrap_or(legal_acts[0]);
+        let top_ai_act = search_override_top.unwrap_or(gated_top);
         let is_top1 = player_act == top_ai_act;
         let is_top2 = legal_acts.iter().take(2).any(|&a| a == player_act);
         let max_adv = legal_acts
@@ -3500,7 +3636,7 @@ fn evaluate_game_review_v2(
             dora_indicators: doras,
             scores: ks.scores,
             v_dp: out.v_dp,
-            rank_probs: out.rank_probabilities(),
+            rank_probs: out.rank_probabilities_for_players(rules.num_players),
             expected_utility: out.expected_utility,
             player_action_id: player_act.0,
             player_action_label: format_v2_action_label(ks, seat, player_act),
@@ -3545,7 +3681,7 @@ fn evaluate_game_review_v2(
                     prev.record_completed_into_history(&mut table_history);
                 }
                 for (s, r) in rings.iter_mut().enumerate() {
-                    if active_seats[s] {
+                    if track_rings[s] {
                         r.reset();
                     }
                 }
@@ -3582,11 +3718,12 @@ fn evaluate_game_review_v2(
                 if let Some(ks) = current_kyoku.as_mut() {
                     ks.apply_live_mjai_event(ev)?;
                     tracked_scores = ks.scores;
-                    if pai != "?" && active_seats[*actor as usize] {
+                    if pai != "?" && track_rings[*actor as usize] {
                         let k_idx = kyoku_labels.len() - 1;
                         let k_lbl = &kyoku_labels[k_idx];
                         let legal = ks.legal_v2_actions(*actor);
-                        let p_act = match_v2_self_turn_action_in_log(&events[idx + 1..], *actor);
+                        let p_act =
+                            match_v2_self_turn_action_in_log(&events[idx + 1..], *actor, legal);
                         eval_v2_seat_frame(
                             ks,
                             *actor,
@@ -3595,7 +3732,7 @@ fn evaluate_game_review_v2(
                             p_act,
                             k_idx,
                             k_lbl,
-                            &mut rings[*actor as usize],
+                            &mut rings,
                         );
                     }
                 }
@@ -3622,23 +3759,33 @@ fn evaluate_game_review_v2(
                         is_reach_discard,
                         Some(*tsumogiri),
                     );
-                    for s in 0..p_u8 {
-                        if s == *actor || !active_seats[s as usize] {
-                            continue;
+                    for pass_reviewed_first in [true, false] {
+                        for s in 0..p_u8 {
+                            if s == *actor
+                                || !track_rings[s as usize]
+                                || (review_seats[s as usize] != pass_reviewed_first)
+                            {
+                                continue;
+                            }
+                            let mask = ks.legal_v2_actions(s);
+                            let p_act = match_v2_claim_action_in_log(
+                                ks,
+                                &events[idx + 1..],
+                                *actor,
+                                s,
+                                tile,
+                            );
+                            eval_v2_seat_frame(
+                                ks,
+                                s,
+                                mask,
+                                false,
+                                Some(p_act),
+                                k_idx,
+                                k_lbl,
+                                &mut rings,
+                            );
                         }
-                        let mask = ks.legal_v2_actions(s);
-                        let p_act =
-                            match_v2_claim_action_in_log(ks, &events[idx + 1..], *actor, s, tile);
-                        eval_v2_seat_frame(
-                            ks,
-                            s,
-                            mask,
-                            false,
-                            Some(p_act),
-                            k_idx,
-                            k_lbl,
-                            &mut rings[s as usize],
-                        );
                     }
                 }
             }
@@ -3648,34 +3795,42 @@ fn evaluate_game_review_v2(
                     let k_lbl = &kyoku_labels[k_idx];
                     ks.apply_live_mjai_event(ev)?;
                     tracked_scores = ks.scores;
-                    for s in 0..p_u8 {
-                        if !active_seats[s as usize] {
-                            continue;
-                        }
-                        if s == *actor {
-                            let mask = ks.legal_v2_actions(s);
-                            let p_act = match_v2_self_turn_action_in_log(&events[idx + 1..], s);
-                            eval_v2_seat_frame(
-                                ks,
-                                s,
-                                mask,
-                                false,
-                                p_act,
-                                k_idx,
-                                k_lbl,
-                                &mut rings[s as usize],
-                            );
-                        } else {
-                            eval_v2_seat_frame(
-                                ks,
-                                s,
-                                V2LegalMask::NOOP_ONLY,
-                                false,
-                                None,
-                                k_idx,
-                                k_lbl,
-                                &mut rings[s as usize],
-                            );
+                    for pass_reviewed_first in [true, false] {
+                        for s in 0..p_u8 {
+                            if !track_rings[s as usize]
+                                || (review_seats[s as usize] != pass_reviewed_first)
+                            {
+                                continue;
+                            }
+                            if s == *actor {
+                                let mask = ks.legal_v2_actions(s);
+                                let p_act = match_v2_self_turn_action_in_log(
+                                    &events[idx + 1..],
+                                    s,
+                                    mask,
+                                );
+                                eval_v2_seat_frame(
+                                    ks,
+                                    s,
+                                    mask,
+                                    false,
+                                    p_act,
+                                    k_idx,
+                                    k_lbl,
+                                    &mut rings,
+                                );
+                            } else {
+                                eval_v2_seat_frame(
+                                    ks,
+                                    s,
+                                    V2LegalMask::NOOP_ONLY,
+                                    false,
+                                    None,
+                                    k_idx,
+                                    k_lbl,
+                                    &mut rings,
+                                );
+                            }
                         }
                     }
                 }
@@ -3687,7 +3842,7 @@ fn evaluate_game_review_v2(
                     ks.apply_live_mjai_event(ev)?;
                     tracked_scores = ks.scores;
                     for s in 0..p_u8 {
-                        if s != *actor && active_seats[s as usize] {
+                        if s != *actor && track_rings[s as usize] {
                             eval_v2_seat_frame(
                                 ks,
                                 s,
@@ -3696,7 +3851,7 @@ fn evaluate_game_review_v2(
                                 None,
                                 k_idx,
                                 k_lbl,
-                                &mut rings[s as usize],
+                                &mut rings,
                             );
                         }
                     }
@@ -3714,23 +3869,28 @@ fn evaluate_game_review_v2(
                     let has_aka = a0 || a1 || a2 || a3;
                     ks.execute_self_kan_without_auto_resolve_ext(*actor, kt, Some((true, has_aka)));
                     tracked_scores = ks.scores;
-                    for s in 0..p_u8 {
-                        if s == *actor || !active_seats[s as usize] {
-                            continue;
+                    for pass_reviewed_first in [true, false] {
+                        for s in 0..p_u8 {
+                            if s == *actor
+                                || !track_rings[s as usize]
+                                || (review_seats[s as usize] != pass_reviewed_first)
+                            {
+                                continue;
+                            }
+                            let mask = ks.legal_v2_actions(s);
+                            let p_act =
+                                match_v2_claim_action_in_log(ks, &events[idx + 1..], *actor, s, kt);
+                            eval_v2_seat_frame(
+                                ks,
+                                s,
+                                mask,
+                                false,
+                                Some(p_act),
+                                k_idx,
+                                k_lbl,
+                                &mut rings,
+                            );
                         }
-                        let mask = ks.legal_v2_actions(s);
-                        let p_act =
-                            match_v2_claim_action_in_log(ks, &events[idx + 1..], *actor, s, kt);
-                        eval_v2_seat_frame(
-                            ks,
-                            s,
-                            mask,
-                            false,
-                            Some(p_act),
-                            k_idx,
-                            k_lbl,
-                            &mut rings[s as usize],
-                        );
                     }
                 }
             }
@@ -3742,23 +3902,28 @@ fn evaluate_game_review_v2(
                     let (kt, k_aka) = parse_known_tile(pai)?;
                     ks.execute_self_kan_without_auto_resolve_ext(*actor, kt, Some((false, k_aka)));
                     tracked_scores = ks.scores;
-                    for s in 0..p_u8 {
-                        if s == *actor || !active_seats[s as usize] {
-                            continue;
+                    for pass_reviewed_first in [true, false] {
+                        for s in 0..p_u8 {
+                            if s == *actor
+                                || !track_rings[s as usize]
+                                || (review_seats[s as usize] != pass_reviewed_first)
+                            {
+                                continue;
+                            }
+                            let mask = ks.legal_v2_actions(s);
+                            let p_act =
+                                match_v2_claim_action_in_log(ks, &events[idx + 1..], *actor, s, kt);
+                            eval_v2_seat_frame(
+                                ks,
+                                s,
+                                mask,
+                                false,
+                                Some(p_act),
+                                k_idx,
+                                k_lbl,
+                                &mut rings,
+                            );
                         }
-                        let mask = ks.legal_v2_actions(s);
-                        let p_act =
-                            match_v2_claim_action_in_log(ks, &events[idx + 1..], *actor, s, kt);
-                        eval_v2_seat_frame(
-                            ks,
-                            s,
-                            mask,
-                            false,
-                            Some(p_act),
-                            k_idx,
-                            k_lbl,
-                            &mut rings[s as usize],
-                        );
                     }
                 }
             }
@@ -3770,23 +3935,33 @@ fn evaluate_game_review_v2(
                     ks.execute_kita_without_auto_resolve(*actor);
                     tracked_scores = ks.scores;
                     let north = Tile34(30);
-                    for s in 0..p_u8 {
-                        if s == *actor || !active_seats[s as usize] {
-                            continue;
+                    for pass_reviewed_first in [true, false] {
+                        for s in 0..p_u8 {
+                            if s == *actor
+                                || !track_rings[s as usize]
+                                || (review_seats[s as usize] != pass_reviewed_first)
+                            {
+                                continue;
+                            }
+                            let mask = ks.legal_v2_actions(s);
+                            let p_act = match_v2_claim_action_in_log(
+                                ks,
+                                &events[idx + 1..],
+                                *actor,
+                                s,
+                                north,
+                            );
+                            eval_v2_seat_frame(
+                                ks,
+                                s,
+                                mask,
+                                false,
+                                Some(p_act),
+                                k_idx,
+                                k_lbl,
+                                &mut rings,
+                            );
                         }
-                        let mask = ks.legal_v2_actions(s);
-                        let p_act =
-                            match_v2_claim_action_in_log(ks, &events[idx + 1..], *actor, s, north);
-                        eval_v2_seat_frame(
-                            ks,
-                            s,
-                            mask,
-                            false,
-                            Some(p_act),
-                            k_idx,
-                            k_lbl,
-                            &mut rings[s as usize],
-                        );
                     }
                 }
             }

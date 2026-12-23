@@ -20,10 +20,11 @@ use janri_nn::{
     V2_DEFAULT_EVAL_ALPHA, V2InferenceOutput, compute_v2_masked_log_softmax,
 };
 use janri_obs::{
-    HandsOnlyOracleObs, NUM_TILE_TOKENS, OracleHandsView, PublicObs, TABLE_OBS_DIM, V2EntityObs,
-    encode_table_obs, permute_tile34,
+    HandsOnlyOracleObs, NUM_TILE_TOKENS, PublicObs, TABLE_OBS_DIM, V2EntityObs, V2OracleHandsView,
+    V2OracleObs, compute_public_dead_counts, encode_table_obs, encode_v2_entity_obs_with_dp_into,
+    permute_tile34, permute_v2_oracle_obs_s3,
 };
-use janri_shanten::Tile34;
+use janri_shanten::{PrivateDistanceResult, Tile34, compute_private_distances_public_capped};
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
@@ -42,9 +43,9 @@ pub const MAX_CONCURRENT_V2_SELF_PLAY_TABLES: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct V2SelfPlayConfig {
     pub num_games: usize,
-    /// Minimum QRE exploration temperature `\alpha` sampled log-uniformly per `(kyoku, seat)` (`0.002` default).
+    /// Minimum QRE exploration temperature `\alpha` sampled log-uniformly once per Hanchan (`0.0024` default).
     pub alpha_min: f32,
-    /// Maximum QRE exploration temperature `\alpha` sampled log-uniformly per `(kyoku, seat)` (`0.040` default).
+    /// Maximum QRE exploration temperature `\alpha` sampled log-uniformly once per Hanchan (`0.0038` default).
     pub alpha_max: f32,
     /// Optional fixed `\alpha` override (`None` = log-uniform `[alpha_min, alpha_max]` in training; `Some(0.003)` in eval).
     pub fixed_alpha: Option<f32>,
@@ -53,7 +54,7 @@ pub struct V2SelfPlayConfig {
     pub collect_oracle_obs: bool,
     pub ruleset_mix: RulesetMixConfig,
     pub base_seed: u64,
-    /// Optional continuous zero-sum raw-score terminal reward shaping per `10,000` points above table mean (`0.0` default in Arena; `0.25` default in `train-v2-vrpo`).
+    /// Optional continuous zero-sum raw-score terminal reward shaping per `10,000` points above table mean (`0.0` default).
     #[serde(default)]
     pub raw_score_bonus_per_10k: f32,
 }
@@ -62,8 +63,8 @@ impl Default for V2SelfPlayConfig {
     fn default() -> Self {
         Self {
             num_games: 32,
-            alpha_min: 0.002,
-            alpha_max: 0.040,
+            alpha_min: 0.0024,
+            alpha_max: 0.0038,
             fixed_alpha: None,
             temperature: 1.0,
             collect_oracle_obs: true,
@@ -75,19 +76,66 @@ impl Default for V2SelfPlayConfig {
 }
 
 impl V2SelfPlayConfig {
+    /// Sample a single shared table QRE temperature `\alpha` log-uniformly in `[alpha_min, alpha_max]`
+    /// **once at Hanchan start** (geometric center `0.0030` = `0.120 pt_7d / nat`).
     #[inline]
-    pub fn sample_seat_alphas(&self, rng: &mut impl Rng) -> [f32; 4] {
+    pub fn sample_table_alpha(&self, rng: &mut impl Rng) -> f32 {
         if let Some(fixed) = self.fixed_alpha {
-            let a = fixed.clamp(1e-5, 1.0);
-            return [a; 4];
+            return fixed.clamp(1e-5, 1.0);
         }
         let lo = self.alpha_min.clamp(1e-5, 1.0).ln();
         let hi = self.alpha_max.clamp(self.alpha_min.max(1e-5), 1.0).ln();
         if (hi - lo).abs() <= 1e-9 {
-            return [lo.exp(); 4];
+            lo.exp()
+        } else {
+            rng.random_range(lo..=hi).exp()
         }
-        std::array::from_fn(|_| rng.random_range(lo..=hi).exp())
     }
+
+    #[inline]
+    pub fn sample_seat_alphas(&self, rng: &mut impl Rng) -> [f32; 4] {
+        [self.sample_table_alpha(rng); 4]
+    }
+}
+
+/// Rotate an absolute-seat `[4_abs, 4_rank]` outcome/value matrix into `hero_seat`'s relative
+/// `[4_rel, 4_rank]` frame (`rel in 0..P` -> `(hero + rel) % P`; `rel >= P` and `rank >= P` strictly `0.0`).
+#[inline]
+pub fn rotate_abs_g16_to_rel(
+    abs_g16: &[[f32; 4]; 4],
+    hero_seat: u8,
+    active_players: usize,
+) -> [[f32; 4]; 4] {
+    let p = active_players.clamp(3, 4);
+    let h = (hero_seat as usize) % p;
+    let mut out = [[0.0f32; 4]; 4];
+    for rel in 0..p {
+        let abs_s = (h + rel) % p;
+        for r in 0..p {
+            out[rel][r] = abs_g16[abs_s][r];
+        }
+    }
+    out
+}
+
+/// Rotate a `hero_seat`-relative `[4_rel, 4_rank]` matrix back into absolute-seat `[4_abs, 4_rank]`
+/// coordinates (`abs = (hero + rel) % P`; `abs >= P` and `rank >= P` strictly `0.0`).
+#[inline]
+pub fn rotate_rel_g16_to_abs(
+    rel_g16: &[[f32; 4]; 4],
+    hero_seat: u8,
+    active_players: usize,
+) -> [[f32; 4]; 4] {
+    let p = active_players.clamp(3, 4);
+    let h = (hero_seat as usize) % p;
+    let mut out = [[0.0f32; 4]; 4];
+    for rel in 0..p {
+        let abs_s = (h + rel) % p;
+        for r in 0..p {
+            out[abs_s][r] = rel_g16[rel][r];
+        }
+    }
+    out
 }
 
 /// Sample a legal `684`-dim [`V2Action`] and its behavior log-probability `\ln \pi(a | I_t)`.
@@ -385,6 +433,15 @@ impl V2MultiEngineRingPool {
             }
         }
     }
+    pub(crate) fn clear_all(&mut self) {
+        self.pinned_ptrs.clear();
+        self.has_explicit_pin_set = false;
+        for (_, entry) in self.allocators.drain() {
+            if let Some(eng) = entry.weak_eng.upgrade() {
+                eng.v2_pool_clear();
+            }
+        }
+    }
 }
 
 impl Drop for V2MultiEngineRingPool {
@@ -401,7 +458,7 @@ impl Drop for V2MultiEngineRingPool {
 #[derive(Clone, Debug)]
 pub struct V2FrameRecord {
     pub obs: V2EntityObs,
-    pub ora_obs: Option<HandsOnlyOracleObs>,
+    pub ora_obs: Option<V2OracleObs>,
     pub legal_mask: V2LegalMask,
     pub executed_action: V2Action,
     /// True iff `legal_mask.count() == 1` (passive `NOOP` or forced Riichi `TSUMOGIRI`).
@@ -415,7 +472,7 @@ pub struct V2FrameRecord {
     pub teacher_policy_probs: Option<Box<[f32; NUM_V2_ACTIONS]>>,
 }
 
-/// Complete frame sequence (`1 <= frames.len() <= 96`) of one learner seat across one finished kyoku.
+/// Complete frame sequence (`0 <= frames.len() <= 96`) of one seat across one finished kyoku.
 #[derive(Clone, Debug)]
 pub struct V2KyokuRecord {
     pub game_id: u64,
@@ -427,8 +484,10 @@ pub struct V2KyokuRecord {
     pub start_table_obs: [f32; TABLE_OBS_DIM],
     /// 4-seat scoreboard `table_obs` at the start of the NEXT kyoku if the game continued (`None` on final kyoku).
     pub post_kyoku_table_obs_4seat: Option<[[f32; TABLE_OBS_DIM]; 4]>,
-    /// Zero-sum 4-rank terminal outcome of `seat` at the end of the full Hanchan.
+    /// Zero-sum 4-rank terminal outcome of `seat` at the end of the full Hanchan (`== terminal_g16_rel[0]`).
     pub terminal_v_dp: [f32; 4],
+    /// Hero-relative `[4_rel, 4_rank]` whole-table terminal outcome (`rel in 0..P` -> `(seat + rel) % P`; Sanma `rel=3` zero).
+    pub terminal_g16_rel: [[f32; 4]; 4],
     pub ending_class: u8,
     pub frames: Vec<V2FrameRecord>,
 }
@@ -452,7 +511,7 @@ impl V2KyokuRecord {
                 ora_obs: f
                     .ora_obs
                     .as_ref()
-                    .map(|o| permute_oracle_obs_s3(o, suit_perm)),
+                    .map(|o| permute_v2_oracle_obs_s3(o, *suit_perm)),
                 legal_mask: f.legal_mask.permute_suit(suit_perm),
                 executed_action: f.executed_action.permute_suit(suit_perm),
                 is_forced: f.is_forced,
@@ -475,6 +534,7 @@ impl V2KyokuRecord {
             start_table_obs: self.start_table_obs,
             post_kyoku_table_obs_4seat: self.post_kyoku_table_obs_4seat,
             terminal_v_dp: self.terminal_v_dp,
+            terminal_g16_rel: self.terminal_g16_rel,
             ending_class: self.ending_class,
             frames,
         }
@@ -508,9 +568,9 @@ impl V2PlayerEpisode {
 /// Ultra-compact (`~1.5 KB/game`, strictly `< 12 KB/game`) `Janri v2` distributed self-play replay packet.
 ///
 /// **Never** transmits expanded frame observation tensors over the network: carries only the
-/// deterministic seed/ruleset/alphas metadata, executed non-forced `u16` action ID stream, and
-/// active learner `old_log_prob`s so Master multi-core Rayon CPU reconstructs every `V2EntityObs`
-/// and `HandsOnlyOracleObs` deterministically!
+/// deterministic seed/ruleset/`table_alpha` metadata, executed non-forced `u16` action ID stream,
+/// and V2 behavior `log_softmax` log-probabilities (`beh_log_probs`) so Master multi-core Rayon CPU
+/// reconstructs every `V2EntityObs` and `V2OracleObs` deterministically!
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompactV2SelfPlayGame {
     pub job_id: u64,
@@ -521,12 +581,12 @@ pub struct CompactV2SelfPlayGame {
     pub wall_seed: u64,
     pub rank_weights: [f32; 4],
     pub learner_mask: u8,
-    /// Per-kyoku sampled `[f32; 4]` QRE temperatures `\alpha` for the 4 seats.
-    pub kyoku_seat_alphas: Vec<[f32; 4]>,
+    /// Shared QRE temperature `\alpha` sampled once at Hanchan start (`[0.0024, 0.0038]` log-uniform default).
+    pub table_alpha: f32,
     /// Non-forced actions (`u16`: `0..684` for V2 seats, `0..46` for any V1 league seat) in exact tick & seat order.
     pub non_forced_actions: Vec<u16>,
-    /// Behavior `old_log_prob` (`f32`) strictly for non-forced learner V2 frames.
-    pub learner_old_log_probs: Vec<f32>,
+    /// Behavior `log_softmax` log-probabilities (`f32`) for all non-forced V2 frames on the table.
+    pub beh_log_probs: Vec<f32>,
 }
 
 impl CompactV2SelfPlayGame {
@@ -541,21 +601,15 @@ impl CompactV2SelfPlayGame {
             w.write_f32::<LittleEndian>(rw)?;
         }
         w.write_u8(self.learner_mask)?;
-
-        w.write_u16::<LittleEndian>(self.kyoku_seat_alphas.len() as u16)?;
-        for ka in &self.kyoku_seat_alphas {
-            for &a in ka {
-                w.write_f32::<LittleEndian>(a)?;
-            }
-        }
+        w.write_f32::<LittleEndian>(self.table_alpha)?;
 
         w.write_u32::<LittleEndian>(self.non_forced_actions.len() as u32)?;
         for &act in &self.non_forced_actions {
             w.write_u16::<LittleEndian>(act)?;
         }
 
-        w.write_u32::<LittleEndian>(self.learner_old_log_probs.len() as u32)?;
-        for &lp in &self.learner_old_log_probs {
+        w.write_u32::<LittleEndian>(self.beh_log_probs.len() as u32)?;
+        for &lp in &self.beh_log_probs {
             w.write_f32::<LittleEndian>(lp)?;
         }
         Ok(())
@@ -575,20 +629,7 @@ impl CompactV2SelfPlayGame {
             r.read_f32::<LittleEndian>()?,
         ];
         let learner_mask = r.read_u8()?;
-
-        let n_kyokus = r.read_u16::<LittleEndian>()? as usize;
-        if n_kyokus > 512 {
-            bail!("CompactV2SelfPlayGame kyoku_seat_alphas len {n_kyokus} > 512");
-        }
-        let mut kyoku_seat_alphas = Vec::with_capacity(n_kyokus);
-        for _ in 0..n_kyokus {
-            kyoku_seat_alphas.push([
-                r.read_f32::<LittleEndian>()?,
-                r.read_f32::<LittleEndian>()?,
-                r.read_f32::<LittleEndian>()?,
-                r.read_f32::<LittleEndian>()?,
-            ]);
-        }
+        let table_alpha = r.read_f32::<LittleEndian>()?;
 
         let n_acts = r.read_u32::<LittleEndian>()? as usize;
         if n_acts > MAX_TICKS_PER_V2_GAME {
@@ -601,11 +642,11 @@ impl CompactV2SelfPlayGame {
 
         let n_lps = r.read_u32::<LittleEndian>()? as usize;
         if n_lps > n_acts {
-            bail!("CompactV2SelfPlayGame learner_old_log_probs ({n_lps}) > actions ({n_acts})");
+            bail!("CompactV2SelfPlayGame beh_log_probs ({n_lps}) > actions ({n_acts})");
         }
-        let mut learner_old_log_probs = Vec::with_capacity(n_lps);
+        let mut beh_log_probs = Vec::with_capacity(n_lps);
         for _ in 0..n_lps {
-            learner_old_log_probs.push(r.read_f32::<LittleEndian>()?);
+            beh_log_probs.push(r.read_f32::<LittleEndian>()?);
         }
 
         Ok(Self {
@@ -617,9 +658,9 @@ impl CompactV2SelfPlayGame {
             wall_seed,
             rank_weights,
             learner_mask,
-            kyoku_seat_alphas,
+            table_alpha,
             non_forced_actions,
-            learner_old_log_probs,
+            beh_log_probs,
         })
     }
 
@@ -630,77 +671,439 @@ impl CompactV2SelfPlayGame {
     }
 }
 
-/// Ultra-compact (`~580 B/table-kyoku`) shared kyoku state & action stream snapshot allowing
-/// any single learner seat's whole-kyoku [`V2KyokuRecord`] (`~435 KB`) to be reconstructed on the
-/// fly in `~120 µs` on Rayon worker threads during micro-batch packing (`> 900x` RAM reduction).
-#[derive(Clone, Debug)]
+/// Compact per-kyoku metadata inside [`V2CompactHanchanReplay`].
+///
+/// **Every occurred table kyoku `m` (`0..M`) is unconditionally retained** (even when idle non-dealer
+/// seats have `seat_frame_counts[s] == 0` on Turn-1 Tenhou / Kyuushu / Turn-1 Ron), ensuring:
+/// 1. `kyokus[m + 1].start_table_obs_4seat` always equals the exact post-kyoku scoreboard $S_{m+1}$;
+/// 2. Dealer / declarer frames in `m` participate normally in whole-table backward Q-boosting;
+/// 3. All $P$ active seats of kyoku `m` supervise `TableValueHead`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct V2CompactTableKyoku {
-    pub rules: RulesetConfig,
-    pub wall_seed: u64,
+    pub kyoku_seq: u16,
     pub kyoku_counter: u64,
     pub round_number: u8,
     pub honba: u8,
     pub kyotaku: u8,
     pub scores: [i32; 4],
     pub table_history: [SeatGameHistory; 4],
+    pub start_table_obs_4seat: [[f32; TABLE_OBS_DIM]; 4],
+    pub seat_frame_counts: [u16; 4],
+    pub seat_active_counts: [u16; 4],
+    pub ending_classes: [u8; 4],
+    pub act_start: u32,
+    pub act_end: u32,
+    pub lp_start: u32,
+    pub lp_end: u32,
+}
+
+/// Reference linking one synchronous `V2TableStepper` tick `k` to seat `s`'s frame index in `seat_kyokus[s].frames`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct V2TickSeatFrameRef {
+    pub frame_idx: usize,
+    pub is_forced: bool,
+}
+
+/// Synchronous whole-table `V2TableStepper` tick record (`k in 0..K_m`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct V2TableTickRecord {
+    pub seat_frames: [Option<V2TickSeatFrameRef>; 4],
+}
+
+/// Whole-table materialized kyoku `m` (`seat_kyokus` for seats `0..4` + synchronous `ticks`).
+#[derive(Clone, Debug)]
+pub struct MaterializedV2TableKyoku {
+    pub kyoku_idx: usize,
+    pub seat_kyokus: [V2KyokuRecord; 4],
+    pub ticks: Vec<V2TableTickRecord>,
+}
+
+/// Compact whole-Hanchan trajectory (`~6-12 KB/game`, `8,192` replay games `< 100 MB` RAM) for Stage 2 VRPO.
+#[derive(Clone, Debug, PartialEq)]
+pub struct V2CompactHanchanReplay {
+    pub game_id: u64,
+    pub rules: RulesetConfig,
+    pub wall_seed: u64,
+    pub table_alpha: f32,
     pub is_v2_seat: [bool; 4],
     pub is_learner: [bool; 4],
-    pub collect_oracle_obs: bool,
+    pub opp_indices: [Option<usize>; 4],
+    pub final_ranks: [u8; 4],
+    pub final_utilities: [f32; 4],
+    /// Whole-table `[4_abs, 4_rank]` zero-sum terminal rank outcome (`abs = 3` and `rank = 3` zero in 3P Sanma).
+    pub terminal_v_dp_all: [[f32; 4]; 4],
+    /// Complete chronological list of EVERY occurred table kyoku `0..M`.
+    pub kyokus: Box<[V2CompactTableKyoku]>,
     pub non_forced_actions: Box<[u16]>,
-    pub learner_old_log_probs: Box<[f32]>,
+    pub beh_log_probs: Box<[f32]>,
 }
 
-/// Lightweight (`~480 B`) single-seat kyoku handle storing pre-computed boundary metadata and a
-/// shared [`V2CompactTableKyoku`] action stream for zero-RAM-bloat on-the-fly micro-batch replay.
-#[derive(Clone, Debug)]
-pub struct V2CompactSeatKyoku {
-    pub table: Arc<V2CompactTableKyoku>,
-    pub game_id: u64,
-    pub seat: u8,
-    pub kyoku_seq: u16,
-    pub frame_count: u16,
-    pub active_frame_count: u16,
-    pub alpha: f32,
-    pub rank_weights: RankWeights,
-    pub start_table_obs: [f32; TABLE_OBS_DIM],
-    pub post_kyoku_table_obs_4seat: Option<Box<[[f32; TABLE_OBS_DIM]; 4]>>,
-    pub terminal_v_dp: [f32; 4],
-    pub ending_class: u8,
+impl V2CompactHanchanReplay {
+    #[inline]
+    pub fn active_players(&self) -> usize {
+        self.rules.active_players()
+    }
+
+    #[inline]
+    pub fn seat_alpha(&self, seat: usize) -> f32 {
+        if seat < 4 && self.is_learner[seat] {
+            self.table_alpha
+        } else {
+            V2_DEFAULT_EVAL_ALPHA
+        }
+    }
+
+    /// Serialize this compact whole-Hanchan replay losslessly to a binary stream.
+    pub fn write_binary(&self, w: &mut impl Write) -> Result<()> {
+        w.write_u64::<LittleEndian>(self.game_id)?;
+        let rules_bytes = serde_json::to_vec(&self.rules)?;
+        w.write_u32::<LittleEndian>(rules_bytes.len() as u32)?;
+        w.write_all(&rules_bytes)?;
+        w.write_u64::<LittleEndian>(self.wall_seed)?;
+        w.write_f32::<LittleEndian>(self.table_alpha)?;
+        for s in 0..4 {
+            w.write_u8(u8::from(self.is_v2_seat[s]))?;
+        }
+        for s in 0..4 {
+            w.write_u8(u8::from(self.is_learner[s]))?;
+        }
+        for s in 0..4 {
+            let encoded = match self.opp_indices[s] {
+                Some(idx) => i64::try_from(idx).unwrap_or(-1),
+                None => -1,
+            };
+            w.write_i64::<LittleEndian>(encoded)?;
+        }
+        w.write_all(&self.final_ranks)?;
+        for s in 0..4 {
+            w.write_f32::<LittleEndian>(self.final_utilities[s])?;
+        }
+        for abs_s in 0..4 {
+            for r in 0..4 {
+                w.write_f32::<LittleEndian>(self.terminal_v_dp_all[abs_s][r])?;
+            }
+        }
+        w.write_u32::<LittleEndian>(self.kyokus.len() as u32)?;
+        for ky in self.kyokus.iter() {
+            w.write_u16::<LittleEndian>(ky.kyoku_seq)?;
+            w.write_u64::<LittleEndian>(ky.kyoku_counter)?;
+            w.write_u8(ky.round_number)?;
+            w.write_u8(ky.honba)?;
+            w.write_u8(ky.kyotaku)?;
+            for s in 0..4 {
+                w.write_i32::<LittleEndian>(ky.scores[s])?;
+            }
+            for s in 0..4 {
+                let th = &ky.table_history[s];
+                w.write_u16::<LittleEndian>(th.rounds_played)?;
+                w.write_u16::<LittleEndian>(th.call_rounds)?;
+                w.write_u16::<LittleEndian>(th.riichi_rounds)?;
+                w.write_u16::<LittleEndian>(th.win_rounds)?;
+                w.write_u16::<LittleEndian>(th.deal_in_rounds)?;
+            }
+            for s in 0..4 {
+                for d in 0..TABLE_OBS_DIM {
+                    w.write_f32::<LittleEndian>(ky.start_table_obs_4seat[s][d])?;
+                }
+            }
+            for s in 0..4 {
+                w.write_u16::<LittleEndian>(ky.seat_frame_counts[s])?;
+            }
+            for s in 0..4 {
+                w.write_u16::<LittleEndian>(ky.seat_active_counts[s])?;
+            }
+            w.write_all(&ky.ending_classes)?;
+            w.write_u32::<LittleEndian>(ky.act_start)?;
+            w.write_u32::<LittleEndian>(ky.act_end)?;
+            w.write_u32::<LittleEndian>(ky.lp_start)?;
+            w.write_u32::<LittleEndian>(ky.lp_end)?;
+        }
+        w.write_u32::<LittleEndian>(self.non_forced_actions.len() as u32)?;
+        for &act in self.non_forced_actions.iter() {
+            w.write_u16::<LittleEndian>(act)?;
+        }
+        w.write_u32::<LittleEndian>(self.beh_log_probs.len() as u32)?;
+        for &lp in self.beh_log_probs.iter() {
+            w.write_f32::<LittleEndian>(lp)?;
+        }
+        Ok(())
+    }
+
+    /// Deserialize a compact whole-Hanchan replay written by [`Self::write_binary`].
+    pub fn read_binary(r: &mut impl Read) -> Result<Self> {
+        let game_id = r.read_u64::<LittleEndian>()?;
+        let rules_len = r.read_u32::<LittleEndian>()? as usize;
+        if rules_len > 65_536 {
+            bail!("corrupt V2CompactHanchanReplay rules_len ({rules_len})");
+        }
+        let mut rules_bytes = vec![0u8; rules_len];
+        r.read_exact(&mut rules_bytes)?;
+        let rules: RulesetConfig = serde_json::from_slice(&rules_bytes)?;
+        let wall_seed = r.read_u64::<LittleEndian>()?;
+        let table_alpha = r.read_f32::<LittleEndian>()?;
+        let mut is_v2_seat = [false; 4];
+        for s in 0..4 {
+            is_v2_seat[s] = r.read_u8()? != 0;
+        }
+        let mut is_learner = [false; 4];
+        for s in 0..4 {
+            is_learner[s] = r.read_u8()? != 0;
+        }
+        let mut opp_indices = [None; 4];
+        for s in 0..4 {
+            let v = r.read_i64::<LittleEndian>()?;
+            if v >= 0 {
+                opp_indices[s] = Some(v as usize);
+            }
+        }
+        let mut final_ranks = [0u8; 4];
+        r.read_exact(&mut final_ranks)?;
+        let mut final_utilities = [0.0f32; 4];
+        for s in 0..4 {
+            final_utilities[s] = r.read_f32::<LittleEndian>()?;
+        }
+        let mut terminal_v_dp_all = [[0.0f32; 4]; 4];
+        for abs_s in 0..4 {
+            for rk in 0..4 {
+                terminal_v_dp_all[abs_s][rk] = r.read_f32::<LittleEndian>()?;
+            }
+        }
+        let n_kyokus = r.read_u32::<LittleEndian>()? as usize;
+        if n_kyokus > 256 {
+            bail!("corrupt V2CompactHanchanReplay kyoku count ({n_kyokus})");
+        }
+        let mut kyokus = Vec::with_capacity(n_kyokus);
+        for _ in 0..n_kyokus {
+            let kyoku_seq = r.read_u16::<LittleEndian>()?;
+            let kyoku_counter = r.read_u64::<LittleEndian>()?;
+            let round_number = r.read_u8()?;
+            let honba = r.read_u8()?;
+            let kyotaku = r.read_u8()?;
+            let mut scores = [0i32; 4];
+            for s in 0..4 {
+                scores[s] = r.read_i32::<LittleEndian>()?;
+            }
+            let mut table_history = [SeatGameHistory::default(); 4];
+            for s in 0..4 {
+                table_history[s] = SeatGameHistory {
+                    rounds_played: r.read_u16::<LittleEndian>()?,
+                    call_rounds: r.read_u16::<LittleEndian>()?,
+                    riichi_rounds: r.read_u16::<LittleEndian>()?,
+                    win_rounds: r.read_u16::<LittleEndian>()?,
+                    deal_in_rounds: r.read_u16::<LittleEndian>()?,
+                };
+            }
+            let mut start_table_obs_4seat = [[0.0f32; TABLE_OBS_DIM]; 4];
+            for s in 0..4 {
+                for d in 0..TABLE_OBS_DIM {
+                    start_table_obs_4seat[s][d] = r.read_f32::<LittleEndian>()?;
+                }
+            }
+            let mut seat_frame_counts = [0u16; 4];
+            for s in 0..4 {
+                seat_frame_counts[s] = r.read_u16::<LittleEndian>()?;
+            }
+            let mut seat_active_counts = [0u16; 4];
+            for s in 0..4 {
+                seat_active_counts[s] = r.read_u16::<LittleEndian>()?;
+            }
+            let mut ending_classes = [0u8; 4];
+            r.read_exact(&mut ending_classes)?;
+            let act_start = r.read_u32::<LittleEndian>()?;
+            let act_end = r.read_u32::<LittleEndian>()?;
+            let lp_start = r.read_u32::<LittleEndian>()?;
+            let lp_end = r.read_u32::<LittleEndian>()?;
+            kyokus.push(V2CompactTableKyoku {
+                kyoku_seq,
+                kyoku_counter,
+                round_number,
+                honba,
+                kyotaku,
+                scores,
+                table_history,
+                start_table_obs_4seat,
+                seat_frame_counts,
+                seat_active_counts,
+                ending_classes,
+                act_start,
+                act_end,
+                lp_start,
+                lp_end,
+            });
+        }
+        let n_acts = r.read_u32::<LittleEndian>()? as usize;
+        if n_acts > 1_000_000 {
+            bail!("corrupt V2CompactHanchanReplay non_forced_actions len ({n_acts})");
+        }
+        let mut non_forced_actions = Vec::with_capacity(n_acts);
+        for _ in 0..n_acts {
+            non_forced_actions.push(r.read_u16::<LittleEndian>()?);
+        }
+        let n_lps = r.read_u32::<LittleEndian>()? as usize;
+        if n_lps != n_acts {
+            bail!(
+                "corrupt V2CompactHanchanReplay beh_log_probs len ({n_lps}) != non_forced_actions len ({n_acts})"
+            );
+        }
+        let mut beh_log_probs = Vec::with_capacity(n_lps);
+        for _ in 0..n_lps {
+            beh_log_probs.push(r.read_f32::<LittleEndian>()?);
+        }
+        Ok(Self {
+            game_id,
+            rules,
+            wall_seed,
+            table_alpha,
+            is_v2_seat,
+            is_learner,
+            opp_indices,
+            final_ranks,
+            final_utilities,
+            terminal_v_dp_all,
+            kyokus: kyokus.into_boxed_slice(),
+            non_forced_actions: non_forced_actions.into_boxed_slice(),
+            beh_log_probs: beh_log_probs.into_boxed_slice(),
+        })
+    }
 }
 
-impl V2CompactSeatKyoku {
-    /// Deterministically reconstruct this learner seat's full [`V2KyokuRecord`] (`V2EntityObs` +
-    /// `HandsOnlyOracleObs` + `AuxHidden` targets) on CPU without encoding non-target seats.
+pub const V2_CRITIC_REPLAY_MAGIC: &[u8; 8] = b"JV2CRPL1";
+
+/// Write a sequence of [`V2CompactHanchanReplay`] trajectories with versioned `JV2CRPL1` header.
+pub fn write_v2_critic_replay_stream<'a, I>(
+    w: &mut impl Write,
+    count: usize,
+    games: I,
+) -> Result<()>
+where
+    I: IntoIterator<Item = &'a V2CompactHanchanReplay>,
+{
+    w.write_all(V2_CRITIC_REPLAY_MAGIC)?;
+    w.write_u32::<LittleEndian>(count as u32)?;
+    let mut written = 0usize;
+    for g in games {
+        g.write_binary(w)?;
+        written += 1;
+    }
+    if written != count {
+        bail!("write_v2_critic_replay_stream expected {count} games, wrote {written}");
+    }
+    Ok(())
+}
+
+/// Read a sequence of [`V2CompactHanchanReplay`] trajectories written by [`write_v2_critic_replay_stream`].
+pub fn read_v2_critic_replay_stream(r: &mut impl Read) -> Result<Vec<Arc<V2CompactHanchanReplay>>> {
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)?;
+    if &magic != V2_CRITIC_REPLAY_MAGIC {
+        bail!(
+            "invalid V2 critic replay magic {:?} (expected {:?})",
+            magic,
+            V2_CRITIC_REPLAY_MAGIC
+        );
+    }
+    let count = r.read_u32::<LittleEndian>()? as usize;
+    if count > 262_144 {
+        bail!("corrupt V2 critic replay game count ({count})");
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(Arc::new(V2CompactHanchanReplay::read_binary(r)?));
+    }
+    Ok(out)
+}
+
+impl V2CompactHanchanReplay {
+
+    /// Deterministically materialize any subset of seats (`seat_mask` bitmask over `0..4`) for
+    /// `kyoku_idx`, optionally recording synchronous `V2TableTickRecord`s.
+    ///
+    /// **Whole-table DP deduplication guarantee**: on every `table_tick`, `compute_private_distances_public_capped`
+    /// is invoked **at most 1 time per active seat `s in 0..P`** (`<= P` calls per tick), and its
+    /// `PrivateDistanceResult` is shared simultaneously across seat `s`'s own `V2EntityObs` and the
+    /// other `P - 1` seats' `V2OracleObs`.
     #[allow(clippy::needless_range_loop)]
-    pub fn materialize(&self) -> V2KyokuRecord {
-        let tbl = &*self.table;
-        let hero_seat = self.seat;
-        let p_u8 = tbl.rules.active_players() as u8;
+    pub fn materialize_selected_seats_kyoku(
+        &self,
+        kyoku_idx: usize,
+        seat_mask: u8,
+        record_ticks: bool,
+        include_oracle: bool,
+        include_aux: bool,
+    ) -> (Option<Vec<V2TableTickRecord>>, [Option<V2KyokuRecord>; 4]) {
+        let tk = &self.kyokus[kyoku_idx];
+        let p_cnt = self.rules.active_players();
+        let p_u8 = p_cnt as u8;
+        let active_mask = seat_mask & ((1u8 << p_cnt) - 1);
+
         let wall =
-            Wall::from_seed_for_players(tbl.wall_seed, tbl.kyoku_counter, tbl.rules.num_players);
+            Wall::from_seed_for_players(self.wall_seed, tk.kyoku_counter, self.rules.num_players);
         let mut kyoku = KyokuState::new_with_wall(
-            tbl.rules,
-            tbl.round_number / p_u8,
-            tbl.round_number % p_u8,
-            tbl.honba,
-            tbl.kyotaku,
-            tbl.scores,
+            self.rules,
+            tk.round_number / p_u8,
+            tk.round_number % p_u8,
+            tk.honba,
+            tk.kyotaku,
+            tk.scores,
             wall,
         );
-        kyoku.table_history = tbl.table_history;
-        let mut stepper = V2TableStepper::new(&kyoku, tbl.is_v2_seat);
+        kyoku.table_history = tk.table_history;
+        let mut stepper = V2TableStepper::new(&kyoku, self.is_v2_seat);
 
+        let act_slice = &self.non_forced_actions[tk.act_start as usize..tk.act_end as usize];
+        let lp_slice = &self.beh_log_probs[tk.lp_start as usize..tk.lp_end as usize];
         let mut act_cursor = 0usize;
         let mut lp_cursor = 0usize;
-        let mut frames = Vec::with_capacity(self.frame_count as usize);
+
+        let mut seat_frames_vec: [Vec<V2FrameRecord>; 4] = std::array::from_fn(|s| {
+            if (active_mask & (1u8 << s)) != 0 {
+                Vec::with_capacity(tk.seat_frame_counts[s] as usize)
+            } else {
+                Vec::new()
+            }
+        });
+        let mut ticks_opt = record_ticks.then(|| Vec::with_capacity(96));
 
         while kyoku.phase != DecisionPhase::Finished
             || stepper.pending_v2_frames_mask() != 0
             || stepper.pending_v1_actions_mask() != 0
         {
             let awaiting_dmk = stepper.is_awaiting_daiminkan_noop();
+            let pending_v2 = stepper.pending_v2_frames_mask();
+            let wanted_v2 = pending_v2 & active_mask;
+
+            // Compute `public_dead_counts` once and `compute_private_distances_public_capped`
+            // strictly AT MOST ONCE per active seat `s in 0..p_cnt` needed on this tick!
+            let mut pub_dead = [0u8; NUM_TILE_TOKENS];
+            let mut seat_dps: [Option<PrivateDistanceResult>; 4] = [None, None, None, None];
+            if wanted_v2 != 0 {
+                pub_dead = compute_public_dead_counts(&kyoku);
+                let mut need_dp_mask = wanted_v2;
+                if include_oracle {
+                    for s in 0..p_cnt {
+                        if (wanted_v2 & (1u8 << s)) != 0 {
+                            for rel in 1..p_cnt {
+                                need_dp_mask |= 1u8 << ((s + rel) % p_cnt);
+                            }
+                        }
+                    }
+                }
+                for s in 0..p_cnt {
+                    if (need_dp_mask & (1u8 << s)) != 0 {
+                        seat_dps[s] = Some(compute_private_distances_public_capped(
+                            &kyoku.players[s].hand.counts,
+                            &kyoku.players[s].melds,
+                            &pub_dead,
+                            kyoku.seat_wind(s as u8),
+                            kyoku.round_wind,
+                        ));
+                    }
+                }
+            }
+
             let mut chosen_v2: [Option<V2Action>; 4] = [None; 4];
             let mut chosen_v1: [Option<Action>; 4] = [None; 4];
+            let mut tick_rec = V2TableTickRecord::default();
 
             for seat in 0..4u8 {
                 let s = seat as usize;
@@ -710,32 +1113,69 @@ impl V2CompactSeatKyoku {
                     let (act, old_lp) = if is_forced {
                         (mask.first_action().expect("forced V2 action"), 0.0)
                     } else {
-                        let raw_u16 = tbl.non_forced_actions[act_cursor];
+                        let raw_u16 = act_slice[act_cursor];
                         act_cursor += 1;
-                        let a = V2Action::new(raw_u16).expect("verified V2Action in compact kyoku");
-                        let lp = if tbl.is_learner[s] {
-                            let v = tbl.learner_old_log_probs[lp_cursor];
-                            lp_cursor += 1;
-                            v
-                        } else {
-                            0.0
-                        };
+                        let a =
+                            V2Action::new(raw_u16).expect("verified V2Action in compact hanchan");
+                        let lp = lp_slice[lp_cursor];
+                        lp_cursor += 1;
                         (a, lp)
                     };
 
-                    if seat == hero_seat {
-                        let obs = V2EntityObs::encode(
+                    if (active_mask & (1u8 << s)) != 0 {
+                        let f_idx = seat_frames_vec[s].len();
+                        tick_rec.seat_frames[s] = Some(V2TickSeatFrameRef {
+                            frame_idx: f_idx,
+                            is_forced,
+                        });
+
+                        let mut obs = V2EntityObs::default();
+                        encode_v2_entity_obs_with_dp_into(
                             &kyoku,
                             seat,
-                            self.rank_weights,
-                            self.alpha,
+                            self.rules.rank_weights,
+                            self.seat_alpha(s),
                             awaiting_dmk,
+                            seat_dps[s].as_ref(),
+                            &mut obs,
                         );
-                        let ora_obs = tbl.collect_oracle_obs.then(|| {
-                            HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(&kyoku, seat))
-                        });
-                        let (aux_wait, aux_own, aux_danger) = extract_v2_aux_targets(&kyoku, seat);
-                        frames.push(V2FrameRecord {
+                        let ora_obs = if include_oracle {
+                            let view = V2OracleHandsView::from_kyoku_with_dead_counts(
+                                &kyoku, seat, pub_dead,
+                            );
+                            if p_cnt == 3 {
+                                let d0 = seat_dps[(s + 1) % 3]
+                                    .as_ref()
+                                    .expect("precomputed Sanma opp0 DP");
+                                let d1 = seat_dps[(s + 2) % 3]
+                                    .as_ref()
+                                    .expect("precomputed Sanma opp1 DP");
+                                Some(V2OracleObs::encode_with_dp(view, &[d0, d1]))
+                            } else {
+                                let d0 = seat_dps[(s + 1) % 4]
+                                    .as_ref()
+                                    .expect("precomputed 4P opp0 DP");
+                                let d1 = seat_dps[(s + 2) % 4]
+                                    .as_ref()
+                                    .expect("precomputed 4P opp1 DP");
+                                let d2 = seat_dps[(s + 3) % 4]
+                                    .as_ref()
+                                    .expect("precomputed 4P opp2 DP");
+                                Some(V2OracleObs::encode_with_dp(view, &[d0, d1, d2]))
+                            }
+                        } else {
+                            None
+                        };
+                        let (aux_wait, aux_own, aux_danger) = if include_aux {
+                            extract_v2_aux_targets(&kyoku, seat)
+                        } else {
+                            (
+                                [[0.0f32; NUM_TILE_TOKENS]; 3],
+                                [[0.0f32; NUM_TILE_TOKENS]; 3],
+                                [[0.0f32; NUM_TILE_TOKENS]; 3],
+                            )
+                        };
+                        seat_frames_vec[s].push(V2FrameRecord {
                             obs,
                             ora_obs,
                             legal_mask: mask,
@@ -754,7 +1194,7 @@ impl V2CompactSeatKyoku {
                     let act = if mask.is_forced() {
                         mask.first_action().expect("forced V1 action")
                     } else {
-                        let raw_u16 = tbl.non_forced_actions[act_cursor];
+                        let raw_u16 = act_slice[act_cursor];
                         act_cursor += 1;
                         Action(raw_u16 as u8)
                     };
@@ -762,26 +1202,144 @@ impl V2CompactSeatKyoku {
                 }
             }
 
+            if let Some(ref mut t_vec) = ticks_opt
+                && tick_rec.seat_frames.iter().any(Option::is_some)
+            {
+                t_vec.push(tick_rec);
+            }
+
             apply_stepper_tick_actions(&mut stepper, &mut kyoku, &chosen_v2, &chosen_v1)
-                .expect("verified V2CompactTableKyoku action stream");
+                .expect("verified V2CompactHanchanReplay action stream");
         }
 
-        debug_assert_eq!(act_cursor, tbl.non_forced_actions.len());
-        debug_assert_eq!(lp_cursor, tbl.learner_old_log_probs.len());
-        debug_assert_eq!(frames.len(), self.frame_count as usize);
+        debug_assert_eq!(act_cursor, act_slice.len());
+        debug_assert_eq!(lp_cursor, lp_slice.len());
 
-        V2KyokuRecord {
-            game_id: self.game_id,
-            seat: self.seat,
-            kyoku_seq: self.kyoku_seq,
-            alpha: self.alpha,
-            rank_weights: self.rank_weights,
-            start_table_obs: self.start_table_obs,
-            post_kyoku_table_obs_4seat: self.post_kyoku_table_obs_4seat.as_deref().copied(),
-            terminal_v_dp: self.terminal_v_dp,
-            ending_class: self.ending_class,
-            frames,
+        let post_tbl = self
+            .kyokus
+            .get(kyoku_idx + 1)
+            .map(|nk| nk.start_table_obs_4seat);
+
+        let records: [Option<V2KyokuRecord>; 4] = std::array::from_fn(|s| {
+            if (active_mask & (1u8 << s)) == 0 {
+                return None;
+            }
+            let frames = std::mem::take(&mut seat_frames_vec[s]);
+            debug_assert_eq!(frames.len(), tk.seat_frame_counts[s] as usize);
+            let rel_g16 = rotate_abs_g16_to_rel(&self.terminal_v_dp_all, s as u8, p_cnt);
+            Some(V2KyokuRecord {
+                game_id: self.game_id,
+                seat: s as u8,
+                kyoku_seq: tk.kyoku_seq,
+                alpha: self.seat_alpha(s),
+                rank_weights: self.rules.rank_weights,
+                start_table_obs: tk.start_table_obs_4seat[s],
+                post_kyoku_table_obs_4seat: post_tbl,
+                terminal_v_dp: rel_g16[0],
+                terminal_g16_rel: rel_g16,
+                ending_class: tk.ending_classes[s],
+                frames,
+            })
+        });
+
+        (ticks_opt, records)
+    }
+
+    /// Materialize the whole table (`0..P` active seats + dummy empty records for `s >= P`) and
+    /// synchronous `ticks` for kyoku `kyoku_idx`, deduplicating DP to `1` call per active seat per tick.
+    pub fn materialize_table_kyoku(
+        &self,
+        kyoku_idx: usize,
+        include_oracle: bool,
+        include_aux: bool,
+    ) -> MaterializedV2TableKyoku {
+        let p_cnt = self.rules.active_players();
+        let tk = &self.kyokus[kyoku_idx];
+        let post_tbl = self
+            .kyokus
+            .get(kyoku_idx + 1)
+            .map(|nk| nk.start_table_obs_4seat);
+        let mask = (1u8 << p_cnt) - 1;
+        let (ticks_opt, mut opt_recs) = self.materialize_selected_seats_kyoku(
+            kyoku_idx,
+            mask,
+            true,
+            include_oracle,
+            include_aux,
+        );
+        let seat_kyokus = std::array::from_fn(|s| {
+            opt_recs[s].take().unwrap_or_else(|| V2KyokuRecord {
+                game_id: self.game_id,
+                seat: s as u8,
+                kyoku_seq: tk.kyoku_seq,
+                alpha: V2_DEFAULT_EVAL_ALPHA,
+                rank_weights: self.rules.rank_weights,
+                start_table_obs: [0.0; TABLE_OBS_DIM],
+                post_kyoku_table_obs_4seat: post_tbl,
+                terminal_v_dp: [0.0; 4],
+                terminal_g16_rel: [[0.0; 4]; 4],
+                ending_class: 7,
+                frames: Vec::new(),
+            })
+        });
+        MaterializedV2TableKyoku {
+            kyoku_idx,
+            seat_kyokus,
+            ticks: ticks_opt.unwrap_or_default(),
         }
+    }
+
+    /// Materialize a single seat's `V2KyokuRecord` for kyoku `kyoku_idx`.
+    pub fn materialize_single_seat_kyoku(
+        &self,
+        kyoku_idx: usize,
+        seat: u8,
+        include_oracle: bool,
+        include_aux: bool,
+    ) -> V2KyokuRecord {
+        let (_, mut opt_recs) = self.materialize_selected_seats_kyoku(
+            kyoku_idx,
+            1u8 << seat,
+            false,
+            include_oracle,
+            include_aux,
+        );
+        opt_recs[seat as usize]
+            .take()
+            .expect("requested active seat in materialize_single_seat_kyoku")
+    }
+}
+
+/// Lightweight single-seat kyoku handle referencing a shared [`V2CompactHanchanReplay`].
+#[derive(Clone, Debug)]
+pub struct V2CompactSeatKyoku {
+    pub hanchan: Arc<V2CompactHanchanReplay>,
+    pub kyoku_idx: u16,
+    pub collect_oracle_obs: bool,
+    pub game_id: u64,
+    pub seat: u8,
+    pub kyoku_seq: u16,
+    pub frame_count: u16,
+    pub active_frame_count: u16,
+    pub alpha: f32,
+    pub rank_weights: RankWeights,
+    pub start_table_obs: [f32; TABLE_OBS_DIM],
+    pub post_kyoku_table_obs_4seat: Option<Box<[[f32; TABLE_OBS_DIM]; 4]>>,
+    pub terminal_v_dp: [f32; 4],
+    pub terminal_g16_rel: [[f32; 4]; 4],
+    pub ending_class: u8,
+}
+
+impl V2CompactSeatKyoku {
+    /// Deterministically reconstruct this learner seat's full [`V2KyokuRecord`] (`V2EntityObs` +
+    /// `V2OracleObs` + `AuxHidden` targets) on CPU.
+    pub fn materialize(&self) -> V2KyokuRecord {
+        self.hanchan.materialize_single_seat_kyoku(
+            self.kyoku_idx as usize,
+            self.seat,
+            self.collect_oracle_obs,
+            true,
+        )
     }
 }
 
@@ -795,6 +1353,7 @@ pub(crate) struct CompletedV2CompactSeatEpisode {
 }
 
 pub(crate) struct CompletedV2CompactGameOutcome {
+    pub(crate) hanchan: Arc<V2CompactHanchanReplay>,
     pub(crate) episodes: Vec<CompletedV2CompactSeatEpisode>,
     pub(crate) kyokus_completed: usize,
     pub(crate) opp_indices: [Option<usize>; 4],
@@ -840,7 +1399,7 @@ pub(crate) struct DeterministicV2TableSetup {
     pub(crate) opp_indices: [Option<usize>; 4],
     pub(crate) is_learner: [bool; 4],
     pub(crate) game: GameState,
-    pub(crate) first_kyoku_alphas: [f32; 4],
+    pub(crate) table_alpha: f32,
 }
 
 pub(crate) fn setup_v2_table_deterministic(
@@ -858,7 +1417,7 @@ pub(crate) fn setup_v2_table_deterministic(
     let rank_weights = rules.rank_weights;
     let (opp_indices, is_learner) = sample_opps(&mut rng);
     let wall_seed = rng.random::<u64>();
-    let first_kyoku_alphas = cfg.sample_seat_alphas(&mut rng);
+    let table_alpha = cfg.sample_table_alpha(&mut rng);
     let game = GameState::new(rules, wall_seed);
 
     DeterministicV2TableSetup {
@@ -869,7 +1428,7 @@ pub(crate) fn setup_v2_table_deterministic(
         opp_indices,
         is_learner,
         game,
-        first_kyoku_alphas,
+        table_alpha,
     }
 }
 
@@ -961,10 +1520,9 @@ pub(crate) struct ActiveV2RolloutSlot {
     pub(crate) ring_slots: [Option<u32>; 4],
     pub(crate) game: GameState,
     pub(crate) stepper: V2TableStepper,
-    pub(crate) cur_alphas: [f32; 4],
-    pub(crate) kyoku_seat_alphas: Vec<[f32; 4]>,
+    pub(crate) table_alpha: f32,
     pub(crate) non_forced_actions: Vec<u16>,
-    pub(crate) learner_old_log_probs: Vec<f32>,
+    pub(crate) beh_log_probs: Vec<f32>,
     pub(crate) safety_ticks: usize,
 }
 
@@ -1004,8 +1562,6 @@ impl ActiveV2RolloutSlot {
             }
         });
         let stepper = V2TableStepper::new(&setup.game.kyoku, is_v2_seat);
-        let mut kyoku_seat_alphas = Vec::with_capacity(16);
-        kyoku_seat_alphas.push(setup.first_kyoku_alphas);
 
         Self {
             job_id,
@@ -1023,16 +1579,15 @@ impl ActiveV2RolloutSlot {
             ring_slots,
             game: setup.game,
             stepper,
-            cur_alphas: setup.first_kyoku_alphas,
-            kyoku_seat_alphas,
+            table_alpha: setup.table_alpha,
             non_forced_actions: Vec::with_capacity(280),
-            learner_old_log_probs: Vec::with_capacity(180),
+            beh_log_probs: Vec::with_capacity(280),
             safety_ticks: 0,
         }
     }
 
     /// Settle any finished kyoku(s), resetting all V2 seats' `RingHistory` slots at kyoku boundaries.
-    /// Returns `true` iff the game is still active and needs neural frame evaluation.
+    /// Does NOT touch `self.rng` (keeping `table_alpha` fixed across the Hanchan and RNG stream strictly synchronized).
     pub(crate) fn settle_kyoku_boundaries(&mut self) -> bool {
         while !self.game.is_game_over
             && self.game.kyoku.phase == DecisionPhase::Finished
@@ -1046,8 +1601,6 @@ impl ActiveV2RolloutSlot {
                         self.seat_engines[s].v2_pool_reset_slots(&[rslot]);
                     }
                 }
-                self.cur_alphas = self.cfg.sample_seat_alphas(&mut self.rng);
-                self.kyoku_seat_alphas.push(self.cur_alphas);
                 self.stepper = V2TableStepper::new(&self.game.kyoku, self.is_v2_seat);
             }
         }
@@ -1076,9 +1629,9 @@ impl ActiveV2RolloutSlot {
             wall_seed: self.wall_seed,
             rank_weights: self.rank_weights.0,
             learner_mask,
-            kyoku_seat_alphas: self.kyoku_seat_alphas,
+            table_alpha: self.table_alpha,
             non_forced_actions: self.non_forced_actions,
-            learner_old_log_probs: self.learner_old_log_probs,
+            beh_log_probs: self.beh_log_probs,
         }
     }
 }
@@ -1142,7 +1695,7 @@ pub(crate) fn step_active_v2_rollout_slots(
                 if sl.stepper.has_pending_v2_frame(seat) {
                     let mask = sl.stepper.pending_v2_legal_mask(&sl.game.kyoku, seat);
                     let alpha = if sl.is_learner[s] {
-                        sl.cur_alphas[s]
+                        sl.table_alpha
                     } else {
                         V2_DEFAULT_EVAL_ALPHA
                     };
@@ -1273,9 +1826,7 @@ pub(crate) fn step_active_v2_rollout_slots(
                         sample_v2_policy_action(out, mask, sl.cfg.temperature, &mut sl.rng);
                     if !mask.is_forced() {
                         sl.non_forced_actions.push(act.0);
-                        if sl.is_learner[seat] {
-                            sl.learner_old_log_probs.push(lp);
-                        }
+                        sl.beh_log_probs.push(lp);
                     }
                     chosen_v2[seat] = Some(act);
                 } else if let Some((mask, ref out)) = rv1[seat] {
@@ -1293,32 +1844,41 @@ pub(crate) fn step_active_v2_rollout_slots(
     Ok(finished)
 }
 
-/// Validate a `< 2 KB` [`CompactV2SelfPlayGame`] on CPU and split it into lightweight (`~480 B`)
-/// per-kyoku [`V2CompactSeatKyoku`] handles with **zero** eager observation tensor allocation!
+/// Deterministically validate a `< 2 KB` [`CompactV2SelfPlayGame`] on CPU and build an
+/// [`Arc<V2CompactHanchanReplay>`] retaining **every occurred table kyoku `m in 0..M`**
+/// (including `0`-frame idle seats on Turn-1 Tenhou / Kyuushu / Turn-1 Ron) with zero eager
+/// observation tensor allocation!
 #[allow(clippy::needless_range_loop)]
-pub(crate) fn replay_compact_v2_self_play_game_compact(
+pub(crate) fn replay_compact_v2_self_play_game_hanchan(
     pkt: &CompactV2SelfPlayGame,
     league_spec: Option<&LeagueSamplingSpec>,
     opp_is_v2: Option<&[bool]>,
     cfg: &V2SelfPlayConfig,
-) -> Result<CompletedV2CompactGameOutcome> {
+) -> Result<Arc<V2CompactHanchanReplay>> {
     let num_players = cfg.ruleset_mix.num_players();
     let default_learners = if num_players == 3 {
         [true, true, true, false]
     } else {
         [true; 4]
     };
-    let mut setup =
-        setup_v2_table_deterministic(pkt.game_idx as usize, cfg, |rng| match league_spec {
-            Some(spec) => spec.sample_table_opponents_for_players(num_players, rng),
-            None => ([None; 4], default_learners),
-        });
+    let setup = setup_v2_table_deterministic(pkt.game_idx as usize, cfg, |rng| match league_spec {
+        Some(spec) => spec.sample_table_opponents_for_players(num_players, rng),
+        None => ([None; 4], default_learners),
+    });
     if setup.wall_seed != pkt.wall_seed {
         bail!(
             "CompactV2SelfPlayGame wall_seed mismatch on game_idx={}: expected {}, got {}",
             pkt.game_idx,
             setup.wall_seed,
             pkt.wall_seed
+        );
+    }
+    if (setup.table_alpha - pkt.table_alpha).abs() > 1e-6 {
+        bail!(
+            "CompactV2SelfPlayGame table_alpha mismatch on game_idx={}: expected {}, got {}",
+            pkt.game_idx,
+            setup.table_alpha,
+            pkt.table_alpha
         );
     }
 
@@ -1341,9 +1901,8 @@ pub(crate) fn replay_compact_v2_self_play_game_compact(
     let mut kyoku_idx_cursor = 0usize;
     let mut act_cursor = 0usize;
     let mut lp_cursor = 0usize;
-    let mut kyokus_completed = 0usize;
 
-    let mut seat_kyokus: [Vec<V2CompactSeatKyoku>; 4] = Default::default();
+    let mut table_kyokus: Vec<V2CompactTableKyoku> = Vec::with_capacity(14);
     let mut cur_start_tbl: [[f32; TABLE_OBS_DIM]; 4] = std::array::from_fn(|s| {
         if s < p_cnt {
             encode_table_obs(
@@ -1359,11 +1918,6 @@ pub(crate) fn replay_compact_v2_self_play_game_compact(
             [0.0; TABLE_OBS_DIM]
         }
     });
-    let mut cur_alphas = pkt
-        .kyoku_seat_alphas
-        .first()
-        .copied()
-        .unwrap_or(setup.first_kyoku_alphas);
 
     let mut safety_ticks = 0usize;
     while !game.is_game_over {
@@ -1416,22 +1970,16 @@ pub(crate) fn replay_compact_v2_self_play_game_compact(
                                 game.kyoku.phase
                             );
                         }
-                        if setup.is_learner[s] {
-                            if lp_cursor >= pkt.learner_old_log_probs.len() {
-                                bail!(
-                                    "CompactV2SelfPlayGame truncated learner_old_log_probs at {lp_cursor}"
-                                );
-                            }
-                            lp_cursor += 1;
+                        if lp_cursor >= pkt.beh_log_probs.len() {
+                            bail!("CompactV2SelfPlayGame truncated beh_log_probs at {lp_cursor}");
                         }
+                        lp_cursor += 1;
                         a
                     };
 
-                    if setup.is_learner[s] {
-                        seat_frame_counts[s] = seat_frame_counts[s].saturating_add(1);
-                        if !is_forced {
-                            seat_active_counts[s] = seat_active_counts[s].saturating_add(1);
-                        }
+                    seat_frame_counts[s] = seat_frame_counts[s].saturating_add(1);
+                    if !is_forced {
+                        seat_active_counts[s] = seat_active_counts[s].saturating_add(1);
                     }
                     chosen_v2[s] = Some(act);
                 } else if stepper.has_pending_v1_action(seat) {
@@ -1472,11 +2020,38 @@ pub(crate) fn replay_compact_v2_self_play_game_compact(
             .clone()
             .ok_or_else(|| anyhow::anyhow!("finished V2 kyoku missing outcome"))?;
         let finished_kyoku_seq = kyoku_idx_cursor as u16;
-        kyokus_completed += 1;
+        let ending_classes: [u8; 4] = std::array::from_fn(|s| {
+            if s < p_cnt {
+                classify_v2_kyoku_ending(&outcome, s as u8)
+            } else {
+                7
+            }
+        });
+
+        // Unconditionally retain EVERY occurred table kyoku `m` (even with `0`-frame idle seats)!
+        table_kyokus.push(V2CompactTableKyoku {
+            kyoku_seq: finished_kyoku_seq,
+            kyoku_counter: pre_kyoku_counter,
+            round_number: pre_round_number,
+            honba: pre_honba,
+            kyotaku: pre_kyotaku,
+            scores: pre_scores,
+            table_history: pre_table_history,
+            start_table_obs_4seat: cur_start_tbl,
+            seat_frame_counts,
+            seat_active_counts,
+            ending_classes,
+            act_start: kyoku_act_start as u32,
+            act_end: act_cursor as u32,
+            lp_start: kyoku_lp_start as u32,
+            lp_end: lp_cursor as u32,
+        });
+
         game.advance_after_kyoku();
 
-        let next_tbl_4seat = if !game.is_game_over {
-            Some(std::array::from_fn(|s| {
+        if !game.is_game_over {
+            kyoku_idx_cursor += 1;
+            cur_start_tbl = std::array::from_fn(|s| {
                 if s < p_cnt {
                     encode_table_obs(
                         &game.rules,
@@ -1490,71 +2065,16 @@ pub(crate) fn replay_compact_v2_self_play_game_compact(
                 } else {
                     [0.0; TABLE_OBS_DIM]
                 }
-            }))
-        } else {
-            None
-        };
-
-        let any_learner_frames =
-            (0..p_cnt).any(|s| setup.is_learner[s] && seat_frame_counts[s] > 0);
-        if any_learner_frames {
-            let shared_table = Arc::new(V2CompactTableKyoku {
-                rules: game.rules,
-                wall_seed: game.seed,
-                kyoku_counter: pre_kyoku_counter,
-                round_number: pre_round_number,
-                honba: pre_honba,
-                kyotaku: pre_kyotaku,
-                scores: pre_scores,
-                table_history: pre_table_history,
-                is_v2_seat,
-                is_learner: setup.is_learner,
-                collect_oracle_obs: cfg.collect_oracle_obs,
-                non_forced_actions: pkt.non_forced_actions[kyoku_act_start..act_cursor]
-                    .to_vec()
-                    .into_boxed_slice(),
-                learner_old_log_probs: pkt.learner_old_log_probs[kyoku_lp_start..lp_cursor]
-                    .to_vec()
-                    .into_boxed_slice(),
             });
-            for s in 0..p_cnt {
-                if setup.is_learner[s] && seat_frame_counts[s] > 0 {
-                    seat_kyokus[s].push(V2CompactSeatKyoku {
-                        table: Arc::clone(&shared_table),
-                        game_id: setup.game_id,
-                        seat: s as u8,
-                        kyoku_seq: finished_kyoku_seq,
-                        frame_count: seat_frame_counts[s],
-                        active_frame_count: seat_active_counts[s],
-                        alpha: cur_alphas[s],
-                        rank_weights: setup.rank_weights,
-                        start_table_obs: cur_start_tbl[s],
-                        post_kyoku_table_obs_4seat: next_tbl_4seat.map(Box::new),
-                        terminal_v_dp: [0.0; 4],
-                        ending_class: classify_v2_kyoku_ending(&outcome, s as u8),
-                    });
-                }
-            }
-        }
-
-        if !game.is_game_over {
-            kyoku_idx_cursor += 1;
-            let sampled_a = cfg.sample_seat_alphas(&mut setup.rng);
-            cur_alphas = pkt
-                .kyoku_seat_alphas
-                .get(kyoku_idx_cursor)
-                .copied()
-                .unwrap_or(sampled_a);
-            cur_start_tbl = next_tbl_4seat.unwrap();
             stepper = V2TableStepper::new(&game.kyoku, is_v2_seat);
         }
     }
 
-    if act_cursor != pkt.non_forced_actions.len() || lp_cursor != pkt.learner_old_log_probs.len() {
+    if act_cursor != pkt.non_forced_actions.len() || lp_cursor != pkt.beh_log_probs.len() {
         bail!(
             "CompactV2SelfPlayGame trailing unused records: acts {act_cursor}/{}, lps {lp_cursor}/{}",
             pkt.non_forced_actions.len(),
-            pkt.learner_old_log_probs.len()
+            pkt.beh_log_probs.len()
         );
     }
 
@@ -1564,40 +2084,152 @@ pub(crate) fn replay_compact_v2_self_play_game_compact(
     let final_utilities = game
         .final_utilities
         .ok_or_else(|| anyhow::anyhow!("completed V2 game missing final_utilities"))?;
-    let term_v_dps = compute_terminal_v_dp_with_score_bonus(
+    let terminal_v_dp_all = compute_terminal_v_dp_with_score_bonus(
         &game.rules,
         game.scores,
         game.kyotaku,
         cfg.raw_score_bonus_per_10k,
     );
 
+    Ok(Arc::new(V2CompactHanchanReplay {
+        game_id: setup.game_id,
+        rules: game.rules,
+        wall_seed: game.seed,
+        table_alpha: pkt.table_alpha,
+        is_v2_seat,
+        is_learner: setup.is_learner,
+        opp_indices: setup.opp_indices,
+        final_ranks,
+        final_utilities,
+        terminal_v_dp_all,
+        kyokus: table_kyokus.into_boxed_slice(),
+        non_forced_actions: pkt.non_forced_actions.clone().into_boxed_slice(),
+        beh_log_probs: pkt.beh_log_probs.clone().into_boxed_slice(),
+    }))
+}
+
+pub(crate) fn hanchan_to_compact_game_outcome(
+    hanchan: Arc<V2CompactHanchanReplay>,
+    collect_oracle_obs: bool,
+) -> CompletedV2CompactGameOutcome {
+    let p_cnt = hanchan.rules.active_players();
+    let kyokus_completed = hanchan.kyokus.len();
     let mut episodes = Vec::with_capacity(p_cnt);
+
     for s in 0..p_cnt {
-        if !setup.is_learner[s] {
+        if !hanchan.is_learner[s] || !hanchan.is_v2_seat[s] {
             continue;
         }
-        let mut kyokus = std::mem::take(&mut seat_kyokus[s]);
-        for k in &mut kyokus {
-            k.terminal_v_dp = term_v_dps[s];
+        let rel_g16 = rotate_abs_g16_to_rel(&hanchan.terminal_v_dp_all, s as u8, p_cnt);
+        let mut kyokus = Vec::with_capacity(kyokus_completed);
+        for (m, tk) in hanchan.kyokus.iter().enumerate() {
+            if tk.seat_frame_counts[s] == 0 {
+                continue;
+            }
+            let next_tbl = hanchan
+                .kyokus
+                .get(m + 1)
+                .map(|nk| Box::new(nk.start_table_obs_4seat));
+            kyokus.push(V2CompactSeatKyoku {
+                hanchan: Arc::clone(&hanchan),
+                kyoku_idx: m as u16,
+                collect_oracle_obs,
+                game_id: hanchan.game_id,
+                seat: s as u8,
+                kyoku_seq: tk.kyoku_seq,
+                frame_count: tk.seat_frame_counts[s],
+                active_frame_count: tk.seat_active_counts[s],
+                alpha: hanchan.seat_alpha(s),
+                rank_weights: hanchan.rules.rank_weights,
+                start_table_obs: tk.start_table_obs_4seat[s],
+                post_kyoku_table_obs_4seat: next_tbl,
+                terminal_v_dp: rel_g16[0],
+                terminal_g16_rel: rel_g16,
+                ending_class: tk.ending_classes[s],
+            });
         }
-        kyokus.shrink_to_fit();
         episodes.push(CompletedV2CompactSeatEpisode {
-            game_id: setup.game_id,
+            game_id: hanchan.game_id,
             seat: s as u8,
-            rank_weights: setup.rank_weights,
-            final_rank: final_ranks[s],
-            final_utility: final_utilities[s],
+            rank_weights: hanchan.rules.rank_weights,
+            final_rank: hanchan.final_ranks[s],
+            final_utility: hanchan.final_utilities[s],
             kyokus,
         });
     }
 
-    Ok(CompletedV2CompactGameOutcome {
+    let opp_indices = hanchan.opp_indices;
+    let is_learner = hanchan.is_learner;
+    let final_ranks = hanchan.final_ranks;
+
+    CompletedV2CompactGameOutcome {
+        hanchan,
         episodes,
         kyokus_completed,
-        opp_indices: setup.opp_indices,
-        is_learner: setup.is_learner,
+        opp_indices,
+        is_learner,
         final_ranks,
-    })
+    }
+}
+
+pub(crate) fn replay_compact_v2_self_play_game_compact(
+    pkt: &CompactV2SelfPlayGame,
+    league_spec: Option<&LeagueSamplingSpec>,
+    opp_is_v2: Option<&[bool]>,
+    cfg: &V2SelfPlayConfig,
+) -> Result<CompletedV2CompactGameOutcome> {
+    let hanchan = replay_compact_v2_self_play_game_hanchan(pkt, league_spec, opp_is_v2, cfg)?;
+    Ok(hanchan_to_compact_game_outcome(
+        hanchan,
+        cfg.collect_oracle_obs,
+    ))
+}
+
+pub fn aggregate_v2_compact_hanchans_stats(
+    hanchans: &[Arc<V2CompactHanchanReplay>],
+) -> SelfPlayStats {
+    let games_completed = hanchans.len();
+    let mut kyokus_completed = 0usize;
+    let mut total_steps = 0usize;
+    let mut active_steps = 0usize;
+    let mut learner_rank_counts = [0usize; 4];
+    let mut util_sum = 0.0f64;
+    let mut ep_count = 0usize;
+
+    for hc in hanchans {
+        let p_cnt = hc.rules.active_players();
+        kyokus_completed += hc.kyokus.len();
+        for s in 0..p_cnt {
+            if !hc.is_learner[s] || !hc.is_v2_seat[s] {
+                continue;
+            }
+            for tk in hc.kyokus.iter() {
+                total_steps += tk.seat_frame_counts[s] as usize;
+                active_steps += tk.seat_active_counts[s] as usize;
+            }
+            learner_rank_counts[(hc.final_ranks[s] as usize).min(3)] += 1;
+            util_sum += hc.final_utilities[s] as f64;
+            ep_count += 1;
+        }
+    }
+
+    let forced_steps = total_steps.saturating_sub(active_steps);
+    let mean_learner_utility = if ep_count == 0 {
+        0.0
+    } else {
+        (util_sum / (ep_count as f64)) as f32
+    };
+
+    SelfPlayStats {
+        games_completed,
+        kyokus_completed,
+        total_steps,
+        active_steps,
+        micro_followup_steps: 0,
+        forced_steps,
+        mean_learner_utility,
+        learner_rank_counts,
+    }
 }
 
 pub(crate) fn aggregate_v2_compact_self_play_outcomes(
@@ -1790,6 +2422,20 @@ pub(crate) fn collect_local_v2_compact_outcomes_updating_league(
     }
 
     Ok(outcomes)
+}
+
+/// Run `cfg.num_games` local `Janri v2` self-play games returning compact whole-Hanchan
+/// [`Arc<V2CompactHanchanReplay>`] trajectories (`~6-12 KB/game`, retaining every occurred table kyoku).
+pub fn run_v2_self_play_compact_hanchans_updating_league(
+    learner_eng: &Arc<InferenceEngine>,
+    league: Option<&mut OpponentLeague>,
+    cfg: &V2SelfPlayConfig,
+) -> Result<(Vec<Arc<V2CompactHanchanReplay>>, SelfPlayStats)> {
+    let outcomes = collect_local_v2_compact_outcomes_updating_league(learner_eng, league, cfg)?;
+    let hanchans: Vec<Arc<V2CompactHanchanReplay>> =
+        outcomes.into_iter().map(|o| o.hanchan).collect();
+    let stats = aggregate_v2_compact_hanchans_stats(&hanchans);
+    Ok((hanchans, stats))
 }
 
 /// Run `cfg.num_games` local `Janri v2` self-play games returning ultra-compact (`~480 B/kyoku`)
@@ -2087,7 +2733,7 @@ pub fn generate_v1_teacher_distill_episodes(
     struct DistillSlot {
         setup: DeterministicV2TableSetup,
         stepper: V2TableStepper,
-        cur_alphas: [f32; 4],
+        table_alpha: f32,
         kyoku_seq: u16,
         cur_start_tbl: [[f32; TABLE_OBS_DIM]; 4],
         cur_frames: [Vec<V2FrameRecord>; 4],
@@ -2121,11 +2767,11 @@ pub fn generate_v1_teacher_distill_episodes(
                         s as u8,
                     )
                 });
-                let cur_alphas = setup.first_kyoku_alphas;
+                let table_alpha = setup.table_alpha;
                 *s_opt = Some(DistillSlot {
                     setup,
                     stepper,
-                    cur_alphas,
+                    table_alpha,
                     kyoku_seq: 0,
                     cur_start_tbl,
                     cur_frames: Default::default(),
@@ -2179,11 +2825,12 @@ pub fn generate_v1_teacher_distill_episodes(
                                 game_id: sl.setup.game_id,
                                 seat: s as u8,
                                 kyoku_seq: sl.kyoku_seq,
-                                alpha: sl.cur_alphas[s],
+                                alpha: sl.table_alpha,
                                 rank_weights: sl.setup.rank_weights,
                                 start_table_obs: sl.cur_start_tbl[s],
                                 post_kyoku_table_obs_4seat: next_tbl,
                                 terminal_v_dp: [0.0; 4],
+                                terminal_g16_rel: [[0.0; 4]; 4],
                                 ending_class: classify_v2_kyoku_ending(&outcome, s as u8),
                                 frames,
                             });
@@ -2192,7 +2839,6 @@ pub fn generate_v1_teacher_distill_episodes(
 
                     if !sl.setup.game.is_game_over {
                         sl.kyoku_seq = sl.kyoku_seq.saturating_add(1);
-                        sl.cur_alphas = cfg.sample_seat_alphas(&mut sl.setup.rng);
                         sl.cur_start_tbl = next_tbl.unwrap();
                         sl.stepper = V2TableStepper::new_all_v2(&sl.setup.game.kyoku);
                     }
@@ -2219,9 +2865,11 @@ pub fn generate_v1_teacher_distill_episodes(
                 );
                 let mut eps = Vec::with_capacity(4);
                 for s in 0..4usize {
+                    let rel_g16 = rotate_abs_g16_to_rel(&term_v, s as u8, 4);
                     let mut kyokus = std::mem::take(&mut done.seat_kyokus[s]);
                     for k in &mut kyokus {
-                        k.terminal_v_dp = term_v[s];
+                        k.terminal_v_dp = rel_g16[0];
+                        k.terminal_g16_rel = rel_g16;
                         k.frames.shrink_to_fit();
                     }
                     kyokus.shrink_to_fit();
@@ -2309,11 +2957,11 @@ pub fn generate_v1_teacher_distill_episodes(
                         &sl.setup.game.kyoku,
                         seat,
                         sl.setup.rank_weights,
-                        sl.cur_alphas[s],
+                        sl.table_alpha,
                         awaiting_dmk,
                     );
                     let ora_obs = cfg.collect_oracle_obs.then(|| {
-                        HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(
+                        V2OracleObs::encode(V2OracleHandsView::from_kyoku(
                             &sl.setup.game.kyoku,
                             seat,
                         ))

@@ -41,5 +41,17 @@ pub const ORACLE_SPATIAL_FLOATS: usize = ORACLE_SPATIAL_CHANNELS * NUM_TILE_TOKE
 /// Number of global scalars in `HandsOnlyOracleObs` (`24D`).
 pub const ORACLE_GLOBAL_DIM: usize = 24;
 
+/// Number of per-tile spatial channels in `Janri v2` `V2OracleObs` (`3 * 24 = 72`).
+pub const V2_ORACLE_SPATIAL_CHANNELS: usize = 72;
+
+/// Flat float count of `Janri v2` `V2OracleObs` spatial tensor (`72 * 34 = 2,448`).
+pub const V2_ORACLE_SPATIAL_FLOATS: usize = V2_ORACLE_SPATIAL_CHANNELS * NUM_TILE_TOKENS;
+
+/// Number of global scalars in `Janri v2` `V2OracleObs` (`3 * 24 = 72D`).
+pub const V2_ORACLE_GLOBAL_DIM: usize = 72;
+
+/// Default evaluation QRE temperature `\alpha` (`0.003`, `cont[38][14] == 0.0` center).
+pub const V2_DEFAULT_ALPHA_OBS: f32 = 0.003;
+
 /// Semantic version tag embedded in `.safetensors` metadata headers to guard input stem compatibility.
 pub const OBS_SPEC_VERSION: &str = "janri-obs-v1.0-96x34-64g-24x34-24o";

@@ -9,8 +9,8 @@ use clap::Args;
 use janri_core::mjai::parse_known_tile;
 use janri_core::{
     Action, DecisionPhase, KyokuState, LegalActionMask, MjaiEvent, RankWeights, RulesetConfig,
-    V2Action, V2DecodedAction, V2LegalMask, V2MjaiFrameDisposition, V2TileFamily,
-    action_to_mjai_response, classify_v2_mjai_frame_emission, v2_action_to_mjai_response,
+    V2DecodedAction, V2LegalMask, V2MjaiFrameDisposition, V2TileFamily, action_to_mjai_response,
+    classify_v2_mjai_frame_emission, v2_action_to_mjai_response,
 };
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, InferenceOutput, ModelGeneration,
@@ -158,7 +158,7 @@ pub struct LiveMjaiSession {
     /// Stateful `W = 128` temporal KV ring buffer allocated lazily when driving a `ModelGeneration::V2` FTT engine.
     v2_ring: RefCell<Option<V2RingHistory>>,
     /// Queued `(obs, mask)` frames emitted since the previous `decide_response` call under the V2 Frame Emission Contract.
-    v2_pending_frames: RefCell<Vec<(V2EntityObs, V2LegalMask)>>,
+    pub(crate) v2_pending_frames: RefCell<Vec<(V2EntityObs, V2LegalMask)>>,
     /// Cached follow-up `MjaiEvent::Dahai` chosen by a V2 atomic `Riichi*` (`4..=7`) action so step 2 replies in 0 extra frames.
     v2_pending_riichi_dahai: RefCell<Option<MjaiEvent>>,
     /// Most recent root [`V2InferenceOutput`] evaluated on the active prompt (used by `riichi.dev` zero-forfeit fallback).
@@ -332,82 +332,87 @@ impl LiveMjaiSession {
             | MjaiEvent::Kita { .. } => {
                 self.pending_hero_reach_echo.set(false);
                 *self.v2_pending_riichi_dahai.borrow_mut() = None;
-                let mut deferred_omniscient_claim = false;
+                let mut deferred_claim = false;
                 if let Some(ks) = self.kyoku.as_mut() {
                     let p_cnt = ks.rules.active_players();
                     let p_u8 = p_cnt as u8;
-                    let all_known = (0..p_cnt).all(|s| ks.players[s].unknown_tiles == 0);
-                    if all_known {
-                        match ev {
-                            MjaiEvent::Dahai {
-                                actor,
-                                pai,
-                                tsumogiri,
-                            } if *actor < p_u8 => {
-                                ks.resolve_pending_claims_as_all_pass();
-                                let (tile, is_aka) = parse_known_tile(pai)?;
-                                let is_reach_discard =
-                                    matches!(ks.phase, DecisionPhase::ReachDiscard { .. })
-                                        || (ks.players[*actor as usize].reach_declared
-                                            && !ks.players[*actor as usize].is_riichi);
-                                ks.kuikae_forbidden = 0;
-                                ks.execute_discard_without_auto_resolve(
-                                    *actor,
-                                    tile,
-                                    is_aka,
-                                    is_reach_discard,
-                                    Some(*tsumogiri),
-                                );
-                                deferred_omniscient_claim = true;
-                            }
-                            MjaiEvent::Ankan { actor, consumed } if *actor < p_u8 => {
-                                ks.resolve_pending_claims_as_all_pass();
-                                let (kt, a0) = parse_known_tile(&consumed[0])?;
-                                let (_, a1) = parse_known_tile(&consumed[1])?;
-                                let (_, a2) = parse_known_tile(&consumed[2])?;
-                                let (_, a3) = parse_known_tile(&consumed[3])?;
-                                ks.execute_self_kan_without_auto_resolve_ext(
-                                    *actor,
-                                    kt,
-                                    Some((true, a0 || a1 || a2 || a3)),
-                                );
-                                deferred_omniscient_claim = true;
-                            }
-                            MjaiEvent::Kakan { actor, pai, .. } if *actor < p_u8 => {
-                                ks.resolve_pending_claims_as_all_pass();
-                                let (kt, add_aka) = parse_known_tile(pai)?;
-                                ks.execute_self_kan_without_auto_resolve_ext(
-                                    *actor,
-                                    kt,
-                                    Some((false, add_aka)),
-                                );
-                                deferred_omniscient_claim = true;
-                            }
-                            MjaiEvent::Kita { actor, pai }
-                                if ks.rules.is_sanma() && *actor < p_u8 =>
-                            {
-                                if !pai.is_empty() && pai != "N" && pai != "4z" {
-                                    ks.apply_live_mjai_event(ev)?;
-                                } else {
-                                    ks.resolve_pending_claims_as_all_pass();
-                                    ks.execute_kita_without_auto_resolve(*actor);
-                                    deferred_omniscient_claim = true;
-                                }
-                            }
-                            _ => {
+                    // Unconditionally open the pre-resolution `DecisionPhase::Claim` window first
+                    // (both in omniscient replay and in live non-omniscient online play) so
+                    // `capture_v2_emitted_frame_if_needed` encodes the exact pre-resolution state
+                    // (`is_ippatsu` preserved, `total_kans` pre-increment, `Kita` `any_call_or_kan`
+                    // pre-set, and red-five `Ankan` `has_aka` exact) matching `V2TableStepper` bit-for-bit!
+                    match ev {
+                        MjaiEvent::Dahai {
+                            actor,
+                            pai,
+                            tsumogiri,
+                        } if *actor < p_u8 => {
+                            ks.resolve_pending_claims_as_all_pass();
+                            let (tile, is_aka) = parse_known_tile(pai)?;
+                            let is_reach_discard =
+                                matches!(ks.phase, DecisionPhase::ReachDiscard { .. })
+                                    || (ks.players[*actor as usize].reach_declared
+                                        && !ks.players[*actor as usize].is_riichi);
+                            ks.kuikae_forbidden = 0;
+                            ks.execute_discard_without_auto_resolve(
+                                *actor,
+                                tile,
+                                is_aka,
+                                is_reach_discard,
+                                Some(*tsumogiri),
+                            );
+                            deferred_claim = true;
+                        }
+                        MjaiEvent::Ankan { actor, consumed } if *actor < p_u8 => {
+                            ks.resolve_pending_claims_as_all_pass();
+                            let (kt, a0) = parse_known_tile(&consumed[0])?;
+                            let (_, a1) = parse_known_tile(&consumed[1])?;
+                            let (_, a2) = parse_known_tile(&consumed[2])?;
+                            let (_, a3) = parse_known_tile(&consumed[3])?;
+                            ks.execute_self_kan_without_auto_resolve_ext(
+                                *actor,
+                                kt,
+                                Some((true, a0 || a1 || a2 || a3)),
+                            );
+                            deferred_claim = true;
+                        }
+                        MjaiEvent::Kakan { actor, pai, .. } if *actor < p_u8 => {
+                            ks.resolve_pending_claims_as_all_pass();
+                            let (kt, add_aka) = parse_known_tile(pai)?;
+                            ks.execute_self_kan_without_auto_resolve_ext(
+                                *actor,
+                                kt,
+                                Some((false, add_aka)),
+                            );
+                            deferred_claim = true;
+                        }
+                        MjaiEvent::Kita { actor, pai }
+                            if ks.rules.is_sanma() && *actor < p_u8 =>
+                        {
+                            if !pai.is_empty() && pai != "N" && pai != "4z" {
                                 ks.apply_live_mjai_event(ev)?;
+                            } else {
+                                ks.resolve_pending_claims_as_all_pass();
+                                ks.execute_kita_without_auto_resolve(*actor);
+                                deferred_claim = true;
                             }
                         }
-                    } else {
-                        ks.apply_live_mjai_event(ev)?;
+                        _ => {
+                            ks.apply_live_mjai_event(ev)?;
+                        }
                     }
                     self.tracked_scores = ks.scores;
                 }
                 self.responded_current_prompt.set(false);
                 self.capture_v2_emitted_frame_if_needed(ev);
-                if deferred_omniscient_claim
+                if deferred_claim
                     && let Some(ks) = self.kyoku.as_mut()
-                    && let DecisionPhase::Claim { discarder, .. } = ks.phase
+                    && let DecisionPhase::Claim {
+                        discarder,
+                        tile,
+                        is_ankan,
+                        ..
+                    } = ks.phase
                 {
                     let p_u8 = ks.rules.active_players() as u8;
                     let mut any_open = false;
@@ -416,12 +421,22 @@ impl LiveMjaiSession {
                             continue;
                         }
                         if ks.legal_actions(opp).is_empty() {
+                            if !is_ankan && ks.players[opp as usize].unknown_tiles == 0 {
+                                let waits = ks.players[opp as usize]
+                                    .current_waits_mask_for_players(ks.rules.num_players);
+                                let in_r = ks.players[opp as usize].is_riichi;
+                                ks.players[opp as usize]
+                                    .furiten
+                                    .record_passed_tile(tile, waits, in_r);
+                            }
                             ks.claim_responses[opp as usize] = Some(Action::PASS);
                         } else {
                             any_open = true;
                         }
                     }
-                    if !any_open {
+                    let has_hidden_opponents = (0..p_u8)
+                        .any(|opp| opp != discarder && ks.players[opp as usize].unknown_tiles > 0);
+                    if !any_open && !has_hidden_opponents {
                         ks.resolve_pending_claims_as_all_pass();
                     }
                     self.tracked_scores = ks.scores;
@@ -847,15 +862,17 @@ impl LiveMjaiSession {
         self.responded_current_prompt.set(true);
 
         let (chosen, base_out) = if let Some(ref scfg) = self.search_cfg {
-            let res = PosteriorSearchEngine::search_v2_with_ring(
+            let res = PosteriorSearchEngine::search_v2_with_context(
                 engine,
                 ring,
+                [None, None, None],
                 ks,
                 self.hero_seat,
                 legal,
                 false,
                 self.rank_weights,
                 V2_DEFAULT_EVAL_ALPHA,
+                self.gating,
                 scfg,
             );
             (res.chosen_action, res.base_output)
@@ -922,88 +939,7 @@ impl LiveMjaiSession {
     }
 }
 
-pub(crate) fn select_v2_greedy_with_gating(
-    ks: &KyokuState,
-    hero_seat: u8,
-    legal: V2LegalMask,
-    out: &V2InferenceOutput,
-    gating: InferenceGatingConfig,
-) -> V2Action {
-    if gating.deal_in_risk_penalty <= 0.0 && !gating.enable_all_last_minogashi_gate {
-        return out.greedy_action(legal);
-    }
-    let p_cnt = ks.rules.active_players();
-    let p_u8 = p_cnt as u8;
-    let round_num = ks.round_wind * p_u8 + ks.kyoku_idx;
-    let is_all_last = round_num >= ks.rules.base_rounds.saturating_sub(1);
-    let (cur_ranks, _) = ks.rules.settle_final_game(ks.scores, ks.kyotaku);
-    let is_last_place = (hero_seat as usize) < p_cnt && cur_ranks[hero_seat as usize] == p_u8 - 1;
-
-    let mut best_act = legal.first_action().unwrap_or(V2Action::NOOP);
-    let mut best_score = f32::NEG_INFINITY;
-    for act in legal.iter() {
-        let mut score = out.masked_log_probs[act.index()];
-        if let Some(V2DecodedAction::Tile { tile, family }) = act.decode() {
-            if matches!(
-                family,
-                V2TileFamily::Tedashi
-                    | V2TileFamily::TedashiRed
-                    | V2TileFamily::Tsumogiri
-                    | V2TileFamily::TsumogiriRed
-                    | V2TileFamily::RiichiTedashi
-                    | V2TileFamily::RiichiTedashiRed
-                    | V2TileFamily::RiichiTsumogiri
-                    | V2TileFamily::RiichiTsumogiriRed
-            ) && gating.deal_in_risk_penalty > 0.0
-            {
-                let mut p_safe = 1.0f32;
-                for opp_d in &out.opp_danger_probs[..p_cnt - 1] {
-                    p_safe *= 1.0 - opp_d[tile.index()].clamp(0.0, 1.0);
-                }
-                let risk = (1.0 - p_safe).clamp(0.0, 1.0);
-                score -= gating.deal_in_risk_penalty * risk;
-            } else if family == V2TileFamily::Ron
-                && gating.enable_all_last_minogashi_gate
-                && is_all_last
-                && is_last_place
-                && legal.contains(V2Action::PASS)
-            {
-                // All-Last last-place Minogashi safety gate: ONLY suppress Ron if winning actually
-                // terminates the game (non-renchan & no West extension) AND locks `hero_seat` in last place!
-                let mut sim = ks.clone();
-                for opp in 0..p_u8 {
-                    if opp != hero_seat && sim.claim_responses[opp as usize].is_none() {
-                        sim.claim_responses[opp as usize] = Some(Action::PASS);
-                    }
-                }
-                if sim.apply_action(hero_seat, Action::HORA)
-                    && let Some(ref outcome) = sim.outcome
-                {
-                    let terminates_game = janri_core::GameState::compute_next_kyoku_params(
-                        &ks.rules,
-                        round_num,
-                        ks.honba,
-                        sim.kyotaku,
-                        sim.scores,
-                        outcome,
-                    )
-                    .is_none();
-                    if terminates_game {
-                        let (post_ranks, _) = ks.rules.settle_final_game(sim.scores, sim.kyotaku);
-                        if post_ranks[hero_seat as usize] == p_u8 - 1 {
-                            score -= 100.0;
-                        }
-                    }
-                }
-            }
-        }
-        if score > best_score {
-            best_score = score;
-            best_act = act;
-        }
-    }
-    best_act
-}
+pub(crate) use janri_nn::select_v2_greedy_with_gating;
 
 /// Process a single newline-delimited `mjai` / `mjsonp` JSON line and serialize the single-line JSON response.
 pub fn handle_mjai_json_line(

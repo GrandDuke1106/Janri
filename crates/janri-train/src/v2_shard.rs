@@ -13,7 +13,7 @@ use flate2::read::DeflateDecoder;
 use flate2::write::GzEncoder;
 use janri_arena::{
     V2FrameRecord, V2KyokuRecord, apply_stepper_tick_actions, classify_v2_kyoku_ending,
-    extract_v2_aux_targets, permute_aux_tile3_s3, permute_oracle_obs_s3, permute_v2_entity_obs_s3,
+    extract_v2_aux_targets, permute_aux_tile3_s3, permute_v2_entity_obs_s3, rotate_abs_g16_to_rel,
 };
 use janri_core::mjai::{parse_bakaze, parse_known_tile};
 use janri_core::{
@@ -22,10 +22,11 @@ use janri_core::{
 };
 use janri_nn::V2_DEFAULT_EVAL_ALPHA;
 use janri_obs::{
-    HandsOnlyOracleObs, OracleHandsView, V2EntityObs, encode_table_obs, permute_tile34,
+    V2EntityObs, V2OracleHandsView, V2OracleObs, compute_public_dead_counts, encode_table_obs,
+    encode_v2_entity_obs_with_dp_into, permute_tile34, permute_v2_oracle_obs_s3,
     suit_permutations_for_players,
 };
-use janri_shanten::{Tile34, Tile136};
+use janri_shanten::{Tile34, Tile136, compute_private_distances_public_capped};
 use parking_lot::Mutex;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
@@ -1934,16 +1935,78 @@ pub fn replay_v2_compact_kyoku_for_seat(
             tick_actions[s as usize] = Some(chosen);
 
             if s == hero_seat {
-                let mut obs =
-                    V2EntityObs::encode(&ks, hero_seat, rules.rank_weights, alpha, is_dm_noop);
-                let mut ora =
-                    HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(&ks, hero_seat));
+                let p_cnt = rules.active_players();
+                let pub_dead = compute_public_dead_counts(&ks);
+                let hero_dp = compute_private_distances_public_capped(
+                    &ks.players[hero].hand.counts,
+                    &ks.players[hero].melds,
+                    &pub_dead,
+                    ks.seat_wind(hero_seat),
+                    ks.round_wind,
+                );
+                let mut obs = V2EntityObs::default();
+                encode_v2_entity_obs_with_dp_into(
+                    &ks,
+                    hero_seat,
+                    rules.rank_weights,
+                    alpha,
+                    is_dm_noop,
+                    Some(&hero_dp),
+                    &mut obs,
+                );
+                let view =
+                    V2OracleHandsView::from_kyoku_with_dead_counts(&ks, hero_seat, pub_dead);
+                let mut ora = if p_cnt == 3 {
+                    let s1 = (hero + 1) % 3;
+                    let s2 = (hero + 2) % 3;
+                    let d0 = compute_private_distances_public_capped(
+                        &ks.players[s1].hand.counts,
+                        &ks.players[s1].melds,
+                        &pub_dead,
+                        ks.seat_wind(s1 as u8),
+                        ks.round_wind,
+                    );
+                    let d1 = compute_private_distances_public_capped(
+                        &ks.players[s2].hand.counts,
+                        &ks.players[s2].melds,
+                        &pub_dead,
+                        ks.seat_wind(s2 as u8),
+                        ks.round_wind,
+                    );
+                    V2OracleObs::encode_with_dp(view, &[&d0, &d1])
+                } else {
+                    let s1 = (hero + 1) % 4;
+                    let s2 = (hero + 2) % 4;
+                    let s3 = (hero + 3) % 4;
+                    let d0 = compute_private_distances_public_capped(
+                        &ks.players[s1].hand.counts,
+                        &ks.players[s1].melds,
+                        &pub_dead,
+                        ks.seat_wind(s1 as u8),
+                        ks.round_wind,
+                    );
+                    let d1 = compute_private_distances_public_capped(
+                        &ks.players[s2].hand.counts,
+                        &ks.players[s2].melds,
+                        &pub_dead,
+                        ks.seat_wind(s2 as u8),
+                        ks.round_wind,
+                    );
+                    let d2 = compute_private_distances_public_capped(
+                        &ks.players[s3].hand.counts,
+                        &ks.players[s3].melds,
+                        &pub_dead,
+                        ks.seat_wind(s3 as u8),
+                        ks.round_wind,
+                    );
+                    V2OracleObs::encode_with_dp(view, &[&d0, &d1, &d2])
+                };
                 let (mut aw, mut ao, mut ad) = extract_v2_aux_targets(&ks, hero_seat);
                 let mut f_mask = mask;
                 let mut f_act = chosen;
                 if do_perm {
                     obs = permute_v2_entity_obs_s3(&obs, suit_perm);
-                    ora = permute_oracle_obs_s3(&ora, suit_perm);
+                    ora = permute_v2_oracle_obs_s3(&ora, *suit_perm);
                     aw = permute_aux_tile3_s3(&aw, suit_perm);
                     ao = permute_aux_tile3_s3(&ao, suit_perm);
                     ad = permute_aux_tile3_s3(&ad, suit_perm);
@@ -1977,6 +2040,7 @@ pub fn replay_v2_compact_kyoku_for_seat(
     let ending_class = classify_v2_kyoku_ending(outcome, hero_seat);
     let term_v_all =
         janri_arena::compute_terminal_v_dp(&rules, game.final_scores, game.final_kyotaku);
+    let rel_g16 = rotate_abs_g16_to_rel(&term_v_all, hero_seat, rules.active_players());
 
     Some((
         V2KyokuRecord {
@@ -1987,7 +2051,8 @@ pub fn replay_v2_compact_kyoku_for_seat(
             rank_weights: rules.rank_weights,
             start_table_obs,
             post_kyoku_table_obs_4seat: None,
-            terminal_v_dp: term_v_all[hero],
+            terminal_v_dp: rel_g16[0],
+            terminal_g16_rel: rel_g16,
             ending_class,
             frames,
         },

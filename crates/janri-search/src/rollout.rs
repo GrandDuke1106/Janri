@@ -18,7 +18,7 @@ use janri_core::{
 };
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, InferenceOutput, ModelGeneration,
-    V2_DEFAULT_EVAL_ALPHA, V2InferenceOutput, V2RingHistory, V2RingProbe,
+    V2_DEFAULT_EVAL_ALPHA, V2InferenceOutput, V2RingHistory, select_v2_greedy_with_gating,
 };
 use janri_obs::{PublicObs, TABLE_OBS_DIM, V2EntityObs, encode_table_obs};
 use janri_shanten::{HandCounts, Tile34};
@@ -760,12 +760,11 @@ impl PosteriorSearchEngine {
     }
 
     /// Run `Janri v2` (`684`-action stateful FTT) selective `AuxHiddenHead` 136-tile posterior
-    /// belief sampling and strictly blind rollout search using zero-copy [`V2RingHistory::probe`]
-    /// overlays for `observer_seat`'s speculative rollout branches!
+    /// belief sampling and strictly blind batched `RingPool` rollout search.
     ///
     /// Always advances `parent_ring` by committing the current public root frame once (`commit = true`),
-    /// then forks `num_cands * num_worlds` zero-copy [`V2RingProbe`] overlays from `parent_ring` without
-    /// mutating or copying `parent_ring`'s historical KV cache!
+    /// then branches `(candidate, world)` trajectories in-place inside `engine`'s `RingPool` with
+    /// lockstep batched `v2_pool_forward_batch` execution (`ora_obs = None` everywhere).
     #[allow(clippy::too_many_arguments)]
     pub fn search_v2_with_ring(
         engine: &InferenceEngine,
@@ -776,6 +775,43 @@ impl PosteriorSearchEngine {
         awaiting_daiminkan_noop: bool,
         rank_weights: RankWeights,
         alpha: f32,
+        cfg: &SearchConfig,
+    ) -> V2SearchResult {
+        Self::search_v2_with_context(
+            engine,
+            parent_ring,
+            [None, None, None],
+            kyoku,
+            observer_seat,
+            legal_mask,
+            awaiting_daiminkan_noop,
+            rank_weights,
+            alpha,
+            InferenceGatingConfig::default(),
+            cfg,
+        )
+    }
+
+    /// Context-aware `Janri v2` posterior rollout search accepting optional pre-tick opponent
+    /// [`V2RingHistory`] caches (`[Shimocha, Toimen, Kamicha]`, e.g. from 4-seat `janri review`)
+    /// and [`InferenceGatingConfig`].
+    ///
+    /// When `opp_parent_rings[rel]` is `None` (live online play where opponent hands are hidden),
+    /// each active opponent's rollout `RingPool` slot is seeded with a root-context passive frame
+    /// built from its sampled world hand and full public river/melds/scores so opponents never act
+    /// from zero-history blank memory.
+    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+    pub fn search_v2_with_context(
+        engine: &InferenceEngine,
+        parent_ring: &mut V2RingHistory,
+        opp_parent_rings: [Option<&V2RingHistory>; 3],
+        kyoku: &KyokuState,
+        observer_seat: u8,
+        legal_mask: V2LegalMask,
+        awaiting_daiminkan_noop: bool,
+        rank_weights: RankWeights,
+        alpha: f32,
+        gating: InferenceGatingConfig,
         cfg: &SearchConfig,
     ) -> V2SearchResult {
         let root_obs = V2EntityObs::encode(
@@ -793,7 +829,8 @@ impl PosteriorSearchEngine {
             rank_weights,
             true,
         );
-        let greedy_fallback = base_out.greedy_action(legal_mask);
+        let greedy_fallback =
+            select_v2_greedy_with_gating(kyoku, observer_seat, legal_mask, &base_out, gating);
 
         let p_u8 = kyoku.rules.num_players;
         let p_cnt = kyoku.rules.active_players();
@@ -854,106 +891,224 @@ impl PosteriorSearchEngine {
         let root_actions = select_v2_root_candidates(legal_mask, &base_out, cfg.top_k_candidates);
         let num_cands = root_actions.len();
         let total_trajs = num_cands * num_worlds;
-
-        // 1. Initialize `(a_root, world)` sanitized trajectories with zero-copy `parent_ring.probe()`
-        //    for `observer_seat` and lightweight local blind `V2RingHistory`s for the active opponents.
-        let mut sims: Vec<KyokuState> = Vec::with_capacity(total_trajs);
-        let mut steppers: Vec<V2TableStepper> = Vec::with_capacity(total_trajs);
-        let mut hero_probes: Vec<V2RingProbe<'_>> = Vec::with_capacity(total_trajs);
-        let mut opp_rings: Vec<[V2RingHistory; 3]> = Vec::with_capacity(total_trajs);
+        let num_opps = p_cnt - 1;
         let active_v2_seats = if p_cnt == 3 {
             [true, true, true, false]
         } else {
             [true; 4]
         };
 
+        // Lease a collision-free block of `total_trajs * p_cnt` slots in `engine`'s `RingPool`:
+        // for trajectory `idx in 0..total_trajs`:
+        // - `slot_base + idx * p_cnt + 0`: `observer_seat`
+        // - `slot_base + idx * p_cnt + 1 + rel`: active opponent `rel in 0..num_opps`
+        let needed_slots = (total_trajs * p_cnt) as u32;
+        let slot_lease = engine.v2_acquire_ephemeral_slots(needed_slots);
+        let slot_base = slot_lease.base_slot();
+        let p_stride = p_cnt as u32;
+        let hero_slot = |idx: usize| -> u32 { slot_base + (idx as u32) * p_stride };
+        let opp_slot =
+            |idx: usize, rel: usize| -> u32 { slot_base + (idx as u32) * p_stride + 1 + (rel as u32) };
+
+        // 1. Build 1 sanitized world state per sampled world (`0..num_worlds`), seed `RingPool`
+        //    hero & opponent root contexts on GPU/CPU once, and clone across `num_cands` root actions!
+        let mut base_world_sims: Vec<KyokuState> = Vec::with_capacity(num_worlds);
+        for world in &worlds {
+            base_world_sims.push(build_sanitized_world_sim(kyoku, observer_seat, world));
+        }
+
+        // Upload `parent_ring` (with root frame already committed) once into `hero_slot(0)`.
+        engine.v2_pool_import_slot(hero_slot(0), parent_ring);
+
+        let mut reset_opp_slots: Vec<u32> = Vec::new();
+        let mut seed_opp_slots: Vec<u32> = Vec::new();
+        let mut seed_opp_frames: Vec<V2EntityObs> = Vec::new();
+
+        for rel in 0..num_opps {
+            let opp_seat = (observer_seat + 1 + (rel as u8)) % p_u8;
+            if let Some(opp_ring) = opp_parent_rings[rel] {
+                engine.v2_pool_import_slot(opp_slot(0, rel), opp_ring);
+            } else {
+                for (w_idx, w_sim) in base_world_sims.iter().enumerate() {
+                    let osid = opp_slot(w_idx, rel);
+                    reset_opp_slots.push(osid);
+                    let pre_stepper = V2TableStepper::new(w_sim, active_v2_seats);
+                    // Seed a non-empty root context frame for every opponent that does not already
+                    // have an immediate pending Claim frame on tick 0.
+                    if !pre_stepper.has_pending_v2_frame(opp_seat) {
+                        seed_opp_slots.push(osid);
+                        seed_opp_frames.push(V2EntityObs::encode(
+                            w_sim,
+                            opp_seat,
+                            rank_weights,
+                            V2_DEFAULT_EVAL_ALPHA,
+                            false,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !reset_opp_slots.is_empty() {
+            engine.v2_pool_reset_slots(&reset_opp_slots);
+        }
+        if !seed_opp_slots.is_empty() {
+            let seed_masks = vec![V2LegalMask::NOOP_ONLY; seed_opp_slots.len()];
+            let seed_rws = vec![rank_weights; seed_opp_slots.len()];
+            let _ = engine.v2_pool_forward_batch(
+                &seed_opp_slots,
+                true,
+                &seed_opp_frames,
+                None,
+                &seed_masks,
+                &seed_rws,
+            );
+        }
+
+        // Device-side clone of hero & opponent root KV caches across all `(c_idx, w_idx)` trajectories!
+        let mut clone_srcs: Vec<u32> = Vec::with_capacity(total_trajs * p_cnt);
+        let mut clone_dsts: Vec<u32> = Vec::with_capacity(total_trajs * p_cnt);
+        for idx in 1..total_trajs {
+            clone_srcs.push(hero_slot(0));
+            clone_dsts.push(hero_slot(idx));
+        }
+        for rel in 0..num_opps {
+            if opp_parent_rings[rel].is_some() {
+                for idx in 1..total_trajs {
+                    clone_srcs.push(opp_slot(0, rel));
+                    clone_dsts.push(opp_slot(idx, rel));
+                }
+            } else {
+                for c_idx in 1..num_cands {
+                    for w_idx in 0..num_worlds {
+                        clone_srcs.push(opp_slot(w_idx, rel));
+                        clone_dsts.push(opp_slot(c_idx * num_worlds + w_idx, rel));
+                    }
+                }
+            }
+        }
+        if !clone_srcs.is_empty() {
+            engine.v2_pool_clone_slots(&clone_srcs, &clone_dsts);
+        }
+
+        // Instantiate `(a_root, world)` trajectories and apply `a_root`.
+        let mut sims: Vec<KyokuState> = Vec::with_capacity(total_trajs);
+        let mut steppers: Vec<V2TableStepper> = Vec::with_capacity(total_trajs);
         for &a_root in &root_actions {
-            for world in &worlds {
-                let mut sim = build_sanitized_world_sim(kyoku, observer_seat, world);
+            for w_sim in &base_world_sims {
+                let mut sim = w_sim.clone();
                 let mut stepper = V2TableStepper::new(&sim, active_v2_seats);
                 let ok = stepper.submit_v2_action(&mut sim, observer_seat, a_root);
                 debug_assert!(ok, "V2 root candidate action must be legal");
                 sims.push(sim);
                 steppers.push(stepper);
-                hero_probes.push(parent_ring.probe());
-                opp_rings.push([
-                    engine.v2_new_ring(),
-                    engine.v2_new_ring(),
-                    engine.v2_new_ring(),
-                ]);
             }
         }
 
-        // 2. Blind V2 rollout up to `cfg.horizon_decisions` table ticks (`ora_obs = None` everywhere!).
+        // Track `observer_seat`'s latest authentic legal-frame value along each rollout trajectory.
+        let mut last_hero_utility = vec![base_out.expected_utility; total_trajs];
+
+        // 2. Lockstep Batched Blind V2 Rollout (`ora_obs = None` everywhere!).
+        let mut batch_slots: Vec<u32> = Vec::with_capacity(total_trajs * 3);
+        let mut batch_frames: Vec<V2EntityObs> = Vec::with_capacity(total_trajs * 3);
+        let mut batch_masks: Vec<V2LegalMask> = Vec::with_capacity(total_trajs * 3);
+        let mut batch_rws: Vec<RankWeights> = Vec::with_capacity(total_trajs * 3);
+        let mut batch_meta: Vec<(usize, u8)> = Vec::with_capacity(total_trajs * 3);
+        let mut chosen_by_traj: Vec<[Option<V2Action>; 4]> = vec![[None; 4]; total_trajs];
+        let mut active_trajs: Vec<usize> = Vec::with_capacity(total_trajs);
+
         for _step in 0..cfg.horizon_decisions {
             if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
                 break;
             }
-            let mut any_progressed = false;
+            batch_slots.clear();
+            batch_frames.clear();
+            batch_masks.clear();
+            batch_rws.clear();
+            batch_meta.clear();
+            active_trajs.clear();
 
             for idx in 0..total_trajs {
-                let sim = &mut sims[idx];
-                let stepper = &mut steppers[idx];
-                if sim.phase == DecisionPhase::Finished && stepper.pending_v2_frames_mask() == 0 {
-                    continue;
-                }
+                let sim = &sims[idx];
+                let stepper = &steppers[idx];
                 let pending_mask = stepper.pending_v2_frames_mask();
                 if pending_mask == 0 {
                     continue;
                 }
-                any_progressed = true;
+                active_trajs.push(idx);
+                chosen_by_traj[idx] = [None; 4];
                 let awaiting_dmk = stepper.is_awaiting_daiminkan_noop();
-                let mut chosen: [Option<V2Action>; 4] = [None; 4];
 
                 for seat in 0..p_u8 {
-                    if !stepper.has_pending_v2_frame(seat) {
+                    if (pending_mask & (1u8 << seat)) == 0 {
                         continue;
                     }
                     let mask = stepper.pending_v2_legal_mask(sim, seat);
-                    let seat_alpha = if seat == observer_seat {
-                        alpha
-                    } else {
-                        V2_DEFAULT_EVAL_ALPHA
-                    };
-                    let obs =
-                        V2EntityObs::encode(sim, seat, rank_weights, seat_alpha, awaiting_dmk);
-                    let out = if seat == observer_seat {
-                        engine.v2_probe_with_ring(
-                            &mut hero_probes[idx],
-                            &obs,
-                            None,
-                            mask,
-                            rank_weights,
-                        )
+                    let (sid, seat_alpha) = if seat == observer_seat {
+                        (hero_slot(idx), alpha)
                     } else {
                         let rel = (((seat + p_u8 - observer_seat) % p_u8) as usize) - 1;
-                        engine.v2_forward_with_ring(
-                            &mut opp_rings[idx][rel],
-                            &obs,
-                            None,
-                            mask,
-                            rank_weights,
-                            true,
-                        )
+                        (opp_slot(idx, rel), V2_DEFAULT_EVAL_ALPHA)
                     };
-                    chosen[seat as usize] = Some(out.greedy_action(mask));
+                    batch_slots.push(sid);
+                    batch_frames.push(V2EntityObs::encode(
+                        sim,
+                        seat,
+                        rank_weights,
+                        seat_alpha,
+                        awaiting_dmk,
+                    ));
+                    batch_masks.push(mask);
+                    batch_rws.push(rank_weights);
+                    batch_meta.push((idx, seat));
                 }
-
-                apply_v2_stepper_tick(stepper, sim, &chosen);
             }
 
-            if !any_progressed {
+            if batch_slots.is_empty() {
                 break;
+            }
+
+            let batch_outs = engine.v2_pool_forward_batch(
+                &batch_slots,
+                true,
+                &batch_frames,
+                None,
+                &batch_masks,
+                &batch_rws,
+            );
+
+            for (((idx, seat), mask), out) in batch_meta
+                .iter()
+                .copied()
+                .zip(batch_masks.iter().copied())
+                .zip(batch_outs.iter())
+            {
+                let act = if seat == observer_seat {
+                    last_hero_utility[idx] = out.expected_utility;
+                    select_v2_greedy_with_gating(&sims[idx], seat, mask, out, gating)
+                } else {
+                    out.greedy_action(mask)
+                };
+                chosen_by_traj[idx][seat as usize] = Some(act);
+            }
+
+            for &idx in &active_trajs {
+                apply_v2_stepper_tick(&mut steppers[idx], &mut sims[idx], &chosen_by_traj[idx]);
             }
         }
 
         // 3. Leaf Utility Evaluation for `observer_seat`:
         //    - Game Over (`None`): exact `settle_final_game` utility!
         //    - Kyoku boundary (`Some(...)`): active-seat doubly-zero-sum `TableValueHead`!
-        //    - Mid-kyoku cutoff: `observer_seat`'s zero-copy `V2RingProbe` (`commit = false`)!
+        //    - Mid-kyoku cutoff with genuine pending hero frame: batched `commit = false` peek!
+        //    - Mid-kyoku cutoff during opponent hidden `SelfTurn`: `last_hero_utility` (zero OOD frame)!
         let mut traj_utilities = vec![0.0f32; total_trajs];
         let mut table_leaf_indices: Vec<usize> = Vec::new();
         let mut table_leaf_obs: Vec<[f32; TABLE_OBS_DIM]> = Vec::new();
+        let mut peek_indices: Vec<usize> = Vec::new();
+        let mut peek_slots: Vec<u32> = Vec::new();
+        let mut peek_frames: Vec<V2EntityObs> = Vec::new();
+        let mut peek_masks: Vec<V2LegalMask> = Vec::new();
 
         for idx in 0..total_trajs {
             let sim = &sims[idx];
@@ -992,22 +1147,34 @@ impl PosteriorSearchEngine {
                         }
                     }
                 }
-            } else {
-                let leaf_obs = V2EntityObs::encode(
+            } else if stepper.has_pending_v2_frame(observer_seat) {
+                peek_indices.push(idx);
+                peek_slots.push(hero_slot(idx));
+                peek_frames.push(V2EntityObs::encode(
                     sim,
                     observer_seat,
                     rank_weights,
                     alpha,
                     stepper.is_awaiting_daiminkan_noop(),
-                );
-                let leaf_out = engine.v2_probe_with_ring(
-                    &mut hero_probes[idx],
-                    &leaf_obs,
-                    None,
-                    V2LegalMask::NOOP_ONLY,
-                    rank_weights,
-                );
-                traj_utilities[idx] = leaf_out.expected_utility;
+                ));
+                peek_masks.push(stepper.pending_v2_legal_mask(sim, observer_seat));
+            } else {
+                traj_utilities[idx] = last_hero_utility[idx];
+            }
+        }
+
+        if !peek_slots.is_empty() {
+            let peek_rws = vec![rank_weights; peek_slots.len()];
+            let peek_outs = engine.v2_pool_forward_batch(
+                &peek_slots,
+                false,
+                &peek_frames,
+                None,
+                &peek_masks,
+                &peek_rws,
+            );
+            for (&idx, out) in peek_indices.iter().zip(peek_outs.iter()) {
+                traj_utilities[idx] = out.expected_utility;
             }
         }
 
@@ -1153,6 +1320,22 @@ fn select_v2_root_candidates(
         {
             cands.push(act);
         }
+    }
+    let has_riichi_cand = cands.iter().any(|&act| {
+        matches!(
+            act.decode(),
+            Some(V2DecodedAction::Tile { family, .. }) if family.is_riichi_discard()
+        )
+    });
+    if !has_riichi_cand
+        && let Some(&top_riichi) = ordered.iter().find(|&&act| {
+            matches!(
+                act.decode(),
+                Some(V2DecodedAction::Tile { family, .. }) if family.is_riichi_discard()
+            )
+        })
+    {
+        cands.push(top_riichi);
     }
     cands
 }

@@ -16,6 +16,7 @@ pub mod train_types;
 pub use config::{
     InferenceGatingConfig, InferenceOutput, LN_WAIT_POS_WEIGHT, ModelConfig, ModelGeneration,
     V2_DEFAULT_EVAL_ALPHA, V2_ENDING_CLASSES, V2InferenceOutput, V2OracleQOutput,
+    select_v2_greedy_with_gating,
 };
 pub use ftt_v2::{
     V2RingHistory, V2RingProbe, compute_v2_masked_log_softmax, muon_newton_schulz_orthogonalize_f32,
@@ -35,15 +36,16 @@ pub use safetensors_io::SafetensorsDtype;
 pub use torch_backend::TorchEngine;
 pub use train_types::{
     MpoBatch, MpoStepMetrics, OptimGroupConfig, OptimizerState, PureCpuSmokeTrainer, RlBatch,
-    RlSampleView, RlStepMetrics, SlBatch, SlStepMetrics, V2MuonAdamwConfig, V2SeqEvalMicroBatch,
-    V2SeqEvalOutput, V2SeqTrainMicroBatch, V2TrainMetrics,
+    RlSampleView, RlStepMetrics, SlBatch, SlStepMetrics, V2GlobalDenoms, V2MuonAdamwConfig,
+    V2SeqEvalMicroBatch, V2SeqEvalOutput, V2SeqTrainMicroBatch, V2StepGradNorms, V2TrainMetrics,
+    V2TrainMode,
 };
 
 use anyhow::Result;
 #[cfg(not(feature = "libtorch"))]
 use anyhow::bail;
 use janri_core::{LegalActionMask, RankWeights, V2LegalMask};
-use janri_obs::{HandsOnlyOracleObs, PublicObs, TABLE_OBS_DIM, V2EntityObs};
+use janri_obs::{HandsOnlyOracleObs, PublicObs, TABLE_OBS_DIM, V2EntityObs, V2OracleObs};
 use parking_lot::RwLock;
 
 /// Thread-safe unified inference backend (`Send + Sync`) usable seamlessly by `janri-arena`,
@@ -266,6 +268,42 @@ impl InferenceEngine {
         }
     }
 
+    /// Import an external [`V2RingHistory`] into user pool slot `slot_id` (one-time H2D upload on CUDA).
+    pub fn v2_pool_import_slot(&self, slot_id: u32, ring: &V2RingHistory) {
+        match self {
+            Self::PureCpu(e) => e.write().v2_pool_import_slot(slot_id, ring),
+            #[cfg(feature = "libtorch")]
+            Self::Torch(e) => e.v2_pool_import_slot(slot_id, ring),
+        }
+    }
+
+    /// Acquire a contiguous block of `count` ephemeral `RingPool` user slots (`base_slot .. base_slot + count`)
+    /// guaranteed not to collide with any active `v2_pool_init` table slots or concurrent search threads.
+    pub fn v2_acquire_ephemeral_slots(&self, count: u32) -> V2EphemeralSlotLease<'_> {
+        match self {
+            Self::PureCpu(e) => {
+                let base_slot = e.write().v2_alloc_ephemeral_slots(count);
+                V2EphemeralSlotLease {
+                    engine: self,
+                    base_slot,
+                    count,
+                    #[cfg(feature = "libtorch")]
+                    _torch_guard: None,
+                }
+            }
+            #[cfg(feature = "libtorch")]
+            Self::Torch(e) => {
+                let (guard, base_slot) = e.v2_lock_ephemeral_slots(count);
+                V2EphemeralSlotLease {
+                    engine: self,
+                    base_slot,
+                    count,
+                    _torch_guard: Some(guard),
+                }
+            }
+        }
+    }
+
     /// Batched `T = 1` forward step across `slot_ids` in the internal `RingHistory` pool.
     /// `commit == true` appends the new frame's KV into each slot and increments `total_steps`;
     /// `commit == false` evaluates a speculative 1-step peek without mutating the pool.
@@ -274,7 +312,7 @@ impl InferenceEngine {
         slot_ids: &[u32],
         commit: bool,
         frames: &[V2EntityObs],
-        ora_obs: Option<&[HandsOnlyOracleObs]>,
+        ora_obs: Option<&[V2OracleObs]>,
         legal_masks: &[V2LegalMask],
         rank_weights: &[RankWeights],
     ) -> Vec<V2InferenceOutput> {
@@ -310,7 +348,7 @@ impl InferenceEngine {
         &self,
         ring: &mut V2RingHistory,
         obs: &V2EntityObs,
-        ora_obs: Option<&HandsOnlyOracleObs>,
+        ora_obs: Option<&V2OracleObs>,
         legal_mask: V2LegalMask,
         rank_weights: RankWeights,
         commit: bool,
@@ -332,7 +370,7 @@ impl InferenceEngine {
         &self,
         probe: &mut V2RingProbe<'a>,
         obs: &V2EntityObs,
-        ora_obs: Option<&HandsOnlyOracleObs>,
+        ora_obs: Option<&V2OracleObs>,
         legal_mask: V2LegalMask,
         rank_weights: RankWeights,
     ) -> V2InferenceOutput {
@@ -343,6 +381,39 @@ impl InferenceEngine {
             }
             #[cfg(feature = "libtorch")]
             Self::Torch(e) => e.v2_probe_with_ring(probe, obs, ora_obs, legal_mask, rank_weights),
+        }
+    }
+}
+
+/// RAII lease over a contiguous range of ephemeral `RingPool` slots used by batched V2 search.
+pub struct V2EphemeralSlotLease<'a> {
+    engine: &'a InferenceEngine,
+    base_slot: u32,
+    count: u32,
+    #[cfg(feature = "libtorch")]
+    _torch_guard: Option<parking_lot::MutexGuard<'a, ()>>,
+}
+
+impl V2EphemeralSlotLease<'_> {
+    #[inline]
+    pub const fn base_slot(&self) -> u32 {
+        self.base_slot
+    }
+
+    #[inline]
+    pub const fn count(&self) -> u32 {
+        self.count
+    }
+}
+
+impl Drop for V2EphemeralSlotLease<'_> {
+    fn drop(&mut self) {
+        match self.engine {
+            InferenceEngine::PureCpu(e) => {
+                e.write().v2_free_ephemeral_slots(self.base_slot, self.count);
+            }
+            #[cfg(feature = "libtorch")]
+            InferenceEngine::Torch(_) => {}
         }
     }
 }
@@ -651,30 +722,70 @@ impl TrainEngine {
     pub fn v2_accum_seq_microbatch(
         &self,
         batch: &V2SeqTrainMicroBatch,
+        mode: V2TrainMode,
+        denoms: V2GlobalDenoms,
         clip_eps: f32,
+        sigma_epoch: f32,
+        reverse_kl_kappa: f32,
         q_loss_coef: f32,
         aux_loss_coef: f32,
-        micro_scale: f32,
-        freeze_actor: bool,
+    ) -> V2TrainMetrics {
+        self.v2_accum_seq_microbatch_with_ckpt(
+            batch,
+            mode,
+            denoms,
+            clip_eps,
+            sigma_epoch,
+            reverse_kl_kappa,
+            q_loss_coef,
+            aux_loss_coef,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn v2_accum_seq_microbatch_with_ckpt(
+        &self,
+        batch: &V2SeqTrainMicroBatch,
+        mode: V2TrainMode,
+        denoms: V2GlobalDenoms,
+        clip_eps: f32,
+        sigma_epoch: f32,
+        reverse_kl_kappa: f32,
+        q_loss_coef: f32,
+        aux_loss_coef: f32,
+        use_checkpointing: bool,
     ) -> V2TrainMetrics {
         match self {
             #[cfg(feature = "libtorch")]
-            Self::Torch(e) => e.v2_accum_seq_microbatch(
+            Self::Torch(e) => e.v2_accum_seq_microbatch_with_ckpt(
                 batch,
+                mode,
+                denoms,
                 clip_eps,
+                sigma_epoch,
+                reverse_kl_kappa,
                 q_loss_coef,
                 aux_loss_coef,
-                micro_scale,
-                freeze_actor,
+                use_checkpointing,
             ),
             Self::PureCpuSmoke(e) => {
-                let _ = freeze_actor;
-                e.v2_accum_seq_microbatch(batch, clip_eps, q_loss_coef, aux_loss_coef, micro_scale)
+                let _ = use_checkpointing;
+                e.v2_accum_seq_microbatch(
+                    batch,
+                    mode,
+                    denoms,
+                    clip_eps,
+                    sigma_epoch,
+                    reverse_kl_kappa,
+                    q_loss_coef,
+                    aux_loss_coef,
+                )
             }
         }
     }
 
-    pub fn v2_step_muon_adamw(&self, cfg: &V2MuonAdamwConfig) -> f32 {
+    pub fn v2_step_muon_adamw(&self, cfg: &V2MuonAdamwConfig) -> V2StepGradNorms {
         match self {
             #[cfg(feature = "libtorch")]
             Self::Torch(e) => e.v2_step_muon_adamw(cfg),
@@ -682,15 +793,40 @@ impl TrainEngine {
         }
     }
 
+    pub fn v2_update_ema(&self, decay: f32, include_actor: bool) {
+        match self {
+            #[cfg(feature = "libtorch")]
+            Self::Torch(e) => e.v2_update_ema(decay, include_actor),
+            Self::PureCpuSmoke(e) => e.v2_update_ema(decay, include_actor),
+        }
+    }
+
+    pub fn v2_export_grads(&self) -> JanriWeights {
+        match self {
+            #[cfg(feature = "libtorch")]
+            Self::Torch(e) => e.v2_export_grads(),
+            Self::PureCpuSmoke(e) => e.v2_export_grads(),
+        }
+    }
+
+    pub fn v2_import_grads(&self, grads: &JanriWeights) {
+        match self {
+            #[cfg(feature = "libtorch")]
+            Self::Torch(e) => e.v2_import_grads(grads),
+            Self::PureCpuSmoke(e) => e.v2_import_grads(grads),
+        }
+    }
+
     pub fn v2_eval_seq_sl_no_grad(
         &self,
         batch: &V2SeqTrainMicroBatch,
+        denoms: V2GlobalDenoms,
         use_ema: bool,
     ) -> V2TrainMetrics {
         match self {
             #[cfg(feature = "libtorch")]
-            Self::Torch(e) => e.v2_eval_seq_sl_no_grad(batch, use_ema),
-            Self::PureCpuSmoke(e) => e.v2_eval_seq_sl_no_grad(batch, use_ema),
+            Self::Torch(e) => e.v2_eval_seq_sl_no_grad(batch, denoms, use_ema),
+            Self::PureCpuSmoke(e) => e.v2_eval_seq_sl_no_grad(batch, denoms, use_ema),
         }
     }
 
@@ -728,7 +864,10 @@ mod tests {
     };
     #[cfg(feature = "libtorch")]
     use janri_obs::V2_NUM_ENTITIES;
-    use janri_obs::{OracleHandsView, encode_table_obs, permute_action_logits, permute_tile34};
+    use janri_obs::{
+        V2OracleHandsView, V2OracleObs, encode_table_obs, permute_action_logits, permute_tile34,
+        permute_v2_oracle_obs_s3,
+    };
     use janri_shanten::{HandCounts, Tile34};
 
     fn table_obs_of(ks: &KyokuState, hero_seat: u8) -> [f32; TABLE_OBS_DIM] {
@@ -1377,18 +1516,21 @@ mod tests {
     #[test]
     fn test_v2_ftt_param_count_muon_partition_and_safetensors_strip() {
         let full_v2 = JanriWeights::init(ModelConfig::v2_default(), 2026);
+        assert_eq!(full_v2.config.v2_arch_version, 2);
         let total_p = full_v2.total_parameters();
         assert!(
-            (40_000_000..62_000_000).contains(&total_p),
-            "unexpected production V2 FTT param count: {total_p}"
+            (69_000_000..72_000_000).contains(&total_p),
+            "unexpected production V2 FTT + 6-layer OD=512 Q_oracle param count: {total_p}"
         );
 
         // Verify strict `Muon` vs `AdamW` parameter partition!
         // Actor: `L = 6` blocks × `12` internal 2D matrices/block = `72` Actor Muon tensors (`18` QkvChunks).
-        // Critic: `oracle_layers = 2` blocks × `6` internal 2D matrices/block = `12` Critic Muon tensors (`4` QkvChunks).
-        // Stripped deployment checkpoint retains exact `48,154,545` (`48.15M`) parameters!
+        // Critic: `oracle_layers = 6` blocks × `6` internal 2D matrices/block = `36` Critic Muon tensors (`12` QkvChunks).
+        // Stripped deployment checkpoint retains exact `197` tensors and `48,154,545` (`48.15M`) parameters!
+        let stripped_v2 = full_v2.strip_oracle_critic();
+        assert_eq!(stripped_v2.tensors.len(), 197);
         assert_eq!(
-            full_v2.strip_oracle_critic().total_parameters(),
+            stripped_v2.total_parameters(),
             48_154_545,
             "deployment-stripped V2 FTT param count must remain 100% compatible (48.15M)"
         );
@@ -1400,10 +1542,11 @@ mod tests {
             if let Some(mk) = mkind {
                 let in_actor_blk =
                     pt.name.starts_with("ftt.blocks.") && !pt.name.ends_with(".cond_gb.weight");
-                let in_oracle_blk = pt.name.starts_with("ftt.q_oracle.blocks.");
+                let in_oracle_blk = pt.name.starts_with("ftt.q_oracle.blocks.")
+                    && !pt.name.ends_with(".cond_gb.weight");
                 assert!(
                     in_actor_blk || in_oracle_blk,
-                    "Muon must ONLY touch internal FTT / Temporal Q_oracle block 2D matrices, got {}",
+                    "Muon must ONLY touch internal FTT / Q_oracle block 2D matrices, got {}",
                     pt.name
                 );
                 if in_actor_blk {
@@ -1420,21 +1563,18 @@ mod tests {
                 {
                     qkv_chunk_count += 1;
                     assert_eq!(q_rows + k_rows + v_rows, pt.shape[0]);
-                    if in_actor_blk && pt.name.contains(".temporal.qkv.") {
+                    if pt.name.contains(".temporal.qkv.") {
                         assert_eq!((q_rows, k_rows, v_rows), (384, 128, 128));
-                    } else if in_actor_blk {
-                        assert_eq!((q_rows, k_rows, v_rows), (512, 512, 512));
-                    } else if pt.name.contains(".temporal.qkv.") {
-                        assert_eq!((q_rows, k_rows, v_rows), (256, 128, 128));
                     } else {
-                        assert_eq!((q_rows, k_rows, v_rows), (256, 256, 256));
+                        assert_eq!((q_rows, k_rows, v_rows), (512, 512, 512));
                     }
                 }
             } else {
                 // Embeddings, 1D norms/biases, conditioning/stems, and ALL readout/value/aux heads MUST be in AdamW!
                 if pt.name.starts_with("ftt.embed.")
                     || pt.name.starts_with("ftt.readout.")
-                    || pt.name.starts_with("ftt.q_oracle.in_")
+                    || pt.name.starts_with("ftt.q_oracle.embed.")
+                    || pt.name.starts_with("ftt.q_oracle.cond.")
                     || pt.name.starts_with("ftt.q_oracle.v_")
                     || pt.name.starts_with("ftt.q_oracle.a_")
                     || pt.name.starts_with("ftt.table_value.")
@@ -1446,11 +1586,12 @@ mod tests {
             }
         }
         assert_eq!(actor_muon_count, 6 * 12);
-        assert_eq!(critic_muon_count, 2 * 6);
-        assert_eq!(qkv_chunk_count, 6 * 3 + 2 * 2);
+        assert_eq!(critic_muon_count, 6 * 6);
+        assert_eq!(qkv_chunk_count, 6 * 3 + 6 * 2);
 
         // Verify `.safetensors` F32 & BF16 save/load + `strip_oracle_critic` (`ftt.q_oracle.*` stripped!)
         let tiny_v2 = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 777);
+        assert_eq!(tiny_v2.config.v2_arch_version, 2);
         assert!(tiny_v2.config.has_oracle_critic);
         assert!(tiny_v2.get("ftt.q_oracle.a_tile.weight").is_some());
 
@@ -1472,43 +1613,37 @@ mod tests {
         let mut reloaded_deploy = JanriWeights::load_safetensors(&bf16_deploy_path).unwrap();
         assert!(!reloaded_deploy.config.has_oracle_critic);
         assert!(reloaded_deploy.get("ftt.q_oracle.a_tile.weight").is_none());
-        assert!(reloaded_deploy.ensure_oracle_critic(999));
+        assert!(reloaded_deploy.ensure_oracle_critic(999).unwrap());
         assert!(reloaded_deploy.config.has_oracle_critic);
         assert_eq!(reloaded_deploy.tensors.len(), tiny_v2.tensors.len());
 
-        // Verify seamless upgrade of a pre-temporal legacy `Q_oracle` `.safetensors` checkpoint:
-        // remove `.temporal.` tensors from `tiny_v2`, serialize, reload via `load_safetensors_from_bytes`,
-        // and verify 100% of Actor + existing `Q_oracle` spatial/FFN/readout weights are preserved with
-        // zeroed `temporal.output.weight`!
+        // Gate 1: Hard-reject legacy V2 `.safetensors` (`v2_arch_version != 2`), INCLUDING 197-tensor
+        // stripped deployment weights that share identical Actor tensor shapes!
         {
-            let mut legacy_non_temporal = tiny_v2.clone();
-            legacy_non_temporal.tensors.retain(|pt| {
-                !(pt.name.starts_with("ftt.q_oracle.blocks.") && pt.name.contains(".temporal."))
-            });
-            let legacy_bytes = legacy_non_temporal
+            let mut legacy_full = tiny_v2.clone();
+            legacy_full.config.v2_arch_version = 0;
+            let legacy_full_bytes = legacy_full
                 .to_safetensors_bytes(SafetensorsDtype::F32, false)
                 .unwrap();
-            let upgraded = JanriWeights::load_safetensors_from_bytes(&legacy_bytes).unwrap();
-            assert_eq!(upgraded.tensors.len(), tiny_v2.tensors.len());
-            for old_pt in &legacy_non_temporal.tensors {
-                assert_eq!(
-                    upgraded.get(&old_pt.name).unwrap().data,
-                    old_pt.data,
-                    "upgrading legacy Q_oracle must preserve existing tensor {} 100% bit-identically",
-                    old_pt.name
-                );
-            }
-            for ol in 0..upgraded.config.oracle_layers {
-                assert!(
-                    upgraded
-                        .get(&format!("ftt.q_oracle.blocks.{ol}.temporal.output.weight"))
-                        .unwrap()
-                        .data
-                        .iter()
-                        .all(|&v| v == 0.0),
-                    "upgraded temporal.output.weight must start at 0.0 for zero step-0 Critic shock"
-                );
-            }
+            assert!(
+                JanriWeights::load_safetensors_from_bytes(&legacy_full_bytes).is_err(),
+                "legacy v2_arch_version=0 full checkpoint must be hard-rejected"
+            );
+
+            let mut legacy_stripped = full_v2.strip_oracle_critic();
+            assert_eq!(legacy_stripped.tensors.len(), 197);
+            legacy_stripped.config.v2_arch_version = 0;
+            let legacy_stripped_bytes = legacy_stripped
+                .to_safetensors_bytes(SafetensorsDtype::BF16, false)
+                .unwrap();
+            assert!(
+                JanriWeights::load_safetensors_from_bytes(&legacy_stripped_bytes).is_err(),
+                "legacy v2_arch_version=0 197-tensor stripped checkpoint must be hard-rejected"
+            );
+            assert!(
+                legacy_stripped.ensure_oracle_critic(123).is_err(),
+                "ensure_oracle_critic must hard-reject v2_arch_version != 2"
+            );
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -1524,7 +1659,11 @@ mod tests {
             "ftt.output_cond_gb.weight",
             "ftt.pub_value.fc2.weight",
             "ftt.table_value.fc3.weight",
+            "ftt.q_oracle.blocks.0.cond_gb.weight",
+            "ftt.q_oracle.blocks.1.cond_gb.weight",
             "ftt.q_oracle.blocks.0.spatial.rel_bias",
+            "ftt.q_oracle.blocks.1.spatial.rel_bias",
+            "ftt.q_oracle.out_cond_gb.weight",
             "ftt.q_oracle.v_fc2.weight",
             "ftt.q_oracle.a_tile.weight",
             "ftt.q_oracle.a_tile.bias",
@@ -1646,34 +1785,54 @@ mod tests {
         let rw = RankWeights::OPENSKILL;
         let mut ring_ref = V2RingHistory::new(engine.config());
         let mut ref_outs = Vec::new();
+        let mut ref_oras = Vec::new();
         for ks in &seq_states {
             let mask = ks.legal_v2_actions(0);
             let obs = V2EntityObs::encode(ks, 0, rw, alpha, false);
-            let ora = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(ks, 0));
+            let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, 0));
             let out = engine.v2_forward_with_ring(&mut ring_ref, &obs, Some(&ora), mask, rw, true);
 
-            // Gate 3 invariant check on every step:
-            // 1) `sum(v_dp) == 0` & `sum(v_base) == 0` & `sum_r Q(s,a)[r] == 0`
-            assert!(out.v_dp.iter().sum::<f32>().abs() < 1e-6);
+            // Gate 2 invariant check on every step:
+            // 1) `sum(v_dp) == 0` & `[4_rel, 4_rank]` doubly-zero-sum on `v_base` and `Q(s, a)`!
+            assert!(out.v_dp.iter().sum::<f32>().abs() < 1e-5);
             let oq = out.oracle_q.as_ref().unwrap();
-            assert!(oq.v_base.iter().sum::<f32>().abs() < 1e-6);
-            // 2) Exact `\pi_{old}`-weighted Dueling centering: `\sum_a \pi(a) Q(s, a) == V_base(s)`!
-            for r in 0..4 {
-                let expected_q: f32 = mask
-                    .iter()
-                    .map(|a| out.probs[a.index()] * oq.q_actions[a.index()][r])
-                    .sum();
-                assert!(
-                    (expected_q - oq.v_base[r]).abs() < 1e-5,
-                    "Dueling Q_oracle policy-weighted expectation drift on rank {r}: {expected_q} vs {}",
-                    oq.v_base[r]
-                );
+            for rel in 0..4 {
+                assert!(oq.v_base[rel].iter().sum::<f32>().abs() < 1e-5);
             }
+            for r in 0..4 {
+                let col_sum: f32 = (0..4).map(|rel| oq.v_base[rel][r]).sum();
+                assert!(col_sum.abs() < 1e-5);
+            }
+            for a in mask.iter() {
+                let qa = &oq.q_actions[a.index()];
+                for rel in 0..4 {
+                    assert!(qa[rel].iter().sum::<f32>().abs() < 1e-5);
+                }
+                for r in 0..4 {
+                    let col_sum: f32 = (0..4).map(|rel| qa[rel][r]).sum();
+                    assert!(col_sum.abs() < 1e-5);
+                }
+            }
+            // 2) Exact `\pi`-weighted Dueling centering: `\sum_a \pi(a) Q(s, a)[rel][r] == V_base(s)[rel][r]`!
+            for rel in 0..4 {
+                for r in 0..4 {
+                    let expected_q: f32 = mask
+                        .iter()
+                        .map(|a| out.probs[a.index()] * oq.q_actions[a.index()][rel][r])
+                        .sum();
+                    assert!(
+                        (expected_q - oq.v_base[rel][r]).abs() < 1e-5,
+                        "Dueling Q_oracle policy-weighted expectation drift on [rel={rel}][r={r}]: {expected_q} vs {}",
+                        oq.v_base[rel][r]
+                    );
+                }
+            }
+            ref_oras.push(ora);
             ref_outs.push((mask, out));
         }
         let mask3_ref = ks3.legal_v2_actions(0);
         let obs3_ref = V2EntityObs::encode(&ks3, 0, rw, alpha, false);
-        let ora3_ref = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(&ks3, 0));
+        let ora3_ref = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks3, 0));
         let mut probe_ref = ring_ref.probe();
         let out3_ref =
             engine.v2_probe_with_ring(&mut probe_ref, &obs3_ref, Some(&ora3_ref), mask3_ref, rw);
@@ -1685,7 +1844,7 @@ mod tests {
 
         // Anti-wall-spoiler check: two `KyokuState`s with identical 4-seat hands/discards/dora
         // but completely different hidden `Wall`s (live draws, dead wall, unseen ura indicators)
-        // MUST produce 100% bit-identical `HandsOnlyOracleObs` and `Q_oracle`!
+        // MUST produce 100% bit-identical `V2OracleObs` and `Q_oracle`!
         {
             let mut ks_wall_a = KyokuState::new_with_wall(
                 RulesetConfig::riichi_dev_openskill(),
@@ -1712,8 +1871,8 @@ mod tests {
                 dst_ks.live_remaining = ks3.live_remaining;
                 dst_ks.phase = ks3.phase;
             }
-            let ora_wa = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(&ks_wall_a, 0));
-            let ora_wb = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(&ks_wall_b, 0));
+            let ora_wa = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks_wall_a, 0));
+            let ora_wb = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks_wall_b, 0));
             assert_eq!(ora_wa.spatial, ora_wb.spatial);
             assert_eq!(ora_wa.global, ora_wb.global);
         }
@@ -1740,7 +1899,13 @@ mod tests {
                     "V2LegalMask S_3 mismatch at step {step_idx} perm {perm:?}"
                 );
                 let obs_p = V2EntityObs::encode(&ks_p, 0, rw, alpha, false);
-                let ora_p = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(&ks_p, 0));
+                let ora_p = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks_p, 0));
+                // Encoding-level exact S_3 equivariance check!
+                assert_eq!(
+                    ora_p,
+                    permute_v2_oracle_obs_s3(&ref_oras[step_idx], perm),
+                    "V2OracleObs encoding S_3 mismatch at step {step_idx} perm {perm:?}"
+                );
                 let out_p = engine.v2_forward_with_ring(
                     &mut ring_p,
                     &obs_p,
@@ -1764,20 +1929,26 @@ mod tests {
                         "Gate 2 S_3 violation on V2 policy_logits[{a}] step={step_idx} perm={perm:?}: diff={dl}"
                     );
                     assert!((perm_probs[a] - out_p.probs[a]).abs() < 1e-5);
-                    for r in 0..4 {
-                        let dq = (perm_q[a][r] - oq_p.q_actions[a][r]).abs();
-                        assert!(
-                            dq < 1e-5,
-                            "Gate 2 S_3 violation on Q_oracle[{a}][{r}] step={step_idx} perm={perm:?}: diff={dq}"
-                        );
+                    for rel in 0..4 {
+                        for r in 0..4 {
+                            let dq = (perm_q[a][rel][r] - oq_p.q_actions[a][rel][r]).abs();
+                            assert!(
+                                dq < 1e-5,
+                                "Gate 2 S_3 violation on Q_oracle[{a}][{rel}][{r}] step={step_idx} perm={perm:?}: diff={dq}"
+                            );
+                        }
                     }
                 }
                 for r in 0..4 {
                     assert!((ref_out.v_dp[r] - out_p.v_dp[r]).abs() < 1e-5);
-                    assert!(
-                        (ref_out.oracle_q.as_ref().unwrap().v_base[r] - oq_p.v_base[r]).abs()
-                            < 1e-5
-                    );
+                    for rel in 0..4 {
+                        assert!(
+                            (ref_out.oracle_q.as_ref().unwrap().v_base[rel][r]
+                                - oq_p.v_base[rel][r])
+                                .abs()
+                                < 1e-5
+                        );
+                    }
                 }
                 for c in 0..V2_ENDING_CLASSES {
                     assert!((ref_out.ending_probs[c] - out_p.ending_probs[c]).abs() < 1e-5);
@@ -1806,7 +1977,7 @@ mod tests {
             let ks3_p = permute_kyoku_state_s3(&ks3, perm);
             let mask3_p = ks3_p.legal_v2_actions(0);
             let obs3_p = V2EntityObs::encode(&ks3_p, 0, rw, alpha, false);
-            let ora3_p = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(&ks3_p, 0));
+            let ora3_p = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks3_p, 0));
             let mut probe_p = ring_p.probe();
             let out3_p =
                 engine.v2_probe_with_ring(&mut probe_p, &obs3_p, Some(&ora3_p), mask3_p, rw);
@@ -1869,14 +2040,14 @@ mod tests {
                     assert_eq!(t3.data[3], t4.data[3]);
                 }
                 "ftt.q_oracle.a_global.weight" => {
-                    assert_eq!(&t3.data[0..8 * od], &t4.data[0..8 * od]);
-                    assert!(t3.data[8 * od..12 * od].iter().all(|&v| v == 0.0));
-                    assert_eq!(&t3.data[12 * od..16 * od], &t4.data[12 * od..16 * od]);
+                    assert_eq!(&t3.data[0..32 * od], &t4.data[0..32 * od]);
+                    assert!(t3.data[32 * od..48 * od].iter().all(|&v| v == 0.0));
+                    assert_eq!(&t3.data[48 * od..64 * od], &t4.data[48 * od..64 * od]);
                 }
                 "ftt.q_oracle.a_global.bias" => {
-                    assert_eq!(&t3.data[0..8], &t4.data[0..8]);
-                    assert_eq!(&t3.data[8..12], &[0.0; 4]);
-                    assert_eq!(&t3.data[12..16], &t4.data[12..16]);
+                    assert_eq!(&t3.data[0..32], &t4.data[0..32]);
+                    assert_eq!(&t3.data[32..48], &[0.0; 16]);
+                    assert_eq!(&t3.data[48..64], &t4.data[48..64]);
                 }
                 _ => assert_eq!(
                     t3.data, t4.data,
@@ -1969,10 +2140,55 @@ mod tests {
         for ks in [&ks0, &ks1] {
             let mask = ks.legal_v2_actions(0);
             let obs = V2EntityObs::encode(ks, 0, rw, alpha, false);
-            let ora = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(ks, 0));
+            let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, 0));
             let out = engine.v2_forward_with_ring(&mut ring_ref, &obs, Some(&ora), mask, rw, true);
+
+            // Gate 2 Sanma active-[0..3] zero-sum and `rank = 3` / `rel = 3` strict 0.0 assertions!
+            assert_eq!(out.v_dp[3], 0.0, "Sanma pub_value rank=3 must be strictly 0.0");
+            assert!(out.v_dp[0..3].iter().sum::<f32>().abs() < 1e-5);
+            let oq = out.oracle_q.as_ref().unwrap();
+            for rel in 0..3 {
+                assert_eq!(oq.v_base[rel][3], 0.0);
+                assert!(oq.v_base[rel][0..3].iter().sum::<f32>().abs() < 1e-5);
+            }
+            assert_eq!(oq.v_base[3], [0.0; 4], "Sanma dummy seat rel=3 must be strictly 0.0");
+            for r in 0..3 {
+                let col_sum: f32 = (0..3).map(|rel| oq.v_base[rel][r]).sum();
+                assert!(col_sum.abs() < 1e-5);
+            }
+            for a in 0..NUM_V2_ACTIONS {
+                assert_eq!(oq.q_actions[a][3], [0.0; 4]);
+                for rel in 0..3 {
+                    assert_eq!(oq.q_actions[a][rel][3], 0.0);
+                }
+            }
             ref_outs.push((mask, out));
         }
+
+        // Verify `ora_seat_proj(bias=false)` dummy seat `rel = 3` (`ora.global[48..72]`) strict zero leak!
+        {
+            let mask0 = ks0.legal_v2_actions(0);
+            let obs0 = V2EntityObs::encode(&ks0, 0, rw, alpha, false);
+            let mut ora_poison = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks0, 0));
+            for g in &mut ora_poison.global[48..72] {
+                *g = 999.0;
+            }
+            let mut ring_poison = V2RingHistory::new(engine.config());
+            let out_poison = engine.v2_forward_with_ring(
+                &mut ring_poison,
+                &obs0,
+                Some(&ora_poison),
+                mask0,
+                rw,
+                true,
+            );
+            assert_eq!(
+                out_poison.oracle_q.as_ref().unwrap().v_base,
+                ref_outs[0].1.oracle_q.as_ref().unwrap().v_base,
+                "Sanma dummy seat rel=3 leaked into Q_oracle!"
+            );
+        }
+
         // Verify `682: KITA` raw policy logit on Step 0 equals `+2.5` (from `adapt_4p_to_3p_sanma`)!
         assert!(ref_outs[0].0.contains(V2Action::KITA));
         assert!(
@@ -1984,10 +2200,12 @@ mod tests {
         let mut probe_ref = ring_ref.probe();
         let mask2_ref = ks2.legal_v2_actions(0);
         let obs2_ref = V2EntityObs::encode(&ks2, 0, rw, alpha, false);
-        let ora2_ref = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(&ks2, 0));
+        let ora2_ref = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks2, 0));
         let out2_ref =
             engine.v2_probe_with_ring(&mut probe_ref, &obs2_ref, Some(&ora2_ref), mask2_ref, rw);
         let tbl_ref = engine.v2_forward_table_values(&[table_obs_of(&ks2, 0)], &[rw])[0];
+        assert_eq!(tbl_ref[3], 0.0, "Sanma TableValueHead rank=3 must be strictly 0.0");
+        assert!(tbl_ref[0..3].iter().sum::<f32>().abs() < 1e-5);
 
         for perm in S2_SANMA_PERMUTATIONS {
             let mut ring_p = V2RingHistory::new(engine.config());
@@ -1996,7 +2214,7 @@ mod tests {
                 let mask_p = ks_p.legal_v2_actions(0);
                 assert_eq!(mask_p, ref_outs[step_idx].0.permute_suit(&perm));
                 let obs_p = V2EntityObs::encode(&ks_p, 0, rw, alpha, false);
-                let ora_p = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(&ks_p, 0));
+                let ora_p = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks_p, 0));
                 let out_p = engine.v2_forward_with_ring(
                     &mut ring_p,
                     &obs_p,
@@ -2020,20 +2238,26 @@ mod tests {
                         "Sanma S_2 violation on policy_logits[{a}] step={step_idx} perm={perm:?}: diff={dl}"
                     );
                     assert!((perm_probs[a] - out_p.probs[a]).abs() < 1e-5);
-                    for r in 0..4 {
-                        let dq = (perm_q[a][r] - oq_p.q_actions[a][r]).abs();
-                        assert!(
-                            dq < 1e-5,
-                            "Sanma S_2 violation on Q_oracle[{a}][{r}] step={step_idx} perm={perm:?}: diff={dq}"
-                        );
+                    for rel in 0..4 {
+                        for r in 0..4 {
+                            let dq = (perm_q[a][rel][r] - oq_p.q_actions[a][rel][r]).abs();
+                            assert!(
+                                dq < 1e-5,
+                                "Sanma S_2 violation on Q_oracle[{a}][{rel}][{r}] step={step_idx} perm={perm:?}: diff={dq}"
+                            );
+                        }
                     }
                 }
                 for r in 0..4 {
                     assert!((ref_out.v_dp[r] - out_p.v_dp[r]).abs() < 1e-5);
-                    assert!(
-                        (ref_out.oracle_q.as_ref().unwrap().v_base[r] - oq_p.v_base[r]).abs()
-                            < 1e-5
-                    );
+                    for rel in 0..4 {
+                        assert!(
+                            (ref_out.oracle_q.as_ref().unwrap().v_base[rel][r]
+                                - oq_p.v_base[rel][r])
+                                .abs()
+                                < 1e-5
+                        );
+                    }
                 }
                 for opp in 0..3 {
                     for t in 0..34 {
@@ -2049,7 +2273,7 @@ mod tests {
             let ks2_p = permute_kyoku_state_s3(&ks2, perm);
             let mask2_p = ks2_p.legal_v2_actions(0);
             let obs2_p = V2EntityObs::encode(&ks2_p, 0, rw, alpha, false);
-            let ora2_p = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(&ks2_p, 0));
+            let ora2_p = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks2_p, 0));
             let mut probe_p = ring_p.probe();
             let out2_p =
                 engine.v2_probe_with_ring(&mut probe_p, &obs2_p, Some(&ora2_p), mask2_p, rw);
@@ -2105,7 +2329,7 @@ mod tests {
                 0.003 * (step as f32 + 1.0),
                 false,
             ));
-            oras_a.push(HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(
+            oras_a.push(V2OracleObs::encode(V2OracleHandsView::from_kyoku(
                 &ksa, ksa.oya,
             )));
             masks_a.push(ma);
@@ -2122,7 +2346,7 @@ mod tests {
                 0.012 * (step as f32 + 1.0),
                 false,
             ));
-            oras_b.push(HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(
+            oras_b.push(V2OracleObs::encode(V2OracleHandsView::from_kyoku(
                 &ksb, ksb.oya,
             )));
             masks_b.push(mb);
@@ -2214,21 +2438,29 @@ mod tests {
                             - commit_out[bi].policy_logits[a])
                             .abs();
                         assert!(
-                            diff < 1e-4,
-                            "Gate 1 {bname} step={step} bi={bi} action={a} logit parity error: {diff}"
+                            diff < 1e-5,
+                            "Gate 2 {bname} step={step} bi={bi} action={a} logit parity error: {diff}"
                         );
-                        let d_q = (ref_pool_outs[step][bi].oracle_q.as_ref().unwrap().q_actions[a]
-                            [0]
-                            - commit_out[bi].oracle_q.as_ref().unwrap().q_actions[a][0])
-                            .abs();
-                        assert!(
-                            d_q < 1e-4,
-                            "Gate 1 {bname} step={step} bi={bi} action={a} Q_oracle parity error: {d_q}"
-                        );
+                        for rel in 0..4 {
+                            for r in 0..4 {
+                                let d_q = (ref_pool_outs[step][bi]
+                                    .oracle_q
+                                    .as_ref()
+                                    .unwrap()
+                                    .q_actions[a][rel][r]
+                                    - commit_out[bi].oracle_q.as_ref().unwrap().q_actions[a][rel]
+                                        [r])
+                                    .abs();
+                                assert!(
+                                    d_q < 1e-5,
+                                    "Gate 2 {bname} step={step} bi={bi} action={a} rel={rel} r={r} Q_oracle parity error: {d_q}"
+                                );
+                            }
+                        }
                     }
                     for r in 0..4 {
                         assert!(
-                            (ref_pool_outs[step][bi].v_dp[r] - commit_out[bi].v_dp[r]).abs() < 1e-4
+                            (ref_pool_outs[step][bi].v_dp[r] - commit_out[bi].v_dp[r]).abs() < 1e-5
                         );
                     }
                     for opp in 0..3 {
@@ -2237,7 +2469,7 @@ mod tests {
                                 (ref_pool_outs[step][bi].opp_wait_probs[opp][t]
                                     - commit_out[bi].opp_wait_probs[opp][t])
                                     .abs()
-                                    < 1e-4
+                                    < 1e-5
                             );
                         }
                     }
@@ -2341,22 +2573,107 @@ mod tests {
                     );
                 }
                 for r in 0..4 {
-                    assert!((seq_eval.pub_v_dp[idx * 4 + r] - ref_o.v_dp[r]).abs() < 1e-4);
-                    assert!(
-                        (seq_eval.q_exec[idx * 4 + r]
-                            - ref_o.oracle_q.as_ref().unwrap().q_actions[act][r])
-                            .abs()
-                            < 1e-4
-                    );
+                    assert!((seq_eval.pub_v_dp[idx * 4 + r] - ref_o.v_dp[r]).abs() < 1e-5);
+                    for rel in 0..4 {
+                        let flat_16 = idx * 16 + rel * 4 + r;
+                        assert!(
+                            (seq_eval.v_base[flat_16]
+                                - ref_o.oracle_q.as_ref().unwrap().v_base[rel][r])
+                                .abs()
+                                < 1e-5
+                        );
+                        assert!(
+                            (seq_eval.q_exec[flat_16]
+                                - ref_o.oracle_q.as_ref().unwrap().q_actions[act][rel][r])
+                                .abs()
+                                < 1e-5
+                        );
+                    }
                 }
             }
         }
 
-        // Gate 3: Build a `V2SeqTrainMicroBatch` and verify:
-        // 1) `freeze_actor = true` Critic warmup freezes ALL Actor/FTT parameters 100% bit-identically!
-        // 2) `Muon` Q/K/V-chunked 5-step Newton-Schulz update matches `muon_newton_schulz_orthogonalize_f32`!
-        // 3) Both Online Sequence Distillation and Soft-VRPO decrease losses with zero NaNs (even under `+200.0` illegal logit),
-        //    and `export_optimizer_state` + `import_optimizer_state` resumes bit-identically!
+        // Gate 2.3: Super-window `ftt_window = 16, T = 40` causal band-mask parity `< 1e-5`
+        // between incremental `V2RingHistory` and C++ `v2_eval_sequences_no_grad` (covering both Actor & 6-layer `Q_oracle`)!
+        {
+            let mut sw_cfg = ModelConfig::tiny_smoke(ModelGeneration::V2);
+            sw_cfg.ftt_window = 16;
+            let mut sw_w = make_nonzero_v2_test_weights(4016);
+            sw_w.config.ftt_window = 16;
+            let _ = sw_cfg;
+            let sw_cpu = InferenceEngine::new_pure_cpu(sw_w.clone());
+            let sw_tr =
+                TrainEngine::new(&sw_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
+                    .unwrap();
+
+            let mut sw_ring = V2RingHistory::new(&sw_w.config);
+            let t_long = 40usize;
+            let mut sw_eval_mb = V2SeqEvalMicroBatch {
+                batch_seqs: 1,
+                max_seq_len: t_long,
+                seq_lens: vec![t_long as i32],
+                delta_w_f32: RankWeights::M_LEAGUE.delta_from_tenhou().to_vec(),
+                ..Default::default()
+            };
+            let mut ring_lps = Vec::with_capacity(t_long);
+            let mut ring_q16 = Vec::with_capacity(t_long);
+            let mut ksw = gs_b.kyoku.clone();
+            for ti in 0..t_long {
+                if ti >= 1 {
+                    ksw.push_public_event(
+                        (ti % 4) as u8,
+                        PublicEventKind::Tedashi,
+                        Tile34((ti % 34) as u8),
+                        false,
+                    );
+                }
+                let m = ksw.legal_v2_actions(ksw.oya);
+                let act = m.first_action().unwrap().index();
+                let a_cur = 0.0024 + (ti as f32 * 0.00003);
+                let fr = V2EntityObs::encode(&ksw, ksw.oya, RankWeights::M_LEAGUE, a_cur, false);
+                let or_obs = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ksw, ksw.oya));
+                let ro_ring = sw_cpu.v2_forward_with_ring(
+                    &mut sw_ring,
+                    &fr,
+                    Some(&or_obs),
+                    m,
+                    RankWeights::M_LEAGUE,
+                    true,
+                );
+                ring_lps.push(ro_ring.masked_log_probs[act]);
+                ring_q16.push(ro_ring.oracle_q.unwrap().q_actions[act]);
+
+                for ent in 0..V2_NUM_ENTITIES {
+                    sw_eval_mb.cells_i16.extend_from_slice(&fr.cells[ent]);
+                    sw_eval_mb.cont_f32.extend_from_slice(&fr.cont[ent]);
+                }
+                sw_eval_mb.alphas_f32.push(fr.alpha);
+                sw_eval_mb.legal_masks_u64.extend_from_slice(&m.0);
+                sw_eval_mb.executed_actions.push(act as i64);
+                sw_eval_mb.ora_sp.extend_from_slice(&or_obs.spatial);
+                sw_eval_mb.ora_gl.extend_from_slice(&or_obs.global);
+            }
+            let sw_seq = sw_tr.v2_eval_sequences_no_grad(&sw_eval_mb);
+            for ti in 0..t_long {
+                let dlp = (sw_seq.exec_log_probs[ti] - ring_lps[ti]).abs();
+                assert!(
+                    dlp < 1e-5,
+                    "T > ftt_window Actor parity failed at t={ti}: diff={dlp}"
+                );
+                for rel in 0..4 {
+                    for r in 0..4 {
+                        let dq =
+                            (sw_seq.q_exec[ti * 16 + rel * 4 + r] - ring_q16[ti][rel][r]).abs();
+                        assert!(
+                            dq < 1e-5,
+                            "T > ftt_window Q_oracle parity failed at t={ti} [{rel}][{r}]: diff={dq}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Gate 3 & Gate 4 core checks on `V2SeqTrainMicroBatch`:
         let bt = b_seq * t_pad;
         let train_mb = V2SeqTrainMicroBatch {
             batch_seqs: b_seq,
@@ -2366,18 +2683,24 @@ mod tests {
             cont_f32: eval_mb.cont_f32.clone(),
             alphas_f32: eval_mb.alphas_f32.clone(),
             delta_w_f32: eval_mb.delta_w_f32.clone(),
+            table_batch_size: 2,
             table_obs_f32: {
                 let mut v = Vec::new();
                 v.extend_from_slice(&tbl_batch[0]);
                 v.extend_from_slice(&tbl_batch[1]);
                 v
             },
+            table_delta_w_f32: eval_mb.delta_w_f32.clone(),
             terminal_v_dp: vec![0.45, 0.05, -0.15, -0.35, -0.30, -0.10, 0.15, 0.25],
             legal_masks_u64: eval_mb.legal_masks_u64.clone(),
             executed_actions: eval_mb.executed_actions.clone(),
             valid_frame_mask: vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.0],
             actor_active_mask: vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.0],
-            target_g4: [0.40f32, 0.10, -0.20, -0.30].repeat(bt),
+            target_g16: [
+                0.40f32, 0.10, -0.20, -0.30, -0.15, 0.25, 0.05, -0.15, -0.10, -0.20, 0.25, 0.05,
+                -0.15, -0.15, -0.10, 0.40,
+            ]
+            .repeat(bt),
             ora_sp: eval_mb.ora_sp.clone(),
             ora_gl: eval_mb.ora_gl.clone(),
             aux_wait_targets: vec![0.0; bt * 3 * 34],
@@ -2387,16 +2710,29 @@ mod tests {
             target_policy_probs: None,
             old_probs: seq_eval.old_probs.clone(),
             old_log_probs: seq_eval.exec_log_probs.clone(),
-            soft_advantages: vec![1.2, -0.8, 0.9, 1.1, -0.7, 0.0],
+            tilde_advantages: vec![1.2, -0.8, 0.9, 1.1, -0.7, 0.0],
         };
+        let denoms = V2GlobalDenoms::from_single_microbatch(&train_mb);
 
-        // (3A) Critic Warmup (`freeze_actor = true`): Actor Master + Actor EMA frozen, Critic Muon + Critic AdamW update!
+        // (3A) Critic Warmup (`CriticWithPubAux` + `v2_update_ema(0.990, false)`):
+        // Actor Master + Actor EMA frozen 100% bit-identically, Critic Muon + Critic AdamW update!
         let pre_critic_w = train_eng.export_weights();
         let pre_critic_ema = train_eng.export_ema_weights();
         train_eng.v2_zero_grad();
-        let cw0 = train_eng.v2_accum_seq_microbatch(&train_mb, 0.18, 1.0, 0.2, 1.0, true);
-        let cw_gn = train_eng.v2_step_muon_adamw(&V2MuonAdamwConfig::critic_warmup());
-        assert!(cw_gn.is_finite() && cw_gn > 0.0);
+        let cw0 = train_eng.v2_accum_seq_microbatch(
+            &train_mb,
+            V2TrainMode::CriticWithPubAux,
+            denoms,
+            0.10,
+            1.0,
+            0.02,
+            1.0,
+            0.2,
+        );
+        let cw_gn = train_eng.v2_step_muon_adamw(&V2MuonAdamwConfig::vrpo_critic_only(2.5e-4));
+        train_eng.v2_update_ema(0.990, false);
+        assert_eq!(cw_gn.actor_grad_norm, 0.0);
+        assert!(cw_gn.critic_grad_norm.is_finite() && cw_gn.critic_grad_norm > 0.0);
         let post_critic_w = train_eng.export_weights();
         let post_critic_ema = train_eng.export_ema_weights();
         assert_eq!(
@@ -2408,7 +2744,7 @@ mod tests {
                 .get("ftt.blocks.0.temporal.qkv.weight")
                 .unwrap()
                 .data,
-            "FTT backbone must remain 100% frozen when freeze_actor = true"
+            "FTT backbone must remain 100% frozen in CriticWithPubAux"
         );
         assert_eq!(
             pre_critic_ema
@@ -2419,12 +2755,12 @@ mod tests {
                 .get("ftt.blocks.0.temporal.qkv.weight")
                 .unwrap()
                 .data,
-            "Actor EMA must remain 100% frozen when freeze_actor = true"
+            "Actor EMA must remain 100% frozen when include_actor = false"
         );
         assert_eq!(
             pre_critic_w.get("ftt.readout.tile.weight").unwrap().data,
             post_critic_w.get("ftt.readout.tile.weight").unwrap().data,
-            "Actor readout must remain 100% frozen when freeze_actor = true"
+            "Actor readout must remain 100% frozen in CriticWithPubAux"
         );
         assert_ne!(
             pre_critic_w
@@ -2435,33 +2771,93 @@ mod tests {
                 .get("ftt.q_oracle.blocks.0.temporal.qkv.weight")
                 .unwrap()
                 .data,
-            "Temporal Q_oracle Muon matrices must actively update during Critic warmup!"
+            "Independent 6-layer Q_oracle Muon matrices must actively update!"
         );
         assert_ne!(
             pre_critic_w.get("ftt.q_oracle.v_fc2.bias").unwrap().data,
             post_critic_w.get("ftt.q_oracle.v_fc2.bias").unwrap().data,
-            "Q_oracle must update during Critic warmup"
+            "Q_oracle must update during CriticWithPubAux"
         );
         assert_ne!(
             pre_critic_w.get("ftt.table_value.fc3.bias").unwrap().data,
             post_critic_w.get("ftt.table_value.fc3.bias").unwrap().data,
-            "TableValueHead must update during Critic warmup"
+            "TableValueHead must update during CriticWithPubAux"
         );
         assert!(cw0.q_oracle_loss.is_finite());
 
-        // (3B) Exact `Muon` Q/K/V Chunked Newton-Schulz Orthogonalization Verification!
-        // Reset optimizer state cleanly on a fresh engine, accumulate 1 microbatch with `max_grad_norm = 1e9`
-        // (no clipping) and `muon_momentum = 0.0` (Wait: with `m_t = mu * 0 + g = g` and Nesterov `g + mu * m_t = (1 + mu) * g`,
-        // scale invariance of Frobenius normalization means `NS((1 + mu) * g) == NS(g)` for ANY `mu >= 0`!),
-        // and verify that `W_after - W_before` on `ftt.blocks.0.temporal.qkv.weight` consists of 3 independently
-        // orthogonalized chunks (`Q`, `K`, `V`), each having Frobenius norm `muon_lr * sqrt(r_chunk * max(r_chunk, c))`!
+        // (3B) Exact `Muon` Q/K/V Chunked FP32 (`match_rms_adamw`) Newton-Schulz Verification
+        // + Gate 4 Per-Block Gradient Checkpointing (`use_checkpointing = true` vs `false`) All-200+-Tensor Parity!
         {
-            let muon_test_eng =
+            let ckpt_eng =
                 TrainEngine::new(&v2_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
                     .unwrap();
-            let w_before = muon_test_eng.export_weights();
-            muon_test_eng.v2_zero_grad();
-            let _ = muon_test_eng.v2_accum_seq_microbatch(&train_mb, 0.18, 1.0, 0.2, 1.0, false);
+            let ref_autograd_eng =
+                TrainEngine::new(&v2_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
+                    .unwrap();
+
+            ckpt_eng.v2_zero_grad();
+            let m_ckpt = ckpt_eng.v2_accum_seq_microbatch_with_ckpt(
+                &train_mb,
+                V2TrainMode::JointSl,
+                denoms,
+                0.10,
+                1.0,
+                0.02,
+                1.0,
+                0.2,
+                true,
+            );
+            ref_autograd_eng.v2_zero_grad();
+            let m_ref = ref_autograd_eng.v2_accum_seq_microbatch_with_ckpt(
+                &train_mb,
+                V2TrainMode::JointSl,
+                denoms,
+                0.10,
+                1.0,
+                0.02,
+                1.0,
+                0.2,
+                false,
+            );
+            assert!((m_ckpt.policy_loss - m_ref.policy_loss).abs() < 1e-5);
+            assert!((m_ckpt.q_oracle_loss - m_ref.q_oracle_loss).abs() < 1e-5);
+
+            let g_ckpt = ckpt_eng.v2_export_grads();
+            let g_ref = ref_autograd_eng.v2_export_grads();
+            assert!(
+                g_ckpt
+                    .get("ftt.cond.fc1.weight")
+                    .unwrap()
+                    .data
+                    .iter()
+                    .any(|&x| x.abs() > 1e-6),
+                "ftt.cond.fc1.weight gradient must be strictly non-zero under non-Tenhou delta_w!"
+            );
+            assert!(
+                g_ckpt
+                    .get("ftt.q_oracle.cond.fc1.weight")
+                    .unwrap()
+                    .data
+                    .iter()
+                    .any(|&x| x.abs() > 1e-6),
+                "ftt.q_oracle.cond.fc1.weight gradient must be strictly non-zero under non-Tenhou delta_w!"
+            );
+            for (tc, tr) in g_ckpt.tensors.iter().zip(g_ref.tensors.iter()) {
+                assert_eq!(tc.name, tr.name);
+                let max_err = tc
+                    .data
+                    .iter()
+                    .zip(tr.data.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err < 1e-5,
+                    "Gate 4 checkpointed vs uncheckpointed gradient mismatch on {}: max_err={max_err}",
+                    tc.name
+                );
+            }
+
+            let w_before = ckpt_eng.export_weights();
             let lr_mu = 1.0e-3f32;
             let cfg_mu = V2MuonAdamwConfig {
                 muon_lr: lr_mu,
@@ -2469,16 +2865,14 @@ mod tests {
                 muon_momentum: 0.95,
                 adamw_actor_lr: 1.0e-4,
                 adamw_critic_lr: 1.0e-4,
-                actor_weight_decay: 0.0,
-                critic_weight_decay: 0.0,
+                actor_weight_decay: 0.01,
+                critic_weight_decay: 0.01,
                 max_grad_norm: 1.0e9,
-                ema_decay: 0.99,
-                freeze_actor: false,
             };
-            let gn = muon_test_eng.v2_step_muon_adamw(&cfg_mu);
-            assert!(gn.is_finite() && gn > 0.0);
-            let w_after = muon_test_eng.export_weights();
-            let optim_st = muon_test_eng.export_optimizer_state();
+            let gn = ckpt_eng.v2_step_muon_adamw(&cfg_mu);
+            assert!(gn.actor_grad_norm > 0.0 && gn.critic_grad_norm > 0.0);
+            let w_after = ckpt_eng.export_weights();
+            let optim_st = ckpt_eng.export_optimizer_state();
 
             let pt_name = "ftt.blocks.0.temporal.qkv.weight";
             let idx_p = w_before
@@ -2488,49 +2882,95 @@ mod tests {
                 .unwrap();
             let wb = &w_before.tensors[idx_p];
             let wa = &w_after.tensors[idx_p];
-            // Step 1 momentum `exp_avg` equals `0.95 * 0 + g = g`!
-            let grad_recorded = &optim_st.exp_avg.tensors[idx_p].data;
+            // Step 1 momentum `exp_avg` equals `0.95 * 0 + (1 - 0.95) * g = 0.05 * g`,
+            // and Nesterov `g.lerp(mom, 0.95) = 0.0975 * g`!
+            let mom_recorded = &optim_st.exp_avg.tensors[idx_p].data;
             let d_in = v2_w.config.d_model;
             let t_q = v2_w.config.temporal_q_dim();
             let t_kv = v2_w.config.temporal_kv_dim();
             let chunks = [(0usize, t_q), (t_q, t_kv), (t_q + t_kv, t_kv)];
 
             for (row_off, rows) in chunks {
-                let g_slice = &grad_recorded[row_off * d_in..(row_off + rows) * d_in];
-                // Nesterov input is `(1 + 0.95) * g_slice`
-                let nesterov_in: Vec<f32> = g_slice.iter().map(|&x| 1.95 * x).collect();
+                let m_slice = &mom_recorded[row_off * d_in..(row_off + rows) * d_in];
+                let nesterov_in: Vec<f32> = m_slice.iter().map(|&m| (0.0975 / 0.05) * m).collect();
                 let ref_ortho = muon_newton_schulz_orthogonalize_f32(&nesterov_in, rows, d_in);
                 for k in 0..(rows * d_in) {
-                    let actual_delta = wb.data[row_off * d_in + k] - wa.data[row_off * d_in + k];
-                    let expected_delta = lr_mu * ref_ortho[k];
+                    let expected_after =
+                        wb.data[row_off * d_in + k] * (1.0 - lr_mu * 0.01) - lr_mu * ref_ortho[k];
+                    let actual_after = wa.data[row_off * d_in + k];
                     assert!(
-                        (actual_delta - expected_delta).abs() < 2e-5,
-                        "Gate 3 Muon Q/K/V chunk ({row_off}..{}) mismatch at {k}: actual={actual_delta} vs expected={expected_delta}",
+                        (actual_after - expected_after).abs() < 1e-5,
+                        "Gate 3 Muon Q/K/V chunk ({row_off}..{}) mismatch at {k}: actual={actual_after} vs expected={expected_after}",
                         row_off + rows
                     );
                 }
             }
-
-            // Also verify fused non-chunked `[t_q + 2*t_kv, d_in]` would have produced a DIFFERENT update!
-            let wrong_fused = muon_newton_schulz_orthogonalize_f32(
-                &grad_recorded.iter().map(|&x| 1.95 * x).collect::<Vec<_>>(),
-                t_q + 2 * t_kv,
-                d_in,
-            );
-            let max_diff_vs_fused = (0..wb.data.len())
-                .map(|k| ((wb.data[k] - wa.data[k]) - lr_mu * wrong_fused[k]).abs())
-                .fold(0.0f32, f32::max);
-            assert!(
-                max_diff_vs_fused > 1e-5,
-                "Q/K/V chunks must be orthogonalized independently, not as a fused matrix!"
-            );
         }
 
-        // (3C) Online Sequence Distillation + `+200.0` illegal logit NaN-immunity + Optimizer State Resume Parity!
+        // (3C) `JointSl` + `+200.0` illegal logit NaN-immunity + `100x` Critic loss Actor step invariance + Optimizer State Resume Parity!
         {
             let mut spike_w = train_eng.export_weights();
-            spike_w.get_mut("ftt.readout.global.bias").unwrap().data[2] = 200.0; // DUMMY (682) is always illegal!
+            spike_w.get_mut("ftt.readout.global.bias").unwrap().data[2] = 200.0; // KITA (682) is illegal in 4P!
             train_eng.import_weights(&spike_w).unwrap();
+
+            let sl_cfg = V2MuonAdamwConfig::stage1_sl(1.5e-3);
+
+            // Verify Gate 4: scaling Critic loss by `100x` in `JointSl` leaves Actor weights 100% bit-identical!
+            {
+                let eng_1x = TrainEngine::new(
+                    &spike_w,
+                    OptimGroupConfig::online_rl(),
+                    use_cuda,
+                    false,
+                    false,
+                )
+                .unwrap();
+                let eng_100x = TrainEngine::new(
+                    &spike_w,
+                    OptimGroupConfig::online_rl(),
+                    use_cuda,
+                    false,
+                    false,
+                )
+                .unwrap();
+                eng_1x.v2_zero_grad();
+                let _ = eng_1x.v2_accum_seq_microbatch(
+                    &train_mb,
+                    V2TrainMode::JointSl,
+                    denoms,
+                    0.10,
+                    1.0,
+                    0.02,
+                    1.0,
+                    0.2,
+                );
+                let gn_1x = eng_1x.v2_step_muon_adamw(&sl_cfg);
+
+                eng_100x.v2_zero_grad();
+                let _ = eng_100x.v2_accum_seq_microbatch(
+                    &train_mb,
+                    V2TrainMode::JointSl,
+                    denoms,
+                    0.10,
+                    1.0,
+                    0.02,
+                    100.0,
+                    0.2,
+                );
+                let gn_100x = eng_100x.v2_step_muon_adamw(&sl_cfg);
+                assert!((gn_1x.actor_grad_norm - gn_100x.actor_grad_norm).abs() < 1e-6);
+                let w_1x = eng_1x.export_weights();
+                let w_100x = eng_100x.export_weights();
+                for (t1, t100) in w_1x.tensors.iter().zip(w_100x.tensors.iter()) {
+                    if JanriWeights::is_v2_actor_param(&t1.name) {
+                        assert_eq!(
+                            t1.data, t100.data,
+                            "Gate 4 failed: 100x Critic loss altered Actor parameter {}!",
+                            t1.name
+                        );
+                    }
+                }
+            }
 
             let mut dist_mb = train_mb.clone();
             let mut t_probs = vec![0.0f32; bt * NUM_V2_ACTIONS];
@@ -2540,30 +2980,45 @@ mod tests {
             }
             dist_mb.target_policy_probs = Some(t_probs);
 
-            let dist_cfg = V2MuonAdamwConfig {
-                muon_lr: 1.5e-3,
-                adamw_actor_lr: 2.0e-3,
-                adamw_critic_lr: 2.0e-3,
-                ..V2MuonAdamwConfig::distill_warmup()
-            };
             train_eng.v2_zero_grad();
-            let dm0 = train_eng.v2_accum_seq_microbatch(&dist_mb, 0.18, 1.0, 0.2, 1.0, false);
-            let gn0 = train_eng.v2_step_muon_adamw(&dist_cfg);
+            let dm0 = train_eng.v2_accum_seq_microbatch(
+                &dist_mb,
+                V2TrainMode::JointSl,
+                denoms,
+                0.10,
+                1.0,
+                0.02,
+                1.0,
+                0.2,
+            );
+            let gn0 = train_eng.v2_step_muon_adamw(&sl_cfg);
             assert!(
-                gn0.is_finite() && gn0 > 0.0,
-                "NaN immunity failed: gn0={gn0}"
+                gn0.actor_grad_norm.is_finite()
+                    && gn0.actor_grad_norm > 0.0
+                    && gn0.critic_grad_norm.is_finite()
+                    && gn0.critic_grad_norm > 0.0,
+                "NaN immunity failed: gn0={gn0:?}"
             );
 
             let mut dm_last = dm0;
             for _ in 0..4 {
                 train_eng.v2_zero_grad();
-                dm_last = train_eng.v2_accum_seq_microbatch(&dist_mb, 0.18, 1.0, 0.2, 1.0, false);
-                let gn = train_eng.v2_step_muon_adamw(&dist_cfg);
-                assert!(gn.is_finite() && gn > 0.0);
+                dm_last = train_eng.v2_accum_seq_microbatch(
+                    &dist_mb,
+                    V2TrainMode::JointSl,
+                    denoms,
+                    0.10,
+                    1.0,
+                    0.02,
+                    1.0,
+                    0.2,
+                );
+                let gn = train_eng.v2_step_muon_adamw(&sl_cfg);
+                assert!(gn.actor_grad_norm.is_finite() && gn.critic_grad_norm.is_finite());
             }
             assert!(
                 dm_last.policy_loss < dm0.policy_loss,
-                "Distillation policy_loss did not decrease: {} -> {}",
+                "JointSl policy_loss did not decrease: {} -> {}",
                 dm0.policy_loss,
                 dm_last.policy_loss
             );
@@ -2587,20 +3042,679 @@ mod tests {
             resumed_eng.import_optimizer_state(&opt_snap).unwrap();
 
             train_eng.v2_zero_grad();
-            let _ = train_eng.v2_accum_seq_microbatch(&dist_mb, 0.18, 1.0, 0.2, 1.0, false);
-            let _ = train_eng.v2_step_muon_adamw(&dist_cfg);
+            let _ = train_eng.v2_accum_seq_microbatch(
+                &dist_mb,
+                V2TrainMode::JointSl,
+                denoms,
+                0.10,
+                1.0,
+                0.02,
+                1.0,
+                0.2,
+            );
+            let _ = train_eng.v2_step_muon_adamw(&sl_cfg);
+            train_eng.v2_update_ema(0.9992, true);
 
             resumed_eng.v2_zero_grad();
-            let _ = resumed_eng.v2_accum_seq_microbatch(&dist_mb, 0.18, 1.0, 0.2, 1.0, false);
-            let _ = resumed_eng.v2_step_muon_adamw(&dist_cfg);
+            let _ = resumed_eng.v2_accum_seq_microbatch(
+                &dist_mb,
+                V2TrainMode::JointSl,
+                denoms,
+                0.10,
+                1.0,
+                0.02,
+                1.0,
+                0.2,
+            );
+            let _ = resumed_eng.v2_step_muon_adamw(&sl_cfg);
+            resumed_eng.v2_update_ema(0.9992, true);
 
             let w_cont = train_eng.export_weights();
             let w_res = resumed_eng.export_weights();
-            for (ta, tb) in w_cont.tensors.iter().zip(w_res.tensors.iter()) {
+            let ema_cont = train_eng.export_ema_weights();
+            let ema_res = resumed_eng.export_ema_weights();
+            for ((ta, tb), (ea, eb)) in w_cont
+                .tensors
+                .iter()
+                .zip(w_res.tensors.iter())
+                .zip(ema_cont.tensors.iter().zip(ema_res.tensors.iter()))
+            {
                 assert_eq!(
                     ta.data, tb.data,
                     "resumed Muon+AdamW drifted from continuous run on {}",
                     ta.name
+                );
+                assert_eq!(
+                    ea.data, eb.data,
+                    "resumed EMA drifted from continuous run on {}",
+                    ea.name
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "libtorch")]
+    #[test]
+    fn test_hotfix_p0_1_dueling_q_oracle_active_off_policy_unbiased_fixed_point() {
+        use janri_core::NUM_V2_ACTIONS;
+        use janri_obs::{
+            V2_ABSENT_CELL, V2_CONT_DIM, V2_MAX_SLOTS, V2_NUM_ENTITIES, V2_ORACLE_GLOBAL_DIM,
+            V2_ORACLE_SPATIAL_CHANNELS,
+        };
+
+        let mut cfg = ModelConfig::tiny_smoke(ModelGeneration::V2);
+        cfg.has_oracle_critic = true;
+        let weights = JanriWeights::init(cfg, 2_026_122_301);
+        let use_cuda = TorchEngine::cuda_is_available();
+        let eng = TrainEngine::new(&weights, OptimGroupConfig::online_rl(), use_cuda, false, false)
+            .unwrap();
+
+        // Sequence of `B = 2` trajectories, `T = 2` frames:
+        // - `t = 0`: ACTIVE 2-action state (`A_legal = {0, 1}`).
+        //   Behavior policy took action `0` (reward `+0.30`) on sample `b = 0` and blunder action `1`
+        //   (reward `-0.30`) on sample `b = 1` (`50% / 50%` behavior mix, empirical mean `0.0`),
+        //   while current evaluation policy `pi_eval` puts `100%` mass (`[1.0, 0.0]`) on action `0`!
+        // - `t = 1`: PASSIVE forced single-action state (`A_legal = {NOOP}`, `actor_active_mask = 0.0`)
+        //   with deterministic target `+0.15`.
+        let b = 2usize;
+        let t_max = 2usize;
+        let bt = b * t_max;
+        let mut cells_i16 = vec![V2_ABSENT_CELL; bt * V2_NUM_ENTITIES * V2_MAX_SLOTS];
+        let mut cont_f32 = vec![0.0f32; bt * V2_NUM_ENTITIES * V2_CONT_DIM];
+        let ora_sp = vec![0.1f32; bt * V2_ORACLE_SPATIAL_CHANNELS * 34];
+        let mut ora_gl = vec![0.0f32; bt * V2_ORACLE_GLOBAL_DIM];
+        for bi in 0..b {
+            let f0 = bi * t_max;
+            let f1 = bi * t_max + 1;
+            cells_i16[f0 * V2_NUM_ENTITIES * V2_MAX_SLOTS] = 0;
+            cont_f32[f0 * V2_NUM_ENTITIES * V2_CONT_DIM] = 1.0;
+            ora_gl[f0 * V2_ORACLE_GLOBAL_DIM] = 0.5;
+
+            cells_i16[f1 * V2_NUM_ENTITIES * V2_MAX_SLOTS] = 1;
+            cont_f32[f1 * V2_NUM_ENTITIES * V2_CONT_DIM + 1] = -1.0;
+            ora_gl[f1 * V2_ORACLE_GLOBAL_DIM + 1] = -0.5;
+        }
+
+        let mut legal_masks_u64 = vec![0u64; bt * 11];
+        let mut old_probs = vec![0.0f32; bt * NUM_V2_ACTIONS];
+        let mut executed_actions = vec![0i64; bt];
+        let valid_frame_mask = vec![1.0f32; bt];
+        let mut actor_active_mask = vec![0.0f32; bt];
+        let mut target_g16 = vec![0.0f32; bt * 16];
+
+        let set_zero_sum_g16 = |dst: &mut [f32], val: f32| {
+            dst[0] = val;
+            dst[1] = -val;
+            dst[4] = -val;
+            dst[5] = val;
+        };
+
+        for bi in 0..b {
+            let f0 = bi * t_max;
+            legal_masks_u64[f0 * 11] = 0b11;
+            old_probs[f0 * NUM_V2_ACTIONS] = 1.0; // `pi_eval(a_0) = 1.0, pi_eval(a_1) = 0.0`
+            actor_active_mask[f0] = 1.0;
+            if bi == 0 {
+                executed_actions[f0] = 0;
+                set_zero_sum_g16(&mut target_g16[f0 * 16..(f0 + 1) * 16], 0.30);
+            } else {
+                executed_actions[f0] = 1;
+                set_zero_sum_g16(&mut target_g16[f0 * 16..(f0 + 1) * 16], -0.30);
+            }
+
+            let f1 = bi * t_max + 1;
+            let noop = janri_core::V2Action::NOOP.index();
+            legal_masks_u64[f1 * 11 + (noop >> 6)] = 1u64 << (noop & 63);
+            old_probs[f1 * NUM_V2_ACTIONS + noop] = 1.0;
+            executed_actions[f1] = noop as i64;
+            actor_active_mask[f1] = 0.0;
+            set_zero_sum_g16(&mut target_g16[f1 * 16..(f1 + 1) * 16], 0.15);
+        }
+
+        let mb = V2SeqTrainMicroBatch {
+            batch_seqs: b,
+            max_seq_len: t_max,
+            seq_lens: vec![t_max as i32; b],
+            cells_i16,
+            cont_f32,
+            alphas_f32: vec![V2_DEFAULT_EVAL_ALPHA; bt],
+            delta_w_f32: vec![0.0f32; b * 4],
+            legal_masks_u64,
+            executed_actions,
+            valid_frame_mask,
+            actor_active_mask,
+            target_g16,
+            ora_sp: ora_sp.clone(),
+            ora_gl: ora_gl.clone(),
+            aux_wait_targets: vec![0.0f32; bt * 3 * 34],
+            aux_own_targets: vec![0.0f32; bt * 3 * 34],
+            aux_danger_targets: vec![0.0f32; bt * 3 * 34],
+            ending_targets: vec![0i64; b],
+            target_policy_probs: None,
+            old_probs,
+            old_log_probs: vec![0.0f32; bt],
+            tilde_advantages: vec![0.0f32; bt],
+            table_batch_size: 1,
+            table_obs_f32: vec![0.0f32; TABLE_OBS_DIM],
+            table_delta_w_f32: vec![0.0f32; 4],
+            terminal_v_dp: vec![0.0f32; 4],
+        };
+        let denoms = V2GlobalDenoms::from_single_microbatch(&mb);
+        let mut critic_cfg = V2MuonAdamwConfig::vrpo_critic_only(4e-3);
+        critic_cfg.critic_weight_decay = 0.0;
+
+        for _ in 0..160 {
+            eng.v2_zero_grad();
+            let _ = eng.v2_accum_seq_microbatch(
+                &mb,
+                V2TrainMode::CriticOnlyNoAux,
+                denoms,
+                0.10,
+                1.0,
+                0.02,
+                1.0,
+                0.0,
+            );
+            let _ = eng.v2_step_muon_adamw(&critic_cfg);
+        }
+
+        // Force Actor readout logits to `pi_eval = [1.0, 0.0]` and inspect `V_base` & `Q_exec`!
+        let mut trained_w = eng.export_weights();
+        for pt in &mut trained_w.tensors {
+            if pt.name == "ftt.readout.tile.weight" || pt.name == "ftt.readout.global.weight" {
+                pt.data.fill(0.0);
+            } else if pt.name == "ftt.readout.tile.bias" {
+                pt.data.fill(-20.0);
+                pt.data[0] = 20.0;
+            }
+        }
+        let check_eng = TrainEngine::new(
+            &trained_w,
+            OptimGroupConfig::online_rl(),
+            use_cuda,
+            false,
+            false,
+        )
+        .unwrap();
+        let eval_mb = V2SeqEvalMicroBatch {
+            batch_seqs: b,
+            max_seq_len: t_max,
+            seq_lens: vec![t_max as i32; b],
+            cells_i16: mb.cells_i16.clone(),
+            cont_f32: mb.cont_f32.clone(),
+            alphas_f32: mb.alphas_f32.clone(),
+            delta_w_f32: mb.delta_w_f32.clone(),
+            legal_masks_u64: mb.legal_masks_u64.clone(),
+            executed_actions: mb.executed_actions.clone(),
+            ora_sp,
+            ora_gl,
+        };
+        let ev = check_eng.v2_eval_sequences_no_grad(&eval_mb);
+        let v_base_active = ev.v_base[0];
+        let q_opt_a0 = ev.q_exec[0];
+        let q_blunder_a1 = ev.q_exec[2 * 16];
+        let v_base_passive = ev.v_base[16];
+
+        assert!(
+            (q_opt_a0 - 0.30).abs() < 0.015 && (v_base_active - 0.30).abs() < 0.015,
+            "Active off-policy Dueling Q_oracle biased! Expected V_base=Q(s,a*)=+0.30 (unbiased; old code pulled to +0.24), got V_base={v_base_active:.4}, Q(s,a0)={q_opt_a0:.4}"
+        );
+        assert!(
+            (q_blunder_a1 - (-0.30)).abs() < 0.015,
+            "Expected Q(s, blunder a1)=-0.30, got {q_blunder_a1:.4}"
+        );
+        assert!(
+            (v_base_passive - 0.15).abs() < 0.015,
+            "Passive forced-frame V_base anchor failed! Expected +0.15, got {v_base_passive:.4}"
+        );
+    }
+
+    #[cfg(feature = "libtorch")]
+    #[test]
+    fn test_hotfix_p0_3_cuda_bf16_fp32_6layer_residual_relu2_and_ring_pool_parity() {
+        use janri_core::{GameState, NUM_V2_ACTIONS, RulesetConfig, V2Action, V2TableStepper};
+        use janri_obs::{V2_ORACLE_GLOBAL_DIM, V2_ORACLE_SPATIAL_CHANNELS};
+
+        if !TorchEngine::cuda_is_available() {
+            return;
+        }
+
+        // Full 6-layer depth (`36` sublayers across Actor + 6-layer `Q_oracle`) with `d = 128` for fast CI execution!
+        let mut cfg = ModelConfig::tiny_smoke(ModelGeneration::V2);
+        cfg.num_layers = 6;
+        cfg.oracle_layers = 6;
+        cfg.d_model = 128;
+        cfg.num_heads = 4;
+        cfg.ffn_dim = 384;
+        cfg.ftt_temporal_heads = 4;
+        cfg.ftt_temporal_kv_heads = 2;
+        cfg.oracle_dim = 128;
+        cfg.oracle_heads = 4;
+        cfg.oracle_temporal_heads = 4;
+        cfg.oracle_temporal_kv_heads = 2;
+        cfg.oracle_ffn_dim = 384;
+        cfg.has_oracle_critic = true;
+
+        let weights = JanriWeights::init(cfg, 2_026_122_303);
+
+        // 1. Incremental `RingHistory` vs `RingPool` (`import_slot` + `clone_slots` + `forward_batch`) under CUDA BF16 & FP32
+        let eng_fp32 = InferenceEngine::from_weights(weights.clone(), true, false).unwrap();
+        let eng_bf16 = InferenceEngine::from_weights(weights.clone(), true, true).unwrap();
+
+        let mut gs = GameState::new(RulesetConfig::tenhou_hanchan(), 9901);
+        let mut stepper = V2TableStepper::new_all_v2(&gs.kyoku);
+        let mut ring_fp32 = eng_fp32.v2_new_ring();
+        let mut ring_bf16 = eng_bf16.v2_new_ring();
+
+        for step_idx in 0..8 {
+            let pending = stepper.pending_v2_frames_mask();
+            if pending == 0 {
+                break;
+            }
+            let dmk = stepper.is_awaiting_daiminkan_noop();
+            let mut acts = [None; 4];
+            for s in 0..4u8 {
+                if (pending & (1u8 << s)) == 0 {
+                    continue;
+                }
+                let mask = stepper.pending_v2_legal_mask(&gs.kyoku, s);
+                if s == 0 {
+                    let obs = V2EntityObs::encode(
+                        &gs.kyoku,
+                        0,
+                        RankWeights::TENHOU,
+                        V2_DEFAULT_EVAL_ALPHA,
+                        dmk,
+                    );
+                    let ora =
+                        V2OracleObs::encode(janri_obs::V2OracleHandsView::from_kyoku(&gs.kyoku, 0));
+                    if step_idx == 4 {
+                        eng_bf16.v2_pool_import_slot(0, &ring_bf16);
+                        eng_bf16.v2_pool_clone_slots(&[0], &[3]);
+                        let pool_outs = eng_bf16.v2_pool_forward_batch(
+                            &[0, 3],
+                            true,
+                            &[obs, obs],
+                            Some(&[ora.clone(), ora.clone()]),
+                            &[mask, mask],
+                            &[RankWeights::TENHOU, RankWeights::TENHOU],
+                        );
+                        let out_b = eng_bf16.v2_forward_with_ring(
+                            &mut ring_bf16,
+                            &obs,
+                            Some(&ora),
+                            mask,
+                            RankWeights::TENHOU,
+                            true,
+                        );
+                        let out_f = eng_fp32.v2_forward_with_ring(
+                            &mut ring_fp32,
+                            &obs,
+                            Some(&ora),
+                            mask,
+                            RankWeights::TENHOU,
+                            true,
+                        );
+                        for act in mask.iter() {
+                            let ai = act.index();
+                            assert!(
+                                (pool_outs[0].policy_logits[ai] - out_b.policy_logits[ai]).abs()
+                                    < 1e-4
+                                    && (pool_outs[1].policy_logits[ai] - out_b.policy_logits[ai])
+                                        .abs()
+                                        < 1e-4,
+                                "BF16 RingPool clone/import diverged from v2_forward_with_ring"
+                            );
+                            assert!(
+                                (out_b.probs[ai] - out_f.probs[ai]).abs() < 0.02,
+                                "6-layer BF16 vs FP32 probability drift too large at action {ai}: {} vs {}",
+                                out_b.probs[ai],
+                                out_f.probs[ai]
+                            );
+                        }
+                        acts[0] = Some(out_b.greedy_action(mask));
+                    } else {
+                        let out_f = eng_fp32.v2_forward_with_ring(
+                            &mut ring_fp32,
+                            &obs,
+                            Some(&ora),
+                            mask,
+                            RankWeights::TENHOU,
+                            true,
+                        );
+                        let out_b = eng_bf16.v2_forward_with_ring(
+                            &mut ring_bf16,
+                            &obs,
+                            Some(&ora),
+                            mask,
+                            RankWeights::TENHOU,
+                            true,
+                        );
+                        for act in mask.iter() {
+                            let ai = act.index();
+                            assert!(
+                                out_b.policy_logits[ai].is_finite()
+                                    && (out_b.probs[ai] - out_f.probs[ai]).abs() < 0.02
+                            );
+                        }
+                        acts[0] = Some(out_b.greedy_action(mask));
+                    }
+                } else {
+                    acts[s as usize] = mask.first_action();
+                }
+            }
+            for s in 0..4u8 {
+                if let Some(a) = acts[s as usize]
+                    && a == V2Action::NOOP
+                    && (dmk
+                        || matches!(gs.kyoku.phase, janri_core::DecisionPhase::MeldDiscard { actor } if actor != s))
+                {
+                    let _ = stepper.submit_v2_action(&mut gs.kyoku, s, a);
+                    acts[s as usize] = None;
+                }
+            }
+            for s in 0..4u8 {
+                if let Some(a) = acts[s as usize] {
+                    let _ = stepper.submit_v2_action(&mut gs.kyoku, s, a);
+                }
+            }
+        }
+
+        // 2. Sequence Forward + Checkpointed Backward under CUDA BF16 vs CUDA FP32 across all 3 V2TrainModes
+        let tr_fp32 =
+            TrainEngine::new(&weights, OptimGroupConfig::online_rl(), true, false, false).unwrap();
+        let tr_bf16 =
+            TrainEngine::new(&weights, OptimGroupConfig::online_rl(), true, true, false).unwrap();
+
+        let b = 2usize;
+        let t_max = 4usize;
+        let bt = b * t_max;
+        let mut legal_masks_u64 = vec![0u64; bt * 11];
+        let mut target_policy_probs = vec![0.0f32; bt * NUM_V2_ACTIONS];
+        let mut old_probs = vec![0.0f32; bt * NUM_V2_ACTIONS];
+        for fi in 0..bt {
+            legal_masks_u64[fi * 11] = 0b111;
+            target_policy_probs[fi * NUM_V2_ACTIONS] = 0.5;
+            target_policy_probs[fi * NUM_V2_ACTIONS + 1] = 0.3;
+            target_policy_probs[fi * NUM_V2_ACTIONS + 2] = 0.2;
+            old_probs[fi * NUM_V2_ACTIONS] = 0.4;
+            old_probs[fi * NUM_V2_ACTIONS + 1] = 0.35;
+            old_probs[fi * NUM_V2_ACTIONS + 2] = 0.25;
+        }
+
+        let mb = V2SeqTrainMicroBatch {
+            batch_seqs: b,
+            max_seq_len: t_max,
+            seq_lens: vec![t_max as i32; b],
+            cells_i16: vec![0i16; bt * janri_obs::V2_NUM_ENTITIES * janri_obs::V2_MAX_SLOTS],
+            cont_f32: vec![0.25f32; bt * janri_obs::V2_NUM_ENTITIES * janri_obs::V2_CONT_DIM],
+            alphas_f32: vec![V2_DEFAULT_EVAL_ALPHA; bt],
+            delta_w_f32: vec![0.0f32; b * 4],
+            legal_masks_u64,
+            executed_actions: vec![0i64; bt],
+            valid_frame_mask: vec![1.0f32; bt],
+            actor_active_mask: vec![1.0f32; bt],
+            target_g16: vec![0.0f32; bt * 16],
+            ora_sp: vec![0.15f32; bt * V2_ORACLE_SPATIAL_CHANNELS * 34],
+            ora_gl: vec![0.1f32; bt * V2_ORACLE_GLOBAL_DIM],
+            aux_wait_targets: vec![0.0f32; bt * 3 * 34],
+            aux_own_targets: vec![0.0f32; bt * 3 * 34],
+            aux_danger_targets: vec![0.0f32; bt * 3 * 34],
+            ending_targets: vec![0i64; b],
+            target_policy_probs: Some(target_policy_probs),
+            old_probs,
+            old_log_probs: vec![-0.916_290_7f32; bt],
+            tilde_advantages: vec![0.75f32; bt],
+            table_batch_size: b,
+            table_obs_f32: vec![0.05f32; b * TABLE_OBS_DIM],
+            table_delta_w_f32: vec![0.0f32; b * 4],
+            terminal_v_dp: vec![0.0f32; b * 4],
+        };
+        let denoms = V2GlobalDenoms::from_single_microbatch(&mb);
+
+        for mode in [
+            V2TrainMode::JointSl,
+            V2TrainMode::ActorOnly,
+            V2TrainMode::CriticWithPubAux,
+        ] {
+            tr_fp32.v2_zero_grad();
+            tr_bf16.v2_zero_grad();
+            let mf =
+                tr_fp32.v2_accum_seq_microbatch(&mb, mode, denoms, 0.10, 1.0, 0.02, 1.0, 0.05);
+            let mb16 =
+                tr_bf16.v2_accum_seq_microbatch(&mb, mode, denoms, 0.10, 1.0, 0.02, 1.0, 0.05);
+            assert!(
+                (mf.policy_loss - mb16.policy_loss).abs() < 1e-2
+                    && (mf.q_oracle_loss - mb16.q_oracle_loss).abs() < 1e-2,
+                "6-layer BF16 vs FP32 loss mismatch in {mode:?}: {mf:?} vs {mb16:?}"
+            );
+            let opt = V2MuonAdamwConfig::stage1_sl(0.0);
+            let gnf = tr_fp32.v2_step_muon_adamw(&opt);
+            let gnb = tr_bf16.v2_step_muon_adamw(&opt);
+            assert!(
+                gnf.is_finite() && gnb.is_finite(),
+                "Non-finite grad norms in {mode:?}: fp32={gnf:?}, bf16={gnb:?}"
+            );
+            if mode != V2TrainMode::CriticWithPubAux {
+                let rel_a = (gnf.actor_grad_norm - gnb.actor_grad_norm).abs()
+                    / gnf.actor_grad_norm.max(1e-4);
+                assert!(
+                    rel_a < 0.05,
+                    "6-layer BF16 Actor grad_norm drifted from FP32 in {mode:?}: {} vs {}",
+                    gnf.actor_grad_norm,
+                    gnb.actor_grad_norm
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_hotfix_m2_sanma_spatial_ghost_entities_zero_leak_and_s2_equivariance() {
+        use janri_core::{GameState, RulesetConfig, V2Action, V2DecodedAction};
+        use janri_obs::{
+            V2_ORACLE_SPATIAL_CHANNELS, V2OracleHandsView, permute_tile34, permute_v2_oracle_obs_s3,
+        };
+
+        let mut cfg = ModelConfig::tiny_smoke(ModelGeneration::V2);
+        cfg.num_players = 3;
+        cfg.has_oracle_critic = true;
+        let weights = JanriWeights::init(cfg, 2_026_122_304);
+
+        let gs = GameState::new(RulesetConfig::tenhou_sanma_hanchan(), 4242);
+        let mask = gs.kyoku.legal_v2_actions(0);
+        let clean_obs = V2EntityObs::encode(
+            &gs.kyoku,
+            0,
+            RankWeights::TENHOU_SANMA,
+            V2_DEFAULT_EVAL_ALPHA,
+            false,
+        );
+        let clean_ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&gs.kyoku, 0));
+
+        // Poison ALL 8 dead ghost entities in 3P Sanma: `1..=7` (`2m..8m`) AND `37` (dummy 4th seat)!
+        let mut poisoned_obs = clean_obs;
+        for dead_ent in [1usize, 2, 3, 4, 5, 6, 7, 37] {
+            poisoned_obs.cont[dead_ent] = [999.0f32; 16];
+            poisoned_obs.cells[dead_ent][0] = 0;
+        }
+        let mut poisoned_ora = clean_ora.clone();
+        for dead_tile in 1..=7usize {
+            for ch in 0..V2_ORACLE_SPATIAL_CHANNELS {
+                poisoned_ora.spatial[ch * 34 + dead_tile] = 777.0;
+            }
+        }
+
+        // 1. PureCpuEngine: exact 0-ULP ghost-column isolation + `< 1e-5` `$S_2$` equivariance!
+        let cpu_eng = InferenceEngine::new_pure_cpu(weights.clone());
+        let mut r_clean = cpu_eng.v2_new_ring();
+        let mut r_poison = cpu_eng.v2_new_ring();
+        let out_clean = cpu_eng.v2_forward_with_ring(
+            &mut r_clean,
+            &clean_obs,
+            Some(&clean_ora),
+            mask,
+            RankWeights::TENHOU_SANMA,
+            true,
+        );
+        let out_poison = cpu_eng.v2_forward_with_ring(
+            &mut r_poison,
+            &poisoned_obs,
+            Some(&poisoned_ora),
+            mask,
+            RankWeights::TENHOU_SANMA,
+            true,
+        );
+        for act in mask.iter() {
+            let ai = act.index();
+            assert_eq!(
+                out_clean.policy_logits[ai].to_bits(),
+                out_poison.policy_logits[ai].to_bits(),
+                "Sanma ghost entities leaked into PureCpu Actor logit at legal action {ai}"
+            );
+            let qa_c = out_clean.oracle_q.as_ref().unwrap().q_actions[ai];
+            let qa_p = out_poison.oracle_q.as_ref().unwrap().q_actions[ai];
+            for (row_c, row_p) in qa_c.iter().take(3).zip(qa_p.iter().take(3)) {
+                for (&vc, &vp) in row_c.iter().take(3).zip(row_p.iter().take(3)) {
+                    assert_eq!(
+                        vc.to_bits(),
+                        vp.to_bits(),
+                        "Sanma ghost entities leaked into PureCpu Q_oracle at action {ai}"
+                    );
+                }
+            }
+        }
+        assert_eq!(out_clean.v_dp, out_poison.v_dp);
+        let rp = out_clean.rank_probabilities_for_players(3);
+        assert_eq!(rp[3], 0.0);
+        assert!((rp[0] + rp[1] + rp[2] - 1.0).abs() < 1e-6);
+
+        // Verify `$S_2$` Pinzu <-> Souzu (`[0, 2, 1]`) equivariance under the new Sanma spatial mask!
+        let perm = [0usize, 2, 1];
+        let mut perm_obs = clean_obs;
+        for t in 0..27 {
+            let dst = permute_tile34(t, perm);
+            perm_obs.cells[dst] = clean_obs.cells[t];
+            perm_obs.cont[dst] = clean_obs.cont[t];
+        }
+        let perm_ora = permute_v2_oracle_obs_s3(&clean_ora, perm);
+        let mut perm_mask = janri_core::V2LegalMask::EMPTY;
+        for act in mask.iter() {
+            let mapped = match act.decode().unwrap() {
+                V2DecodedAction::Tile { tile, family } => {
+                    let t_idx = tile.index();
+                    let nt = if t_idx < 27 {
+                        janri_shanten::Tile34(permute_tile34(t_idx, perm) as u8)
+                    } else {
+                        tile
+                    };
+                    V2Action::from_tile_family(nt, family)
+                }
+                _ => act,
+            };
+            perm_mask.set(mapped);
+        }
+        let mut r_perm = cpu_eng.v2_new_ring();
+        let out_perm = cpu_eng.v2_forward_with_ring(
+            &mut r_perm,
+            &perm_obs,
+            Some(&perm_ora),
+            perm_mask,
+            RankWeights::TENHOU_SANMA,
+            true,
+        );
+        for act in mask.iter() {
+            let mapped = match act.decode().unwrap() {
+                V2DecodedAction::Tile { tile, family } => {
+                    let t_idx = tile.index();
+                    let nt = if t_idx < 27 {
+                        janri_shanten::Tile34(permute_tile34(t_idx, perm) as u8)
+                    } else {
+                        tile
+                    };
+                    V2Action::from_tile_family(nt, family)
+                }
+                _ => act,
+            };
+            assert!(
+                (out_clean.policy_logits[act.index()] - out_perm.policy_logits[mapped.index()])
+                    .abs()
+                    < 1e-5,
+                "Sanma S2 equivariance broken at {act:?}"
+            );
+        }
+
+        // 2. TorchEngine (CUDA FP32 if available, else CPU): verify both `RingHistory` AND sequence `v2_eval_sequences_no_grad`!
+        #[cfg(feature = "libtorch")]
+        {
+            let use_cuda = TorchEngine::cuda_is_available();
+            let torch_infer =
+                InferenceEngine::from_weights(weights.clone(), use_cuda, false).unwrap();
+            let mut tr_c = torch_infer.v2_new_ring();
+            let mut tr_p = torch_infer.v2_new_ring();
+            let to_c = torch_infer.v2_forward_with_ring(
+                &mut tr_c,
+                &clean_obs,
+                Some(&clean_ora),
+                mask,
+                RankWeights::TENHOU_SANMA,
+                true,
+            );
+            let to_p = torch_infer.v2_forward_with_ring(
+                &mut tr_p,
+                &poisoned_obs,
+                Some(&poisoned_ora),
+                mask,
+                RankWeights::TENHOU_SANMA,
+                true,
+            );
+            for act in mask.iter() {
+                let ai = act.index();
+                assert!(
+                    (to_c.policy_logits[ai] - to_p.policy_logits[ai]).abs() < 1e-5
+                        && (to_c.policy_logits[ai] - out_clean.policy_logits[ai]).abs() < 1e-4,
+                    "Sanma ghost entities leaked into LibTorch RingHistory at action {ai}"
+                );
+            }
+
+            let tr_seq = TrainEngine::new(
+                &weights,
+                OptimGroupConfig::online_rl(),
+                use_cuda,
+                false,
+                false,
+            )
+            .unwrap();
+            let pack_1 = |o: &V2EntityObs, ora: &V2OracleObs| -> V2SeqEvalMicroBatch {
+                let mut cells_i16 = Vec::with_capacity(39 * 80);
+                let mut cont_f32 = Vec::with_capacity(39 * 16);
+                for ent in 0..39 {
+                    cells_i16.extend_from_slice(&o.cells[ent]);
+                    cont_f32.extend_from_slice(&o.cont[ent]);
+                }
+                V2SeqEvalMicroBatch {
+                    batch_seqs: 1,
+                    max_seq_len: 1,
+                    seq_lens: vec![1],
+                    cells_i16,
+                    cont_f32,
+                    alphas_f32: vec![V2_DEFAULT_EVAL_ALPHA],
+                    delta_w_f32: vec![0.0; 4],
+                    legal_masks_u64: mask.0.to_vec(),
+                    executed_actions: vec![mask.first_action().unwrap().index() as i64],
+                    ora_sp: ora.spatial.to_vec(),
+                    ora_gl: ora.global.to_vec(),
+                }
+            };
+            let seq_c = tr_seq.v2_eval_sequences_no_grad(&pack_1(&clean_obs, &clean_ora));
+            let seq_p = tr_seq.v2_eval_sequences_no_grad(&pack_1(&poisoned_obs, &poisoned_ora));
+            assert!(
+                (seq_c.exec_log_probs[0] - seq_p.exec_log_probs[0]).abs() < 1e-5,
+                "Sanma ghost entities leaked into LibTorch sequence path"
+            );
+            for (&qc, &qp) in seq_c.q_exec.iter().zip(seq_p.q_exec.iter()).take(16) {
+                assert!(
+                    (qc - qp).abs() < 1e-5,
+                    "Sanma ghost entities leaked into LibTorch Q_oracle sequence path"
                 );
             }
         }

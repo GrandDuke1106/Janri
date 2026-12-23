@@ -22,7 +22,7 @@ use janri_core::{
 };
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, ModelGeneration, V2_DEFAULT_EVAL_ALPHA,
-    V2InferenceOutput,
+    V2InferenceOutput, select_v2_greedy_with_gating,
 };
 use janri_obs::{PublicObs, V2EntityObs};
 use janri_search::{PosteriorSearchEngine, SearchConfig};
@@ -2511,15 +2511,17 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                     let mask = tbl.stepper.pending_v2_legal_mask(&tbl.game.kyoku, c_seat);
                     let awaiting_dmk = tbl.stepper.is_awaiting_daiminkan_noop();
                     let sring = tbl.cand_search_ring.as_mut()?;
-                    let res = PosteriorSearchEngine::search_v2_with_ring(
+                    let res = PosteriorSearchEngine::search_v2_with_context(
                         cand_eng,
                         sring,
+                        [None, None, None],
                         &tbl.game.kyoku,
                         c_seat,
                         mask,
                         awaiting_dmk,
                         cand_rw,
                         V2_DEFAULT_EVAL_ALPHA,
+                        cfg.gating,
                         scfg,
                     );
                     Some((
@@ -2668,14 +2670,27 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
             }
             let outs = eng.v2_pool_forward_batch(&rslots, true, &frames, None, &masks, &rws);
             for (r, out) in reqs.into_iter().zip(outs) {
-                if !r.mask.is_forced()
-                    && slots[r.table_idx]
-                        .as_ref()
-                        .is_some_and(|t| t.cand_seat == r.seat)
-                {
-                    cand_nf_inc[r.table_idx] += 1;
-                }
-                chosen_v2_by_tbl[r.table_idx][r.seat as usize] = Some(out.greedy_action(r.mask));
+                let act = if let Some(tbl) = slots[r.table_idx].as_ref() {
+                    let is_cand = tbl.cand_seat == r.seat;
+                    if !r.mask.is_forced() && is_cand {
+                        cand_nf_inc[r.table_idx] += 1;
+                    }
+                    let seat_gating = if is_cand {
+                        cfg.gating
+                    } else {
+                        cfg.anchor_gating
+                    };
+                    select_v2_greedy_with_gating(
+                        &tbl.game.kyoku,
+                        r.seat,
+                        r.mask,
+                        &out,
+                        seat_gating,
+                    )
+                } else {
+                    out.greedy_action(r.mask)
+                };
+                chosen_v2_by_tbl[r.table_idx][r.seat as usize] = Some(act);
             }
         }
 

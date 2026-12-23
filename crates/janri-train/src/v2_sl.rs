@@ -21,12 +21,12 @@ use janri_arena::{BatchClient, DuplicateConfig, evaluate_duplicate_4seat};
 use janri_core::{NUM_V2_ACTIONS, RulesetConfig};
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, JanriWeights, ModelConfig, ModelGeneration,
-    OptimGroupConfig, SafetensorsDtype, TrainEngine, V2MuonAdamwConfig, V2SeqTrainMicroBatch,
-    V2TrainMetrics,
+    OptimGroupConfig, SafetensorsDtype, TrainEngine, V2GlobalDenoms, V2MuonAdamwConfig,
+    V2SeqTrainMicroBatch, V2TrainMetrics, V2TrainMode,
 };
 use janri_obs::{
-    NUM_TILE_TOKENS, ORACLE_GLOBAL_DIM, ORACLE_SPATIAL_FLOATS, TABLE_OBS_DIM, V2_ABSENT_CELL,
-    V2_CONT_DIM, V2_MAX_SLOTS, V2_NUM_ENTITIES,
+    NUM_TILE_TOKENS, TABLE_OBS_DIM, V2_ABSENT_CELL, V2_CONT_DIM, V2_MAX_SLOTS, V2_NUM_ENTITIES,
+    V2_ORACLE_GLOBAL_DIM, V2_ORACLE_SPATIAL_FLOATS,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -34,9 +34,32 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Precompute exact global denominators `(W_active, N_valid, B_table_samples)` across a slice of
+/// [`V2SeqTrainMicroBatch`]es on CPU so micro-batch splitting of arbitrary lengths produces
+/// bit-equivalent gradients and un-skewed metrics (`Section 2.4.1`).
+pub fn compute_v2_microbatches_global_denoms(mbs: &[V2SeqTrainMicroBatch]) -> V2GlobalDenoms {
+    let mut w_active = 0.0f64;
+    let mut n_valid = 0.0f64;
+    let mut b_table = 0usize;
+    for mb in mbs {
+        b_table += mb.table_batch_size;
+        for (&vf, &af) in mb.valid_frame_mask.iter().zip(mb.actor_active_mask.iter()) {
+            if vf > 0.0 {
+                n_valid += vf as f64;
+                w_active += (vf * af) as f64;
+            }
+        }
+    }
+    V2GlobalDenoms {
+        w_active: (w_active as f32).max(1e-6),
+        n_valid: (n_valid as f32).max(1.0),
+        b_table_samples: (b_table.max(1)) as f32,
+    }
+}
+
 /// Pack a slice of [`SampledV2SlKyoku`] sequences into a zero-`[BT, 684]`-allocation Sparse Human
-/// Sequence SL [`V2SeqTrainMicroBatch`] (`target_policy_probs = None`, `old_probs = empty`,
-/// `actor_active_mask[i] = w_sl`).
+/// Sequence SL [`V2SeqTrainMicroBatch`] (`actor_active_mask[i] = w_sl`, whole-table `[4_rel, 4_rank]`
+/// `target_g16` rotated via `% P`, and `72`-channel capacity-aware `V2OracleObs`).
 pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMicroBatch {
     let b = items.len();
     let t_max = items
@@ -64,9 +87,9 @@ pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMi
     let mut executed_actions = vec![(NUM_V2_ACTIONS - 1) as i64; bt];
     let mut valid_frame_mask = vec![0.0f32; bt];
     let mut actor_active_mask = vec![0.0f32; bt];
-    let mut target_g4 = vec![0.0f32; bt * 4];
-    let mut ora_sp = vec![0.0f32; bt * ORACLE_SPATIAL_FLOATS];
-    let mut ora_gl = vec![0.0f32; bt * ORACLE_GLOBAL_DIM];
+    let mut target_g16 = vec![0.0f32; bt * 16];
+    let mut ora_sp = vec![0.0f32; bt * V2_ORACLE_SPATIAL_FLOATS];
+    let mut ora_gl = vec![0.0f32; bt * V2_ORACLE_GLOBAL_DIM];
     let mut aux_wait_targets = vec![0.0f32; bt * aux_stride];
     let mut aux_own_targets = vec![0.0f32; bt * aux_stride];
     let mut aux_danger_targets = vec![0.0f32; bt * aux_stride];
@@ -83,6 +106,11 @@ pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMi
         terminal_v_dp[bi * 4..(bi + 1) * 4].copy_from_slice(&ky.terminal_v_dp);
         ending_targets[bi] = ky.ending_class as i64;
 
+        let mut flat_g16 = [0.0f32; 16];
+        for rel in 0..4 {
+            flat_g16[rel * 4..(rel + 1) * 4].copy_from_slice(&ky.terminal_g16_rel[rel]);
+        }
+
         for ti in 0..slen {
             let fr = &ky.frames[ti];
             let idx = bi * t_max + ti;
@@ -97,12 +125,12 @@ pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMi
             executed_actions[idx] = fr.executed_action.index() as i64;
             valid_frame_mask[idx] = 1.0;
             actor_active_mask[idx] = if fr.is_forced { 0.0 } else { w_sl };
-            target_g4[idx * 4..(idx + 1) * 4].copy_from_slice(&ky.terminal_v_dp);
+            target_g16[idx * 16..(idx + 1) * 16].copy_from_slice(&flat_g16);
 
             if let Some(ref ora) = fr.ora_obs {
-                ora_sp[idx * ORACLE_SPATIAL_FLOATS..(idx + 1) * ORACLE_SPATIAL_FLOATS]
+                ora_sp[idx * V2_ORACLE_SPATIAL_FLOATS..(idx + 1) * V2_ORACLE_SPATIAL_FLOATS]
                     .copy_from_slice(&ora.spatial);
-                ora_gl[idx * ORACLE_GLOBAL_DIM..(idx + 1) * ORACLE_GLOBAL_DIM]
+                ora_gl[idx * V2_ORACLE_GLOBAL_DIM..(idx + 1) * V2_ORACLE_GLOBAL_DIM]
                     .copy_from_slice(&ora.global);
             }
             for opp in 0..3 {
@@ -117,6 +145,7 @@ pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMi
         }
     }
 
+    let table_delta_w_f32 = delta_w_f32.clone();
     V2SeqTrainMicroBatch {
         batch_seqs: b,
         max_seq_len: t_max,
@@ -125,13 +154,15 @@ pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMi
         cont_f32,
         alphas_f32,
         delta_w_f32,
+        table_batch_size: b,
         table_obs_f32,
+        table_delta_w_f32,
         terminal_v_dp,
         legal_masks_u64,
         executed_actions,
         valid_frame_mask,
         actor_active_mask,
-        target_g4,
+        target_g16,
         ora_sp,
         ora_gl,
         aux_wait_targets,
@@ -141,7 +172,7 @@ pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMi
         target_policy_probs: None,
         old_probs: Vec::new(),
         old_log_probs: Vec::new(),
-        soft_advantages: Vec::new(),
+        tilde_advantages: Vec::new(),
     }
 }
 
@@ -220,17 +251,17 @@ impl Default for V2SlConfig {
             init_weights_path: None,
             model_config: ModelConfig::v2_default(),
             microbatch_kyokus: 16,
-            grad_accum_per_gpu: 2,
-            max_steps: 60_000,
-            warmup_steps: 1_500,
-            peak_muon_lr: 1.2e-3,
+            grad_accum_per_gpu: 3,
+            max_steps: 36_000,
+            warmup_steps: 1_000,
+            peak_muon_lr: 1.5e-3,
             min_muon_lr: 5.0e-5,
-            peak_adamw_actor_lr: 5.0e-4,
-            peak_adamw_critic_lr: 8.0e-4,
+            peak_adamw_actor_lr: 1.5e-3,
+            peak_adamw_critic_lr: 1.5e-3,
             muon_momentum: 0.95,
-            actor_weight_decay: 1.0e-2,
-            critic_weight_decay: 1.0e-4,
-            q_loss_coef: 0.5,
+            actor_weight_decay: 0.01,
+            critic_weight_decay: 0.01,
+            q_loss_coef: 1.0,
             aux_loss_coef: 0.35,
             max_grad_norm: 1.0,
             ema_decay: 0.9992,
@@ -240,13 +271,13 @@ impl Default for V2SlConfig {
             elite_min_year: 2019,
             elite_min_eb_pt: 1.0,
             suit_augment: true,
-            alpha_min: 0.002,
-            alpha_max: 0.005,
+            alpha_min: 0.003,
+            alpha_max: 0.003,
             val_interval: 1_500,
             max_val_kyokus: 2_048,
             eval_anchor_path: None,
-            eval_interval: 10_000,
-            eval_wall_sets: 100,
+            eval_interval: 9_000,
+            eval_wall_sets: 125,
             log_interval: 50,
             checkpoint_interval: 1_500,
             resume: false,
@@ -280,6 +311,7 @@ pub struct V2SlReport {
 fn evaluate_v2_sl_validation(
     trainer: &TrainEngine,
     val_mbs: &[V2SeqTrainMicroBatch],
+    val_denoms: V2GlobalDenoms,
     use_ema: bool,
 ) -> V2TrainMetrics {
     if val_mbs.is_empty() {
@@ -292,31 +324,28 @@ fn evaluate_v2_sl_validation(
     let mut ax = 0.0f64;
     let mut ent = 0.0f64;
     let mut t1 = 0.0f64;
-    let mut w_total = 0.0f64;
 
     for mb in val_mbs {
-        let m = trainer.v2_eval_seq_sl_no_grad(mb, use_ema);
-        let w = (mb.batch_seqs.max(1)) as f64;
-        pol += (m.policy_loss as f64) * w;
-        qo += (m.q_oracle_loss as f64) * w;
-        pv += (m.pub_value_loss as f64) * w;
-        tv += (m.table_value_loss as f64) * w;
-        ax += (m.aux_loss as f64) * w;
-        ent += (m.policy_entropy as f64) * w;
-        t1 += (m.top1_acc as f64) * w;
-        w_total += w;
+        let m = trainer.v2_eval_seq_sl_no_grad(mb, val_denoms, use_ema);
+        pol += m.policy_loss as f64;
+        qo += m.q_oracle_loss as f64;
+        pv += m.pub_value_loss as f64;
+        tv += m.table_value_loss as f64;
+        ax += m.aux_loss as f64;
+        ent += m.policy_entropy as f64;
+        t1 += m.top1_acc as f64;
     }
-    let inv = 1.0 / w_total.max(1.0);
     V2TrainMetrics {
-        policy_loss: (pol * inv) as f32,
-        q_oracle_loss: (qo * inv) as f32,
-        pub_value_loss: (pv * inv) as f32,
-        table_value_loss: (tv * inv) as f32,
-        aux_loss: (ax * inv) as f32,
-        policy_entropy: (ent * inv) as f32,
+        policy_loss: pol as f32,
+        q_oracle_loss: qo as f32,
+        pub_value_loss: pv as f32,
+        table_value_loss: tv as f32,
+        aux_loss: ax as f32,
+        policy_entropy: ent as f32,
         clip_fraction: 0.0,
-        top1_acc: (t1 * inv) as f32,
+        top1_acc: t1 as f32,
         grad_norm: 0.0,
+        critic_grad_norm: 0.0,
     }
 }
 
@@ -364,7 +393,7 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
                 p.display()
             );
         }
-        w.ensure_oracle_critic(cfg.seed);
+        w.ensure_oracle_critic(cfg.seed)?;
         if is_sanma {
             w.adapt_4p_to_3p_sanma()?;
         } else if w.config.is_sanma() {
@@ -482,6 +511,8 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
         } else {
             Vec::new()
         };
+
+        let val_denoms = compute_v2_microbatches_global_denoms(&val_mbs);
 
     let eval_anchor_client: Option<BatchClient> = if let Some(ref ap) = cfg.eval_anchor_path {
         let mut aw = JanriWeights::load_safetensors(ap)?.strip_oracle_critic();
@@ -611,8 +642,7 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
             .map(|c| pack_v2_sparse_sl_microbatch(c))
             .collect();
 
-        let n_mbs = packed_mbs.len().max(1);
-        let micro_scale = 1.0f32 / (n_mbs as f32);
+        let step_denoms = compute_v2_microbatches_global_denoms(&packed_mbs);
 
         master.v2_zero_grad();
         for rep in &replicas {
@@ -625,11 +655,13 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
             for mb in &packed_mbs {
                 v.push(master.v2_accum_seq_microbatch(
                     mb,
-                    0.18,
+                    V2TrainMode::JointSl,
+                    step_denoms,
+                    0.10,
+                    1.0,
+                    0.02,
                     cfg.q_loss_coef,
                     cfg.aux_loss_coef,
-                    micro_scale,
-                    false,
                 ));
             }
             vec![v]
@@ -646,11 +678,13 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
                             if mb_i % num_gpus == g_idx {
                                 local_m.push(eng.v2_accum_seq_microbatch(
                                     mb,
-                                    0.18,
+                                    V2TrainMode::JointSl,
+                                    step_denoms,
+                                    0.10,
+                                    1.0,
+                                    0.02,
                                     q_coef,
                                     a_coef,
-                                    micro_scale,
-                                    false,
                                 ));
                             }
                         }
@@ -683,10 +717,10 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
             actor_weight_decay: cfg.actor_weight_decay,
             critic_weight_decay: cfg.critic_weight_decay,
             max_grad_norm: cfg.max_grad_norm,
-            ema_decay: cur_ema,
-            freeze_actor: false,
         };
-        let grad_norm = master.v2_step_muon_adamw(&opt_cfg);
+        let gnorms = master.v2_step_muon_adamw(&opt_cfg);
+        let eff_ema_decay = cur_ema.min((step as f32) / ((step as f32) + 10.0));
+        master.v2_update_ema(eff_ema_decay, true);
 
         let mut pol = 0.0f32;
         let mut qo = 0.0f32;
@@ -695,7 +729,6 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
         let mut ax = 0.0f32;
         let mut ent = 0.0f32;
         let mut t1 = 0.0f32;
-        let mut cnt = 0usize;
         for gm in &per_gpu_metrics {
             for m in gm {
                 pol += m.policy_loss;
@@ -705,20 +738,19 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
                 ax += m.aux_loss;
                 ent += m.policy_entropy;
                 t1 += m.top1_acc;
-                cnt += 1;
             }
         }
-        let inv = 1.0 / (cnt.max(1) as f32);
         let step_m = V2TrainMetrics {
-            policy_loss: pol * inv,
-            q_oracle_loss: qo * inv,
-            pub_value_loss: pv * inv,
-            table_value_loss: tv * inv,
-            aux_loss: ax * inv,
-            policy_entropy: ent * inv,
+            policy_loss: pol,
+            q_oracle_loss: qo,
+            pub_value_loss: pv,
+            table_value_loss: tv,
+            aux_loss: ax,
+            policy_entropy: ent,
             clip_fraction: 0.0,
-            top1_acc: t1 * inv,
-            grad_norm,
+            top1_acc: t1,
+            grad_norm: gnorms.actor_grad_norm,
+            critic_grad_norm: gnorms.critic_grad_norm,
         };
         if initial_metrics.is_none() {
             initial_metrics = Some(step_m);
@@ -732,7 +764,7 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
                 || step == cfg.max_steps);
         if should_val {
             let val_t0 = Instant::now();
-            let vm = evaluate_v2_sl_validation(&master, &val_mbs, true);
+            let vm = evaluate_v2_sl_validation(&master, &val_mbs, val_denoms, true);
             latest_val_policy_loss = Some(vm.policy_loss);
             let is_new_best = best_val_policy_loss.is_none_or(|prev| vm.policy_loss < prev);
             if is_new_best {
@@ -780,10 +812,11 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
 
         if step == 1 || step.is_multiple_of(log_every) || step == cfg.max_steps {
             eprintln!(
-                "[v2-sl] step {step}/{} ({:.1} ky/s, lr={:.2e}, elite={:.0}%) | ce={:.4} top1={:.1}% q={:.4} pv={:.4} tv={:.4} aux={:.4} ent={:.3} gn={:.2} val_ce={}",
+                "[v2-sl] step {step}/{} ({:.1} ky/s, lr={:.2e}, ema={:.5}, elite={:.0}%) | ce={:.4} top1={:.1}% q={:.4} pv={:.4} tv={:.4} aux={:.4} ent={:.3} gn_a={:.2} gn_c={:.2} val_ce={}",
                 cfg.max_steps,
                 kyokus_per_sec,
                 cur_muon_lr,
+                eff_ema_decay,
                 sampler.control().elite_mix() * 100.0,
                 step_m.policy_loss,
                 step_m.top1_acc * 100.0,
@@ -793,6 +826,7 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
                 step_m.aux_loss,
                 step_m.policy_entropy,
                 step_m.grad_norm,
+                step_m.critic_grad_norm,
                 latest_val_policy_loss.map_or_else(|| "-".to_string(), |v| format!("{v:.4}"))
             );
         }

@@ -1,6 +1,6 @@
-# `Janri v2`：$S_3$ 等变二维 `FTT`、`RingHistory` 与 Dueling $Q_{\text{oracle}}$
+# `Janri v2`（`v2_arch_version = 2`）：$S_3$ 等变 `FTT`、`RingHistory` 与独立 6 层全桌 $Q_{\text{oracle}}$
 
-`Janri v2`（`ModelGeneration::V2`）采用围绕 `K = 39` 个持久化实体的二维 **Field-Time Transformer (`FTT`)** 主干与 **`W = 128` 时序环形缓存 `RingHistory`**，直接输出 `684` 维单步原子动作分布，并在同一张量形状下同时支持四人麻将（`num_players = 4`）与三人麻将（`num_players = 3`）。完整训练态模型含 `240` 个张量共 **`50,436,933`**（`50.44M`）参数；剥离仅训练期使用的 `ftt.q_oracle.*` 后，线上部署模型含 `197` 个张量共 **`48,154,545`**（`48.15M`）参数。
+`Janri v2`（`ModelGeneration::V2`, `v2_arch_version = 2`）严格对齐 `FTT`（`arXiv:2611.35759v1`）、`VRPO`（`arXiv:2605.19235v2`）与 `Mikiri` 物理温度/回报量纲，采用围绕 `K = 39` 个持久化实体的 6 层 6 子层二维 **Field-Time Transformer (`FTT`, `D = 512`)** Actor 主干、`W = 128` 时序环形缓存 `RingHistory`、以及**完全独立无共享的 6 层 3 子层全宽全桌中心化 `Q_oracle` Critic (`OD = 512`)**，直接输出 `684` 维单步原子动作分布，并在同一张量形状下同时兼容四人麻将（`num_players = 4`）与三人麻将（`num_players = 3`）。完整训练态模型共 **`70.32M`** 参数；剥离仅训练期使用的 `ftt.q_oracle.*` 后，线上部署模型严格保留 `197` 个张量共 **`48,154,545`（`48.15M`）** 参数。在加载权重与 `ensure_oracle_critic` 中强制校验 `v2_arch_version == 2`，直接硬拦截任何旧版 V2 权重。
 
 ---
 
@@ -8,36 +8,47 @@
 
 ```mermaid
 flowchart LR
-    subgraph Emb["1. 实体与条件嵌入"]
+    subgraph Emb["1. 公开实体与条件嵌入 (Actor)"]
         direction TB
         IN["V2EntityObs (K = 39)
-            cells [39,76] i16 + cont [39,16] f32"]
+            cells [39,76] i16 + cont [39,16] f32
+            rc[14] = ln(α) - ln(0.003)"]
         KEY["共享序数 Key 嵌入 [21, 512]
-            + log(α) 保范旋转温度编码"]
+            + in_norm + Mikiri ln(α) 旋转"]
         CND["多规则条件向量 c_rule = [Δw, ||Δw||₁]
             -> AdaRMSNorm(x, c) 调制"]
         IN --> KEY
     end
 
-    subgraph FTT["2. 6 层对称 Field-Time Transformer (D = 512)"]
+    subgraph FTT["2. 6 层 6 子层 FTT Actor (D = 512)"]
         direction TB
-        S1["Pre-Spatial MHA (8×64, QK-RMSNorm)
-            70 类 39×39 有向序数差/三色/席位偏置
+        S1["Pre-Spatial MHA (8×64, QK-RMSNorm + 70 桶 rel_bias)
             -> ReLU² FFN (512 -> 1536 -> 512)"]
-        TM["Temporal GQA (Q=6×64, KV=2×64, RoPE)
-            读写 W = 128 RingHistory 时序滑窗
+        TM["Temporal GQA (Q=6×64, KV=2×64, RoPE, W = 128 滑窗掩码)
             -> ReLU² FFN (512 -> 1536 -> 512)"]
-        S2["Post-Spatial MHA (8×64, QK-RMSNorm)
+        S2["Post-Spatial MHA (8×64, QK-RMSNorm + 70 桶 rel_bias)
             -> ReLU² FFN (512 -> 1536 -> 512)"]
         S1 --> TM --> S2
     end
 
-    subgraph Head["3. 等变读出头与旁路辅助头"]
+    subgraph Ora["3. 独立 6 层 3 子层全桌 Q_oracle (OD = 512)"]
+        direction TB
+        OIN["独立 q_oracle.embed(V2EntityObs)
+            + 容量感知 V2OracleObs (72×34 + 72)
+            -> in_norm + Mikiri ln(α) 旋转"]
+        OBLK["6 × [Spatial MHA (8×64) -> Temporal GQA (Q=6,KV=2,W=128) -> ReLU² FFN]
+            独立 q_oracle.cond AdaRMSNorm(Δw)"]
+        ODUEL["全桌 [684, 4_rel, 4_rank] 读出
+            活跃 [0..P, 0..P] 双向零和 + π 加权 Dueling"]
+        OIN --> OBLK --> ODUEL
+    end
+
+    subgraph Head["4. 部署读出头与旁路辅助头"]
         direction TB
         ACT["Actor 读出头 (684 维)
             34 牌共享 [20] + 全局寄存器 [4]"]
         VAL["公开价值头 pub_value [4]
-            & 局首无手牌 TableValueHead [4]"]
+            & 局首计分板 TableValueHead [4]"]
         AUX["stop_gradient 旁路 AuxHidden
             wait / own / danger [3,34] + ending [8]"]
     end
@@ -51,94 +62,44 @@ flowchart LR
 
 ---
 
-## 2. $S_3$ 花色硬等变嵌入与 `log(α)` 温度旋转编码 (`ftt.embed.*`)
+## 2. $S_3 / S_2$ 花色硬等变嵌入与 `Mikiri` `ln(α)` 旋转编码
 
 ### 2.1 `21` 角色共享实体键嵌入 (`ftt.embed.key.weight [21, 512]`)
 为确保万（`0..9`）、筒（`9..18`）、索（`18..27`）三门数牌在网络输入端不含任何区分花色编号的静态分量，39 个实体按对称等价类映射到 `21` 行共享键嵌入：
-- **数牌实体 `k in 0..27`**：统一索引第 `k % 9` 行（`0..9`，即三门花色的 `1..9` 严格共享同一组序数几何向量）；
+- **数牌实体 `k in 0..27`**：统一索引第 `k % 9` 行（`0..9`）；
 - **字牌实体 `k in 27..34`**：分别索引第 `9..16` 行（`E, S, W, N, P, F, C`）；
 - **相对席位实体 `k in 34..38`**：分别索引第 `16..20` 行（本/下/对/上家）；
-- **全局寄存器实体 `k = 38`**：索引第 `20` 行。
+- **全局寄存器实体 `k = 38`**：索引第 `20` 行，且连续特征 `cont[38][14]` 编码中心化对数温度 $\ln(\alpha) - \ln(0.003)$。
 
-离散槽位矩阵 `cells[39, 76]` 通过全局偏移词表 `ftt.embed.cell.weight [V2_CELL_VOCAB, 512]` 对所有非 `-1` 激活槽求和，再叠加连续特征投影 MLP（`16 -> 512`）与上述共享键嵌入。
-
-### 2.2 保范旋转温度编码 (`log(α)` Rotary Conditioning)
-在量化响应均衡（QRE）探索与 `Soft-VRPO` 训练中，不同小局/席位在对数均匀区间采样熵温度 $\alpha \in [\alpha_{\min}, \alpha_{\max}]$（实战与评测固定低温 $\alpha = 0.003$）。输入层令 $u = \ln(\alpha / 0.01)$，利用固定频率组 $\omega_m$ 对嵌入向量的相邻偶数/奇数维通道对 $(x_{2m}, x_{2m+1})$ 施加正交二维平面旋转：
+### 2.2 对齐 `Mikiri` 的输入层保范旋转温度编码
+在实战与评测中默认采用低温 $\alpha_{\text{eval}} = 0.003$（在天凤四麻七段配点下精确对应 $0.120\text{ pt}_{7\text{d}} / \text{nat}$）；自博弈训练期每场半庄开局采样一次整桌共享温度 $\alpha \in [0.0024, 0.0038]$。Actor 与 `Q_oracle` 嵌入层经 `in_norm` 后，对前后半切分通道对 $(x_j, x_{j + D/2})$（$j \in \{0, \dots, D/2 - 1\}$）统一施加 `Mikiri` 旋转：
 
 $$
-\begin{bmatrix} x'_{2m} \\ x'_{2m+1} \end{bmatrix} = \begin{bmatrix} \cos(u\,\omega_m) & -\sin(u\,\omega_m) \\ \sin(u\,\omega_m) & \cos(u\,\omega_m) \end{bmatrix} \begin{bmatrix} x_{2m} \\ x_{2m+1} \end{bmatrix}
+\theta_j = \ln(\alpha) \cdot 10000^{-2j / D}, \qquad
+\begin{bmatrix} x'_j \\ x'_{j + D/2} \end{bmatrix} =
+\begin{bmatrix} \cos\theta_j & -\sin\theta_j \\ \sin\theta_j & \cos\theta_j \end{bmatrix}
+\begin{bmatrix} x_j \\ x_{j + D/2} \end{bmatrix}
 $$
-
-该旋转变换严格保持特征向量的欧氏范数不变（$\lVert x' \rVert_2 \equiv \lVert x \rVert_2$），无需调节后续 `RMSNorm` 尺度即可将当前探索温度精确传递给策略网络。
 
 ---
 
-## 3. 对称 6 子层 `FTT` 主干与 `W = 128` `RingHistory`
+## 3. Actor 6 层 6 子层 `FTT` 与防剧透容量感知独立 6 层全桌 $Q_{\text{oracle}}$
 
-主干由 `L = 6` 个同构 `FTT` Block 串联组成（隐层宽度 `D = 512`，前馈激活函数采用稀疏性良好的平方修正线性单元 $\text{ReLU}^2(z) = (\max(0, z))^2$，中间维度 `1536`）。每个 Block 包含 **6 个对称子层**：
+### 3.1 Actor 6 层对称主干与 `W = 128` 滑窗因果一致性
+Actor 主干由 `L = 6` 个 `D = 512`、`FFN = 1536` 的 6 子层 `FTT` Block 组成（`Pre-Spatial MHA -> ReLU² FFN -> Temporal GQA -> ReLU² FFN -> Post-Spatial MHA -> ReLU² FFN`）。当序列前向长度 $T > W$（`ftt_window = 128`）时，Actor 与 `Q_oracle` 的时序注意力同步施加带状因果窗口掩码 $0 \le t - \tau < W$，确保序列并行前向与在线 `V2RingHistory` 逐位一致。双 6 层主干均开启逐层激活重算（Per-Block Gradient Checkpointing），反传时逐层精确回传并累加 `e_cond` / `ora_e_cond` 对 `ftt.cond.fc1` 与 `ftt.q_oracle.cond.fc1` 的梯度。
 
-1. **`Pre-Spatial MHA`（`8` 头 × `64` 维，`QK-RMSNorm`）**：在同一时间帧的 `39` 个实体之间交换空间信息。注意力 logit 叠加 **`70` 类有向结构关系偏置表 `rel_bias [8, 70]`**（对 `39×39` 实体对预计算拓扑关系 ID）：
-   - 数牌对数牌：同花色有向序数差 $\Delta r = r_j - r_i \in [-8, +8]$（共 `17` 类，显式区分 `2->3` 上顺与 `3->2` 下顺）、异花色同序数三色边（`1` 类）、异花色异序数边（`1` 类）；
-   - 字牌内部关系（同字牌、风牌间、三元牌间、风-三元间）及牌-席位、席位间（`4×4` 有向相对座次）、全局寄存器交互边。
-   由于所有 `70` 类关系仅依赖“是否同花色”与“序数差”，完全不依赖花色编号 `0/1/2`，`39×39` 空间注意力严格满足 $S_3$ 花色置换等变。
-2. **`Pre-Spatial ReLU² FFN`（`512 -> 1536 -> 512`）**。
-3. **`Temporal GQA`（分组查询时序注意力：`Q = 6` 头 × `64` 维，`KV = 2` 头 × `64` 维，`RoPE` + `QK-RMSNorm`）**：对每个持久化实体 $k \in \{0..38\}$ 独立沿时间轴 $t \le t_{\text{cur}}$ 聚合历史轨迹，读写窗口长度 **`W = 128`** 的环形缓存 `RingHistory`（因帧发射契约下单小局总帧数 $\le 96 < 128$，整小局零截断、零失忆）。
-4. **`Temporal ReLU² FFN`（`512 -> 1536 -> 512`）**。
-5. **`Post-Spatial MHA`（`8` 头 × `64` 维，`QK-RMSNorm` + `70` 类关系偏置）**：在融合时序记忆后再次执行跨牌/跨席位空间推理（例如将对手第 3 巡手切 `5p`、第 6 巡手切 `2p` 的时序特征与当前牌面壁牌/安牌特征联合交互）。
-6. **`Post-Spatial ReLU² FFN`（`512 -> 1536 -> 512`）**。
+### 3.2 容量感知防剧透 `V2OracleObs`（`72×34` 空间 + `72` 全局，编译期零 `Wall` 访问）
+保持 `Janri v1` 的 `HandsOnlyOracleObs (24×34 + 24)` 完全不动，为 `Janri v2` 独立定义 `V2OracleObs`：
+- **编译期零牌山剧透 (`V2OracleHandsView<'a>`)**：仅借用活跃对手的 `(&HandCounts, &[MeldInfo], FuritenState, seat_wind)`、本家持牌掩码 `hero_held_mask`、场风与观察者无关的公开死牌计数 `public_dead_counts: [u8; 34]`，物理上无法访问 `Wall` / `yama` / `rinshan` / 未翻宝牌；整桌重放时每个 `table_tick` 对每个活跃席位 `s in 0..P` **仅调用 1 次** `compute_private_distances_public_capped`，同时复用于席位 `s` 的 `V2EntityObs` 与其余 $P - 1$ 家的 `V2OracleObs`。
+- **统一剩余最少摸牌数解码 `decode_dp_prox(d)`**：对 `janri-shanten` 的 `d = kind * 9 + v.min(8)`（`d < 0` 缺失，`d >= 18` 物理不可达如副露后七对子），当 `d < 0 || d >= 18`（或三麻 `2m..8m`）时严格返回 `0.0`，当 `0 <= d < 18` 时返回 $(9 - (d \bmod 9)) / 9.0 \in \{1/9, \dots, 1.0\}$。
+- **容量感知与空听振听规则**：记公开残余容量 $c_{\text{rem}}(t) = \max(0, 4 - \text{opp\_hand}[t] - \text{public\_dead}[t])$。每家 `24` 个空间通道包含手牌张数温度计（`4`）、赤五（`1`）、容量加权进张（`1`）、容量感知有效真待牌（`1`）、滤除 4 张全死空听且非振听的本家持牌直击荣和危险（`1`）以及 `16` 个 $S_3$ 等变 `tile_struct` 役种接近度通道；**振听判定**继续使用无死牌扣减的静态待牌掩码 `raw_waits_mask`（严格保留“打过 4 张全死空听牌仍触发真舍牌振听”的官方规则）。每家 `24` 维全局特征包含 `5` 桶向听 one-hot、`3` 振听标志与 `16` 个 $S_3$ 不变 `seat_yaku` 标量。
 
-所有子层前置归一化均采用零初始化多赛制 **`AdaRMSNorm(x, Δw)`**：
-
-$$
-\text{AdaRMSNorm}(x, c) = \frac{x}{\text{RMS}(x)} \odot g \odot \bigl(1 + \gamma_l(c)\bigr) + \beta_l(c), \qquad c = e_{\text{cond}}\bigl([\Delta w \parallel \lVert\Delta w\rVert_1]\bigr)
-$$
-
-### 三种 `RingHistory` 执行模式与显存控制
-- **在线单步增量推理 (`T = 1`)**：每发射一帧仅计算当前帧 `[B, 39, 512]`，将 `2` 个 KV 头写入环形缓冲区槽位 `step % 128`；
-- **零拷贝分支探测 (`V2RingHistory::probe`)**：在盲后验搜索或受限动作重评时，只读借用父环已提交的历史 KV，在轻量级覆写分支上试算候选帧而绝不污染主环状态；
-- **整小局序列并行训练 (`[B_kyoku, T_pad, 39]`)**：训练期将整小局帧序列打包，调用 PyTorch 原生因果掩码 `scaled_dot_product_attention` 一次性并行完成前向与反向传播，并默认开启 **逐块激活重计算（Per-Block Gradient Checkpointing）+ `BF16` 混合精度 + 微批梯度累加**，使 `24GB RTX 3090 Ti` 峰值训练显存稳定在 `~9 GiB` 以内。
-
----
-
-## 4. 等变 `684` 动作头、旁路 `AuxHidden` 与 Dueling $Q_{\text{oracle}}$
-
-```mermaid
-flowchart LR
-    HF["FTT 末层实体表征
-        H_final [B, 39, 512]"] --> ACT["共享逐牌动作头 [34, 20]
-        + 全局寄存器头 [4] -> 684 Logits"]
-    HF --> PV["公开价值头 pub_value
-        零和中心化 v_dp [4]"]
-    HF -. "stop_gradient (detach)" .-> AUX["AuxHidden 辅助解码器
-        wait / own / danger [3,34] + ending [8]"]
-
-    HF -. "detach(H_final)" .-> CAT["拼接三家防剧透暗手特征
-        HandsOnlyOracleObs -> [B, 39, 256]"]
-    ORA["OracleHandsView<'a>
-        (无牌山 Wall 引用)"] --> CAT
-    CAT --> QBLK["2 层等变空间 + 因果时序 GQA 交互层
-        (D_ora = 256, RoPE + QK-RMSNorm)"]
-    QBLK --> DUEL["π_old 加权零均值 Dueling 合成
-        Q_oracle(s, a) [684, 4] & V_base(s) [4]"]
-```
-
-### 4.1 严格等变 `684` 维 Actor 读出头 (`ftt.readout.*`)
-末层经 `AdaRMSNorm` 后拆出 `34` 个牌实体表征 $H_{\text{tiles}} \in \mathbb{R}^{B \times 34 \times 512}$ 与全局寄存器表征 $h_{\text{reg}} \in \mathbb{R}^{B \times 512}$：
-- 对每个牌实体 $t \in \{0..33\}$，使用**同一组共享线性权重**作用于牌表征（融合全局寄存器上下文）直接输出该牌对应的 `20` 个动作族 logits（对应 `action_id = 20t + f`）；
-- 对全局寄存器 $h_{\text{reg}}$ 输出 `4` 个全局动作 logits（`680..=683`：`PASS / KYUUSHU / KITA / NOOP`，其中 `682: KITA` 仅在三人麻将下按规则开放，四人麻将下恒掩码禁用）。
-在任意万/筒/索花色置换 $\sigma \in S_3$（三人麻将下为保持万子 `1m/9m` 不动的筒/索置换 $\sigma \in S_2$）下，数牌实体表征按 $\sigma$ 置换，因此 `684` 维输出 logits 与动作空间严格共变。
-
-### 4.2 `stop_gradient` 旁路辅助头 (`ftt.aux.*`)
-为给 `janri-search` 与 `janri review` 提供校准的暗手后验概率，同时避免辅助分类任务干扰策略主干梯度，`AuxHidden` 对末层实体特征执行 **`detach()`（`stop_gradient`）** 后解码四组预测：三家对手待牌 `wait[3, 34]`、暗手持牌 `own[3, 34]`、铳牌危险度 `danger[3, 34]` 以及本小局 `8` 类终局形态分布 `ending[8]`。
-
-### 4.3 轻量 2 层时序 Mini-FTT Dueling $Q_{\text{oracle}}$ (`ftt.q_oracle.*`)
-训练期为给多步无偏 `Soft-VRPO` 与 `Q-boosting` 提供含历史出牌轨迹记忆的动作依赖控制变量，模型将 `detach(H_final) [39, 512]` 与三家当前暗手特征 `HandsOnlyOracleObs` 拼接投影至 `[39, 256]`，经过 **`2` 层 `D_ora = 256` 的轻量等变 Mini-FTT 交互块**（每层依次执行 `70` 类关系偏置空间 MHA $\to$ 带 `RoPE` 与 `QK-RMSNorm` 的因果时序 GQA `Q=4×64, KV=2×64` $\to$ `ReLU² FFN 256->768->256`），分别读出四顺位零和状态基线 $V_{\text{base}}(s_t) \in \mathbb{R}^4$ 与逐动作原始四顺位优势 $A_{\text{raw}}(s_t, a) \in \mathbb{R}^{684 \times 4}$，并以**当轮旧策略 $\pi_{\text{old}}(\cdot \mid I_t)$ 加权零均值中心化**合成动作价值：
+### 3.3 独立 6 层全宽 `Q_oracle` 与 `[N, 684, 4_rel, 4_rank]` 活跃维双向零和读出
+1. **输入层暗手早期融合**：`ftt.q_oracle.embed.*` 独立编码 `V2EntityObs` 得 `raw [N, 39, 512]`；牌实体 `0..34` 叠加 `ora_tile_proj(72 -> 512)`，对手席位实体 `35..38`（`rel = 1, 2, 3`）叠加**无偏置 `ora_seat_proj(24 -> 512, bias = false)`** 并对 `rel >= P` 显式掩零（确保三麻哑席位实体 `37` 零泄漏），随后统一经过 `q_oracle.embed.in_norm` 与 `Mikiri` `ln(α)` 旋转，送入 6 层 3 子层时空交互块（`Spatial MHA 8×64 -> Temporal GQA Q=6×64, KV=2×64, W=128 -> ReLU² FFN 512->1536->512`）与独立 `q_oracle.cond` `AdaRMSNorm(Δw)`。
+2. **全桌 4 席位 × 4 顺位双向零和 Dueling 合成**：
+   - 状态基线 `v_base [N, 4_rel, 4_rank]` 由 `[z_out[:, 34+rel, :], z_out[:, 38, :], ora_e_cond]` 经共享 `v_fc1 -> SiLU -> v_fc2` 读出；动作优势 `a_raw [N, 684, 4_rel, 4_rank]` 由 `a_tile(512 -> 20×16)` 与 `a_global(512 -> 4×16)` 读出；
+   - 对四麻 $P = 4$ / 三麻 $P = 3$（三麻在 `39×39` 空间注意力上同步对 `2m..8m` 与哑席位实体 `37` 共 8 个死实体 Key 列施加 `-1e9f` 掩码，确保死列权重严格为 `0` 且保持 `$S_2$` 等变），先将 `rel >= P` 与 `rank >= P` 置 `0.0`，仅在活跃子矩阵 `[0..P, 0..P]` 上依次减去顺位均值（`/ P`）与相对席位均值（`/ P`），再按当前评估策略 $\pi$ 做 Dueling 中心化（主动多动作帧仅监督执行动作 $Q_{\text{oracle}}(s, a_t)$ 以保持离策略不动点无偏，强制单动作帧保留 `0.25 * v_base_mse` 锚定长序列基线）：
 
 $$
-Q_{\text{oracle}}(s_t, a) = V_{\text{base}}(s_t) + \left(A_{\text{raw}}(s_t, a) - \sum_{a' \in \mathcal{A}_{\text{legal}}(s_t)} \pi_{\text{old}}(a' \mid I_t)\,A_{\text{raw}}(s_t, a')\right)
+Q_{\text{oracle}}(s, a)[\text{rel}, r] = V_{\text{base}}(s)[\text{rel}, r] + A_{\text{raw}}(s, a)[\text{rel}, r] - \sum_{a' \in \mathcal{A}_{\text{legal}}(s)} \pi(a' \mid I)\,A_{\text{raw}}(s, a')[\text{rel}, r]
 $$
-
-该合成形式在代数上严格保证：
-1. 对任意状态与任意顺位分量 $r \in \{0..3\}$，策略加权期望恒等式 $\sum_{a' \in \mathcal{A}_{\text{legal}}} \pi_{\text{old}}(a' \mid I_t)\,Q_{\text{oracle}}(s_t, a') \equiv V_{\text{base}}(s_t)$ 精确成立，使 VRPO 控制变量差项条件期望严格为零；
-2. 未被采样的低概率合法动作围绕 $V_{\text{base}}(s_t)$ 中心化，不会发生自由漂移；
-3. 导出部署权重时，`ftt.q_oracle.*`（`43` 个张量共 `2,282,388` 参数）被整体移除，推理期仅保留纯公开模型。

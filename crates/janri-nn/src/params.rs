@@ -5,7 +5,7 @@ use crate::config::{ModelConfig, ModelGeneration, V2_ENDING_CLASSES};
 use crate::graph_bias::{NUM_GRAPH_RELATIONS, NUM_V2_KEY_ROLES, NUM_V2_SPATIAL_RELATIONS};
 use anyhow::{Result, bail};
 use janri_core::{V2_GLOBAL_ACTIONS, V2_TILE_FAMILIES};
-use janri_obs::{ORACLE_SPATIAL_CHANNELS, TABLE_OBS_DIM, V2_CELL_VOCAB, V2_CONT_DIM};
+use janri_obs::{TABLE_OBS_DIM, V2_CELL_VOCAB, V2_CONT_DIM, V2_ORACLE_SPATIAL_CHANNELS};
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use std::collections::BTreeMap;
@@ -51,6 +51,27 @@ impl ParamTensor {
         let fan_in = if shape.len() >= 2 { shape[1] } else { shape[0] } as f32;
         let fan_out = shape[0] as f32;
         let bound = (6.0 / (fan_in + fan_out)).sqrt();
+        let mut data = Vec::with_capacity(numel);
+        for _ in 0..numel {
+            data.push(rng.random_range(-bound..bound));
+        }
+        Self {
+            name: name.into(),
+            shape,
+            data,
+        }
+    }
+
+    /// Variance-`1 / d_model` uniform discrete token embedding initialization (`U[-sqrt(3 / d), +sqrt(3 / d)]`),
+    /// independent of `vocab_size` so discrete entity embeddings match `1 / sqrt(d_model)` scale before `in_norm`.
+    pub fn embed_uniform(name: impl Into<String>, shape: Vec<usize>, rng: &mut ChaCha8Rng) -> Self {
+        let numel: usize = shape.iter().product();
+        let d = shape
+            .get(1)
+            .copied()
+            .unwrap_or_else(|| shape.first().copied().unwrap_or(1))
+            .max(1) as f32;
+        let bound = (3.0 / d).sqrt();
         let mut data = Vec::with_capacity(numel);
         for _ in 0..numel {
             data.push(rng.random_range(-bound..bound));
@@ -403,14 +424,15 @@ impl JanriWeights {
         Self::from_tensors(config, tensors).expect("canonical init tensors are unique")
     }
 
-    /// Initialize full-blooded `Janri v2`: `$S_3$`-equivariant `L`-layer 6-sublayer Field-Time Transformer (`FTT`),
-    /// `684` atomic action readout, detached `AuxHidden` & `pub_value`, scoreboard `TableValueHead`,
-    /// and optional strippable 2-layer `$S_3$`-equivariant Dueling `Q_oracle`.
+    /// Initialize full-blooded `Janri v2` (`v2_arch_version = 2`): `$S_3$`-equivariant `L`-layer 6-sublayer
+    /// Field-Time Transformer (`FTT`), `684` atomic action readout, detached `AuxHidden` & `pub_value`,
+    /// scoreboard `TableValueHead`, and optional strippable independent 6-layer whole-table Dueling `Q_oracle`.
     fn init_ftt_v2(mut config: ModelConfig, seed: u64) -> Self {
         config.generation = ModelGeneration::V2;
         config.is_ftt_v2 = true;
+        config.v2_arch_version = 2;
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let mut tensors = Vec::with_capacity(240);
+        let mut tensors = Vec::with_capacity(320);
 
         let d = config.d_model;
         let h_s = config.num_heads;
@@ -424,12 +446,12 @@ impl JanriWeights {
         let mid_d = (d / 2).max(32);
 
         // ---- 1. $S_3$-Equivariant Entity Stem & AdaRMSNorm(Δw) Conditioning ----
-        tensors.push(ParamTensor::xavier(
+        tensors.push(ParamTensor::embed_uniform(
             "ftt.embed.cell",
             vec![V2_CELL_VOCAB, d],
             &mut rng,
         ));
-        tensors.push(ParamTensor::xavier(
+        tensors.push(ParamTensor::embed_uniform(
             "ftt.embed.key",
             vec![NUM_V2_KEY_ROLES, d],
             &mut rng,
@@ -702,43 +724,95 @@ impl JanriWeights {
         tensors: &mut Vec<ParamTensor>,
         rng: &mut ChaCha8Rng,
     ) {
-        let d = config.d_model;
         let cd = config.cond_dim;
         let od = config.oracle_dim;
         let oh = config.oracle_heads;
         let ohd = config.oracle_head_dim();
+        let os_dim = oh * ohd;
         let ot_q = config.oracle_temporal_q_dim();
         let ot_kv = config.oracle_temporal_kv_dim();
         let offn = config.oracle_ffn_dim;
 
-        tensors.push(ParamTensor::xavier(
-            "ftt.q_oracle.in_tile.weight",
-            vec![od, d + ORACLE_SPATIAL_CHANNELS],
+        // 1. Independent `Q_oracle` Entity Stem + Non-Spoiler 72-ch / 24-dim Fusion (before `in_norm` & `log(alpha)` rotation)
+        tensors.push(ParamTensor::embed_uniform(
+            "ftt.q_oracle.embed.cell",
+            vec![V2_CELL_VOCAB, od],
             rng,
         ));
-        tensors.push(ParamTensor::zeros("ftt.q_oracle.in_tile.bias", vec![od]));
-        tensors.push(ParamTensor::xavier(
-            "ftt.q_oracle.in_seat.weight",
-            vec![od, d + 8],
+        tensors.push(ParamTensor::embed_uniform(
+            "ftt.q_oracle.embed.key",
+            vec![NUM_V2_KEY_ROLES, od],
             rng,
         ));
-        tensors.push(ParamTensor::zeros("ftt.q_oracle.in_seat.bias", vec![od]));
         tensors.push(ParamTensor::xavier(
-            "ftt.q_oracle.in_reg.weight",
-            vec![od, d + cd],
+            "ftt.q_oracle.embed.cont_tile.weight",
+            vec![od, V2_CONT_DIM],
             rng,
         ));
-        tensors.push(ParamTensor::zeros("ftt.q_oracle.in_reg.bias", vec![od]));
+        tensors.push(ParamTensor::zeros(
+            "ftt.q_oracle.embed.cont_tile.bias",
+            vec![od],
+        ));
+        tensors.push(ParamTensor::xavier(
+            "ftt.q_oracle.embed.cont_seat.weight",
+            vec![od, V2_CONT_DIM],
+            rng,
+        ));
+        tensors.push(ParamTensor::zeros(
+            "ftt.q_oracle.embed.cont_seat.bias",
+            vec![od],
+        ));
+        tensors.push(ParamTensor::xavier(
+            "ftt.q_oracle.embed.cont_reg.weight",
+            vec![od, V2_CONT_DIM],
+            rng,
+        ));
+        tensors.push(ParamTensor::zeros(
+            "ftt.q_oracle.embed.cont_reg.bias",
+            vec![od],
+        ));
+        tensors.push(ParamTensor::xavier(
+            "ftt.q_oracle.embed.ora_tile_proj.weight",
+            vec![od, V2_ORACLE_SPATIAL_CHANNELS],
+            rng,
+        ));
+        tensors.push(ParamTensor::zeros(
+            "ftt.q_oracle.embed.ora_tile_proj.bias",
+            vec![od],
+        ));
+        // Bias-free opponent seat projection (`24 -> OD`, masked to 0 on hero `rel = 0` and Sanma dummy `rel >= P`)
+        tensors.push(ParamTensor::xavier(
+            "ftt.q_oracle.embed.ora_seat_proj.weight",
+            vec![od, 24],
+            rng,
+        ));
+        tensors.push(ParamTensor::ones(
+            "ftt.q_oracle.embed.in_norm.weight",
+            vec![od],
+        ));
 
+        // 2. Multi-ruleset `AdaRMSNorm(Δw)` conditioning (`5 -> cd`, bias = false)
+        tensors.push(ParamTensor::xavier(
+            "ftt.q_oracle.cond.fc1.weight",
+            vec![cd, 5],
+            rng,
+        ));
+
+        // 3. `oracle_layers` (6) 3-Sublayer Spatio-Temporal FTT Critic Blocks
         for ol in 0..config.oracle_layers {
             let pfx = format!("ftt.q_oracle.blocks.{ol}");
+            tensors.push(ParamTensor::zeros(
+                format!("{pfx}.cond_gb.weight"),
+                vec![6 * od, cd],
+            ));
+
             tensors.push(ParamTensor::ones(
                 format!("{pfx}.spatial.norm.weight"),
                 vec![od],
             ));
             tensors.push(ParamTensor::xavier(
                 format!("{pfx}.spatial.qkv.weight"),
-                vec![3 * od, od],
+                vec![3 * os_dim, od],
                 rng,
             ));
             tensors.push(ParamTensor::ones(
@@ -755,11 +829,11 @@ impl JanriWeights {
             ));
             tensors.push(ParamTensor::xavier(
                 format!("{pfx}.spatial.output.weight"),
-                vec![od, od],
+                vec![od, os_dim],
                 rng,
             ));
 
-            // Causal Temporal GQA (`Q = oracle_heads * ohd`, `KV = oracle_temporal_kv_heads * ohd`, QK-RMSNorm + RoPE)
+            // Causal Sliding-Window Temporal GQA (`Q = oracle_temporal_heads * ohd`, `KV = oracle_temporal_kv_heads * ohd`)
             tensors.push(ParamTensor::ones(
                 format!("{pfx}.temporal.norm.weight"),
                 vec![od],
@@ -799,10 +873,15 @@ impl JanriWeights {
             ));
         }
 
+        // 4. Output Norm + Whole-Table `[4_rel, 4_rank]` State Value & `[684, 4_rel, 4_rank]` Dueling Advantage Readouts
         tensors.push(ParamTensor::ones("ftt.q_oracle.out_norm.weight", vec![od]));
+        tensors.push(ParamTensor::zeros(
+            "ftt.q_oracle.out_cond_gb.weight",
+            vec![2 * od, cd],
+        ));
         tensors.push(ParamTensor::xavier(
             "ftt.q_oracle.v_fc1.weight",
-            vec![od, 2 * od],
+            vec![od, 2 * od + cd],
             rng,
         ));
         tensors.push(ParamTensor::zeros("ftt.q_oracle.v_fc1.bias", vec![od]));
@@ -812,19 +891,19 @@ impl JanriWeights {
         // Zero-init raw advantage readouts (`A_raw == 0` at step 0 => exact GAE equivalence!)
         tensors.push(ParamTensor::zeros(
             "ftt.q_oracle.a_tile.weight",
-            vec![V2_TILE_FAMILIES * 4, od],
+            vec![V2_TILE_FAMILIES * 16, od],
         ));
         tensors.push(ParamTensor::zeros(
             "ftt.q_oracle.a_tile.bias",
-            vec![V2_TILE_FAMILIES * 4],
+            vec![V2_TILE_FAMILIES * 16],
         ));
         tensors.push(ParamTensor::zeros(
             "ftt.q_oracle.a_global.weight",
-            vec![V2_GLOBAL_ACTIONS * 4, od],
+            vec![V2_GLOBAL_ACTIONS * 16, od],
         ));
         tensors.push(ParamTensor::zeros(
             "ftt.q_oracle.a_global.bias",
-            vec![V2_GLOBAL_ACTIONS * 4],
+            vec![V2_GLOBAL_ACTIONS * 16],
         ));
     }
 
@@ -856,55 +935,48 @@ impl JanriWeights {
         Self::from_tensors(cfg, tensors).expect("filtered unique tensors")
     }
 
-    /// Ensure a `Janri v2` FTT checkpoint carries its full training-only Temporal Mini-FTT `ftt.q_oracle.*` head
-    /// (allowing seamless training resumption from either a deployment-stripped `.safetensors` file OR an older
-    /// non-temporal `Q_oracle` checkpoint while keeping 100% of `48.15M` Actor/TableValue/PubValue/Aux weights intact).
-    /// Returns `true` if `ftt.q_oracle.*` was newly attached or upgraded.
-    pub fn ensure_oracle_critic(&mut self, seed: u64) -> bool {
+    /// Re-initialize the independent 6-layer `ftt.q_oracle.*` Critic onto a `v2_arch_version == 2`
+    /// deployment-stripped checkpoint (`has_oracle_critic == false`).
+    /// Rejects any legacy `Janri v2` checkpoint (`v2_arch_version != 2`) or corrupted partial Critic tensors.
+    pub fn ensure_oracle_critic(&mut self, seed: u64) -> Result<bool> {
         if self.config.generation != ModelGeneration::V2 {
-            return false;
+            return Ok(false);
         }
-        if self.config.oracle_temporal_kv_heads == 0 {
-            self.config.oracle_temporal_kv_heads = 2;
+        if !self.config.is_ftt_v2 || self.config.v2_arch_version != 2 {
+            bail!(
+                "legacy Janri v2 weights rejected by ensure_oracle_critic (is_ftt_v2={}, v2_arch_version={}; expected v2_arch_version == 2)",
+                self.config.is_ftt_v2,
+                self.config.v2_arch_version
+            );
         }
-        let has_full_temporal_oracle = self.config.has_oracle_critic
-            && (0..self.config.oracle_layers).all(|ol| {
-                self.name_to_idx
-                    .contains_key(&format!("ftt.q_oracle.blocks.{ol}.temporal.qkv.weight"))
-            });
-        if has_full_temporal_oracle {
-            return false;
+        let od = self.config.oracle_dim;
+        if self.config.has_oracle_critic {
+            let has_valid_v2_oracle = self
+                .get("ftt.q_oracle.embed.ora_tile_proj.weight")
+                .is_some_and(|t| t.shape == vec![od, V2_ORACLE_SPATIAL_CHANNELS])
+                && self
+                    .get("ftt.q_oracle.a_global.weight")
+                    .is_some_and(|t| t.shape == vec![V2_GLOBAL_ACTIONS * 16, od])
+                && (0..self.config.oracle_layers).all(|ol| {
+                    self.name_to_idx
+                        .contains_key(&format!("ftt.q_oracle.blocks.{ol}.temporal.qkv.weight"))
+                });
+            if !has_valid_v2_oracle {
+                bail!(
+                    "corrupted or legacy ftt.q_oracle.* tensors found on v2 checkpoint despite has_oracle_critic == true"
+                );
+            }
+            return Ok(false);
         }
 
-        if self.config.has_oracle_critic {
-            // Strip partial/legacy `ftt.q_oracle.*` while preserving any valid existing spatial/ffn/readout tensors!
-            let mut preserved: BTreeMap<String, Vec<f32>> = BTreeMap::new();
-            for pt in &self.tensors {
-                if pt.name.starts_with("ftt.q_oracle.") {
-                    preserved.insert(pt.name.clone(), pt.data.clone());
-                }
-            }
-            self.tensors
-                .retain(|pt| !pt.name.starts_with("ftt.q_oracle."));
-            self.name_to_idx.clear();
-            for (idx, pt) in self.tensors.iter().enumerate() {
-                self.name_to_idx.insert(pt.name.clone(), idx);
-            }
-            let mut rng = ChaCha8Rng::seed_from_u64(seed);
-            let base_idx = self.tensors.len();
-            Self::append_ftt_q_oracle(&self.config, &mut self.tensors, &mut rng);
-            for (offset, pt) in self.tensors[base_idx..].iter_mut().enumerate() {
-                if let Some(old_data) = preserved.get(&pt.name) {
-                    if old_data.len() == pt.data.len() {
-                        pt.data.copy_from_slice(old_data);
-                    }
-                } else if pt.name.ends_with(".temporal.output.weight") {
-                    // Zero-init temporal residual output on legacy upgrade so step-0 Q_oracle output is unchanged!
-                    pt.data.fill(0.0);
-                }
-                self.name_to_idx.insert(pt.name.clone(), base_idx + offset);
-            }
-            return true;
+        if self
+            .tensors
+            .iter()
+            .any(|pt| pt.name.starts_with("ftt.q_oracle."))
+        {
+            bail!(
+                "unexpected residual ftt.q_oracle.* tensors on stripped checkpoint (has_oracle_critic == false)"
+            );
         }
 
         self.config.has_oracle_critic = true;
@@ -914,20 +986,26 @@ impl JanriWeights {
         for (offset, pt) in self.tensors[base_idx..].iter().enumerate() {
             self.name_to_idx.insert(pt.name.clone(), base_idx + offset);
         }
-        true
+        Ok(true)
     }
 
-    /// Adapt an isomorphic 4-player `Janri v2` FTT checkpoint (`num_players == 4`) for 3-player Sanma
-    /// warm-start training (`num_players -> 3`):
+    /// Adapt an isomorphic 4-player `Janri v2` FTT checkpoint (`num_players == 4`, `v2_arch_version == 2`)
+    /// for 3-player Sanma warm-start training (`num_players -> 3`):
     /// - Zeroes row `2` (`682: KITA`, previously unused `DUMMY`) of `ftt.readout.global.weight` (`[4, d_model]`);
-    /// - Sets `ftt.readout.global.bias[2] = +2.5` so `KITA` starts with an active positive logit instead of
-    ///   deadlocking at `0%` extraction under random untrained negative logits;
-    /// - If `ftt.q_oracle.a_global.{weight,bias}` are present, zeroes the 4 rank channels (`rows 8..12`) for `682: KITA`.
+    /// - Sets `ftt.readout.global.bias[2] = +2.5` so `KITA` starts with an active positive logit;
+    /// - If `ftt.q_oracle.*` is present, strictly validates `ftt.q_oracle.a_global.weight` length == `64 * od`
+    ///   and zeroes the `16` `[4_rel, 4_rank]` channels (`rows 32..48`) for `682: KITA`.
     ///
     /// Returns `Ok(true)` if `4P -> 3P` adaptation was performed, or `Ok(false)` if `self` is already a 3P Sanma checkpoint.
     pub fn adapt_4p_to_3p_sanma(&mut self) -> Result<bool> {
         if self.config.generation != ModelGeneration::V2 {
             bail!("3-player Sanma is only supported on Janri v2 (FTT) checkpoints");
+        }
+        if !self.config.is_ftt_v2 || self.config.v2_arch_version != 2 {
+            bail!(
+                "legacy Janri v2 checkpoint (v2_arch_version={}) rejected by adapt_4p_to_3p_sanma; expected v2_arch_version == 2",
+                self.config.v2_arch_version
+            );
         }
         if self.config.num_players == 3 {
             return Ok(false);
@@ -960,15 +1038,29 @@ impl JanriWeights {
             }
             gb.data[2] = 2.5;
         }
-        if let Some(q_gw) = self.get_mut("ftt.q_oracle.a_global.weight")
-            && q_gw.data.len() == 16 * od
-        {
-            q_gw.data[8 * od..12 * od].fill(0.0);
-        }
-        if let Some(q_gb) = self.get_mut("ftt.q_oracle.a_global.bias")
-            && q_gb.data.len() == 16
-        {
-            q_gb.data[8..12].fill(0.0);
+        if self.config.has_oracle_critic || self.get("ftt.q_oracle.a_global.weight").is_some() {
+            let q_gw = self
+                .get_mut("ftt.q_oracle.a_global.weight")
+                .ok_or_else(|| anyhow::anyhow!("missing ftt.q_oracle.a_global.weight"))?;
+            if q_gw.data.len() != 64 * od {
+                bail!(
+                    "unexpected ftt.q_oracle.a_global.weight length {} (expected {})",
+                    q_gw.data.len(),
+                    64 * od
+                );
+            }
+            q_gw.data[32 * od..48 * od].fill(0.0);
+
+            let q_gb = self
+                .get_mut("ftt.q_oracle.a_global.bias")
+                .ok_or_else(|| anyhow::anyhow!("missing ftt.q_oracle.a_global.bias"))?;
+            if q_gb.data.len() != 64 {
+                bail!(
+                    "unexpected ftt.q_oracle.a_global.bias length {} (expected 64)",
+                    q_gb.data.len()
+                );
+            }
+            q_gb.data[32..48].fill(0.0);
         }
 
         self.config.num_players = 3;
@@ -1019,11 +1111,11 @@ impl JanriWeights {
         if let Some(rest) = name.strip_prefix("ftt.q_oracle.blocks.") {
             let (_, sub) = rest.split_once('.')?;
             return if sub == "spatial.qkv.weight" {
-                let od = config.oracle_dim;
+                let os_dim = config.oracle_heads * config.oracle_head_dim();
                 Some(MuonParamKind::QkvChunks {
-                    q_rows: od,
-                    k_rows: od,
-                    v_rows: od,
+                    q_rows: os_dim,
+                    k_rows: os_dim,
+                    v_rows: os_dim,
                 })
             } else if sub == "temporal.qkv.weight" {
                 let ot_q = config.oracle_temporal_q_dim();
@@ -1046,6 +1138,14 @@ impl JanriWeights {
             };
         }
         None
+    }
+
+    #[inline]
+    pub fn is_v2_actor_param(name: &str) -> bool {
+        !name.starts_with("ftt.q_oracle.")
+            && !name.starts_with("ftt.table_value.")
+            && !name.starts_with("ftt.pub_value.")
+            && !name.starts_with("ftt.aux.")
     }
 
     #[inline]
@@ -1144,6 +1244,8 @@ impl JanriWeights {
             && !name.ends_with("_emb")
             && name != "ftt.embed.cell"
             && name != "ftt.embed.key"
+            && name != "ftt.q_oracle.embed.cell"
+            && name != "ftt.q_oracle.embed.key"
             && !name.ends_with("queries")
             && !is_zero_init_gate;
 
