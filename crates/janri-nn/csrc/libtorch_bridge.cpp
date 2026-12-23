@@ -113,8 +113,8 @@ void init_torch_threads_once() {
         if ((omp == nullptr || omp[0] == '\0') && (th == nullptr || th[0] == '\0')) {
             at::set_num_threads(1);
         }
-        at::globalContext().setAllowTF32CuBLAS(true);
-        at::globalContext().setAllowTF32CuDNN(true);
+        at::globalContext().setAllowTF32CuBLAS(false);
+        at::globalContext().setAllowTF32CuDNN(false);
         at::globalContext().setBenchmarkCuDNN(true);
     });
 }
@@ -136,27 +136,12 @@ constexpr float kLnWaitPosWeight = 1.7917595f;
 
 static const int64_t kFiveIdx[3] = {4, 13, 22};
 
+// Process-wide TF32 is permanently disabled in `init_torch_threads_once()` (`BF16` Tensor Cores are
+// used explicitly via `torch::kBFloat16` casts, while all `torch::kFloat32` operations—Muon
+// Newton-Schulz, FP32 readouts/losses, and `--no-bf16` inference—remain true thread-safe IEEE FP32
+// without cross-thread global-context flag races).
 struct ScopedExactFp32Guard {
-    bool prev_tf32_cublas = true;
-    bool prev_tf32_cudnn = true;
-    bool active = false;
-
-    ScopedExactFp32Guard(bool enable_exact_fp32) {
-        if (enable_exact_fp32) {
-            prev_tf32_cublas = at::globalContext().allowTF32CuBLAS();
-            prev_tf32_cudnn = at::globalContext().allowTF32CuDNN();
-            at::globalContext().setAllowTF32CuBLAS(false);
-            at::globalContext().setAllowTF32CuDNN(false);
-            active = true;
-        }
-    }
-
-    ~ScopedExactFp32Guard() {
-        if (active) {
-            at::globalContext().setAllowTF32CuBLAS(prev_tf32_cublas);
-            at::globalContext().setAllowTF32CuDNN(prev_tf32_cudnn);
-        }
-    }
+    explicit ScopedExactFp32Guard(bool /*enable_exact_fp32*/) {}
 };
 
 void build_static_indices(

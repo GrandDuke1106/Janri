@@ -19,7 +19,9 @@ use janri_core::{
     Action, DecisionPhase, KyokuState, LegalActionMask, MjaiEvent, RankWeights, RulesetConfig,
     V2Action, V2LegalMask, V2TileFamily, v2_action_to_mjai_response,
 };
-use janri_nn::{InferenceEngine, InferenceGatingConfig, InferenceOutput, ModelGeneration};
+use janri_nn::{
+    InferenceEngine, InferenceGatingConfig, InferenceOutput, ModelGeneration, v2_gated_action_score,
+};
 use janri_search::SearchConfig;
 use janri_shanten::{MjaiTile, Tile34, Tile136};
 use serde::{Deserialize, Serialize};
@@ -1086,7 +1088,18 @@ fn select_best_allowed_fallback_v2(
             for &act in acts {
                 let i = act.index();
                 let score = if v2_out.masked_log_probs[i].is_finite() {
-                    v2_out.masked_log_probs[i]
+                    if let Some(ks) = kyoku_ref {
+                        v2_gated_action_score(
+                            ks,
+                            session.hero_seat,
+                            mask,
+                            &v2_out,
+                            act,
+                            session.gating,
+                        )
+                    } else {
+                        v2_out.masked_log_probs[i]
+                    }
                 } else {
                     v2_out.policy_logits[i] - 1_000.0
                 };

@@ -1548,8 +1548,9 @@ mod tests {
         }
         const RTLD_NOW: c_int = 2;
 
-        let so_path = "/tmp/mikiri_build/libmikiri_c.so";
-        if !Path::new(so_path).exists() {
+        let so_path = std::env::var("JANRI_MIKIRI_SO")
+            .unwrap_or_else(|_| "/tmp/mikiri_build/libmikiri_c.so".to_string());
+        if !Path::new(&so_path).exists() {
             eprintln!("Skipping external Mikiri C++ parity test ({so_path} not present)");
             return;
         }
@@ -1576,7 +1577,7 @@ mod tests {
             *mut u8,
         ) -> *const c_char;
 
-        let c_so = CString::new(so_path).unwrap();
+        let c_so = CString::new(so_path.as_str()).unwrap();
         let handle = unsafe { dlopen(c_so.as_ptr(), RTLD_NOW) };
         assert!(!handle.is_null(), "dlopen({so_path}) failed");
 

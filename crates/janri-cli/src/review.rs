@@ -3279,11 +3279,7 @@ fn evaluate_game_review_v2(
                 None => true,
             }
     });
-    let track_rings: [bool; 4] = if search_cfg.is_some() {
-        std::array::from_fn(|s| s < p_cnt)
-    } else {
-        review_seats
-    };
+    let track_rings: [bool; 4] = review_seats;
     let mut rings: [V2RingHistory; 4] = std::array::from_fn(|_| engine.v2_new_ring());
 
     let mut player_names: Vec<String> = (0..p_cnt).map(|s| format!("Player{s}")).collect();
@@ -3318,7 +3314,9 @@ fn evaluate_game_review_v2(
             return;
         }
         let all_known = ks.players[..p_cnt].iter().all(|p| p.unknown_tiles == 0);
-        let ora_opt = (all_known && engine.config().has_oracle_critic)
+        // Strictly disable omniscient `Q_oracle` when `--search` is enabled so posterior search
+        // review remains 100% blind to opponents' hidden closed hands across all frames.
+        let ora_opt = (search_cfg.is_none() && all_known && engine.config().has_oracle_critic)
             .then(|| V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, seat)));
 
         let is_reviewable = review_seats[seat as usize]
@@ -3352,112 +3350,24 @@ fn evaluate_game_review_v2(
         let mut search_cands = Vec::new();
 
         let out = if let Some(scfg) = search_cfg {
-            let [r0, r1, r2, r3] = rings;
-            let opp_ok = |s: usize| track_rings[s] && ks.players[s].unknown_tiles == 0;
-            let (hero_ring, opp_refs): (&mut V2RingHistory, [Option<&V2RingHistory>; 3]) =
-                match (p_cnt, seat) {
-                    (3, 0) => (r0, [opp_ok(1).then_some(&*r1), opp_ok(2).then_some(&*r2), None]),
-                    (3, 1) => (r1, [opp_ok(2).then_some(&*r2), opp_ok(0).then_some(&*r0), None]),
-                    (3, _) => (r2, [opp_ok(0).then_some(&*r0), opp_ok(1).then_some(&*r1), None]),
-                    (_, 0) => (
-                        r0,
-                        [
-                            opp_ok(1).then_some(&*r1),
-                            opp_ok(2).then_some(&*r2),
-                            opp_ok(3).then_some(&*r3),
-                        ],
-                    ),
-                    (_, 1) => (
-                        r1,
-                        [
-                            opp_ok(2).then_some(&*r2),
-                            opp_ok(3).then_some(&*r3),
-                            opp_ok(0).then_some(&*r0),
-                        ],
-                    ),
-                    (_, 2) => (
-                        r2,
-                        [
-                            opp_ok(3).then_some(&*r3),
-                            opp_ok(0).then_some(&*r0),
-                            opp_ok(1).then_some(&*r1),
-                        ],
-                    ),
-                    _ => (
-                        r3,
-                        [
-                            opp_ok(0).then_some(&*r0),
-                            opp_ok(1).then_some(&*r1),
-                            opp_ok(2).then_some(&*r2),
-                        ],
-                    ),
-                };
-
-            let oracle_q_override = if ora_opt.is_some() {
-                let obs = V2EntityObs::encode(
-                    ks,
-                    seat,
-                    rules.rank_weights,
-                    V2_DEFAULT_EVAL_ALPHA,
-                    false,
-                );
-                let mut search_ring = hero_ring.clone();
-                let full_out = engine.v2_forward_with_ring(
-                    hero_ring,
-                    &obs,
-                    ora_opt.as_ref(),
-                    legal,
-                    rules.rank_weights,
-                    true,
-                );
-                let s_res = PosteriorSearchEngine::search_v2_with_context(
-                    engine,
-                    &mut search_ring,
-                    opp_refs,
-                    ks,
-                    seat,
-                    legal,
-                    false,
-                    rules.rank_weights,
-                    V2_DEFAULT_EVAL_ALPHA,
-                    gating,
-                    scfg,
-                );
-                if s_res.num_worlds_evaluated > 0 && !s_res.candidates.is_empty() {
-                    search_worlds_evaluated = s_res.num_worlds_evaluated;
-                    search_override_top = Some(s_res.chosen_action);
-                    search_cands = s_res.candidates;
-                }
-                let mut bout = *s_res.base_output;
-                bout.oracle_q = full_out.oracle_q;
-                Some(bout)
-            } else {
-                None
-            };
-
-            if let Some(bout) = oracle_q_override {
-                bout
-            } else {
-                let s_res = PosteriorSearchEngine::search_v2_with_context(
-                    engine,
-                    hero_ring,
-                    opp_refs,
-                    ks,
-                    seat,
-                    legal,
-                    false,
-                    rules.rank_weights,
-                    V2_DEFAULT_EVAL_ALPHA,
-                    gating,
-                    scfg,
-                );
-                if s_res.num_worlds_evaluated > 0 && !s_res.candidates.is_empty() {
-                    search_worlds_evaluated = s_res.num_worlds_evaluated;
-                    search_override_top = Some(s_res.chosen_action);
-                    search_cands = s_res.candidates;
-                }
-                *s_res.base_output
+            let s_res = PosteriorSearchEngine::search_v2_with_gating(
+                engine,
+                &mut rings[seat as usize],
+                ks,
+                seat,
+                legal,
+                false,
+                rules.rank_weights,
+                V2_DEFAULT_EVAL_ALPHA,
+                gating,
+                scfg,
+            );
+            if s_res.num_worlds_evaluated > 0 && !s_res.candidates.is_empty() {
+                search_worlds_evaluated = s_res.num_worlds_evaluated;
+                search_override_top = Some(s_res.chosen_action);
+                search_cands = s_res.candidates;
             }
+            *s_res.base_output
         } else {
             let obs =
                 V2EntityObs::encode(ks, seat, rules.rank_weights, V2_DEFAULT_EVAL_ALPHA, false);

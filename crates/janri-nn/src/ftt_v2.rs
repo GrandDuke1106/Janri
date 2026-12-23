@@ -1981,7 +1981,20 @@ impl PureCpuEngine {
 
     pub fn v2_pool_init(&mut self, max_slots: usize) {
         self.v2_reserved_user_slots = self.v2_reserved_user_slots.max(max_slots as u32);
-        self.v2_ephemeral_cursor = self.v2_ephemeral_cursor.max(self.v2_reserved_user_slots);
+        let r = self.v2_reserved_user_slots;
+        self.v2_ephemeral_cursor = self.v2_ephemeral_cursor.max(r);
+        self.v2_ephemeral_free.retain_mut(|(base, cap)| {
+            let end = *base + *cap;
+            if end <= r {
+                false
+            } else if *base < r {
+                *base = r;
+                *cap = end - r;
+                true
+            } else {
+                true
+            }
+        });
         self.v2_ensure_pool_len(max_slots);
     }
 

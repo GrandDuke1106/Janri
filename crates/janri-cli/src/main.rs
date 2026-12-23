@@ -5948,5 +5948,114 @@ mod tests {
                 d.rank_probs
             );
         }
+
+        // 3. Anti-spoiler `janri review --search` hard invariant (even when checkpoint has `has_oracle_critic = true`!):
+        //    Two `.mjson` logs identical in ALL public events and Hero (`seat = 0`) draws/discards,
+        //    differing ONLY in opponents' hidden `tehais`, MUST produce 0-ULP identical review decisions!
+        let mut cfg4_ora = ModelConfig::tiny_smoke(ModelGeneration::V2);
+        cfg4_ora.num_players = 4;
+        cfg4_ora.has_oracle_critic = true;
+        let eng4_ora = InferenceEngine::from_weights(
+            JanriWeights::init(cfg4_ora, 2_026_122_407),
+            true,
+            false,
+        )
+        .unwrap();
+
+        let make_log_with_opp_hands = |opp1: &str, opp2: &str, opp3: &str| -> String {
+            [
+                r#"{"type":"start_game","id":0,"names":["Hero","Opp1","Opp2","Opp3"]}"#.to_string(),
+                format!(
+                    r#"{{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"dora_marker":"1z","scores":[25000,25000,25000,25000],"tehais":[["1m","2m","3m","4p","5p","6p","2s","3s","4s","6s","7s","5z","5z"],{opp1},{opp2},{opp3}]}}"#
+                ),
+                r#"{"type":"tsumo","actor":0,"pai":"9m"}"#.to_string(),
+                r#"{"type":"dahai","actor":0,"pai":"9m","tsumogiri":true}"#.to_string(),
+                r#"{"type":"tsumo","actor":1,"pai":"1z"}"#.to_string(),
+                r#"{"type":"dahai","actor":1,"pai":"1z","tsumogiri":true}"#.to_string(),
+                r#"{"type":"tsumo","actor":2,"pai":"2z"}"#.to_string(),
+                r#"{"type":"dahai","actor":2,"pai":"2z","tsumogiri":true}"#.to_string(),
+                r#"{"type":"tsumo","actor":3,"pai":"3z"}"#.to_string(),
+                r#"{"type":"dahai","actor":3,"pai":"3z","tsumogiri":true}"#.to_string(),
+                r#"{"type":"tsumo","actor":0,"pai":"8s"}"#.to_string(),
+                r#"{"type":"dahai","actor":0,"pai":"6s","tsumogiri":false}"#.to_string(),
+                r#"{"type":"end_kyoku"}"#.to_string(),
+                r#"{"type":"end_game"}"#.to_string(),
+            ]
+            .join("\n")
+        };
+
+        let log_a = make_log_with_opp_hands(
+            r#"["4m","5m","6m","1p","2p","3p","7p","8p","9p","1s","1s","7z","7z"]"#,
+            r#"["7m","8m","9m","2p","3p","4p","5s","5s","9s","9s","4z","4z","6z"]"#,
+            r#"["1m","1m","5m","5m","8p","8p","1s","9s","2z","3z","4z","6z","7z"]"#,
+        );
+        let log_b = make_log_with_opp_hands(
+            r#"["1m","1m","9m","1p","1p","9p","9p","1s","1s","9s","9s","6z","7z"]"#,
+            r#"["4m","5m","6m","7m","8m","2p","3p","4p","7p","8p","2z","3z","4z"]"#,
+            r#"["5m","5m","8m","2p","8p","8p","1s","5s","5s","4z","4z","6z","7z"]"#,
+        );
+
+        let scfg = janri_search::SearchConfig {
+            force_trigger: true,
+            horizon_decisions: 3,
+            top_k_candidates: 3,
+            sampler: janri_search::BeliefSamplerConfig {
+                num_worlds: 3,
+                gibbs_sweeps: 1,
+                prior_temperature: 1.0,
+                riichi_resample_tries: 4,
+            },
+            seed: 2_026_777,
+            ..Default::default()
+        };
+        let (fmt_a, evs_a) = review::convert_log_to_mjai_events(&log_a).unwrap();
+        let (fmt_b, evs_b) = review::convert_log_to_mjai_events(&log_b).unwrap();
+        let rep_a = review::evaluate_game_review(
+            fmt_a,
+            &evs_a,
+            RulesetConfig::tenhou_hanchan(),
+            "tenhou-hanchan",
+            Some(0),
+            &eng4_ora,
+            InferenceGatingConfig::default(),
+            Some(&scfg),
+        )
+        .unwrap();
+        let rep_b = review::evaluate_game_review(
+            fmt_b,
+            &evs_b,
+            RulesetConfig::tenhou_hanchan(),
+            "tenhou-hanchan",
+            Some(0),
+            &eng4_ora,
+            InferenceGatingConfig::default(),
+            Some(&scfg),
+        )
+        .unwrap();
+
+        assert_eq!(rep_a.decisions.len(), 2);
+        assert_eq!(rep_b.decisions.len(), 2);
+        for (da, db) in rep_a.decisions.iter().zip(rep_b.decisions.iter()) {
+            assert_eq!(da.search_worlds_evaluated, 3);
+            assert_eq!(
+                da.top_ai_action_id, db.top_ai_action_id,
+                "Opponent hidden tehais leaked into review --search top_ai_action_id!"
+            );
+            assert_eq!(
+                da.ev_loss.to_bits(),
+                db.ev_loss.to_bits(),
+                "Opponent hidden tehais leaked into review --search ev_loss!"
+            );
+            assert_eq!(da.candidates.len(), db.candidates.len());
+            for (ca, cb) in da.candidates.iter().zip(db.candidates.iter()) {
+                assert_eq!(ca.action_id, cb.action_id);
+                assert_eq!(
+                    ca.advantage.to_bits(),
+                    cb.advantage.to_bits(),
+                    "Opponent hidden tehais leaked into review --search candidate advantage!"
+                );
+                assert_eq!(ca.q_value.to_bits(), cb.q_value.to_bits());
+            }
+        }
     }
 }

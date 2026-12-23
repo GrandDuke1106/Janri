@@ -2174,4 +2174,65 @@ mod tests {
         assert!(cross_rep.aivat_utility.is_finite());
         assert_eq!(cross_rep.rank_rates[3], 0.0);
     }
+
+    #[test]
+    fn test_v2_duplicate_gpu_resident_challenger_search_parallel_determinism() {
+        use janri_search::{BeliefSamplerConfig, SearchConfig, SearchTriggerConfig};
+
+        let mut cfg_v2 = ModelConfig::tiny_smoke(ModelGeneration::V2);
+        cfg_v2.has_oracle_critic = false;
+        let w_cand = JanriWeights::init(cfg_v2.clone(), 2_026_122_401);
+        let w_base = JanriWeights::init(cfg_v2, 2_026_122_402);
+        let cand_eng = Arc::new(InferenceEngine::from_weights(w_cand, true, false).unwrap());
+        let base_eng = Arc::new(InferenceEngine::from_weights(w_base, true, false).unwrap());
+        let cli_cand = BatchClient::direct(Arc::clone(&cand_eng));
+        let cli_base = BatchClient::direct(Arc::clone(&base_eng));
+
+        // Trigger selectively on high-entropy / close-race decisions across 8 concurrent Hanchans
+        // (`2` wall sets × `4` seats) sharing the exact same GPU-resident `RingPool`!
+        let dup_cfg = DuplicateConfig {
+            num_wall_sets: 2,
+            ruleset: RulesetConfig::tenhou_tonpu(),
+            base_seed: 20_261_223,
+            challenger_search: Some(SearchConfig {
+                trigger: SearchTriggerConfig {
+                    min_entropy_nats: 0.10,
+                    max_skip_top1_prob: 0.99,
+                    ..Default::default()
+                },
+                sampler: BeliefSamplerConfig {
+                    num_worlds: 2,
+                    gibbs_sweeps: 0,
+                    prior_temperature: 1.0,
+                    riichi_resample_tries: 4,
+                },
+                force_trigger: false,
+                horizon_decisions: 2,
+                top_k_candidates: 2,
+                prior_utility_blend: 1.0,
+                budget_ms: 0,
+                seed: 4242,
+            }),
+            ..Default::default()
+        };
+
+        let rep1 = evaluate_duplicate_4seat(&cli_cand, &cli_base, &dup_cfg);
+        let rep2 = evaluate_duplicate_4seat(&cli_cand, &cli_base, &dup_cfg);
+
+        assert_eq!(rep1.total_games, 8);
+        assert!(
+            rep1.challenger_search_triggered_decisions > 0,
+            "expected selective V2 challenger search to activate during duplicate games"
+        );
+        assert!(rep1.aivat_utility.is_finite());
+        assert_eq!(
+            rep1.mean_utility.to_bits(),
+            rep2.mean_utility.to_bits(),
+            "Parallel multi-table GPU-resident V2 duplicate search must be 0-ULP deterministic"
+        );
+        assert_eq!(
+            rep1.challenger_search_triggered_decisions,
+            rep2.challenger_search_triggered_decisions
+        );
+    }
 }

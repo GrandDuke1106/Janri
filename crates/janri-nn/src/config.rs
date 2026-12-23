@@ -601,6 +601,90 @@ impl V2InferenceOutput {
     }
 }
 
+/// Compute the inference-gated log-probability score of a single legal 684-dim `V2Action`
+/// (`out.masked_log_probs[act.index()]` minus optional `deal_in_risk_penalty * combined_risk`
+/// on discard / riichi-discard actions, minus `100.0` on game-terminating last-place All-Last `Ron`
+/// when `enable_all_last_minogashi_gate` is enabled).
+///
+/// When `gating` is `InferenceGatingConfig::default()`, returns `out.masked_log_probs[act.index()]` unchanged.
+pub fn v2_gated_action_score(
+    ks: &KyokuState,
+    hero_seat: u8,
+    legal: V2LegalMask,
+    out: &V2InferenceOutput,
+    act: V2Action,
+    gating: InferenceGatingConfig,
+) -> f32 {
+    let mut score = out.masked_log_probs[act.index()];
+    if (gating.deal_in_risk_penalty <= 0.0 && !gating.enable_all_last_minogashi_gate)
+        || !score.is_finite()
+    {
+        return score;
+    }
+    if let Some(V2DecodedAction::Tile { tile, family }) = act.decode() {
+        let p_cnt = ks.rules.active_players();
+        if matches!(
+            family,
+            V2TileFamily::Tedashi
+                | V2TileFamily::TedashiRed
+                | V2TileFamily::Tsumogiri
+                | V2TileFamily::TsumogiriRed
+                | V2TileFamily::RiichiTedashi
+                | V2TileFamily::RiichiTedashiRed
+                | V2TileFamily::RiichiTsumogiri
+                | V2TileFamily::RiichiTsumogiriRed
+        ) && gating.deal_in_risk_penalty > 0.0
+        {
+            let mut p_safe = 1.0f32;
+            for opp_d in &out.opp_danger_probs[..p_cnt - 1] {
+                p_safe *= 1.0 - opp_d[tile.index()].clamp(0.0, 1.0);
+            }
+            let risk = (1.0 - p_safe).clamp(0.0, 1.0);
+            score -= gating.deal_in_risk_penalty * risk;
+        } else if family == V2TileFamily::Ron
+            && gating.enable_all_last_minogashi_gate
+            && legal.contains(V2Action::PASS)
+        {
+            let p_u8 = p_cnt as u8;
+            let round_num = ks.round_wind * p_u8 + ks.kyoku_idx;
+            let is_all_last = round_num >= ks.rules.base_rounds.saturating_sub(1);
+            if is_all_last && (hero_seat as usize) < p_cnt {
+                let (cur_ranks, _) = ks.rules.settle_final_game(ks.scores, ks.kyotaku);
+                if cur_ranks[hero_seat as usize] == p_u8 - 1 {
+                    // All-Last last-place Minogashi safety gate: ONLY suppress Ron if winning actually
+                    // terminates the game (non-renchan & no West extension) AND locks `hero_seat` in last place!
+                    let mut sim = ks.clone();
+                    for opp in 0..p_u8 {
+                        if opp != hero_seat && sim.claim_responses[opp as usize].is_none() {
+                            sim.claim_responses[opp as usize] = Some(Action::PASS);
+                        }
+                    }
+                    if sim.apply_action(hero_seat, Action::HORA)
+                        && let Some(ref outcome) = sim.outcome
+                    {
+                        let terminates_game = GameState::compute_next_kyoku_params(
+                            &ks.rules,
+                            round_num,
+                            ks.honba,
+                            sim.kyotaku,
+                            sim.scores,
+                            outcome,
+                        )
+                        .is_none();
+                        if terminates_game {
+                            let (post_ranks, _) = ks.rules.settle_final_game(sim.scores, sim.kyotaku);
+                            if post_ranks[hero_seat as usize] == p_u8 - 1 {
+                                score -= 100.0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    score
+}
+
 /// Select the highest-scoring legal 684-dim `V2Action` after applying optional inference-time
 /// [`InferenceGatingConfig`] tactical guards (`deal_in_risk_penalty` using `AuxHiddenHead`
 /// `opp_danger_probs` and All-Last last-place `Minogashi` safety suppression).
@@ -617,71 +701,10 @@ pub fn select_v2_greedy_with_gating(
     if gating.deal_in_risk_penalty <= 0.0 && !gating.enable_all_last_minogashi_gate {
         return out.greedy_action(legal);
     }
-    let p_cnt = ks.rules.active_players();
-    let p_u8 = p_cnt as u8;
-    let round_num = ks.round_wind * p_u8 + ks.kyoku_idx;
-    let is_all_last = round_num >= ks.rules.base_rounds.saturating_sub(1);
-    let (cur_ranks, _) = ks.rules.settle_final_game(ks.scores, ks.kyotaku);
-    let is_last_place = (hero_seat as usize) < p_cnt && cur_ranks[hero_seat as usize] == p_u8 - 1;
-
     let mut best_act = legal.first_action().unwrap_or(V2Action::NOOP);
     let mut best_score = f32::NEG_INFINITY;
     for act in legal.iter() {
-        let mut score = out.masked_log_probs[act.index()];
-        if let Some(V2DecodedAction::Tile { tile, family }) = act.decode() {
-            if matches!(
-                family,
-                V2TileFamily::Tedashi
-                    | V2TileFamily::TedashiRed
-                    | V2TileFamily::Tsumogiri
-                    | V2TileFamily::TsumogiriRed
-                    | V2TileFamily::RiichiTedashi
-                    | V2TileFamily::RiichiTedashiRed
-                    | V2TileFamily::RiichiTsumogiri
-                    | V2TileFamily::RiichiTsumogiriRed
-            ) && gating.deal_in_risk_penalty > 0.0
-            {
-                let mut p_safe = 1.0f32;
-                for opp_d in &out.opp_danger_probs[..p_cnt - 1] {
-                    p_safe *= 1.0 - opp_d[tile.index()].clamp(0.0, 1.0);
-                }
-                let risk = (1.0 - p_safe).clamp(0.0, 1.0);
-                score -= gating.deal_in_risk_penalty * risk;
-            } else if family == V2TileFamily::Ron
-                && gating.enable_all_last_minogashi_gate
-                && is_all_last
-                && is_last_place
-                && legal.contains(V2Action::PASS)
-            {
-                // All-Last last-place Minogashi safety gate: ONLY suppress Ron if winning actually
-                // terminates the game (non-renchan & no West extension) AND locks `hero_seat` in last place!
-                let mut sim = ks.clone();
-                for opp in 0..p_u8 {
-                    if opp != hero_seat && sim.claim_responses[opp as usize].is_none() {
-                        sim.claim_responses[opp as usize] = Some(Action::PASS);
-                    }
-                }
-                if sim.apply_action(hero_seat, Action::HORA)
-                    && let Some(ref outcome) = sim.outcome
-                {
-                    let terminates_game = GameState::compute_next_kyoku_params(
-                        &ks.rules,
-                        round_num,
-                        ks.honba,
-                        sim.kyotaku,
-                        sim.scores,
-                        outcome,
-                    )
-                    .is_none();
-                    if terminates_game {
-                        let (post_ranks, _) = ks.rules.settle_final_game(sim.scores, sim.kyotaku);
-                        if post_ranks[hero_seat as usize] == p_u8 - 1 {
-                            score -= 100.0;
-                        }
-                    }
-                }
-            }
-        }
+        let score = v2_gated_action_score(ks, hero_seat, legal, out, act, gating);
         if score > best_score {
             best_score = score;
             best_act = act;

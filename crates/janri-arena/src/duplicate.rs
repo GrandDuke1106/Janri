@@ -2220,7 +2220,6 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
         seat_engines: [Arc<InferenceEngine>; 4],
         is_v2_seat: [bool; 4],
         ring_slots: [Option<u32>; 4],
-        cand_search_ring: Option<janri_nn::V2RingHistory>,
         game: GameState,
         stepper: V2TableStepper,
         kyoku_start_scores: [i32; 4],
@@ -2253,6 +2252,16 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
         .filter(|sc| sc.sampler.num_worlds > 0 && cand_eng.generation() == ModelGeneration::V2);
 
     let max_slots = flat_indices.len().min(MAX_CONCURRENT_V2_SELF_PLAY_TABLES);
+    // Pre-reserve all user `RingPool` slots upfront so `v2_reserved_user_slots` sits strictly
+    // above every concurrent duplicate table slot (`<= max_slots * 4 + 1`), allowing triggered
+    // Challenger searches to clone directly on-GPU into ephemeral slots with zero PCIe KV traffic.
+    let reserve_cap = (max_slots * 4 + 4).div_ceil(32).saturating_mul(32).max(32);
+    if cand_eng.generation() == ModelGeneration::V2 {
+        cand_eng.v2_pool_init(reserve_cap);
+    }
+    if base_is_v2 && !Arc::ptr_eq(cand_eng, base_eng) {
+        base_eng.v2_pool_init(reserve_cap);
+    }
     let mut ring_pool = V2MultiEngineRingPool::new();
     let aivat_v2_slot = if base_is_v2 {
         ring_pool.acquire_slot(base_eng)
@@ -2284,13 +2293,12 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                 s < p_cnt && seat_engines[s].generation() == ModelGeneration::V2
             });
             let ring_slots: [Option<u32>; 4] = std::array::from_fn(|s| {
-                if s < p_cnt && !(v2_search_cfg.is_some() && s as u8 == cand_seat) {
+                if s < p_cnt {
                     ring_pool.acquire_slot(&seat_engines[s])
                 } else {
                     None
                 }
             });
-            let cand_search_ring = v2_search_cfg.map(|_| cand_eng.v2_new_ring());
             let stepper = V2TableStepper::new(&game.kyoku, is_v2_seat);
             let kyoku_start_scores = game.kyoku.scores;
             let cur_round_number = game.round_number;
@@ -2332,7 +2340,6 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                 seat_engines,
                 is_v2_seat,
                 ring_slots,
-                cand_search_ring,
                 game,
                 stepper,
                 kyoku_start_scores,
@@ -2449,9 +2456,6 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                                 tbl.seat_engines[s].v2_pool_reset_slots(&[rslot]);
                             }
                         }
-                        if let Some(ref mut sring) = tbl.cand_search_ring {
-                            sring.reset();
-                        }
                         tbl.stepper = V2TableStepper::new(&tbl.game.kyoku, tbl.is_v2_seat);
                     } else {
                         tbl.game.is_game_over = true;
@@ -2497,58 +2501,12 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
         let mut cand_nf_inc: Vec<usize> = vec![0; slots.len()];
         let mut cand_st_inc: Vec<usize> = vec![0; slots.len()];
 
-        // Evaluate optional Challenger V2 posterior search frames (`V2RingHistory::probe`) in parallel across active slots!
-        if let Some(ref scfg) = v2_search_cfg {
-            let searched: Vec<(usize, u8, V2Action, bool, bool)> = slots
-                .par_iter_mut()
-                .enumerate()
-                .filter_map(|(t_idx, s_opt)| {
-                    let tbl = s_opt.as_mut()?;
-                    let c_seat = tbl.cand_seat;
-                    if !tbl.stepper.has_pending_v2_frame(c_seat) {
-                        return None;
-                    }
-                    let mask = tbl.stepper.pending_v2_legal_mask(&tbl.game.kyoku, c_seat);
-                    let awaiting_dmk = tbl.stepper.is_awaiting_daiminkan_noop();
-                    let sring = tbl.cand_search_ring.as_mut()?;
-                    let res = PosteriorSearchEngine::search_v2_with_context(
-                        cand_eng,
-                        sring,
-                        [None, None, None],
-                        &tbl.game.kyoku,
-                        c_seat,
-                        mask,
-                        awaiting_dmk,
-                        cand_rw,
-                        V2_DEFAULT_EVAL_ALPHA,
-                        cfg.gating,
-                        scfg,
-                    );
-                    Some((
-                        t_idx,
-                        c_seat,
-                        res.chosen_action,
-                        !mask.is_forced(),
-                        res.num_worlds_evaluated > 0,
-                    ))
-                })
-                .collect();
-            for (t_idx, c_seat, act, is_nf, is_trig) in searched {
-                chosen_v2_by_tbl[t_idx][c_seat as usize] = Some(act);
-                if is_nf {
-                    cand_nf_inc[t_idx] += 1;
-                }
-                if is_trig {
-                    cand_st_inc[t_idx] += 1;
-                }
-            }
-        }
-
-        // Encode all remaining pending V2 frames (`alpha = 0.003`) & V1 actions in parallel
+        // Encode all pending V2 frames (`alpha = 0.003`, Challenger & Anchor alike) & V1 actions in parallel
         struct DupV2Req {
             table_idx: usize,
             seat: u8,
             ring_slot: u32,
+            awaiting_dmk: bool,
             mask: V2LegalMask,
             rw: RankWeights,
             obs: V2EntityObs,
@@ -2581,9 +2539,6 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                     let eng = Arc::clone(&tbl.seat_engines[s]);
                     let ptr_k = Arc::as_ptr(&eng) as usize;
                     if tbl.stepper.has_pending_v2_frame(seat) {
-                        if v2_search_cfg.is_some() && is_cand {
-                            continue;
-                        }
                         let mask = tbl.stepper.pending_v2_legal_mask(&tbl.game.kyoku, seat);
                         let obs = V2EntityObs::encode(
                             &tbl.game.kyoku,
@@ -2599,6 +2554,7 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                                 table_idx: t_idx,
                                 seat,
                                 ring_slot: tbl.ring_slots[s].unwrap(),
+                                awaiting_dmk,
                                 mask,
                                 rw,
                                 obs,
@@ -2656,6 +2612,7 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
             }
         }
 
+        let mut cand_search_jobs: Vec<(DupV2Req, V2InferenceOutput)> = Vec::new();
         for (_, (eng, reqs)) in v2_groups {
             let b = reqs.len();
             let mut rslots = Vec::with_capacity(b);
@@ -2670,27 +2627,65 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
             }
             let outs = eng.v2_pool_forward_batch(&rslots, true, &frames, None, &masks, &rws);
             for (r, out) in reqs.into_iter().zip(outs) {
-                let act = if let Some(tbl) = slots[r.table_idx].as_ref() {
+                if let Some(tbl) = slots[r.table_idx].as_ref() {
                     let is_cand = tbl.cand_seat == r.seat;
                     if !r.mask.is_forced() && is_cand {
                         cand_nf_inc[r.table_idx] += 1;
+                    }
+                    if is_cand && v2_search_cfg.is_some() {
+                        cand_search_jobs.push((r, out));
+                        continue;
                     }
                     let seat_gating = if is_cand {
                         cfg.gating
                     } else {
                         cfg.anchor_gating
                     };
-                    select_v2_greedy_with_gating(
+                    let act = select_v2_greedy_with_gating(
                         &tbl.game.kyoku,
                         r.seat,
                         r.mask,
                         &out,
                         seat_gating,
-                    )
+                    );
+                    chosen_v2_by_tbl[r.table_idx][r.seat as usize] = Some(act);
                 } else {
-                    out.greedy_action(r.mask)
-                };
-                chosen_v2_by_tbl[r.table_idx][r.seat as usize] = Some(act);
+                    chosen_v2_by_tbl[r.table_idx][r.seat as usize] = Some(out.greedy_action(r.mask));
+                }
+            }
+        }
+
+        if let (Some(scfg), false) = (v2_search_cfg.as_ref(), cand_search_jobs.is_empty()) {
+            let searched: Vec<(usize, u8, V2Action, bool)> = cand_search_jobs
+                .into_par_iter()
+                .map(|(r, out)| {
+                    let tbl = slots[r.table_idx].as_ref().expect("active duplicate table");
+                    let res = PosteriorSearchEngine::search_v2_from_committed_pool_slot(
+                        cand_eng,
+                        r.ring_slot,
+                        out,
+                        &tbl.game.kyoku,
+                        r.seat,
+                        r.mask,
+                        r.awaiting_dmk,
+                        r.rw,
+                        V2_DEFAULT_EVAL_ALPHA,
+                        cfg.gating,
+                        scfg,
+                    );
+                    (
+                        r.table_idx,
+                        r.seat,
+                        res.chosen_action,
+                        res.num_worlds_evaluated > 0,
+                    )
+                })
+                .collect();
+            for (t_idx, c_seat, act, is_trig) in searched {
+                chosen_v2_by_tbl[t_idx][c_seat as usize] = Some(act);
+                if is_trig {
+                    cand_st_inc[t_idx] += 1;
+                }
             }
         }
 

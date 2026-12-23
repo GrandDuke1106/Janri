@@ -1435,25 +1435,22 @@ mod tests {
         };
 
         let mut hero_ring = engine.v2_new_ring();
-        let opp_r1 = engine.v2_new_ring();
-        let opp_r2 = engine.v2_new_ring();
-        let opp_r3 = engine.v2_new_ring();
+        let gating = InferenceGatingConfig {
+            deal_in_risk_penalty: 0.25,
+            enable_all_last_minogashi_gate: true,
+        };
 
         let t0 = std::time::Instant::now();
-        let res = PosteriorSearchEngine::search_v2_with_context(
+        let res = PosteriorSearchEngine::search_v2_with_gating(
             &engine,
             &mut hero_ring,
-            [Some(&opp_r1), Some(&opp_r2), Some(&opp_r3)],
             &ks,
             0,
             legal,
             false,
             RankWeights::TENHOU,
             V2_DEFAULT_EVAL_ALPHA,
-            InferenceGatingConfig {
-                deal_in_risk_penalty: 0.25,
-                enable_all_last_minogashi_gate: true,
-            },
+            gating,
             &scfg,
         );
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1470,23 +1467,53 @@ mod tests {
             elapsed_ms
         );
 
-        // Also verify `opp_parent_rings = [None, None, None]` (sampled root opponent context seeding)
-        let mut hero_ring_blind = engine.v2_new_ring();
-        let res_blind = PosteriorSearchEngine::search_v2_with_context(
+        // Verify 0-ULP parity between `search_v2_with_gating` (host `V2RingHistory`) and
+        // `search_v2_from_committed_pool_slot` (on-GPU committed user pool slot `0`, zero PCIe KV copy)!
+        let mut slot0_ring = engine.v2_new_ring();
+        let slot0_base_out = engine.v2_forward_with_ring(
+            &mut slot0_ring,
+            &user_obs,
+            None,
+            legal,
+            RankWeights::TENHOU,
+            true,
+        );
+        engine.v2_pool_reset_slots(&[0]);
+        let pool_base_outs = engine.v2_pool_forward_batch(
+            &[0],
+            true,
+            &[user_obs],
+            None,
+            &[legal],
+            &[RankWeights::TENHOU],
+        );
+        let res_pool = PosteriorSearchEngine::search_v2_from_committed_pool_slot(
             &engine,
-            &mut hero_ring_blind,
-            [None, None, None],
+            0,
+            pool_base_outs.into_iter().next().unwrap(),
             &ks,
             0,
             legal,
             false,
             RankWeights::TENHOU,
             V2_DEFAULT_EVAL_ALPHA,
-            InferenceGatingConfig::default(),
+            gating,
             &scfg,
         );
-        assert_eq!(res_blind.num_worlds_evaluated, 4);
-        assert!(legal.contains(res_blind.chosen_action));
+        assert_eq!(res_pool.chosen_action, res.chosen_action);
+        assert_eq!(res_pool.candidates.len(), res.candidates.len());
+        for (ca, cb) in res_pool.candidates.iter().zip(res.candidates.iter()) {
+            assert_eq!(ca.action, cb.action);
+            assert_eq!(ca.score.to_bits(), cb.score.to_bits());
+            assert_eq!(
+                ca.mean_rollout_utility.to_bits(),
+                cb.mean_rollout_utility.to_bits()
+            );
+        }
+        assert_eq!(
+            slot0_base_out.expected_utility.to_bits(),
+            res.base_output.expected_utility.to_bits()
+        );
 
         // Verify user slot `0` was 100% untouched by ephemeral search slots!
         let after_peek = engine.v2_pool_forward_batch(
@@ -1507,5 +1534,284 @@ mod tests {
         );
         assert_eq!(after_peek[0].v_dp, before_peek[0].v_dp);
         assert_eq!(after_peek[0].v_dp, before_noop[0].v_dp);
+    }
+
+    #[test]
+    fn test_v2_search_hard_invariants_concurrency_bit_parity_and_anti_spoiler_blindness() {
+        use janri_core::{GameState, V2Action, V2LegalMask, V2TileFamily};
+        use janri_nn::{V2_DEFAULT_EVAL_ALPHA, v2_gated_action_score};
+        use janri_obs::V2EntityObs;
+        use std::sync::{Arc, Barrier};
+
+        let weights =
+            JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 2_026_122_399);
+        let engine = Arc::new(InferenceEngine::from_weights(weights, true, false).unwrap());
+
+        // ---- Invariant A: Anti-spoiler blindness invariance ----
+        // Two `KyokuState`s with 100% identical public state & hero hand (`seat = 0`), but completely
+        // different hidden opponent closed hands & unseen wall order, MUST produce 0-ULP identical
+        // `chosen_action`, `base_output`, and per-candidate rollout scores!
+        let gs = GameState::new(RulesetConfig::tenhou_hanchan(), 77_889);
+        let mut ks_a = gs.kyoku.clone();
+        ks_a.players[0].hand = HandCounts::from_tenhou_str("1237m23456p678s55z").unwrap();
+        ks_a.players[0].last_drawn = Some((Tile34(6), false));
+        ks_a.phase = DecisionPhase::SelfTurn { actor: 0 };
+
+        let mut ks_b = ks_a.clone();
+        // Replace opponent closed hands (`seats 1..=3`) with completely different hidden tiles
+        // (tenpai pinfu hands vs honor/terminal hands) without altering any public discard or meld!
+        ks_a.players[1].hand = HandCounts::from_tenhou_str("234m345p234s2234z").unwrap();
+        ks_a.players[2].hand = HandCounts::from_tenhou_str("567m678p345s6677z").unwrap();
+        ks_a.players[3].hand = HandCounts::from_tenhou_str("789m112p789s1144z").unwrap();
+
+        ks_b.players[1].hand = HandCounts::from_tenhou_str("1199m1199p1199s1z").unwrap();
+        ks_b.players[2].hand = HandCounts::from_tenhou_str("2288m2288p2288s2z").unwrap();
+        ks_b.players[3].hand = HandCounts::from_tenhou_str("3344m4477p3344s3z").unwrap();
+
+        let legal0 = ks_a.legal_v2_actions(0);
+        assert_eq!(legal0, ks_b.legal_v2_actions(0));
+        let scfg = SearchConfig {
+            force_trigger: true,
+            horizon_decisions: 6,
+            top_k_candidates: 3,
+            sampler: BeliefSamplerConfig {
+                num_worlds: 4,
+                gibbs_sweeps: 1,
+                prior_temperature: 1.0,
+                riichi_resample_tries: 8,
+            },
+            seed: 99_101,
+            ..Default::default()
+        };
+        let gating = InferenceGatingConfig {
+            deal_in_risk_penalty: 1.5,
+            enable_all_last_minogashi_gate: true,
+        };
+
+        let mut ring_a = engine.v2_new_ring();
+        let mut ring_b = engine.v2_new_ring();
+        let res_a = PosteriorSearchEngine::search_v2_with_gating(
+            &engine,
+            &mut ring_a,
+            &ks_a,
+            0,
+            legal0,
+            false,
+            RankWeights::TENHOU,
+            V2_DEFAULT_EVAL_ALPHA,
+            gating,
+            &scfg,
+        );
+        let res_b = PosteriorSearchEngine::search_v2_with_gating(
+            &engine,
+            &mut ring_b,
+            &ks_b,
+            0,
+            legal0,
+            false,
+            RankWeights::TENHOU,
+            V2_DEFAULT_EVAL_ALPHA,
+            gating,
+            &scfg,
+        );
+        assert_eq!(res_a.num_worlds_evaluated, 4);
+        assert_eq!(res_a.chosen_action, res_b.chosen_action);
+        assert_eq!(res_a.candidates.len(), res_b.candidates.len());
+        for (ca, cb) in res_a.candidates.iter().zip(res_b.candidates.iter()) {
+            assert_eq!(ca.action, cb.action);
+            assert_eq!(
+                ca.score.to_bits(),
+                cb.score.to_bits(),
+                "Hidden opponent hand spoiler leaked into blind V2 search candidate {:?}!",
+                ca.action
+            );
+            assert_eq!(
+                ca.mean_rollout_utility.to_bits(),
+                cb.mean_rollout_utility.to_bits()
+            );
+        }
+
+        // Verify `v2_gated_action_score` explicitly penalizes dangerous tiles at root candidate selection!
+        let mut synth_out = *res_a.base_output.clone();
+        let act_7m = V2Action::from_tile_family(Tile34(6), V2TileFamily::Tsumogiri);
+        let act_1m = V2Action::from_tile_family(Tile34(0), V2TileFamily::Tedashi);
+        assert!(legal0.contains(act_7m) && legal0.contains(act_1m));
+        synth_out.masked_log_probs[act_7m.index()] = -0.50;
+        synth_out.masked_log_probs[act_1m.index()] = -0.80;
+        synth_out.opp_danger_probs = [[0.0; 34]; 3];
+        synth_out.opp_danger_probs[0][6] = 0.90; // `7m` has 90% deal-in danger!
+        let g_7m = v2_gated_action_score(
+            &ks_a,
+            0,
+            legal0,
+            &synth_out,
+            act_7m,
+            InferenceGatingConfig {
+                deal_in_risk_penalty: 1.0,
+                enable_all_last_minogashi_gate: false,
+            },
+        );
+        let g_1m = v2_gated_action_score(
+            &ks_a,
+            0,
+            legal0,
+            &synth_out,
+            act_1m,
+            InferenceGatingConfig {
+                deal_in_risk_penalty: 1.0,
+                enable_all_last_minogashi_gate: false,
+            },
+        );
+        assert!(
+            g_1m > g_7m,
+            "deal_in_risk_penalty must demote 90%-danger 7m ({g_7m}) below safe 1m ({g_1m})"
+        );
+
+        // ---- Invariant B: 8-thread concurrent scratch-slot (`0` & `1`) + `search_v2_with_gating` 0-ULP parity ----
+        let num_jobs = 8usize;
+        let mut job_states = Vec::with_capacity(num_jobs);
+        let mut expected_rings = Vec::with_capacity(num_jobs);
+        let mut expected_probes = Vec::with_capacity(num_jobs);
+        let mut expected_searches = Vec::with_capacity(num_jobs);
+
+        for j in 0..num_jobs {
+            let gsj = GameState::new(RulesetConfig::tenhou_hanchan(), 50_000 + (j as u64) * 137);
+            let ksj = gsj.kyoku;
+            let seat = match ksj.phase {
+                DecisionPhase::SelfTurn { actor } => actor,
+                _ => 0,
+            };
+            let mask = ksj.legal_v2_actions(seat);
+            let obs = V2EntityObs::encode(
+                &ksj,
+                seat,
+                RankWeights::TENHOU,
+                V2_DEFAULT_EVAL_ALPHA,
+                false,
+            );
+
+            // Sequential ground truth: 2 committed ring steps + 1 probe step + 1 full rollout search
+            let mut ref_ring = engine.v2_new_ring();
+            let _ = engine.v2_forward_with_ring(
+                &mut ref_ring,
+                &obs,
+                None,
+                V2LegalMask::NOOP_ONLY,
+                RankWeights::TENHOU,
+                true,
+            );
+            let probe_out = {
+                let mut probe = ref_ring.probe();
+                engine.v2_probe_with_ring(&mut probe, &obs, None, mask, RankWeights::TENHOU)
+            };
+            let s_res = PosteriorSearchEngine::search_v2_with_gating(
+                &engine,
+                &mut ref_ring,
+                &ksj,
+                seat,
+                mask,
+                false,
+                RankWeights::TENHOU,
+                V2_DEFAULT_EVAL_ALPHA,
+                InferenceGatingConfig::default(),
+                &SearchConfig {
+                    force_trigger: true,
+                    horizon_decisions: 3,
+                    top_k_candidates: 2,
+                    sampler: BeliefSamplerConfig {
+                        num_worlds: 2,
+                        gibbs_sweeps: 0,
+                        prior_temperature: 1.0,
+                        riichi_resample_tries: 4,
+                    },
+                    seed: 7_000 + (j as u64),
+                    ..Default::default()
+                },
+            );
+            job_states.push((ksj, seat, mask, obs));
+            expected_rings.push(ref_ring);
+            expected_probes.push(probe_out.v_dp);
+            expected_searches.push((
+                s_res.chosen_action,
+                s_res.candidates.iter().map(|c| c.score.to_bits()).collect::<Vec<u32>>(),
+            ));
+        }
+
+        let barrier = Barrier::new(num_jobs);
+        let par_results: Vec<_> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(num_jobs);
+            for (j, (ksj, seat, mask, obs)) in job_states.iter().enumerate() {
+                let eng = Arc::clone(&engine);
+                let bar = &barrier;
+                handles.push(scope.spawn(move || {
+                    let mut ring = eng.v2_new_ring();
+                    bar.wait();
+                    let _ = eng.v2_forward_with_ring(
+                        &mut ring,
+                        obs,
+                        None,
+                        V2LegalMask::NOOP_ONLY,
+                        RankWeights::TENHOU,
+                        true,
+                    );
+                    let probe_out = {
+                        let mut probe = ring.probe();
+                        eng.v2_probe_with_ring(&mut probe, obs, None, *mask, RankWeights::TENHOU)
+                    };
+                    let s_res = PosteriorSearchEngine::search_v2_with_gating(
+                        &eng,
+                        &mut ring,
+                        ksj,
+                        *seat,
+                        *mask,
+                        false,
+                        RankWeights::TENHOU,
+                        V2_DEFAULT_EVAL_ALPHA,
+                        InferenceGatingConfig::default(),
+                        &SearchConfig {
+                            force_trigger: true,
+                            horizon_decisions: 3,
+                            top_k_candidates: 2,
+                            sampler: BeliefSamplerConfig {
+                                num_worlds: 2,
+                                gibbs_sweeps: 0,
+                                prior_temperature: 1.0,
+                                riichi_resample_tries: 4,
+                            },
+                            seed: 7_000 + (j as u64),
+                            ..Default::default()
+                        },
+                    );
+                    (
+                        ring,
+                        probe_out.v_dp,
+                        s_res.chosen_action,
+                        s_res.candidates.iter().map(|c| c.score.to_bits()).collect::<Vec<u32>>(),
+                    )
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        for j in 0..num_jobs {
+            let (ref ring, probe_v, chosen, ref scores) = par_results[j];
+            assert_eq!(ring.total_steps, expected_rings[j].total_steps);
+            for (a, b) in ring.k_cache.iter().zip(expected_rings[j].k_cache.iter()) {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "Concurrent v2_forward_with_ring corrupted KV cache on job {j}"
+                );
+            }
+            for r in 0..4 {
+                assert_eq!(
+                    probe_v[r].to_bits(),
+                    expected_probes[j][r].to_bits(),
+                    "Concurrent v2_probe_with_ring race on job {j}"
+                );
+            }
+            assert_eq!(chosen, expected_searches[j].0, "Concurrent search action race on job {j}");
+            assert_eq!(*scores, expected_searches[j].1, "Concurrent search score race on job {j}");
+        }
     }
 }

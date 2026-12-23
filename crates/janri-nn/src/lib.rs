@@ -16,7 +16,7 @@ pub mod train_types;
 pub use config::{
     InferenceGatingConfig, InferenceOutput, LN_WAIT_POS_WEIGHT, ModelConfig, ModelGeneration,
     V2_DEFAULT_EVAL_ALPHA, V2_ENDING_CLASSES, V2InferenceOutput, V2OracleQOutput,
-    select_v2_greedy_with_gating,
+    select_v2_greedy_with_gating, v2_gated_action_score,
 };
 pub use ftt_v2::{
     V2RingHistory, V2RingProbe, compute_v2_masked_log_softmax, muon_newton_schulz_orthogonalize_f32,

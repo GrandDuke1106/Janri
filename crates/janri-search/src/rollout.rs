@@ -12,13 +12,14 @@ use crate::trigger::{
     SearchTriggerConfig, TriggerReason, should_trigger_search, should_trigger_v2_search,
 };
 use janri_core::{
-    Action, DecisionPhase, FuritenState, GameState, KyokuState, LegalActionMask, PlayerState,
-    RankWeights, RulesetConfig, V2Action, V2DecodedAction, V2LegalMask, V2TableStepper,
-    V2TileFamily,
+    Action, DecisionPhase, FuritenState, GameState, KyokuState, LegalActionMask, NUM_V2_ACTIONS,
+    PlayerState, RankWeights, RulesetConfig, V2Action, V2DecodedAction, V2LegalMask,
+    V2TableStepper, V2TileFamily,
 };
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, InferenceOutput, ModelGeneration,
     V2_DEFAULT_EVAL_ALPHA, V2InferenceOutput, V2RingHistory, select_v2_greedy_with_gating,
+    v2_gated_action_score,
 };
 use janri_obs::{PublicObs, TABLE_OBS_DIM, V2EntityObs, encode_table_obs};
 use janri_shanten::{HandCounts, Tile34};
@@ -777,10 +778,9 @@ impl PosteriorSearchEngine {
         alpha: f32,
         cfg: &SearchConfig,
     ) -> V2SearchResult {
-        Self::search_v2_with_context(
+        Self::search_v2_with_gating(
             engine,
             parent_ring,
-            [None, None, None],
             kyoku,
             observer_seat,
             legal_mask,
@@ -792,19 +792,15 @@ impl PosteriorSearchEngine {
         )
     }
 
-    /// Context-aware `Janri v2` posterior rollout search accepting optional pre-tick opponent
-    /// [`V2RingHistory`] caches (`[Shimocha, Toimen, Kamicha]`, e.g. from 4-seat `janri review`)
-    /// and [`InferenceGatingConfig`].
+    ///Strictly blind `Janri v2` posterior rollout search with [`InferenceGatingConfig`].
     ///
-    /// When `opp_parent_rings[rel]` is `None` (live online play where opponent hands are hidden),
-    /// each active opponent's rollout `RingPool` slot is seeded with a root-context passive frame
-    /// built from its sampled world hand and full public river/melds/scores so opponents never act
-    /// from zero-history blank memory.
-    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
-    pub fn search_v2_with_context(
+    /// Never accepts any opponent `V2RingHistory` (preventing hidden-hand leakage in replay review)
+    /// and never injects out-of-distribution passive opponent frames outside authentic `V2TableStepper`
+    /// emission ticks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_v2_with_gating(
         engine: &InferenceEngine,
         parent_ring: &mut V2RingHistory,
-        opp_parent_rings: [Option<&V2RingHistory>; 3],
         kyoku: &KyokuState,
         observer_seat: u8,
         legal_mask: V2LegalMask,
@@ -829,6 +825,67 @@ impl PosteriorSearchEngine {
             rank_weights,
             true,
         );
+        Self::run_v2_search_from_root(
+            engine,
+            HeroRootSource::HostRing(parent_ring),
+            base_out,
+            kyoku,
+            observer_seat,
+            legal_mask,
+            awaiting_daiminkan_noop,
+            rank_weights,
+            alpha,
+            gating,
+            cfg,
+        )
+    }
+
+    /// Zero-PCIe-copy `Janri v2` posterior rollout search branching directly on-device from an
+    /// already-committed user `RingPool` slot (`committed_hero_slot`) and its `base_out` from
+    /// batched `v2_pool_forward_batch(..., commit = true, ...)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_v2_from_committed_pool_slot(
+        engine: &InferenceEngine,
+        committed_hero_slot: u32,
+        base_out: V2InferenceOutput,
+        kyoku: &KyokuState,
+        observer_seat: u8,
+        legal_mask: V2LegalMask,
+        awaiting_daiminkan_noop: bool,
+        rank_weights: RankWeights,
+        alpha: f32,
+        gating: InferenceGatingConfig,
+        cfg: &SearchConfig,
+    ) -> V2SearchResult {
+        Self::run_v2_search_from_root(
+            engine,
+            HeroRootSource::PoolSlot(committed_hero_slot),
+            base_out,
+            kyoku,
+            observer_seat,
+            legal_mask,
+            awaiting_daiminkan_noop,
+            rank_weights,
+            alpha,
+            gating,
+            cfg,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+    fn run_v2_search_from_root(
+        engine: &InferenceEngine,
+        hero_root: HeroRootSource<'_>,
+        base_out: V2InferenceOutput,
+        kyoku: &KyokuState,
+        observer_seat: u8,
+        legal_mask: V2LegalMask,
+        awaiting_daiminkan_noop: bool,
+        rank_weights: RankWeights,
+        alpha: f32,
+        gating: InferenceGatingConfig,
+        cfg: &SearchConfig,
+    ) -> V2SearchResult {
         let greedy_fallback =
             select_v2_greedy_with_gating(kyoku, observer_seat, legal_mask, &base_out, gating);
 
@@ -888,7 +945,13 @@ impl PosteriorSearchEngine {
             };
         }
 
-        let root_actions = select_v2_root_candidates(legal_mask, &base_out, cfg.top_k_candidates);
+        let mut gated_lp = [f32::NEG_INFINITY; NUM_V2_ACTIONS];
+        for act in legal_mask.iter() {
+            gated_lp[act.index()] =
+                v2_gated_action_score(kyoku, observer_seat, legal_mask, &base_out, act, gating);
+        }
+
+        let root_actions = select_v2_root_candidates(legal_mask, &gated_lp, cfg.top_k_candidates);
         let num_cands = root_actions.len();
         let total_trajs = num_cands * num_worlds;
         let num_opps = p_cnt - 1;
@@ -897,6 +960,13 @@ impl PosteriorSearchEngine {
         } else {
             [true; 4]
         };
+
+        // 1. Build 1 sanitized world state per sampled world (`0..num_worlds`) on CPU first
+        //    (maximizing parallel CPU throughput before holding any ephemeral GPU slot lease).
+        let mut base_world_sims: Vec<KyokuState> = Vec::with_capacity(num_worlds);
+        for world in &worlds {
+            base_world_sims.push(build_sanitized_world_sim(kyoku, observer_seat, world));
+        }
 
         // Lease a collision-free block of `total_trajs * p_cnt` slots in `engine`'s `RingPool`:
         // for trajectory `idx in 0..total_trajs`:
@@ -910,85 +980,39 @@ impl PosteriorSearchEngine {
         let opp_slot =
             |idx: usize, rel: usize| -> u32 { slot_base + (idx as u32) * p_stride + 1 + (rel as u32) };
 
-        // 1. Build 1 sanitized world state per sampled world (`0..num_worlds`), seed `RingPool`
-        //    hero & opponent root contexts on GPU/CPU once, and clone across `num_cands` root actions!
-        let mut base_world_sims: Vec<KyokuState> = Vec::with_capacity(num_worlds);
-        for world in &worlds {
-            base_world_sims.push(build_sanitized_world_sim(kyoku, observer_seat, world));
-        }
-
-        // Upload `parent_ring` (with root frame already committed) once into `hero_slot(0)`.
-        engine.v2_pool_import_slot(hero_slot(0), parent_ring);
-
-        let mut reset_opp_slots: Vec<u32> = Vec::new();
-        let mut seed_opp_slots: Vec<u32> = Vec::new();
-        let mut seed_opp_frames: Vec<V2EntityObs> = Vec::new();
-
-        for rel in 0..num_opps {
-            let opp_seat = (observer_seat + 1 + (rel as u8)) % p_u8;
-            if let Some(opp_ring) = opp_parent_rings[rel] {
-                engine.v2_pool_import_slot(opp_slot(0, rel), opp_ring);
-            } else {
-                for (w_idx, w_sim) in base_world_sims.iter().enumerate() {
-                    let osid = opp_slot(w_idx, rel);
-                    reset_opp_slots.push(osid);
-                    let pre_stepper = V2TableStepper::new(w_sim, active_v2_seats);
-                    // Seed a non-empty root context frame for every opponent that does not already
-                    // have an immediate pending Claim frame on tick 0.
-                    if !pre_stepper.has_pending_v2_frame(opp_seat) {
-                        seed_opp_slots.push(osid);
-                        seed_opp_frames.push(V2EntityObs::encode(
-                            w_sim,
-                            opp_seat,
-                            rank_weights,
-                            V2_DEFAULT_EVAL_ALPHA,
-                            false,
-                        ));
-                    }
+        let mut clone_srcs: Vec<u32> = Vec::with_capacity(total_trajs);
+        let mut clone_dsts: Vec<u32> = Vec::with_capacity(total_trajs);
+        match hero_root {
+            HeroRootSource::HostRing(parent_ring) => {
+                engine.v2_pool_import_slot(hero_slot(0), parent_ring);
+                for idx in 1..total_trajs {
+                    clone_srcs.push(hero_slot(0));
+                    clone_dsts.push(hero_slot(idx));
                 }
             }
-        }
-
-        if !reset_opp_slots.is_empty() {
-            engine.v2_pool_reset_slots(&reset_opp_slots);
-        }
-        if !seed_opp_slots.is_empty() {
-            let seed_masks = vec![V2LegalMask::NOOP_ONLY; seed_opp_slots.len()];
-            let seed_rws = vec![rank_weights; seed_opp_slots.len()];
-            let _ = engine.v2_pool_forward_batch(
-                &seed_opp_slots,
-                true,
-                &seed_opp_frames,
-                None,
-                &seed_masks,
-                &seed_rws,
-            );
-        }
-
-        // Device-side clone of hero & opponent root KV caches across all `(c_idx, w_idx)` trajectories!
-        let mut clone_srcs: Vec<u32> = Vec::with_capacity(total_trajs * p_cnt);
-        let mut clone_dsts: Vec<u32> = Vec::with_capacity(total_trajs * p_cnt);
-        for idx in 1..total_trajs {
-            clone_srcs.push(hero_slot(0));
-            clone_dsts.push(hero_slot(idx));
-        }
-        for rel in 0..num_opps {
-            if opp_parent_rings[rel].is_some() {
-                for idx in 1..total_trajs {
-                    clone_srcs.push(opp_slot(0, rel));
-                    clone_dsts.push(opp_slot(idx, rel));
-                }
-            } else {
-                for c_idx in 1..num_cands {
-                    for w_idx in 0..num_worlds {
-                        clone_srcs.push(opp_slot(w_idx, rel));
-                        clone_dsts.push(opp_slot(c_idx * num_worlds + w_idx, rel));
-                    }
+            HeroRootSource::PoolSlot(src_slot) => {
+                for idx in 0..total_trajs {
+                    clone_srcs.push(src_slot);
+                    clone_dsts.push(hero_slot(idx));
                 }
             }
         }
         if !clone_srcs.is_empty() {
             engine.v2_pool_clone_slots(&clone_srcs, &clone_dsts);
+        }
+
+        // Reset all opponent rollout KV slots cleanly (`total_steps = 0`) without injecting any OOD
+        // pre-root `SelfTurn` passive frames: each opponent's first authentic `V2TableStepper`
+        // `Claim` / `SelfTurn` frame already carries the full cumulative 4-seat discard rivers,
+        // melds, scores, `table_history`, and sampled world hand + 16-yaku DP.
+        let mut reset_opp_slots: Vec<u32> = Vec::with_capacity(total_trajs * num_opps);
+        for idx in 0..total_trajs {
+            for rel in 0..num_opps {
+                reset_opp_slots.push(opp_slot(idx, rel));
+            }
+        }
+        if !reset_opp_slots.is_empty() {
+            engine.v2_pool_reset_slots(&reset_opp_slots);
         }
 
         // Instantiate `(a_root, world)` trajectories and apply `a_root`.
@@ -998,6 +1022,12 @@ impl PosteriorSearchEngine {
             for w_sim in &base_world_sims {
                 let mut sim = w_sim.clone();
                 let mut stepper = V2TableStepper::new(&sim, active_v2_seats);
+                assert!(
+                    stepper.has_pending_v2_frame(observer_seat),
+                    "V2 Frame Emission Contract violation at search root: seat {} has no pending frame (phase={:?})",
+                    observer_seat,
+                    sim.phase
+                );
                 let ok = stepper.submit_v2_action(&mut sim, observer_seat, a_root);
                 debug_assert!(ok, "V2 root candidate action must be legal");
                 sims.push(sim);
@@ -1043,6 +1073,12 @@ impl PosteriorSearchEngine {
                     if (pending_mask & (1u8 << seat)) == 0 {
                         continue;
                     }
+                    assert!(
+                        stepper.has_pending_v2_frame(seat),
+                        "V2 Frame Emission Contract violation during rollout: seat {} has no pending frame (phase={:?})",
+                        seat,
+                        sim.phase
+                    );
                     let mask = stepper.pending_v2_legal_mask(sim, seat);
                     let (sid, seat_alpha) = if seat == observer_seat {
                         (hero_slot(idx), alpha)
@@ -1107,7 +1143,7 @@ impl PosteriorSearchEngine {
         let mut table_leaf_obs: Vec<[f32; TABLE_OBS_DIM]> = Vec::new();
         let mut peek_indices: Vec<usize> = Vec::new();
         let mut peek_slots: Vec<u32> = Vec::new();
-        let mut peek_frames: Vec<V2EntityObs> = Vec::new();
+        let mut peek_frames: Vec<V2EntityObs> = Vec::with_capacity(total_trajs);
         let mut peek_masks: Vec<V2LegalMask> = Vec::new();
 
         for idx in 0..total_trajs {
@@ -1148,6 +1184,10 @@ impl PosteriorSearchEngine {
                     }
                 }
             } else if stepper.has_pending_v2_frame(observer_seat) {
+                assert!(
+                    stepper.has_pending_v2_frame(observer_seat),
+                    "V2 Frame Emission Contract violation at leaf peek"
+                );
                 peek_indices.push(idx);
                 peek_slots.push(hero_slot(idx));
                 peek_frames.push(V2EntityObs::encode(
@@ -1233,11 +1273,11 @@ impl PosteriorSearchEngine {
             }
         }
 
-        // 4. Rank root candidates by mean rollout utility + weak policy log-prob tie-breaker.
+        // 4. Rank root candidates by mean rollout utility + gated policy log-prob tie-breaker.
         let mut sum_legal_lp = 0.0f32;
         let mut cnt_legal_lp = 0usize;
         for act in legal_mask.iter() {
-            let lp = base_out.masked_log_probs[act.index()];
+            let lp = gated_lp[act.index()];
             if lp.is_finite() {
                 sum_legal_lp += lp;
                 cnt_legal_lp += 1;
@@ -1256,8 +1296,7 @@ impl PosteriorSearchEngine {
             let mean_u: f32 = slice.iter().copied().sum::<f32>() * inv_worlds;
             let a_i = act.index();
             let prior_prob = base_out.probs[a_i];
-            let prior_adv =
-                0.05 * (base_out.masked_log_probs[a_i] - mean_legal_lp).clamp(-2.0, 2.0);
+            let prior_adv = 0.05 * (gated_lp[a_i] - mean_legal_lp).clamp(-2.0, 2.0);
             let score = mean_u + cfg.prior_utility_blend * prior_adv;
             candidates.push(V2CandidateEval {
                 action: act,
@@ -1270,10 +1309,7 @@ impl PosteriorSearchEngine {
         candidates.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
-                .then_with(|| {
-                    base_out.masked_log_probs[b.action.index()]
-                        .total_cmp(&base_out.masked_log_probs[a.action.index()])
-                })
+                .then_with(|| gated_lp[b.action.index()].total_cmp(&gated_lp[a.action.index()]))
                 .then_with(|| a.action.0.cmp(&b.action.0))
         });
 
@@ -1288,15 +1324,20 @@ impl PosteriorSearchEngine {
     }
 }
 
+enum HeroRootSource<'a> {
+    HostRing(&'a V2RingHistory),
+    PoolSlot(u32),
+}
+
 fn select_v2_root_candidates(
     legal_mask: V2LegalMask,
-    base_out: &V2InferenceOutput,
+    gated_lp: &[f32; NUM_V2_ACTIONS],
     top_k: usize,
 ) -> Vec<V2Action> {
     let mut ordered: Vec<V2Action> = legal_mask.iter().collect();
     ordered.sort_by(|&a, &b| {
-        base_out.masked_log_probs[b.index()]
-            .total_cmp(&base_out.masked_log_probs[a.index()])
+        gated_lp[b.index()]
+            .total_cmp(&gated_lp[a.index()])
             .then_with(|| a.0.cmp(&b.0))
     });
 

@@ -862,10 +862,9 @@ impl LiveMjaiSession {
         self.responded_current_prompt.set(true);
 
         let (chosen, base_out) = if let Some(ref scfg) = self.search_cfg {
-            let res = PosteriorSearchEngine::search_v2_with_context(
+            let res = PosteriorSearchEngine::search_v2_with_gating(
                 engine,
                 ring,
-                [None, None, None],
                 ks,
                 self.hero_seat,
                 legal,

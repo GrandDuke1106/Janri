@@ -1441,8 +1441,9 @@ impl TorchEngine {
     }
 
     #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
-    fn v2_raw_slots_forward(
+    fn v2_raw_slots_forward_locked(
         &self,
+        raw_handle: *mut c_void,
         raw_slot_ids: &[i32],
         commit: bool,
         frames: &[V2EntityObs],
@@ -1506,49 +1507,46 @@ impl TorchEngine {
             Vec::new()
         };
 
-        {
-            let guard = self.handle.lock();
-            unsafe {
-                janri_torch_v2_pool_forward_batch(
-                    guard.0,
-                    b as i64,
-                    raw_slot_ids.as_ptr(),
-                    i32::from(commit),
-                    cells_i16.as_ptr(),
-                    cont_f32.as_ptr(),
-                    alphas_f32.as_ptr(),
-                    delta_w_f32.as_ptr(),
-                    masks_u64.as_ptr(),
-                    if eval_ora {
-                        ora_sp.as_ptr()
-                    } else {
-                        std::ptr::null()
-                    },
-                    if eval_ora {
-                        ora_gl.as_ptr()
-                    } else {
-                        std::ptr::null()
-                    },
-                    out_logits.as_mut_ptr(),
-                    out_lp.as_mut_ptr(),
-                    out_probs.as_mut_ptr(),
-                    out_v_dp.as_mut_ptr(),
-                    out_wait.as_mut_ptr(),
-                    out_own.as_mut_ptr(),
-                    out_danger.as_mut_ptr(),
-                    out_ending.as_mut_ptr(),
-                    if eval_ora {
-                        out_ora_v.as_mut_ptr()
-                    } else {
-                        std::ptr::null_mut()
-                    },
-                    if eval_ora {
-                        out_ora_q.as_mut_ptr()
-                    } else {
-                        std::ptr::null_mut()
-                    },
-                );
-            }
+        unsafe {
+            janri_torch_v2_pool_forward_batch(
+                raw_handle,
+                b as i64,
+                raw_slot_ids.as_ptr(),
+                i32::from(commit),
+                cells_i16.as_ptr(),
+                cont_f32.as_ptr(),
+                alphas_f32.as_ptr(),
+                delta_w_f32.as_ptr(),
+                masks_u64.as_ptr(),
+                if eval_ora {
+                    ora_sp.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                if eval_ora {
+                    ora_gl.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                out_logits.as_mut_ptr(),
+                out_lp.as_mut_ptr(),
+                out_probs.as_mut_ptr(),
+                out_v_dp.as_mut_ptr(),
+                out_wait.as_mut_ptr(),
+                out_own.as_mut_ptr(),
+                out_danger.as_mut_ptr(),
+                out_ending.as_mut_ptr(),
+                if eval_ora {
+                    out_ora_v.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                if eval_ora {
+                    out_ora_q.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+            );
         }
 
         let mut results = Vec::with_capacity(b);
@@ -1616,6 +1614,28 @@ impl TorchEngine {
         results
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn v2_raw_slots_forward(
+        &self,
+        raw_slot_ids: &[i32],
+        commit: bool,
+        frames: &[V2EntityObs],
+        ora_obs: Option<&[V2OracleObs]>,
+        legal_masks: &[V2LegalMask],
+        rank_weights: &[RankWeights],
+    ) -> Vec<V2InferenceOutput> {
+        let guard = self.handle.lock();
+        self.v2_raw_slots_forward_locked(
+            guard.0,
+            raw_slot_ids,
+            commit,
+            frames,
+            ora_obs,
+            legal_masks,
+            rank_weights,
+        )
+    }
+
     pub fn v2_pool_forward_batch(
         &self,
         slot_ids: &[u32],
@@ -1653,29 +1673,30 @@ impl TorchEngine {
         if eval_ora {
             ring.ensure_ora_cache();
         }
-        {
-            let guard = self.handle.lock();
-            unsafe {
-                janri_torch_v2_pool_import_slot(
-                    guard.0,
-                    0,
-                    ring.total_steps as i32,
-                    ring.k_cache.as_ptr(),
-                    ring.v_cache.as_ptr(),
-                    if ring.ora_k_cache.is_empty() {
-                        std::ptr::null()
-                    } else {
-                        ring.ora_k_cache.as_ptr()
-                    },
-                    if ring.ora_v_cache.is_empty() {
-                        std::ptr::null()
-                    } else {
-                        ring.ora_v_cache.as_ptr()
-                    },
-                );
-            }
+        // Hold a single mutex guard across `import -> forward -> export` on scratch slot `0`
+        // so concurrent Rayon threads sharing `TorchEngine` never clobber each other's KV ring.
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_v2_pool_import_slot(
+                guard.0,
+                0,
+                ring.total_steps as i32,
+                ring.k_cache.as_ptr(),
+                ring.v_cache.as_ptr(),
+                if ring.ora_k_cache.is_empty() {
+                    std::ptr::null()
+                } else {
+                    ring.ora_k_cache.as_ptr()
+                },
+                if ring.ora_v_cache.is_empty() {
+                    std::ptr::null()
+                } else {
+                    ring.ora_v_cache.as_ptr()
+                },
+            );
         }
-        let mut vec = self.v2_raw_slots_forward(
+        let mut vec = self.v2_raw_slots_forward_locked(
+            guard.0,
             &[0],
             commit,
             std::slice::from_ref(obs),
@@ -1684,7 +1705,6 @@ impl TorchEngine {
             std::slice::from_ref(&rank_weights),
         );
         if commit {
-            let guard = self.handle.lock();
             let steps = unsafe {
                 janri_torch_v2_pool_export_slot(
                     guard.0,
@@ -1705,6 +1725,7 @@ impl TorchEngine {
             };
             ring.total_steps = steps.max(0) as usize;
         }
+        drop(guard);
         vec.pop().expect("single ring step output")
     }
 
@@ -1720,29 +1741,30 @@ impl TorchEngine {
         if self.skeleton.config.has_oracle_critic && ora_obs.is_some() {
             materialized.ensure_ora_cache();
         }
-        {
-            let guard = self.handle.lock();
-            unsafe {
-                janri_torch_v2_pool_import_slot(
-                    guard.0,
-                    1,
-                    materialized.total_steps as i32,
-                    materialized.k_cache.as_ptr(),
-                    materialized.v_cache.as_ptr(),
-                    if materialized.ora_k_cache.is_empty() {
-                        std::ptr::null()
-                    } else {
-                        materialized.ora_k_cache.as_ptr()
-                    },
-                    if materialized.ora_v_cache.is_empty() {
-                        std::ptr::null()
-                    } else {
-                        materialized.ora_v_cache.as_ptr()
-                    },
-                );
-            }
+        // Hold a single mutex guard across `import -> forward -> export` on scratch slot `1`
+        // so concurrent Rayon threads sharing `TorchEngine` never clobber each other's probe KV ring.
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_v2_pool_import_slot(
+                guard.0,
+                1,
+                materialized.total_steps as i32,
+                materialized.k_cache.as_ptr(),
+                materialized.v_cache.as_ptr(),
+                if materialized.ora_k_cache.is_empty() {
+                    std::ptr::null()
+                } else {
+                    materialized.ora_k_cache.as_ptr()
+                },
+                if materialized.ora_v_cache.is_empty() {
+                    std::ptr::null()
+                } else {
+                    materialized.ora_v_cache.as_ptr()
+                },
+            );
         }
-        let mut vec = self.v2_raw_slots_forward(
+        let mut vec = self.v2_raw_slots_forward_locked(
+            guard.0,
             &[1],
             true,
             std::slice::from_ref(obs),
@@ -1750,28 +1772,26 @@ impl TorchEngine {
             std::slice::from_ref(&legal_mask),
             std::slice::from_ref(&rank_weights),
         );
-        {
-            let guard = self.handle.lock();
-            let steps = unsafe {
-                janri_torch_v2_pool_export_slot(
-                    guard.0,
-                    1,
-                    materialized.k_cache.as_mut_ptr(),
-                    materialized.v_cache.as_mut_ptr(),
-                    if materialized.ora_k_cache.is_empty() {
-                        std::ptr::null_mut()
-                    } else {
-                        materialized.ora_k_cache.as_mut_ptr()
-                    },
-                    if materialized.ora_v_cache.is_empty() {
-                        std::ptr::null_mut()
-                    } else {
-                        materialized.ora_v_cache.as_mut_ptr()
-                    },
-                )
-            };
-            materialized.total_steps = steps.max(0) as usize;
-        }
+        let steps = unsafe {
+            janri_torch_v2_pool_export_slot(
+                guard.0,
+                1,
+                materialized.k_cache.as_mut_ptr(),
+                materialized.v_cache.as_mut_ptr(),
+                if materialized.ora_k_cache.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    materialized.ora_k_cache.as_mut_ptr()
+                },
+                if materialized.ora_v_cache.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    materialized.ora_v_cache.as_mut_ptr()
+                },
+            )
+        };
+        drop(guard);
+        materialized.total_steps = steps.max(0) as usize;
         probe.record_committed_ring_step(&materialized);
         vec.pop().expect("single probe step output")
     }
