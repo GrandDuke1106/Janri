@@ -1208,7 +1208,8 @@ impl CoordSharedState {
         let mut out = Vec::with_capacity(max_items);
         while out.len() < max_items {
             if let Some(requeued) = self.sp_requeued_seeds.pop_front() {
-                if !self.sp_completed_keys.contains(&(cur_rev, requeued)) && !out.contains(&requeued)
+                if !self.sp_completed_keys.contains(&(cur_rev, requeued))
+                    && !out.contains(&requeued)
                 {
                     out.push(requeued);
                 }
@@ -1234,8 +1235,7 @@ impl CoordSharedState {
                 //    deduplication with zero short-game bias and zero tail stall).
                 let mut straggler_pool = Vec::new();
                 for rec in self.sp_leases.values() {
-                    if rec.epoch_rev == cur_rev
-                        && rec.leased_at.elapsed() >= Duration::from_secs(3)
+                    if rec.epoch_rev == cur_rev && rec.leased_at.elapsed() >= Duration::from_secs(3)
                     {
                         for &seed in &rec.remaining_seeds {
                             if !self.sp_completed_keys.contains(&(cur_rev, seed))
@@ -4726,10 +4726,7 @@ fn flush_pending_worker_frames(
     Ok(())
 }
 
-fn enqueue_pending_worker_frame(
-    pending_outbound_frames: &mut VecDeque<Vec<u8>>,
-    frame: Vec<u8>,
-) {
+fn enqueue_pending_worker_frame(pending_outbound_frames: &mut VecDeque<Vec<u8>>, frame: Vec<u8>) {
     const MAX_PENDING_OUTBOUND_FRAMES: usize = 1024;
     if pending_outbound_frames.len() >= MAX_PENDING_OUTBOUND_FRAMES {
         pending_outbound_frames.pop_front();
@@ -5043,7 +5040,8 @@ fn run_single_worker_session(
                     if !games.is_empty() {
                         let frame = encode_self_play_batch_frame(&games)?;
                         enqueue_pending_worker_frame(pending_outbound_frames, frame);
-                        if let Err(e) = flush_pending_worker_frames(&mut ws, pending_outbound_frames)
+                        if let Err(e) =
+                            flush_pending_worker_frames(&mut ws, pending_outbound_frames)
                         {
                             session_err = Some(e);
                             break;
@@ -5054,7 +5052,8 @@ fn run_single_worker_session(
                     if !games.is_empty() {
                         let frame = encode_v2_self_play_batch_frame(&games)?;
                         enqueue_pending_worker_frame(pending_outbound_frames, frame);
-                        if let Err(e) = flush_pending_worker_frames(&mut ws, pending_outbound_frames)
+                        if let Err(e) =
+                            flush_pending_worker_frames(&mut ws, pending_outbound_frames)
                         {
                             session_err = Some(e);
                             break;
@@ -5069,7 +5068,8 @@ fn run_single_worker_session(
                     if !items.is_empty() {
                         let frame = encode_duplicate_batch_frame(job_id, lease_id, &items)?;
                         enqueue_pending_worker_frame(pending_outbound_frames, frame);
-                        if let Err(e) = flush_pending_worker_frames(&mut ws, pending_outbound_frames)
+                        if let Err(e) =
+                            flush_pending_worker_frames(&mut ws, pending_outbound_frames)
                         {
                             session_err = Some(e);
                             break;

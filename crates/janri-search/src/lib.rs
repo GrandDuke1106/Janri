@@ -1868,7 +1868,7 @@ mod tests {
             mask,
             false,
             RankWeights::TENHOU,
-            V2_DEFAULT_EVAL_ALPHA,
+            0.003,
             InferenceGatingConfig::default(),
             &scfg,
         );
@@ -1881,7 +1881,7 @@ mod tests {
             mask,
             false,
             RankWeights::TENHOU,
-            V2_DEFAULT_EVAL_ALPHA,
+            0.003,
             InferenceGatingConfig::default(),
             &scfg,
         );
@@ -1906,6 +1906,162 @@ mod tests {
             post_fresh[0].v_dp[0].to_bits(),
             post_ref[0].v_dp[0].to_bits(),
             "search_v2_from_committed_pool_slot without prior v2_pool_init clobbered user slot 5!"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn test_sanma_kyoku_transition_and_v2_quiet_horizon_hero_sync() {
+        use janri_core::{
+            Action, KyokuState, PlayerState, RankWeights, RulesetConfig, V2TableStepper,
+        };
+        use janri_nn::{
+            InferenceEngine, InferenceGatingConfig, JanriWeights, ModelConfig, ModelGeneration,
+        };
+        use janri_obs::PublicObs;
+        use janri_shanten::{HandCounts, Tile34};
+
+        // 1. `[Fix #4]` 3-player Sanma South-2 (`round_wind = 1, kyoku_idx = 1` -> `round_num = 4`, NOT `5`!):
+        //    Seat 2 (`observer_seat = 2`, West / non-dealer) holds a 1,000-pt Tsumo (`HORA`) vs discard.
+        //    Under Sanma Hanchan (`last_round = 5`), winning South-2 advances to `nr = 5` (South-3, `1, 2`),
+        //    NOT Game Over! Test both V1 (`build_next_kyoku_public_obs`) and V2 (`encode_table_obs`) leaf paths!
+        let rules_3p = RulesetConfig::tenhou_sanma_hanchan();
+        let mut s0 = PlayerState::default();
+        s0.unknown_tiles = 13;
+        let mut s1 = PlayerState::default();
+        s1.unknown_tiles = 13;
+        let mut s2 = PlayerState::default();
+        s2.hand = HandCounts::from_tenhou_str("234p234567s33344z").unwrap(); // West (`3z`) triplet -> Tsumo legal!
+        s2.last_drawn = Some((Tile34(30), false)); // 4z
+        let mut ks_3p = KyokuState::new_from_stream(
+            rules_3p,
+            1, // South
+            1, // South-2 (`oya = 1`)
+            0,
+            0,
+            1,
+            [35_000, 35_000, 35_000, 0],
+            Tile34(9), // 1p dora ind
+            [s0, s1, s2, PlayerState::default()],
+        );
+        ks_3p.phase = janri_core::DecisionPhase::SelfTurn { actor: 2 };
+        ks_3p.live_remaining = 40;
+        assert!(ks_3p.legal_actions(2).contains(Action::HORA));
+
+        let mut cfg_v1_3p = ModelConfig::tiny_smoke(ModelGeneration::V1);
+        cfg_v1_3p.num_players = 3;
+        let mut w_v1_3p = JanriWeights::init(cfg_v1_3p, 301);
+        // Zero V1 value head so `build_next_kyoku_public_obs` gives ~`0.0`, whereas false Game Over at `[35000, 34000, 36000]`
+        // would return Seat 2's 1st-place Tenhou Sanma utility (`> +1.0`!).
+        for t in &mut w_v1_3p.tensors {
+            if t.name.starts_with("value.") {
+                t.data.fill(0.0);
+            }
+        }
+        let eng_v1_3p = InferenceEngine::from_weights(w_v1_3p, false, false).unwrap();
+        let scfg_3p = SearchConfig {
+            force_trigger: true,
+            horizon_decisions: 1,
+            top_k_candidates: 2,
+            sampler: BeliefSamplerConfig {
+                num_worlds: 2,
+                gibbs_sweeps: 0,
+                prior_temperature: 1.0,
+                riichi_resample_tries: 4,
+            },
+            seed: 20261223,
+            ..Default::default()
+        };
+        let pub_3p = PublicObs::encode(&ks_3p, 2);
+        let base_3p = eng_v1_3p.forward_single(
+            &pub_3p,
+            None,
+            ks_3p.legal_actions(2),
+            RankWeights::TENHOU_SANMA,
+            InferenceGatingConfig::default(),
+        );
+        let res_3p = PosteriorSearchEngine::search_with_base_output(
+            &eng_v1_3p,
+            base_3p,
+            &ks_3p,
+            2,
+            RankWeights::TENHOU_SANMA,
+            InferenceGatingConfig::default(),
+            &scfg_3p,
+        );
+        let hora_cand = res_3p
+            .candidates
+            .iter()
+            .find(|c| c.action == Action::HORA)
+            .expect("HORA candidate evaluated");
+        assert!(
+            hora_cand.mean_rollout_utility.abs() < 0.5,
+            "Sanma South-2 Tsumo falsely settled as Hanchan Game Over (mean_rollout_utility={}) instead of continuing to South-3!",
+            hora_cand.mean_rollout_utility
+        );
+
+        // 2. `[Fix #5.1]` 4-player V2 Search with `horizon_decisions = 2` on a quiet no-claim hand:
+        //    Verify post-horizon hero leaf synchronization advances until `observer_seat` receives a
+        //    genuine post-root pending frame rather than collapsing all quiet discards onto `base_out.expected_utility`!
+        let mut cfg_v2 = ModelConfig::tiny_smoke(ModelGeneration::V2);
+        cfg_v2.has_oracle_critic = false;
+        let w_v2 = JanriWeights::init(cfg_v2, 202607);
+        let eng_v2 = InferenceEngine::from_weights(w_v2, false, false).unwrap();
+
+        let mut p0 = PlayerState::default();
+        p0.hand = HandCounts::from_tenhou_str("19m19p19s12345677z").unwrap();
+        p0.last_drawn = Some((Tile34(33), false));
+        let mut opp_unknown = PlayerState::default();
+        opp_unknown.unknown_tiles = 13;
+        let mut ks_v2 = KyokuState::new_from_stream(
+            RulesetConfig::tenhou_hanchan(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            [25_000; 4],
+            Tile34(0),
+            [p0, opp_unknown.clone(), opp_unknown.clone(), opp_unknown],
+        );
+        ks_v2.live_remaining = 69;
+        let stepper_check = V2TableStepper::new(&ks_v2, [true; 4]);
+        let legal_v2 = stepper_check.pending_v2_legal_mask(&ks_v2, 0);
+        let mut ring0 = eng_v2.v2_new_ring();
+        let scfg_v2 = SearchConfig {
+            force_trigger: true,
+            horizon_decisions: 2,
+            top_k_candidates: 3,
+            sampler: BeliefSamplerConfig {
+                num_worlds: 2,
+                gibbs_sweeps: 0,
+                prior_temperature: 1.0,
+                riichi_resample_tries: 4,
+            },
+            seed: 99_881,
+            ..Default::default()
+        };
+        let s_v2 = PosteriorSearchEngine::search_v2_with_gating(
+            &eng_v2,
+            &mut ring0,
+            &ks_v2,
+            0,
+            legal_v2,
+            false,
+            RankWeights::TENHOU,
+            0.003,
+            InferenceGatingConfig::default(),
+            &scfg_v2,
+        );
+        assert!(s_v2.candidates.len() >= 2);
+        let base_u = s_v2.base_output.expected_utility;
+        let any_refreshed = s_v2
+            .candidates
+            .iter()
+            .any(|c| (c.mean_rollout_utility - base_u).abs() > 1e-6);
+        assert!(
+            any_refreshed,
+            "V2 search with horizon_decisions=2 fell back to stale pre-root base_out.expected_utility ({base_u}) across all candidates!"
         );
     }
 }

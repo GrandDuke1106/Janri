@@ -4004,6 +4004,146 @@ mod tests {
                 msg.contains("duplicate slot_id"),
                 "expected caught C++ FFI error mentioning 'duplicate slot_id', got: {msg}"
             );
+
+            // 5. `[Fix #5.3]` 3-player Sanma `AuxHidden` loss & gradients MUST strictly mask out
+            //    dummy `opp == 2` (`rel = 3`) and absent `2m..8m` (`tiles 1..=7`)!
+            let mut cfg_3p = ModelConfig::tiny_smoke(ModelGeneration::V2);
+            cfg_3p.num_players = 3;
+            let w_3p = JanriWeights::init(cfg_3p, 95_301);
+            let tr_clean =
+                TrainEngine::new(&w_3p, OptimGroupConfig::online_rl(), use_cuda, false, true)
+                    .unwrap();
+            let tr_poisoned =
+                TrainEngine::new(&w_3p, OptimGroupConfig::online_rl(), use_cuda, false, true)
+                    .unwrap();
+
+            let mut rules_3p = janri_core::RulesetConfig::tenhou_sanma_hanchan();
+            rules_3p.num_players = 3;
+            let mut g_3p = janri_core::GameState::new(rules_3p, 3_333);
+            let obs_3p = V2EntityObs::encode(
+                &g_3p.kyoku,
+                0,
+                RankWeights::TENHOU_SANMA,
+                V2_DEFAULT_EVAL_ALPHA,
+                false,
+            );
+            let ora_3p =
+                V2OracleObs::encode(janri_obs::V2OracleHandsView::from_kyoku(&g_3p.kyoku, 0));
+            let mask_3p = g_3p.kyoku.legal_v2_actions(0);
+            let act_3p = mask_3p.first_action().unwrap();
+            let _ = &mut g_3p;
+
+            let mut cells_i16 = Vec::with_capacity(39 * 80);
+            let mut cont_f32 = Vec::with_capacity(39 * 16);
+            for ent in 0..39 {
+                cells_i16.extend_from_slice(&obs_3p.cells[ent]);
+                cont_f32.extend_from_slice(&obs_3p.cont[ent]);
+            }
+            let make_mb = |poison_sanma_dead: bool| -> V2SeqTrainMicroBatch {
+                let mut wait_t = vec![0.0f32; 3 * 34];
+                let mut own_t = vec![0.0f32; 3 * 34];
+                let mut danger_t = vec![0.0f32; 3 * 34];
+                wait_t[0] = 1.0; // 1m on opp 0 (valid!)
+                own_t[34 + 8] = 1.0; // 9m on opp 1 (valid!)
+                if poison_sanma_dead {
+                    for opp in 0..3 {
+                        for t in 0..34 {
+                            if opp == 2 || (1..=7).contains(&t) {
+                                wait_t[opp * 34 + t] = 1.0;
+                                own_t[opp * 34 + t] = 1.0;
+                                danger_t[opp * 34 + t] = 1.0;
+                            }
+                        }
+                    }
+                }
+                V2SeqTrainMicroBatch {
+                    batch_seqs: 1,
+                    max_seq_len: 1,
+                    seq_lens: vec![1],
+                    cells_i16: cells_i16.clone(),
+                    cont_f32: cont_f32.clone(),
+                    alphas_f32: vec![V2_DEFAULT_EVAL_ALPHA],
+                    delta_w_f32: RankWeights::TENHOU_SANMA.delta_from_tenhou().to_vec(),
+                    table_batch_size: 1,
+                    table_obs_f32: vec![0.0; 48],
+                    table_delta_w_f32: RankWeights::TENHOU_SANMA.delta_from_tenhou().to_vec(),
+                    terminal_v_dp: vec![0.5, 0.0, -0.5, 0.0],
+                    legal_masks_u64: mask_3p.0.to_vec(),
+                    executed_actions: vec![act_3p.index() as i64],
+                    valid_frame_mask: vec![1.0],
+                    actor_active_mask: vec![1.0],
+                    target_g16: vec![
+                        0.5, 0.0, -0.5, 0.0, -0.25, 0.25, 0.0, 0.0, -0.25, -0.25, 0.5, 0.0, 0.0,
+                        0.0, 0.0, 0.0,
+                    ],
+                    ora_sp: ora_3p.spatial.to_vec(),
+                    ora_gl: ora_3p.global.to_vec(),
+                    aux_wait_targets: wait_t,
+                    aux_own_targets: own_t,
+                    aux_danger_targets: danger_t,
+                    ending_targets: vec![0],
+                    target_policy_probs: None,
+                    old_probs: Vec::new(),
+                    old_log_probs: vec![0.0],
+                    tilde_advantages: vec![0.0],
+                }
+            };
+
+            let den = V2GlobalDenoms {
+                w_active: 1.0,
+                n_valid: 1.0,
+                b_table_samples: 1.0,
+            };
+            let mb_clean = make_mb(false);
+            let mb_poison = make_mb(true);
+
+            let ev_c = tr_clean.v2_eval_seq_sl_no_grad(&mb_clean, den, false);
+            let ev_p = tr_poisoned.v2_eval_seq_sl_no_grad(&mb_poison, den, false);
+            assert!(
+                (ev_c.aux_loss - ev_p.aux_loss).abs() < 1e-6,
+                "Sanma dead tiles / opp2 leaked into eval aux_loss: clean={} vs poisoned={}",
+                ev_c.aux_loss,
+                ev_p.aux_loss
+            );
+
+            tr_clean.v2_zero_grad();
+            tr_poisoned.v2_zero_grad();
+            let ac_c = tr_clean.v2_accum_seq_microbatch(
+                &mb_clean,
+                V2TrainMode::JointSl,
+                den,
+                0.2,
+                0.02,
+                1.0,
+                1.0,
+                1.0,
+            );
+            let ac_p = tr_poisoned.v2_accum_seq_microbatch(
+                &mb_poison,
+                V2TrainMode::JointSl,
+                den,
+                0.2,
+                0.02,
+                1.0,
+                1.0,
+                1.0,
+            );
+            assert!((ac_c.aux_loss - ac_p.aux_loss).abs() < 1e-6);
+
+            let opt_cfg = V2MuonAdamwConfig::vrpo_critic_only(4e-3);
+            let _ = tr_clean.v2_step_muon_adamw(&opt_cfg);
+            let _ = tr_poisoned.v2_step_muon_adamw(&opt_cfg);
+            let wc_after = tr_clean.export_weights();
+            let wp_after = tr_poisoned.export_weights();
+            for (tc, tp) in wc_after.tensors.iter().zip(wp_after.tensors.iter()) {
+                for (&vc, &vp) in tc.data.iter().zip(tp.data.iter()) {
+                    assert!(
+                        (vc - vp).abs() < 1e-7,
+                        "Sanma dead tiles / opp2 leaked into backward gradients of tensor {}",
+                        tc.name
+                    );
+                }
+            }
         }
     }
 }

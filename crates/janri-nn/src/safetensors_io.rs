@@ -21,11 +21,13 @@ pub enum SafetensorsDtype {
 /// Returns `true` iff `name` (`shape`) must remain lossless `F32` inside [`SafetensorsDtype::BF16`].
 ///
 /// - Preserves all 1D norm weights, biases, and LayerScale vectors (`shape.len() <= 1`);
-/// - For `Janri v2` (`ftt.*`), preserves all non-backbone `pf(...)` matrices executed in exact
-///   `FP32` by `libtorch_bridge.cpp` (`ftt.embed.*`, `ftt.cond.*`, `ftt.readout.*`,
-///   `ftt.q_oracle.embed.*`, `ftt.q_oracle.cond.*`, `*cond_gb.weight`, and `ftt.*.rel_bias`)
+/// - For `Janri v2` (`ftt.*`), [`SafetensorsDtype::BF16`] is the inference / distributed Worker
+///   wire format: it preserves all **Actor / public-head** non-backbone `pf(...)` matrices executed
+///   in exact `FP32` (`ftt.embed.*`, `ftt.cond.*`, `ftt.readout.*`, `*cond_gb.weight`, `ftt.*.rel_bias`)
 ///   so distributed `wire_bf16 = true` Workers match Master `FP32` readouts bit-for-bit without
-///   sub-ULP `AdamW` staircase quantization or Macro-Step 1 `log_rho != 0` drift, while leaving
+///   sub-ULP `AdamW` staircase quantization or Macro-Step 1 `log_rho != 0` drift, while compressing
+///   training-only `ftt.q_oracle.*` (never loaded by inference Workers, and always saved in
+///   [`SafetensorsDtype::F32`] for unstripped training/warm-start checkpoints) and leaving
 ///   `Janri v1` tensors untouched.
 #[inline]
 pub fn keep_tensor_fp32_in_bf16_safetensors(name: &str, shape: &[usize]) -> bool {

@@ -1920,6 +1920,9 @@ pub fn replay_v2_compact_kyoku_for_seat(
         }
         let is_dm_noop = stepper.is_awaiting_daiminkan_noop();
         let mut tick_actions: [Option<V2Action>; 4] = [None; 4];
+        let mut tick_masks: [Option<janri_core::V2LegalMask>; 4] = [None; 4];
+        let mut chosen_prios = [0u8; 4];
+        let mut hero_pushed_this_tick = false;
 
         for s in 0..4u8 {
             if !stepper.has_pending_v2_frame(s) {
@@ -1939,6 +1942,8 @@ pub fn replay_v2_compact_kyoku_for_seat(
                 a
             };
             tick_actions[s as usize] = Some(chosen);
+            tick_masks[s as usize] = Some(mask);
+            chosen_prios[s as usize] = janri_core::v2_action_claim_priority(chosen);
 
             if s == hero_seat {
                 let p_cnt = rules.active_players();
@@ -2024,12 +2029,28 @@ pub fn replay_v2_compact_kyoku_for_seat(
                     legal_mask: f_mask,
                     executed_action: f_act,
                     is_forced,
+                    actor_overridden: false,
                     worker_old_log_prob: 0.0,
                     aux_wait: aw,
                     aux_own: ao,
                     aux_danger: ad,
                     teacher_policy_probs: None,
                 });
+                hero_pushed_this_tick = true;
+            }
+        }
+
+        if hero_pushed_this_tick && !is_dm_noop && matches!(ks.phase, DecisionPhase::Claim { .. }) {
+            let overridden = janri_core::compute_v2_claim_overridden_seats(
+                &ks,
+                &tick_masks,
+                &chosen_prios,
+                false,
+            );
+            if overridden[hero]
+                && let Some(last_fr) = frames.last_mut()
+            {
+                last_fr.actor_overridden = true;
             }
         }
 

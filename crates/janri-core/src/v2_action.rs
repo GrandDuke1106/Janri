@@ -387,6 +387,174 @@ impl V2LegalMask {
     }
 }
 
+/// Claim priority of a `V2Action` inside a `DecisionPhase::Claim` window:
+/// `Ron = 3 > Pon / PonRed / OpenKan = 2 > Chi* = 1 > Pass / others = 0`.
+#[inline]
+pub const fn v2_action_claim_priority(act: V2Action) -> u8 {
+    match act.decode() {
+        Some(V2DecodedAction::Tile { family, .. }) => match family {
+            V2TileFamily::Ron => 3,
+            V2TileFamily::Pon | V2TileFamily::PonRed | V2TileFamily::OpenKan => 2,
+            V2TileFamily::ChiLow
+            | V2TileFamily::ChiMid
+            | V2TileFamily::ChiHigh
+            | V2TileFamily::ChiLowRed
+            | V2TileFamily::ChiMidRed
+            | V2TileFamily::ChiHighRed => 1,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// Claim priority of a V1 `Action` inside a `DecisionPhase::Claim` window:
+/// `HORA = 3 > PON / KAN = 2 > CHI_* = 1 > PASS / others = 0`.
+#[inline]
+pub const fn v1_action_claim_priority(act: Action) -> u8 {
+    match act {
+        Action::HORA => 3,
+        Action::PON | Action::KAN => 2,
+        Action::CHI_LOW | Action::CHI_MID | Action::CHI_HIGH => 1,
+        _ => 0,
+    }
+}
+
+/// Maximum legal claim priority (`0..=3`) available in `mask`.
+#[inline]
+pub fn v2_max_legal_claim_priority(mask: V2LegalMask) -> u8 {
+    let mut best = 0u8;
+    for act in mask.iter() {
+        let p = v2_action_claim_priority(act);
+        if p > best {
+            best = p;
+            if best == 3 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Identify non-forced claim seats (`0..P`) whose action on the current `DecisionPhase::Claim`
+/// tick is **causally overridden** (in online self-play) / **right-censored** (in offline logs):
+///
+/// 1. When at least one seat claims `Ron` (`prio == 3`):
+///    - Under `MultiRonPolicy::Atamahane`, let `first_ron_off` be the minimum counterclockwise
+///      offset `(s + P - discarder) % P` among `Ron` claimants: every active seat `s` with
+///      `max_legal_prio(s) < 3` OR `offset(s) > first_ron_off` is overridden (`true`), while
+///      upstream `Ron`-capable passers (`max_legal_prio == 3 && offset < first_ron_off`) and
+///      the head-bump winner (`offset == first_ron_off`) are causally effective (`false`).
+///    - Under `DoubleRon` / `DoubleRonTripleAbort`, every active seat with `max_legal_prio(s) < 3`
+///      is overridden (`true`), while all `Ron`-capable seats (`max_legal_prio == 3`) are effective (`false`).
+/// 2. When nobody claims `Ron` and a post-discard abortive draw (`Suukantsu`, `SuuchaRiichi`,
+///    `SuufonRenda`) triggers before `Pon/Kan/Chi` resolution (or `force_post_discard_abort` is set
+///    from an offline `Ryukyoku` event): every active seat with `max_legal_prio(s) < 3` is overridden (`true`).
+/// 3. When nobody claims `Ron` (and no abortive draw fires) and a seat claims `Pon / OpenKan` (`prio == 2`):
+///    every active seat with `max_legal_prio(s) < 2` (`Chi`-only shimocha) — or downstream `prio == 2`
+///    beyond `first_pon_off` — is overridden (`true`), while `Ron`-capable passers (`max_legal_prio == 3`)
+///    and the `Pon / OpenKan` caller remain causally effective (`false`).
+/// 4. When `Chi` wins or all seats `Pass` (`winning_prio <= 1`), no seat is overridden (`[false; 4]`).
+pub fn compute_v2_claim_overridden_seats(
+    kyoku: &KyokuState,
+    legal_masks: &[Option<V2LegalMask>; 4],
+    chosen_prios: &[u8; 4],
+    force_post_discard_abort: bool,
+) -> [bool; 4] {
+    let mut overridden = [false; 4];
+    let DecisionPhase::Claim {
+        discarder,
+        tile,
+        is_kakan,
+        is_ankan,
+        is_kita,
+        ..
+    } = kyoku.phase
+    else {
+        return overridden;
+    };
+
+    let p_cnt = kyoku.rules.active_players();
+    let p_u8 = p_cnt as u8;
+
+    // 1. Check `Ron` (`prio == 3`) in counterclockwise order from `discarder`.
+    let mut first_ron_off: Option<u8> = None;
+    for offset in 1..p_u8 {
+        let s = (discarder + offset) % p_u8;
+        if chosen_prios[s as usize] == 3 {
+            first_ron_off = Some(offset);
+            break;
+        }
+    }
+    if let Some(r_off) = first_ron_off {
+        let is_atamahane = kyoku.rules.multi_ron == MultiRonPolicy::Atamahane;
+        for offset in 1..p_u8 {
+            let s = ((discarder + offset) % p_u8) as usize;
+            if let Some(m) = legal_masks[s]
+                && !m.is_forced()
+            {
+                let max_p = v2_max_legal_claim_priority(m);
+                if max_p < 3 || (is_atamahane && offset > r_off) {
+                    overridden[s] = true;
+                }
+            }
+        }
+        return overridden;
+    }
+
+    // 2. Check post-discard abortive draws (`Suukantsu`, `SuuchaRiichi`, `SuufonRenda`) when nobody Ron'd.
+    let natural_abort = !is_kita
+        && !is_kakan
+        && !is_ankan
+        && kyoku.rules.abortive_draws
+        && ((kyoku.total_kans == 4 && kyoku.kan_owners_mask.count_ones() >= 2)
+            || (!kyoku.rules.is_sanma()
+                && ((0..p_cnt).all(|i| {
+                    kyoku.players[i].is_riichi || kyoku.pending_reach_actor == Some(i as u8)
+                }) || (!kyoku.any_call_or_kan
+                    && tile.is_wind()
+                    && kyoku.players[..p_cnt]
+                        .iter()
+                        .all(|pl| pl.discards.len() == 1 && pl.discards[0].tile == tile)))));
+    if force_post_discard_abort || natural_abort {
+        for offset in 1..p_u8 {
+            let s = ((discarder + offset) % p_u8) as usize;
+            if let Some(m) = legal_masks[s]
+                && !m.is_forced()
+                && v2_max_legal_claim_priority(m) < 3
+            {
+                overridden[s] = true;
+            }
+        }
+        return overridden;
+    }
+
+    // 3. Check `Pon / OpenKan` (`prio == 2`).
+    let mut first_pon_off: Option<u8> = None;
+    for offset in 1..p_u8 {
+        let s = (discarder + offset) % p_u8;
+        if chosen_prios[s as usize] == 2 {
+            first_pon_off = Some(offset);
+            break;
+        }
+    }
+    if let Some(p_off) = first_pon_off {
+        for offset in 1..p_u8 {
+            let s = ((discarder + offset) % p_u8) as usize;
+            if let Some(m) = legal_masks[s]
+                && !m.is_forced()
+            {
+                let max_p = v2_max_legal_claim_priority(m);
+                if max_p < 2 || (max_p == 2 && offset > p_off) {
+                    overridden[s] = true;
+                }
+            }
+        }
+        return overridden;
+    }
+
+    overridden
+}
+
 /// Compute capacity-filtered 34-bit tenpai wait mask excluding tiles where `closed_hand[w] + self_melds[w] >= 4`.
 #[inline]
 pub fn v2_meld_capped_waits_mask(counts: &[u8; 34], melds: &[janri_shanten::MeldInfo]) -> u64 {

@@ -258,6 +258,8 @@ void build_ftt_static_indices(
     torch::Tensor& out_ora_alpha_omega,
     torch::Tensor& out_active_rank_mask,
     torch::Tensor& out_active_pp_mask,
+    torch::Tensor& out_aux_valid_mask,
+    float& out_aux_active_elems,
     torch::Tensor& out_sanma_spatial_mask,
     torch::Tensor& out_rope_cos,
     torch::Tensor& out_rope_sin,
@@ -305,6 +307,21 @@ void build_ftt_static_indices(
     }
     out_active_rank_mask = torch::from_blob(rank_m, {4}, torch::kFloat32).clone().to(dev);
     out_active_pp_mask = torch::from_blob(pp_m, {4, 4}, torch::kFloat32).clone().to(dev);
+
+    float aux_m[3 * kNumTiles];
+    int aux_active_cnt = 0;
+    for (int opp = 0; opp < 3; ++opp) {
+        for (int t = 0; t < kNumTiles; ++t) {
+            const bool valid = (p_cnt == 3)
+                ? (opp < 2 && !(t >= 1 && t <= 7))
+                : true;
+            aux_m[opp * kNumTiles + t] = valid ? 1.0f : 0.0f;
+            if (valid) ++aux_active_cnt;
+        }
+    }
+    out_aux_valid_mask =
+        torch::from_blob(aux_m, {1, 3, kNumTiles}, torch::kFloat32).clone().to(dev);
+    out_aux_active_elems = static_cast<float>(std::max(1, aux_active_cnt));
 
     if (p_cnt == 3) {
         float sp_m[kV2Entities];
@@ -454,6 +471,8 @@ struct TorchEngineImpl {
     torch::Tensor ftt_ora_alpha_omega;
     torch::Tensor ftt_active_rank_mask;
     torch::Tensor ftt_active_pp_mask;
+    torch::Tensor ftt_aux_valid_mask;
+    float ftt_aux_active_elems = 102.0f;
     torch::Tensor ftt_sanma_spatial_mask;
     torch::Tensor ftt_rope_cos;
     torch::Tensor ftt_rope_sin;
@@ -2643,6 +2662,8 @@ std::unique_ptr<TorchEngineImpl> create_single_device_impl(
             eng->ftt_ora_alpha_omega,
             eng->ftt_active_rank_mask,
             eng->ftt_active_pp_mask,
+            eng->ftt_aux_valid_mask,
+            eng->ftt_aux_active_elems,
             eng->ftt_sanma_spatial_mask,
             eng->ftt_rope_cos,
             eng->ftt_rope_sin,
@@ -4681,8 +4702,8 @@ void janri_torch_v2_accum_seq_microbatch(
                 auto t_end_b  = torch::from_blob(const_cast<int64_t*>(ending_targets_nullable), {B, 1}, torch::kInt64).to(dev).clamp(0, kV2EndingClasses - 1);
                 auto t_end_bt = t_end_b.expand({B, T}).reshape({BT});
 
-                const float aux_tile_denom = n_val_den * static_cast<float>(3 * kNumTiles);
-                auto v_mask3 = t_valid.view({BT, 1, 1});
+                const float aux_tile_denom = n_val_den * eng->ftt_aux_active_elems;
+                auto v_mask3 = t_valid.view({BT, 1, 1}) * eng->ftt_aux_valid_mask;
                 auto wait_bce = (F::binary_cross_entropy_with_logits(
                     ro.wait_logits32, t_wait,
                     F::BinaryCrossEntropyWithLogitsFuncOptions().pos_weight(eng->wait_pw_tensor).reduction(torch::kNone)
@@ -5078,8 +5099,8 @@ void janri_torch_v2_eval_seq_sl_no_grad(
             auto t_end_b  = torch::from_blob(const_cast<int64_t*>(ending_targets_nullable), {B, 1}, torch::kInt64).to(dev).clamp(0, kV2EndingClasses - 1);
             auto t_end_bt = t_end_b.expand({B, T}).reshape({BT});
 
-            const float aux_tile_denom = n_val_den * static_cast<float>(3 * kNumTiles);
-            auto v_mask3 = t_valid.view({BT, 1, 1});
+            const float aux_tile_denom = n_val_den * eng->ftt_aux_active_elems;
+            auto v_mask3 = t_valid.view({BT, 1, 1}) * eng->ftt_aux_valid_mask;
             auto wait_bce = (F::binary_cross_entropy_with_logits(
                 ro.wait_logits32, t_wait,
                 F::BinaryCrossEntropyWithLogitsFuncOptions().pos_weight(eng->wait_pw_tensor).reduction(torch::kNone)

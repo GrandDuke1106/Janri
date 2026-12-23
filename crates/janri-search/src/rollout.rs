@@ -333,11 +333,12 @@ fn build_next_kyoku_public_obs(
     next_scores: [i32; 4],
     observer_seat: u8,
 ) -> PublicObs {
-    const NEUTRAL_HAIPAI_13: [u8; 13] = [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 28, 29, 31];
-    let next_oya = next_round % 4;
+    const NEUTRAL_HAIPAI_13: [u8; 13] = [0, 8, 9, 12, 15, 18, 21, 24, 26, 27, 28, 29, 31];
+    let p_u8 = rules.active_players() as u8;
+    let next_oya = next_round % p_u8;
 
     let mut players: [PlayerState; 4] = Default::default();
-    for (s, pl) in players.iter_mut().enumerate() {
+    for (s, pl) in players.iter_mut().enumerate().take(p_u8 as usize) {
         if s == observer_seat as usize {
             let mut hc = HandCounts::new();
             for &t in &NEUTRAL_HAIPAI_13 {
@@ -356,8 +357,8 @@ fn build_next_kyoku_public_obs(
 
     let mut next_ks = KyokuState::new_from_stream(
         *rules,
-        next_round / 4,
-        next_round % 4,
+        next_round / p_u8,
+        next_round % p_u8,
         next_honba,
         next_kyotaku,
         next_oya,
@@ -365,7 +366,7 @@ fn build_next_kyoku_public_obs(
         Tile34::P,
         players,
     );
-    next_ks.live_remaining = 69;
+    next_ks.live_remaining = if rules.is_sanma() { 54 } else { 69 };
     PublicObs::encode(&next_ks, observer_seat)
 }
 
@@ -548,8 +549,9 @@ impl PosteriorSearchEngine {
                 if sim.phase == DecisionPhase::Finished {
                     continue;
                 }
+                let p_u8 = sim.rules.active_players() as u8;
                 let mut active_seat_mask: Option<(u8, LegalActionMask)> = None;
-                for s in 0..4u8 {
+                for s in 0..p_u8 {
                     let m = sim.legal_actions(s);
                     if !m.is_empty() {
                         active_seat_mask = Some((s, m));
@@ -603,7 +605,8 @@ impl PosteriorSearchEngine {
             if sim.phase == DecisionPhase::Finished
                 && let Some(ref outcome) = sim.outcome
             {
-                let round_num = sim.round_wind * 4 + sim.kyoku_idx;
+                let p_u8 = sim.rules.active_players() as u8;
+                let round_num = sim.round_wind * p_u8 + sim.kyoku_idx;
                 match GameState::compute_next_kyoku_params(
                     &sim.rules,
                     round_num,
@@ -620,13 +623,12 @@ impl PosteriorSearchEngine {
                     }
                     Some((nr, nh, nk, next_scores)) => {
                         if is_v2_engine {
-                            let p_u8 = sim.rules.active_players() as u8;
                             table_leaf_indices.push(idx);
                             for seat in 0..p_u8 {
                                 table_leaf_obs.push(encode_table_obs(
                                     &sim.rules,
-                                    nr / 4,
-                                    nr % 4,
+                                    nr / p_u8,
+                                    nr % p_u8,
                                     nh,
                                     nk,
                                     next_scores,
@@ -1065,8 +1067,9 @@ impl PosteriorSearchEngine {
             }
         }
 
-        // Track `observer_seat`'s latest authentic legal-frame value along each rollout trajectory.
+        // Track `observer_seat`'s latest authentic post-root legal-frame value along each rollout trajectory.
         let mut last_hero_utility = vec![base_out.expected_utility; total_trajs];
+        let mut hero_refreshed = vec![false; total_trajs];
 
         // 2. Lockstep Batched Blind V2 Rollout (`ora_obs = None` everywhere!).
         let mut batch_slots: Vec<u32> = Vec::with_capacity(total_trajs * 3);
@@ -1150,12 +1153,96 @@ impl PosteriorSearchEngine {
                 .zip(batch_outs.iter())
             {
                 let act = if seat == observer_seat {
+                    hero_refreshed[idx] = true;
                     last_hero_utility[idx] = out.expected_utility;
                     select_v2_greedy_with_gating(&sims[idx], seat, mask, out, gating)
                 } else {
                     out.greedy_action(mask)
                 };
                 chosen_by_traj[idx][seat as usize] = Some(act);
+            }
+
+            for &idx in &active_trajs {
+                apply_v2_stepper_tick(&mut steppers[idx], &mut sims[idx], &chosen_by_traj[idx]);
+            }
+        }
+
+        // 2b. Post-horizon Hero Leaf Synchronization:
+        //     When `horizon_decisions < P` (e.g. default `2` in 4-player Riichi on a quiet hand with no
+        //     claims), a trajectory can finish the horizon loop mid-way through an opponent's hidden
+        //     `SelfTurn` before `observer_seat` ever receives a single post-root frame. Complete ONLY
+        //     those unrefreshed opponent turns (`<= 8` sub-ticks) until `observer_seat` either reaches a
+        //     genuine pending frame (evaluated below via batched `commit = false` peek!) or the kyoku
+        //     terminates, preventing root candidates from collapsing onto identical pre-root `base_out`.
+        const MAX_HERO_SYNC_TICKS: usize = 8;
+        for sync_tick in 0..MAX_HERO_SYNC_TICKS {
+            if sync_tick >= (p_u8 as usize)
+                && deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+            {
+                break;
+            }
+            batch_slots.clear();
+            batch_frames.clear();
+            batch_masks.clear();
+            batch_rws.clear();
+            batch_meta.clear();
+            active_trajs.clear();
+
+            for idx in 0..total_trajs {
+                if hero_refreshed[idx] || steppers[idx].has_pending_v2_frame(observer_seat) {
+                    continue;
+                }
+                let pending_mask = steppers[idx].pending_v2_frames_mask();
+                if pending_mask == 0 {
+                    continue;
+                }
+                let sim = &sims[idx];
+                let stepper = &steppers[idx];
+                active_trajs.push(idx);
+                chosen_by_traj[idx] = [None; 4];
+                let awaiting_dmk = stepper.is_awaiting_daiminkan_noop();
+
+                for seat in 0..p_u8 {
+                    if (pending_mask & (1u8 << seat)) == 0 {
+                        continue;
+                    }
+                    let mask = stepper.pending_v2_legal_mask(sim, seat);
+                    let rel = (((seat + p_u8 - observer_seat) % p_u8) as usize) - 1;
+                    let sid = opp_slot(idx, rel);
+                    batch_slots.push(sid);
+                    batch_frames.push(V2EntityObs::encode(
+                        sim,
+                        seat,
+                        rank_weights,
+                        V2_DEFAULT_EVAL_ALPHA,
+                        awaiting_dmk,
+                    ));
+                    batch_masks.push(mask);
+                    batch_rws.push(rank_weights);
+                    batch_meta.push((idx, seat));
+                }
+            }
+
+            if batch_slots.is_empty() {
+                break;
+            }
+
+            let batch_outs = engine.v2_pool_forward_batch(
+                &batch_slots,
+                true,
+                &batch_frames,
+                None,
+                &batch_masks,
+                &batch_rws,
+            );
+
+            for (((idx, seat), mask), out) in batch_meta
+                .iter()
+                .copied()
+                .zip(batch_masks.iter().copied())
+                .zip(batch_outs.iter())
+            {
+                chosen_by_traj[idx][seat as usize] = Some(out.greedy_action(mask));
             }
 
             for &idx in &active_trajs {

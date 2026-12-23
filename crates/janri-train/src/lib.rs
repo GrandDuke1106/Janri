@@ -856,6 +856,7 @@ mod tests {
                     Some(V2TickSeatFrameRef {
                         frame_idx: t,
                         is_forced: false,
+                        actor_overridden: false,
                     }),
                     None,
                     None,
@@ -1042,10 +1043,12 @@ mod tests {
                     Some(V2TickSeatFrameRef {
                         frame_idx: ti,
                         is_forced: exp_forced[ti],
+                        actor_overridden: false,
                     }),
                     Some(V2TickSeatFrameRef {
                         frame_idx: ti,
                         is_forced: true,
+                        actor_overridden: false,
                     }),
                     None,
                     None,
@@ -1305,7 +1308,12 @@ mod tests {
             assert!(sum_tv.abs() < 1e-6);
             for fr in &ky.frames {
                 assert!(fr.legal_mask.contains(fr.executed_action));
-                if !fr.is_forced {
+                if fr.actor_overridden {
+                    assert!(
+                        fr.teacher_policy_probs.is_none(),
+                        "right-censored BC claim frame must not carry fake PASS supervision"
+                    );
+                } else if !fr.is_forced {
                     let tp = fr
                         .teacher_policy_probs
                         .as_ref()
@@ -2408,14 +2416,17 @@ mod tests {
                 Some(V2TickSeatFrameRef {
                     frame_idx: 0,
                     is_forced: false,
+                    actor_overridden: false,
                 }),
                 Some(V2TickSeatFrameRef {
                     frame_idx: 0,
                     is_forced: false,
+                    actor_overridden: false,
                 }),
                 Some(V2TickSeatFrameRef {
                     frame_idx: 0,
                     is_forced: false,
+                    actor_overridden: false,
                 }),
                 None,
             ],
@@ -2516,6 +2527,7 @@ mod tests {
                     Some(V2TickSeatFrameRef {
                         frame_idx: 0,
                         is_forced: false,
+                        actor_overridden: false,
                     }),
                     None,
                     None,
@@ -2527,6 +2539,7 @@ mod tests {
                     Some(V2TickSeatFrameRef {
                         frame_idx: 1,
                         is_forced: false,
+                        actor_overridden: false,
                     }),
                     None,
                     None,
@@ -3032,6 +3045,7 @@ mod tests {
                     sf[pid] = Some(V2TickSeatFrameRef {
                         frame_idx: fi,
                         is_forced: false,
+                        actor_overridden: false,
                     });
                     ticks.push(V2TableTickRecord { seat_frames: sf });
                     tick_actor_frame.push((pid, fi));
@@ -3725,6 +3739,7 @@ mod tests {
                                                 Some(V2TickSeatFrameRef {
                                                     frame_idx: 0,
                                                     is_forced: false,
+                                                    actor_overridden: false,
                                                 }),
                                                 None,
                                                 None,
@@ -3744,6 +3759,7 @@ mod tests {
                                                     Some(V2TickSeatFrameRef {
                                                         frame_idx: 0,
                                                         is_forced: false,
+                                                        actor_overridden: false,
                                                     }),
                                                     None,
                                                     None,
@@ -3754,6 +3770,7 @@ mod tests {
                                                     Some(V2TickSeatFrameRef {
                                                         frame_idx: 0,
                                                         is_forced: true,
+                                                        actor_overridden: false,
                                                     }),
                                                     None,
                                                     None,
@@ -3765,18 +3782,22 @@ mod tests {
                                                     Some(V2TickSeatFrameRef {
                                                         frame_idx: 1,
                                                         is_forced: true,
+                                                        actor_overridden: false,
                                                     }), // passive NOOP on Seat 0 to read G_{before 2}!
                                                     Some(V2TickSeatFrameRef {
                                                         frame_idx: 1,
                                                         is_forced: false,
+                                                        actor_overridden: false,
                                                     }),
                                                     Some(V2TickSeatFrameRef {
                                                         frame_idx: 0,
                                                         is_forced: false,
+                                                        actor_overridden: false,
                                                     }),
                                                     Some(V2TickSeatFrameRef {
                                                         frame_idx: 0,
                                                         is_forced: false,
+                                                        actor_overridden: false,
                                                     }),
                                                 ],
                                             },
@@ -3799,6 +3820,7 @@ mod tests {
                                                     Some(V2TickSeatFrameRef {
                                                         frame_idx: 2,
                                                         is_forced: false,
+                                                        actor_overridden: false,
                                                     }),
                                                     None,
                                                     None,
@@ -5603,5 +5625,317 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn test_v2_claim_override_vrpo_unbiasedness_and_right_censored_sl_guard() {
+        use crate::v2_vrpo::{
+            V2SeatKyokuEval, V2TableKyokuEval, compute_whole_table_vrpo_hanchan_targets,
+            project_mikiri_scalar_advantage,
+        };
+        use janri_arena::{V2TableTickRecord, V2TickSeatFrameRef, rotate_abs_g16_to_rel};
+        use janri_core::{
+            KyokuState, MultiRonPolicy, PlayerState, RankWeights, RulesetConfig, V2Action,
+            V2LegalMask, V2TileFamily, compute_v2_claim_overridden_seats, v2_action_claim_priority,
+        };
+        use janri_nn::keep_tensor_fp32_in_bf16_safetensors;
+        use janri_shanten::{HandCounts, Tile34};
+
+        // 1. Real `KyokuState` priority & `Atamahane` causal-override / right-censoring verification:
+        //    Seat 0 discards `3m` (`Tile34(2)`):
+        //    - Seat 1 (shimocha): `45m 123p 456s 11122z` -> can `ChiLow 3m` (prio 1)
+        //    - Seat 2 (toimen):   `33m 234p 567s 33344z` -> can `Pon 3m` (prio 2)
+        //    - Seat 3 (kamicha):  `12m 789p 789s 55566z` -> Haku (`5z`) yaku tenpai on `3m` -> can `Ron 3m` (prio 3)
+        let mut p0 = PlayerState::default();
+        p0.hand = HandCounts::from_tenhou_str("39m19p19s12345677z").unwrap();
+        p0.last_drawn = Some((Tile34(2), false));
+        let mut p1 = PlayerState::default();
+        p1.hand = HandCounts::from_tenhou_str("45m124p458s22346z").unwrap();
+        let mut p2 = PlayerState::default();
+        p2.hand = HandCounts::from_tenhou_str("33m235p568s33467z").unwrap();
+        let mut p3 = PlayerState::default();
+        p3.hand = HandCounts::from_tenhou_str("12m789p789s55566z").unwrap();
+
+        let mut ks = KyokuState::new_from_stream(
+            RulesetConfig::tenhou_hanchan(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            [25_000; 4],
+            Tile34(0),
+            [p0, p1, p2, p3],
+        );
+        ks.live_remaining = 50;
+        ks.execute_discard_without_auto_resolve(0, Tile34(2), false, false, Some(true));
+
+        let m1 = ks.legal_v2_actions(1);
+        let m2 = ks.legal_v2_actions(2);
+        let m3 = ks.legal_v2_actions(3);
+        let chi_3m = V2Action::from_tile_family(Tile34(2), V2TileFamily::ChiLow);
+        let pon_3m = V2Action::from_tile_family(Tile34(2), V2TileFamily::Pon);
+        let ron_3m = V2Action::from_tile_family(Tile34(2), V2TileFamily::Ron);
+        assert!(m1.contains(chi_3m) && !m1.is_forced());
+        assert!(m2.contains(pon_3m) && !m2.is_forced());
+        assert!(m3.contains(ron_3m) && !m3.is_forced());
+
+        let masks: [Option<V2LegalMask>; 4] = [None, Some(m1), Some(m2), Some(m3)];
+
+        // 1a. Seat 2 calls `Pon`, Seat 3 passes `Ron`: Seat 1 (`Chi`-only) MUST be overridden (`true`),
+        //     while Seat 2 (`Pon` winner) and Seat 3 (`Ron` passer) MUST remain active (`false`)!
+        let ov_pon = compute_v2_claim_overridden_seats(
+            &ks,
+            &masks,
+            &[0, 0, v2_action_claim_priority(pon_3m), 0],
+            false,
+        );
+        assert_eq!(ov_pon, [false, true, false, false]);
+
+        // 1b. Seat 1 calls `Chi`, Seats 2 & 3 pass: NO seat is overridden!
+        let ov_chi = compute_v2_claim_overridden_seats(
+            &ks,
+            &masks,
+            &[0, v2_action_claim_priority(chi_3m), 0, 0],
+            false,
+        );
+        assert_eq!(ov_chi, [false, false, false, false]);
+
+        // 1c. `Atamahane` upstream vs downstream `Ron`: give Seat 1 `Ron 3m` capability too (`555z`).
+        let mut ks_ata = ks.clone();
+        ks_ata.rules.multi_ron = MultiRonPolicy::Atamahane;
+        ks_ata.players[1].hand = HandCounts::from_tenhou_str("12m123p456s55522z").unwrap();
+        let m1_ron = ks_ata.legal_v2_actions(1);
+        assert!(m1_ron.contains(ron_3m));
+        let masks_ata = [None, Some(m1_ron), Some(m2), Some(m3)];
+        // Upstream Seat 1 calls `Ron`: BOTH Seat 2 (`Pon`) and downstream Seat 3 (`Ron`) are overridden!
+        let ov_ata_s1 =
+            compute_v2_claim_overridden_seats(&ks_ata, &masks_ata, &[0, 3, 0, 3], false);
+        assert_eq!(ov_ata_s1, [false, false, true, true]);
+        // Upstream Seat 1 passes `Ron` and downstream Seat 3 calls `Ron`: Seat 1's pass WAS causal (`false`), Seat 2 (`Pon`) is overridden (`true`)!
+        let ov_ata_s3 =
+            compute_v2_claim_overridden_seats(&ks_ata, &masks_ata, &[0, 0, 0, 3], false);
+        assert_eq!(ov_ata_s3, [false, false, true, false]);
+
+        // 2. Algebraic QRE Fixed-Point & Off-Policy `\tilde{\rho}` Isolation on `compute_whole_table_vrpo_hanchan_targets`:
+        //    Seat 2 (`Pon` w.p. 0.70, `Pass` w.p. 0.30) vs Seat 1 (`Chi` w.p. 0.60, `Pass` w.p. 0.40).
+        let p2 = [0.70f32, 0.30]; // 0 = Pon, 1 = Pass
+        let p1 = [0.60f32, 0.40]; // 0 = Chi, 1 = Pass
+        let u_pon: [[f32; 4]; 4] = [
+            [-0.10, -0.10, 0.10, 0.10],
+            [-0.30, 0.00, 0.10, 0.20],
+            [0.50, 0.10, -0.30, -0.30],
+            [-0.10, 0.00, 0.10, 0.00],
+        ];
+        let u_chi: [[f32; 4]; 4] = [
+            [-0.20, 0.00, 0.10, 0.10],
+            [0.45, 0.15, -0.30, -0.30],
+            [-0.15, -0.15, 0.10, 0.20],
+            [-0.10, 0.00, 0.10, 0.00],
+        ];
+        let u_pass: [[f32; 4]; 4] = [
+            [0.10, 0.00, -0.05, -0.05],
+            [-0.05, 0.05, 0.00, 0.00],
+            [-0.05, -0.05, 0.05, 0.05],
+            [0.00, 0.00, 0.00, 0.00],
+        ];
+        let mut u_bar_pass = [[0.0f32; 4]; 4];
+        let mut u_bar = [[0.0f32; 4]; 4];
+        for s in 0..4 {
+            for r in 0..4 {
+                u_bar_pass[s][r] = p1[0] * u_chi[s][r] + p1[1] * u_pass[s][r];
+                u_bar[s][r] = p2[0] * u_pon[s][r] + p2[1] * u_bar_pass[s][r];
+            }
+        }
+        // Converged Dueling `Q_oracle` values under overridden-seat masking:
+        // - `V_base^(2) == V_base^(1) == u_bar`
+        // - `Q^(2)(Pon) = u_pon`, `Q^(2)(Pass) = u_bar_pass`
+        // - `Q^(1)(a1) = u_bar + (U(Pass, a1) - u_bar_pass)` (full conditional advantage!)
+        let q2_abs = [u_pon, u_bar_pass];
+        let mut q1_abs = [[[0.0f32; 4]; 4]; 2];
+        for (a1, u_a1) in [u_chi, u_pass].iter().enumerate() {
+            for s in 0..4 {
+                for r in 0..4 {
+                    q1_abs[a1][s][r] = u_bar[s][r] + (u_a1[s][r] - u_bar_pass[s][r]);
+                }
+            }
+        }
+
+        let rw = RankWeights::TENHOU;
+        let empty_eval = V2SeatKyokuEval {
+            v_base_rel: &[],
+            q_exec_rel: &[],
+            eval_log_probs: &[],
+            beh_log_probs: &[],
+        };
+
+        // 2a. When Seat 2 chooses `Pon` (`a2 = 0`), Seat 1 has `actor_overridden = true`:
+        //     Verify off-policy `delta_ll[Seat 1] = -10.0` & wild `q_exec[Seat 1]` have ZERO effect on `Y_{k,2}` or `G_before`!
+        let tick_pon = [V2TableTickRecord {
+            seat_frames: [
+                None,
+                Some(V2TickSeatFrameRef {
+                    frame_idx: 0,
+                    is_forced: false,
+                    actor_overridden: true,
+                }),
+                Some(V2TickSeatFrameRef {
+                    frame_idx: 0,
+                    is_forced: false,
+                    actor_overridden: false,
+                }),
+                None,
+            ],
+        }];
+        let vb1_r = [rotate_abs_g16_to_rel(&u_bar, 1, 4)];
+        let vb2_r = [rotate_abs_g16_to_rel(&u_bar, 2, 4)];
+        let q2_pon_r = [rotate_abs_g16_to_rel(&q2_abs[0], 2, 4)];
+        let q1_chi_r = [rotate_abs_g16_to_rel(&q1_abs[0], 1, 4)];
+        let wild_q1_r = [[[0.75, -0.25, -0.25, -0.25]; 4]];
+        let lp2 = [p2[0].ln()];
+        let ke_clean = [V2TableKyokuEval {
+            next_kyoku_table_v_all: None,
+            ticks: &tick_pon,
+            seat_evals: [
+                empty_eval,
+                V2SeatKyokuEval {
+                    v_base_rel: &vb1_r,
+                    q_exec_rel: &q1_chi_r,
+                    eval_log_probs: &[-0.5],
+                    beh_log_probs: &[-0.5],
+                },
+                V2SeatKyokuEval {
+                    v_base_rel: &vb2_r,
+                    q_exec_rel: &q2_pon_r,
+                    eval_log_probs: &lp2,
+                    beh_log_probs: &lp2,
+                },
+                empty_eval,
+            ],
+        }];
+        let ke_drifted = [V2TableKyokuEval {
+            next_kyoku_table_v_all: None,
+            ticks: &tick_pon,
+            seat_evals: [
+                empty_eval,
+                V2SeatKyokuEval {
+                    v_base_rel: &vb1_r,
+                    q_exec_rel: &wild_q1_r,
+                    eval_log_probs: &[-12.0],
+                    beh_log_probs: &[-0.1],
+                },
+                V2SeatKyokuEval {
+                    v_base_rel: &vb2_r,
+                    q_exec_rel: &q2_pon_r,
+                    eval_log_probs: &lp2,
+                    beh_log_probs: &lp2,
+                },
+                empty_eval,
+            ],
+        }];
+        let out_c = compute_whole_table_vrpo_hanchan_targets(
+            4, rw, u_pon, &ke_clean, 0.25, 1.0, 0.95, 4.0, true,
+        );
+        let out_d = compute_whole_table_vrpo_hanchan_targets(
+            4,
+            rw,
+            u_pon,
+            &ke_drifted,
+            0.25,
+            1.0,
+            0.95,
+            4.0,
+            true,
+        );
+        assert_eq!(out_c[0].seat_raw_advantages[1][0], 0.0);
+        assert_eq!(out_d[0].seat_raw_advantages[1][0], 0.0);
+        assert_eq!(
+            out_c[0].seat_target_g16[2][0],
+            out_d[0].seat_target_g16[2][0]
+        );
+        assert_eq!(out_c[0].g_before_tick0_abs, out_d[0].g_before_tick0_abs);
+
+        // 2b. When Seat 2 chooses `Pass` (`a2 = 1`), Seat 1 is NOT overridden:
+        //     Verify Seat 1 receives the FULL un-shrunk conditional advantage `U(Pass, Chi) - u_bar_pass`
+        //     (NOT `0.30 * (U(Pass, Chi) - u_bar_pass)`!), and `g_before == u_bar`!
+        let tick_pass = [V2TableTickRecord {
+            seat_frames: [
+                None,
+                Some(V2TickSeatFrameRef {
+                    frame_idx: 0,
+                    is_forced: false,
+                    actor_overridden: false,
+                }),
+                Some(V2TickSeatFrameRef {
+                    frame_idx: 0,
+                    is_forced: false,
+                    actor_overridden: false,
+                }),
+                None,
+            ],
+        }];
+        let q2_pass_r = [rotate_abs_g16_to_rel(&q2_abs[1], 2, 4)];
+        let lp1_chi = [p1[0].ln()];
+        let lp2_pass = [p2[1].ln()];
+        let ke_pass_chi = [V2TableKyokuEval {
+            next_kyoku_table_v_all: None,
+            ticks: &tick_pass,
+            seat_evals: [
+                empty_eval,
+                V2SeatKyokuEval {
+                    v_base_rel: &vb1_r,
+                    q_exec_rel: &q1_chi_r,
+                    eval_log_probs: &lp1_chi,
+                    beh_log_probs: &lp1_chi,
+                },
+                V2SeatKyokuEval {
+                    v_base_rel: &vb2_r,
+                    q_exec_rel: &q2_pass_r,
+                    eval_log_probs: &lp2_pass,
+                    beh_log_probs: &lp2_pass,
+                },
+                empty_eval,
+            ],
+        }];
+        let out_pc = compute_whole_table_vrpo_hanchan_targets(
+            4,
+            rw,
+            u_chi,
+            &ke_pass_chi,
+            0.25,
+            1.0,
+            0.95,
+            4.0,
+            false,
+        );
+        let cond_adv4: [f32; 4] = std::array::from_fn(|r| u_chi[1][r] - u_bar_pass[1][r]);
+        let expected_cond_mikiri = project_mikiri_scalar_advantage(rw, 4, &cond_adv4);
+        assert!(
+            (out_pc[0].seat_raw_advantages[1][0] - expected_cond_mikiri).abs() < 1e-6,
+            "Overridden-seat exclusion must preserve full conditional QRE advantage: got {} vs expected {}",
+            out_pc[0].seat_raw_advantages[1][0],
+            expected_cond_mikiri
+        );
+        for s in 0..4 {
+            for r in 0..4 {
+                assert!(
+                    (out_pc[0].g_before_tick0_abs[s][r] - u_bar[s][r]).abs() < 1e-6,
+                    "G_before mismatch at ({s},{r}): got {} vs {}",
+                    out_pc[0].g_before_tick0_abs[s][r],
+                    u_bar[s][r]
+                );
+            }
+        }
+
+        // 3. Verify `keep_tensor_fp32_in_bf16_safetensors` contract:
+        assert!(keep_tensor_fp32_in_bf16_safetensors(
+            "ftt.readout.tile.weight",
+            &[512, 20]
+        ));
+        assert!(!keep_tensor_fp32_in_bf16_safetensors(
+            "ftt.q_oracle.blocks.0.spatial.qkv.weight",
+            &[1536, 512]
+        ));
     }
 }

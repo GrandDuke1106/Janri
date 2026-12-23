@@ -192,6 +192,7 @@ pub fn compute_whole_table_vrpo_hanchan_targets(
             for s in 0..p_cnt {
                 if let Some(fref) = tick.seat_frames[s]
                     && !fref.is_forced
+                    && !fref.actor_overridden
                 {
                     active_seats[m_cnt] = s;
                     m_cnt += 1;
@@ -1146,7 +1147,7 @@ fn evaluate_hanchans_vrpo_streaming(
                         for a in fr.legal_mask.iter() {
                             legal_pi_new.push(pi_slice[a.index()]);
                         }
-                    } else if !fr.is_forced {
+                    } else if !fr.is_actor_inactive() {
                         let ent = out.entropies[flat_i];
                         if ky_rec.alpha < alpha_split {
                             lo_ent_sum += ent as f64;
@@ -1247,7 +1248,7 @@ fn evaluate_hanchans_vrpo_streaming(
                             let is_forced: Vec<bool> = mat.seat_kyokus[s]
                                 .frames
                                 .iter()
-                                .map(|f| f.is_forced)
+                                .map(|f| f.is_actor_inactive())
                                 .collect();
                             let raw_adv = std::mem::take(&mut adv_arr[s]);
                             for (&forced, &a_val) in is_forced.iter().zip(raw_adv.iter()) {
@@ -1349,7 +1350,7 @@ fn pack_v2_actor_only_microbatch(
         for (ti, fr) in ky.frames.iter().enumerate() {
             let idx = bi * t_max + ti;
             valid_frame_mask[idx] = 1.0;
-            if !fr.is_forced {
+            if !fr.is_actor_inactive() {
                 actor_active_mask[idx] = 1.0;
             }
             for ent in 0..V2_NUM_ENTITIES {
@@ -1470,7 +1471,7 @@ fn pack_v2_critic_microbatch(
         for (ti, fr) in ky.frames.iter().enumerate() {
             let idx = bi * t_max + ti;
             valid_frame_mask[idx] = 1.0;
-            if !fr.is_forced {
+            if !fr.is_actor_inactive() {
                 actor_active_mask[idx] = 1.0;
             }
             for ent in 0..V2_NUM_ENTITIES {
@@ -1595,7 +1596,7 @@ fn pack_v2_distill_joint_microbatch(items: &[&V2KyokuRecord]) -> V2SeqTrainMicro
         ky.frames
             .iter()
             .take(t_max)
-            .any(|fr| !fr.is_forced && fr.teacher_policy_probs.is_some())
+            .any(|fr| !fr.is_actor_inactive() && fr.teacher_policy_probs.is_some())
     });
     let mut soft_teacher_probs = has_soft_teacher.then(|| vec![0.0f32; bt * NUM_V2_ACTIONS]);
 
@@ -1614,7 +1615,7 @@ fn pack_v2_distill_joint_microbatch(items: &[&V2KyokuRecord]) -> V2SeqTrainMicro
         for (ti, fr) in ky.frames.iter().take(slen).enumerate() {
             let idx = bi * t_max + ti;
             valid_frame_mask[idx] = 1.0;
-            if !fr.is_forced {
+            if !fr.is_actor_inactive() {
                 actor_active_mask[idx] = 1.0;
             }
             for ent in 0..V2_NUM_ENTITIES {
@@ -2252,6 +2253,7 @@ pub(crate) fn replay_mjai_events_into_v2_kyokus(
                             legal_mask: mask,
                             executed_action: v2_act,
                             is_forced,
+                            actor_overridden: false,
                             worker_old_log_prob: 0.0,
                             aux_wait: aw,
                             aux_own: ao,
@@ -2336,6 +2338,7 @@ pub(crate) fn replay_mjai_events_into_v2_kyokus(
                                 legal_mask: V2LegalMask::NOOP_ONLY,
                                 executed_action: V2Action::NOOP,
                                 is_forced: true,
+                                actor_overridden: false,
                                 worker_old_log_prob: 0.0,
                                 aux_wait: aw,
                                 aux_own: ao,
@@ -2666,6 +2669,7 @@ fn record_mjai_claim_window_frames(
 
     let p_u8 = ks.rules.active_players() as u8;
     let mut choices = [V2Action::PASS; 4];
+    let mut post_discard_abort = false;
     if let Some(first_ev) = tail.get(cur) {
         match first_ev {
             MjaiEvent::Hora { target, .. } if *target == discarder => {
@@ -2698,6 +2702,8 @@ fn record_mjai_claim_window_frames(
                     for s in ron_capable {
                         choices[s as usize] = ron_act;
                     }
+                } else {
+                    post_discard_abort = true;
                 }
             }
             MjaiEvent::Pon {
@@ -2750,13 +2756,16 @@ fn record_mjai_claim_window_frames(
         }
     }
 
+    let mut seat_masks: [Option<V2LegalMask>; 4] = [None; 4];
+    let mut chosen_all = [V2Action::NOOP; 4];
+    let mut chosen_prios = [0u8; 4];
     for seat in 0..p_u8 {
         if seat == discarder {
             continue;
         }
         let mask = ks.legal_v2_actions(seat);
-        let is_forced = mask.is_forced();
-        let chosen = if is_forced {
+        seat_masks[seat as usize] = Some(mask);
+        let chosen = if mask.is_forced() {
             mask.first_action().unwrap_or(V2Action::NOOP)
         } else {
             let picked = choices[seat as usize];
@@ -2766,6 +2775,24 @@ fn record_mjai_claim_window_frames(
                 V2Action::PASS
             }
         };
+        chosen_all[seat as usize] = chosen;
+        chosen_prios[seat as usize] = janri_core::v2_action_claim_priority(chosen);
+    }
+    let overridden = janri_core::compute_v2_claim_overridden_seats(
+        ks,
+        &seat_masks,
+        &chosen_prios,
+        post_discard_abort,
+    );
+
+    for seat in 0..p_u8 {
+        if seat == discarder {
+            continue;
+        }
+        let mask = seat_masks[seat as usize].expect("claim seat mask");
+        let is_forced = mask.is_forced();
+        let actor_overridden = !is_forced && overridden[seat as usize];
+        let chosen = chosen_all[seat as usize];
 
         let obs = V2EntityObs::encode(ks, seat, rw, V2_DEFAULT_EVAL_ALPHA, false);
         let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, seat));
@@ -2778,11 +2805,12 @@ fn record_mjai_claim_window_frames(
             legal_mask: mask,
             executed_action: chosen,
             is_forced,
+            actor_overridden,
             worker_old_log_prob: 0.0,
             aux_wait: aw,
             aux_own: ao,
             aux_danger: ad,
-            teacher_policy_probs: (!is_forced).then_some(dist),
+            teacher_policy_probs: (!is_forced && !actor_overridden).then_some(dist),
         });
     }
 }
@@ -2806,6 +2834,7 @@ fn record_mjai_meld_discard_frames(
                 legal_mask: V2LegalMask::NOOP_ONLY,
                 executed_action: V2Action::NOOP,
                 is_forced: true,
+                actor_overridden: false,
                 worker_old_log_prob: 0.0,
                 aux_wait: aw,
                 aux_own: ao,
@@ -2829,6 +2858,7 @@ fn record_mjai_meld_discard_frames(
                     legal_mask: mask,
                     executed_action: v2_act,
                     is_forced,
+                    actor_overridden: false,
                     worker_old_log_prob: 0.0,
                     aux_wait: aw,
                     aux_own: ao,
@@ -3872,10 +3902,22 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     rollout_eng.v2_pool_clear();
 
     let final_ema = trainer.export_ema_weights();
+    let effective_output_dtype = if !cfg.strip_oracle_critic_on_output
+        && final_ema.config.has_oracle_critic
+        && cfg.output_dtype == SafetensorsDtype::BF16
+    {
+        eprintln!(
+            "[v2-vrpo] Notice: preserving SafetensorsDtype::F32 for unstripped checkpoint {} so ftt.q_oracle.* stays lossless (pass --strip-oracle-critic for BF16 deploy export)",
+            cfg.output_path.display()
+        );
+        SafetensorsDtype::F32
+    } else {
+        cfg.output_dtype
+    };
     save_safetensors_atomic(
         &final_ema,
         &cfg.output_path,
-        cfg.output_dtype,
+        effective_output_dtype,
         cfg.strip_oracle_critic_on_output,
     )?;
     telemetry.flush_html()?;

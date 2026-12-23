@@ -124,7 +124,7 @@ pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMi
             legal_masks_u64[idx * 11..(idx + 1) * 11].copy_from_slice(&fr.legal_mask.0);
             executed_actions[idx] = fr.executed_action.index() as i64;
             valid_frame_mask[idx] = 1.0;
-            actor_active_mask[idx] = if fr.is_forced { 0.0 } else { w_sl };
+            actor_active_mask[idx] = if fr.is_actor_inactive() { 0.0 } else { w_sl };
             target_g16[idx * 16..(idx + 1) * 16].copy_from_slice(&flat_g16);
 
             if let Some(ref ora) = fr.ora_obs {
@@ -970,10 +970,22 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
     } else {
         master.export_ema_weights()
     };
+    let effective_output_dtype = if !cfg.strip_oracle_critic_on_output
+        && final_export.config.has_oracle_critic
+        && cfg.output_dtype == SafetensorsDtype::BF16
+    {
+        eprintln!(
+            "[v2-sl] Notice: preserving SafetensorsDtype::F32 for unstripped warm-start checkpoint {} so ftt.q_oracle.* stays lossless (pass --strip-oracle-critic for BF16 deploy export)",
+            cfg.output_path.display()
+        );
+        SafetensorsDtype::F32
+    } else {
+        cfg.output_dtype
+    };
     save_safetensors_atomic(
         &final_export,
         &cfg.output_path,
-        cfg.output_dtype,
+        effective_output_dtype,
         cfg.strip_oracle_critic_on_output,
     )?;
 

@@ -463,6 +463,11 @@ pub struct V2FrameRecord {
     pub executed_action: V2Action,
     /// True iff `legal_mask.count() == 1` (passive `NOOP` or forced Riichi `TSUMOGIRI`).
     pub is_forced: bool,
+    /// True iff this non-forced `DecisionPhase::Claim` frame was causally preempted / right-censored
+    /// by another seat's higher-priority claim (`Ron > Pon/OpenKan > Chi`) or upstream `Atamahane` Ron.
+    /// Kept in the sequence for lossless `W = 128` KV-cache / RoPE alignment, while excluded from
+    /// Actor policy/KL gradients, `M_k` simultaneous-claim variance/IS terms, and active `Q(s, a)` targets.
+    pub actor_overridden: bool,
     /// Log-probability recorded by the rollout worker (`0.0` on forced frames).
     pub worker_old_log_prob: f32,
     pub aux_wait: [[f32; NUM_TILE_TOKENS]; 3],
@@ -492,7 +497,15 @@ pub struct V2KyokuRecord {
     pub frames: Vec<V2FrameRecord>,
 }
 
+impl V2FrameRecord {
+    #[inline]
+    pub const fn is_actor_inactive(&self) -> bool {
+        self.is_forced || self.actor_overridden
+    }
+}
+
 impl V2KyokuRecord {
+    /// Count of non-forced frames (`!is_forced`, matching `V2CompactHanchanReplay` `seat_active_counts`).
     #[inline]
     pub fn active_frames(&self) -> usize {
         self.frames.iter().filter(|f| !f.is_forced).count()
@@ -515,6 +528,7 @@ impl V2KyokuRecord {
                 legal_mask: f.legal_mask.permute_suit(suit_perm),
                 executed_action: f.executed_action.permute_suit(suit_perm),
                 is_forced: f.is_forced,
+                actor_overridden: f.actor_overridden,
                 worker_old_log_prob: f.worker_old_log_prob,
                 aux_wait: permute_aux_tile3_s3(&f.aux_wait, suit_perm),
                 aux_own: permute_aux_tile3_s3(&f.aux_own, suit_perm),
@@ -702,6 +716,7 @@ pub struct V2CompactTableKyoku {
 pub struct V2TickSeatFrameRef {
     pub frame_idx: usize,
     pub is_forced: bool,
+    pub actor_overridden: bool,
 }
 
 /// Synchronous whole-table `V2TableStepper` tick record (`k in 0..K_m`).
@@ -1102,12 +1117,16 @@ impl V2CompactHanchanReplay {
 
             let mut chosen_v2: [Option<V2Action>; 4] = [None; 4];
             let mut chosen_v1: [Option<Action>; 4] = [None; 4];
+            let mut tick_v2_masks: [Option<V2LegalMask>; 4] = [None; 4];
+            let mut chosen_prios = [0u8; 4];
+            let mut pushed_active = [false; 4];
             let mut tick_rec = V2TableTickRecord::default();
 
             for seat in 0..4u8 {
                 let s = seat as usize;
                 if stepper.has_pending_v2_frame(seat) {
                     let mask = stepper.pending_v2_legal_mask(&kyoku, seat);
+                    tick_v2_masks[s] = Some(mask);
                     let is_forced = mask.is_forced();
                     let (act, old_lp) = if is_forced {
                         (mask.first_action().expect("forced V2 action"), 0.0)
@@ -1120,13 +1139,16 @@ impl V2CompactHanchanReplay {
                         lp_cursor += 1;
                         (a, lp)
                     };
+                    chosen_prios[s] = janri_core::v2_action_claim_priority(act);
 
                     if (active_mask & (1u8 << s)) != 0 {
                         let f_idx = seat_frames_vec[s].len();
                         tick_rec.seat_frames[s] = Some(V2TickSeatFrameRef {
                             frame_idx: f_idx,
                             is_forced,
+                            actor_overridden: false,
                         });
+                        pushed_active[s] = true;
 
                         let mut obs = V2EntityObs::default();
                         encode_v2_entity_obs_with_dp_into(
@@ -1180,6 +1202,7 @@ impl V2CompactHanchanReplay {
                             legal_mask: mask,
                             executed_action: act,
                             is_forced,
+                            actor_overridden: false,
                             worker_old_log_prob: old_lp,
                             aux_wait,
                             aux_own,
@@ -1197,7 +1220,29 @@ impl V2CompactHanchanReplay {
                         act_cursor += 1;
                         Action(raw_u16 as u8)
                     };
+                    chosen_prios[s] = janri_core::v1_action_claim_priority(act);
                     chosen_v1[s] = Some(act);
+                }
+            }
+
+            if !awaiting_dmk && matches!(kyoku.phase, DecisionPhase::Claim { .. }) {
+                let overridden = janri_core::compute_v2_claim_overridden_seats(
+                    &kyoku,
+                    &tick_v2_masks,
+                    &chosen_prios,
+                    false,
+                );
+                for s in 0..p_cnt {
+                    if overridden[s] {
+                        if let Some(ref mut fref) = tick_rec.seat_frames[s] {
+                            fref.actor_overridden = true;
+                        }
+                        if pushed_active[s]
+                            && let Some(last_fr) = seat_frames_vec[s].last_mut()
+                        {
+                            last_fr.actor_overridden = true;
+                        }
+                    }
                 }
             }
 
@@ -3014,6 +3059,7 @@ pub fn generate_v1_teacher_distill_episodes(
                         legal_mask: v2_mask,
                         executed_action: act,
                         is_forced,
+                        actor_overridden: false,
                         worker_old_log_prob: lp,
                         aux_wait,
                         aux_own,
