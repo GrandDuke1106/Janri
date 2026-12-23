@@ -32,6 +32,7 @@ use parking_lot::Mutex;
 use std::ffi::{CString, c_char, c_void};
 
 unsafe extern "C" {
+    fn janri_torch_take_last_error(out_buf: *mut c_char, buf_cap: i32) -> i32;
     fn janri_torch_cuda_is_available() -> i32;
     fn janri_torch_cuda_device_count() -> i32;
 
@@ -394,6 +395,7 @@ unsafe extern "C" {
         aux_own_targets_nullable: *const f32,
         aux_danger_targets_nullable: *const f32,
         ending_targets_nullable: *const i64,
+        target_policy_probs_nullable: *const f32,
         global_w_active: f32,
         global_n_valid: f32,
         global_b_table: f32,
@@ -404,6 +406,31 @@ unsafe extern "C" {
     fn janri_torch_v2_sync_weights_from(dst_handle: *mut c_void, src_handle: *mut c_void);
 
     fn janri_torch_v2_add_grads_from(dst_handle: *mut c_void, src_handle: *mut c_void);
+}
+
+#[inline]
+fn take_ffi_error_opt() -> Option<String> {
+    let mut buf = [0u8; 2048];
+    let n = unsafe { janri_torch_take_last_error(buf.as_mut_ptr() as *mut c_char, 2048) };
+    if n <= 0 {
+        return None;
+    }
+    let valid_len = (n as usize).min(buf.len() - 1);
+    Some(String::from_utf8_lossy(&buf[..valid_len]).into_owned())
+}
+
+#[inline]
+fn check_ffi_error() {
+    if let Some(msg) = take_ffi_error_opt() {
+        panic!("C++ libtorch FFI exception: {msg}");
+    }
+}
+
+#[inline]
+fn user_slot_to_raw_i32(slot_id: u32, offset: i32) -> i32 {
+    let base = i32::try_from(slot_id).expect("RingPool user slot_id overflows i32");
+    base.checked_add(offset)
+        .expect("RingPool raw slot_id overflows i32")
 }
 
 struct RawTorchHandle(*mut c_void);
@@ -635,6 +662,9 @@ impl TorchEngine {
         };
 
         if ptr.is_null() {
+            if let Some(err) = take_ffi_error_opt() {
+                bail!("janri_torch_create failed: {err}");
+            }
             bail!("janri_torch_create returned null pointer");
         }
 
@@ -660,6 +690,7 @@ impl TorchEngine {
         unsafe {
             janri_torch_set_lr_mults(guard.0, lr_mults.as_ptr(), lr_mults.len() as i32);
         }
+        check_ffi_error();
         Ok(())
     }
 
@@ -686,6 +717,7 @@ impl TorchEngine {
         unsafe {
             janri_torch_export_params(guard.0, ptrs.as_ptr(), numels.as_ptr());
         }
+        check_ffi_error();
         out
     }
 
@@ -711,6 +743,7 @@ impl TorchEngine {
         unsafe {
             janri_torch_import_params(guard.0, ptrs.as_ptr(), numels.as_ptr());
         }
+        check_ffi_error();
         Ok(())
     }
 
@@ -728,6 +761,7 @@ impl TorchEngine {
         unsafe {
             janri_torch_export_ema_params(guard.0, ptrs.as_ptr(), numels.as_ptr());
         }
+        check_ffi_error();
         out
     }
 
@@ -753,6 +787,7 @@ impl TorchEngine {
         unsafe {
             janri_torch_import_ema_params(guard.0, ptrs.as_ptr(), numels.as_ptr());
         }
+        check_ffi_error();
         Ok(())
     }
 
@@ -784,6 +819,7 @@ impl TorchEngine {
                 numels.as_ptr(),
             );
         }
+        check_ffi_error();
         OptimizerState {
             exp_avg,
             exp_avg_sq,
@@ -832,6 +868,7 @@ impl TorchEngine {
                 numels.as_ptr(),
             );
         }
+        check_ffi_error();
         Ok(())
     }
 
@@ -869,6 +906,7 @@ impl TorchEngine {
                     out_flat.as_mut_ptr(),
                 );
             }
+            check_ffi_error();
         }
         let mut out = Vec::with_capacity(b);
         for i in 0..b {
@@ -1029,6 +1067,7 @@ impl TorchEngine {
                     },
                 );
             }
+            check_ffi_error();
         }
 
         let mut results = Vec::with_capacity(b);
@@ -1123,7 +1162,18 @@ impl TorchEngine {
         max_grad_norm: f32,
         ema_decay: f32,
     ) -> SlStepMetrics {
-        assert!(batch.batch_size > 0, "empty SlBatch");
+        let b = batch.batch_size;
+        assert!(b > 0, "empty SlBatch");
+        assert_eq!(batch.pub_sp.len(), b * PUBLIC_SPATIAL_FLOATS);
+        assert_eq!(batch.pub_gl.len(), b * PUBLIC_GLOBAL_DIM);
+        assert_eq!(batch.delta_w.len(), b * 4);
+        assert_eq!(batch.legal_masks.len(), b);
+        assert_eq!(batch.target_policy.len(), b * NUM_ACTIONS);
+        assert_eq!(batch.target_v_dp.len(), b * 4);
+        assert_eq!(batch.target_wait.len(), b * 3 * NUM_TILE_TOKENS);
+        if let Some(ref owns) = batch.target_owns {
+            assert_eq!(owns.len(), b * 3 * NUM_TILE_TOKENS);
+        }
         let mut metrics = [0.0f32; 5];
         let owns_ptr = batch
             .target_owns
@@ -1134,7 +1184,7 @@ impl TorchEngine {
         unsafe {
             janri_torch_train_sl_step(
                 guard.0,
-                batch.batch_size as i64,
+                b as i64,
                 batch.pub_sp.as_ptr(),
                 batch.pub_gl.as_ptr(),
                 batch.delta_w.as_ptr(),
@@ -1151,6 +1201,7 @@ impl TorchEngine {
                 metrics.as_mut_ptr(),
             );
         }
+        check_ffi_error();
         SlStepMetrics {
             policy_loss: metrics[0],
             value_loss: metrics[1],
@@ -1169,13 +1220,22 @@ impl TorchEngine {
         max_grad_norm: f32,
         ema_decay: f32,
     ) -> MpoStepMetrics {
-        assert!(batch.batch_size > 0, "empty MpoBatch");
+        let b = batch.batch_size;
+        assert!(b > 0, "empty MpoBatch");
+        assert_eq!(batch.pub_sp.len(), b * PUBLIC_SPATIAL_FLOATS);
+        assert_eq!(batch.pub_gl.len(), b * PUBLIC_GLOBAL_DIM);
+        assert_eq!(batch.delta_w.len(), b * 4);
+        assert_eq!(batch.legal_masks.len(), b);
+        assert_eq!(batch.actions.len(), b);
+        assert_eq!(batch.target_adv.len(), b);
+        assert_eq!(batch.target_v_dp.len(), b * 4);
+        assert_eq!(batch.prior_log_probs.len(), b * NUM_ACTIONS);
         let mut metrics = [0.0f32; 5];
         let guard = self.handle.lock();
         unsafe {
             janri_torch_train_mpo_step(
                 guard.0,
-                batch.batch_size as i64,
+                b as i64,
                 batch.pub_sp.as_ptr(),
                 batch.pub_gl.as_ptr(),
                 batch.delta_w.as_ptr(),
@@ -1191,6 +1251,7 @@ impl TorchEngine {
                 metrics.as_mut_ptr(),
             );
         }
+        check_ffi_error();
         MpoStepMetrics {
             mpo_policy_loss: metrics[0],
             adv_loss: metrics[1],
@@ -1214,8 +1275,25 @@ impl TorchEngine {
     ) -> RlStepMetrics {
         let b = batch.batch_size;
         assert!(b > 0, "empty RlBatch");
-        assert_eq!(batch.kl_active_mask.len(), b);
+        assert_eq!(batch.pub_sp.len(), b * PUBLIC_SPATIAL_FLOATS);
+        assert_eq!(batch.pub_gl.len(), b * PUBLIC_GLOBAL_DIM);
+        assert_eq!(batch.delta_w.len(), b * 4);
+        assert_eq!(batch.rank_w.len(), b * 4);
+        assert_eq!(batch.legal_masks.len(), b);
+        assert_eq!(batch.actions.len(), b);
+        assert_eq!(batch.old_log_probs.len(), b);
+        assert_eq!(batch.ref_log_probs.len(), b * NUM_ACTIONS);
+        assert_eq!(batch.advantages.len(), b);
         assert_eq!(batch.raw_advantages.len(), b);
+        assert_eq!(batch.target_v_dp.len(), b * 4);
+        assert_eq!(batch.actor_active_mask.len(), b);
+        assert_eq!(batch.kl_active_mask.len(), b);
+        if let Some(ref osp) = batch.ora_sp {
+            assert_eq!(osp.len(), b * ORACLE_SPATIAL_FLOATS);
+        }
+        if let Some(ref ogl) = batch.ora_gl {
+            assert_eq!(ogl.len(), b * ORACLE_GLOBAL_DIM);
+        }
         let mut metrics = [0.0f32; 9];
         let is_v2 = self.skeleton.config.generation == ModelGeneration::V2;
         let osp_ptr = batch
@@ -1305,6 +1383,7 @@ impl TorchEngine {
                 metrics.as_mut_ptr(),
             );
         }
+        check_ffi_error();
         RlStepMetrics {
             policy_loss: metrics[0],
             value_loss: metrics[1],
@@ -1315,6 +1394,8 @@ impl TorchEngine {
             clip_fraction: metrics[6],
             table_value_loss: metrics[7],
             hl_gauss_loss: metrics[8],
+            aux_loss: None,
+            critic_grad_norm: None,
         }
     }
 
@@ -1329,12 +1410,15 @@ impl TorchEngine {
 
     pub fn v2_pool_init(&self, max_slots: usize) {
         assert_eq!(self.skeleton.config.generation, ModelGeneration::V2);
+        let max_u32 = u32::try_from(max_slots).expect("RingPool max_slots overflows u32");
+        let raw_cap = user_slot_to_raw_i32(max_u32, Self::V2_POOL_USER_SLOT_OFFSET);
         self.v2_reserved_user_slots
-            .fetch_max(max_slots as u32, std::sync::atomic::Ordering::AcqRel);
+            .fetch_max(max_u32, std::sync::atomic::Ordering::AcqRel);
         let guard = self.handle.lock();
         unsafe {
-            janri_torch_v2_pool_init(guard.0, (max_slots as i32) + Self::V2_POOL_USER_SLOT_OFFSET);
+            janri_torch_v2_pool_init(guard.0, raw_cap);
         }
+        check_ffi_error();
     }
 
     pub fn v2_pool_clear(&self) {
@@ -1347,6 +1431,7 @@ impl TorchEngine {
         unsafe {
             janri_torch_v2_pool_clear(guard.0);
         }
+        check_ffi_error();
     }
 
     pub(crate) fn v2_lock_ephemeral_slots(
@@ -1358,12 +1443,16 @@ impl TorchEngine {
         let base = self
             .v2_reserved_user_slots
             .load(std::sync::atomic::Ordering::Acquire);
-        let needed_raw = ((base + count) as i32) + Self::V2_POOL_USER_SLOT_OFFSET;
+        let needed_user = base
+            .checked_add(count)
+            .expect("ephemeral RingPool slot count overflows u32");
+        let needed_raw = user_slot_to_raw_i32(needed_user, Self::V2_POOL_USER_SLOT_OFFSET);
         {
             let guard = self.handle.lock();
             unsafe {
                 janri_torch_v2_pool_init(guard.0, needed_raw);
             }
+            check_ffi_error();
         }
         (ephem_guard, base)
     }
@@ -1375,12 +1464,13 @@ impl TorchEngine {
         }
         let shifted: Vec<i32> = slot_ids
             .iter()
-            .map(|&s| (s as i32) + Self::V2_POOL_USER_SLOT_OFFSET)
+            .map(|&s| user_slot_to_raw_i32(s, Self::V2_POOL_USER_SLOT_OFFSET))
             .collect();
         let guard = self.handle.lock();
         unsafe {
             janri_torch_v2_pool_reset_slots(guard.0, shifted.as_ptr(), shifted.len() as i32);
         }
+        check_ffi_error();
     }
 
     pub fn v2_pool_clone_slots(&self, src_slots: &[u32], dst_slots: &[u32]) {
@@ -1391,21 +1481,17 @@ impl TorchEngine {
         }
         let s_vec: Vec<i32> = src_slots
             .iter()
-            .map(|&s| (s as i32) + Self::V2_POOL_USER_SLOT_OFFSET)
+            .map(|&s| user_slot_to_raw_i32(s, Self::V2_POOL_USER_SLOT_OFFSET))
             .collect();
         let d_vec: Vec<i32> = dst_slots
             .iter()
-            .map(|&d| (d as i32) + Self::V2_POOL_USER_SLOT_OFFSET)
+            .map(|&d| user_slot_to_raw_i32(d, Self::V2_POOL_USER_SLOT_OFFSET))
             .collect();
-        let max_raw = s_vec
-            .iter()
-            .chain(d_vec.iter())
-            .copied()
-            .max()
-            .unwrap_or(0);
+        let max_raw = s_vec.iter().chain(d_vec.iter()).copied().max().unwrap_or(0);
         let guard = self.handle.lock();
         unsafe {
             janri_torch_v2_pool_init(guard.0, max_raw + 1);
+            check_ffi_error();
             janri_torch_v2_pool_clone_slots(
                 guard.0,
                 s_vec.as_ptr(),
@@ -1413,17 +1499,37 @@ impl TorchEngine {
                 s_vec.len() as i32,
             );
         }
+        check_ffi_error();
     }
 
     pub fn v2_pool_import_slot(&self, slot_id: u32, ring: &V2RingHistory) {
         assert_eq!(self.skeleton.config.generation, ModelGeneration::V2);
-        let raw_sid = (slot_id as i32) + Self::V2_POOL_USER_SLOT_OFFSET;
+        let cfg = &self.skeleton.config;
+        let expected_actor_kv = cfg.num_layers
+            * V2_NUM_ENTITIES
+            * cfg.ftt_temporal_kv_heads
+            * cfg.ftt_window
+            * cfg.head_dim();
+        assert_eq!(ring.k_cache.len(), expected_actor_kv);
+        assert_eq!(ring.v_cache.len(), expected_actor_kv);
+        let has_ora_cache = !ring.ora_k_cache.is_empty() || !ring.ora_v_cache.is_empty();
+        if has_ora_cache && cfg.has_oracle_critic {
+            let ohd = cfg.oracle_dim / cfg.oracle_heads.max(1);
+            let expected_ora_kv = cfg.oracle_layers
+                * V2_NUM_ENTITIES
+                * cfg.oracle_temporal_kv_heads
+                * cfg.ftt_window
+                * ohd;
+            assert_eq!(ring.ora_k_cache.len(), expected_ora_kv);
+            assert_eq!(ring.ora_v_cache.len(), expected_ora_kv);
+        }
+        let raw_sid = user_slot_to_raw_i32(slot_id, Self::V2_POOL_USER_SLOT_OFFSET);
         let guard = self.handle.lock();
         unsafe {
             janri_torch_v2_pool_import_slot(
                 guard.0,
                 raw_sid,
-                ring.total_steps as i32,
+                i32::try_from(ring.total_steps).expect("ring.total_steps overflows i32"),
                 ring.k_cache.as_ptr(),
                 ring.v_cache.as_ptr(),
                 if ring.ora_k_cache.is_empty() {
@@ -1438,6 +1544,7 @@ impl TorchEngine {
                 },
             );
         }
+        check_ffi_error();
     }
 
     #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
@@ -1548,6 +1655,7 @@ impl TorchEngine {
                 },
             );
         }
+        check_ffi_error();
 
         let mut results = Vec::with_capacity(b);
         for i in 0..b {
@@ -1583,9 +1691,8 @@ impl TorchEngine {
             let oracle_q = eval_ora.then(|| {
                 let mut v_base = [[0.0f32; 4]; 4];
                 for rel in 0..4 {
-                    v_base[rel].copy_from_slice(
-                        &out_ora_v[i * 16 + rel * 4..i * 16 + (rel + 1) * 4],
-                    );
+                    v_base[rel]
+                        .copy_from_slice(&out_ora_v[i * 16 + rel * 4..i * 16 + (rel + 1) * 4]);
                 }
                 let mut q_actions = [[[0.0f32; 4]; 4]; NUM_V2_ACTIONS];
                 let q_src = &out_ora_q[i * NUM_V2_ACTIONS * 16..(i + 1) * NUM_V2_ACTIONS * 16];
@@ -1647,7 +1754,7 @@ impl TorchEngine {
     ) -> Vec<V2InferenceOutput> {
         let raw_slots: Vec<i32> = slot_ids
             .iter()
-            .map(|&s| (s as i32) + Self::V2_POOL_USER_SLOT_OFFSET)
+            .map(|&s| user_slot_to_raw_i32(s, Self::V2_POOL_USER_SLOT_OFFSET))
             .collect();
         self.v2_raw_slots_forward(
             &raw_slots,
@@ -1669,9 +1776,25 @@ impl TorchEngine {
         commit: bool,
     ) -> V2InferenceOutput {
         assert_eq!(self.skeleton.config.generation, ModelGeneration::V2);
-        let eval_ora = self.skeleton.config.has_oracle_critic && ora_obs.is_some();
+        let cfg = &self.skeleton.config;
+        let expected_actor_kv = cfg.num_layers
+            * V2_NUM_ENTITIES
+            * cfg.ftt_temporal_kv_heads
+            * cfg.ftt_window
+            * cfg.head_dim();
+        assert_eq!(ring.k_cache.len(), expected_actor_kv);
+        assert_eq!(ring.v_cache.len(), expected_actor_kv);
+        let eval_ora = cfg.has_oracle_critic && ora_obs.is_some();
         if eval_ora {
             ring.ensure_ora_cache();
+            let ohd = cfg.oracle_dim / cfg.oracle_heads.max(1);
+            let expected_ora_kv = cfg.oracle_layers
+                * V2_NUM_ENTITIES
+                * cfg.oracle_temporal_kv_heads
+                * cfg.ftt_window
+                * ohd;
+            assert_eq!(ring.ora_k_cache.len(), expected_ora_kv);
+            assert_eq!(ring.ora_v_cache.len(), expected_ora_kv);
         }
         // Hold a single mutex guard across `import -> forward -> export` on scratch slot `0`
         // so concurrent Rayon threads sharing `TorchEngine` never clobber each other's KV ring.
@@ -1680,7 +1803,7 @@ impl TorchEngine {
             janri_torch_v2_pool_import_slot(
                 guard.0,
                 0,
-                ring.total_steps as i32,
+                i32::try_from(ring.total_steps).expect("ring.total_steps overflows i32"),
                 ring.k_cache.as_ptr(),
                 ring.v_cache.as_ptr(),
                 if ring.ora_k_cache.is_empty() {
@@ -1695,6 +1818,7 @@ impl TorchEngine {
                 },
             );
         }
+        check_ffi_error();
         let mut vec = self.v2_raw_slots_forward_locked(
             guard.0,
             &[0],
@@ -1723,6 +1847,7 @@ impl TorchEngine {
                     },
                 )
             };
+            check_ffi_error();
             ring.total_steps = steps.max(0) as usize;
         }
         drop(guard);
@@ -1738,8 +1863,24 @@ impl TorchEngine {
         rank_weights: RankWeights,
     ) -> V2InferenceOutput {
         let mut materialized = probe.materialize_ring();
-        if self.skeleton.config.has_oracle_critic && ora_obs.is_some() {
+        let cfg = &self.skeleton.config;
+        let expected_actor_kv = cfg.num_layers
+            * V2_NUM_ENTITIES
+            * cfg.ftt_temporal_kv_heads
+            * cfg.ftt_window
+            * cfg.head_dim();
+        assert_eq!(materialized.k_cache.len(), expected_actor_kv);
+        assert_eq!(materialized.v_cache.len(), expected_actor_kv);
+        if cfg.has_oracle_critic && ora_obs.is_some() {
             materialized.ensure_ora_cache();
+            let ohd = cfg.oracle_dim / cfg.oracle_heads.max(1);
+            let expected_ora_kv = cfg.oracle_layers
+                * V2_NUM_ENTITIES
+                * cfg.oracle_temporal_kv_heads
+                * cfg.ftt_window
+                * ohd;
+            assert_eq!(materialized.ora_k_cache.len(), expected_ora_kv);
+            assert_eq!(materialized.ora_v_cache.len(), expected_ora_kv);
         }
         // Hold a single mutex guard across `import -> forward -> export` on scratch slot `1`
         // so concurrent Rayon threads sharing `TorchEngine` never clobber each other's probe KV ring.
@@ -1748,7 +1889,8 @@ impl TorchEngine {
             janri_torch_v2_pool_import_slot(
                 guard.0,
                 1,
-                materialized.total_steps as i32,
+                i32::try_from(materialized.total_steps)
+                    .expect("materialized.total_steps overflows i32"),
                 materialized.k_cache.as_ptr(),
                 materialized.v_cache.as_ptr(),
                 if materialized.ora_k_cache.is_empty() {
@@ -1763,6 +1905,7 @@ impl TorchEngine {
                 },
             );
         }
+        check_ffi_error();
         let mut vec = self.v2_raw_slots_forward_locked(
             guard.0,
             &[1],
@@ -1790,6 +1933,7 @@ impl TorchEngine {
                 },
             )
         };
+        check_ffi_error();
         drop(guard);
         materialized.total_steps = steps.max(0) as usize;
         probe.record_committed_ring_step(&materialized);
@@ -1812,6 +1956,12 @@ impl TorchEngine {
         if bt == 0 {
             return out;
         }
+        assert_eq!(batch.cells_i16.len(), bt * V2_NUM_ENTITIES * V2_MAX_SLOTS);
+        assert_eq!(batch.cont_f32.len(), bt * V2_NUM_ENTITIES * V2_CONT_DIM);
+        assert_eq!(batch.alphas_f32.len(), bt);
+        assert_eq!(batch.delta_w_f32.len(), b * 4);
+        assert_eq!(batch.legal_masks_u64.len(), bt * 11);
+        assert_eq!(batch.executed_actions.len(), bt);
         let has_ora = self.skeleton.config.has_oracle_critic
             && batch.ora_sp.len() == bt * V2_ORACLE_SPATIAL_FLOATS
             && batch.ora_gl.len() == bt * V2_ORACLE_GLOBAL_DIM;
@@ -1846,6 +1996,7 @@ impl TorchEngine {
                 out.pub_v_dp.as_mut_ptr(),
             );
         }
+        check_ffi_error();
         out
     }
 
@@ -1854,6 +2005,7 @@ impl TorchEngine {
         unsafe {
             janri_torch_v2_zero_grad(guard.0);
         }
+        check_ffi_error();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1876,6 +2028,16 @@ impl TorchEngine {
         let b_tbl = batch.table_batch_size;
         if bt == 0 && b_tbl == 0 {
             return V2TrainMetrics::default();
+        }
+        if bt > 0 {
+            assert_eq!(batch.cells_i16.len(), bt * V2_NUM_ENTITIES * V2_MAX_SLOTS);
+            assert_eq!(batch.cont_f32.len(), bt * V2_NUM_ENTITIES * V2_CONT_DIM);
+            assert_eq!(batch.alphas_f32.len(), bt);
+            assert_eq!(batch.delta_w_f32.len(), b * 4);
+            assert_eq!(batch.legal_masks_u64.len(), bt * 11);
+            assert_eq!(batch.executed_actions.len(), bt);
+            assert_eq!(batch.valid_frame_mask.len(), bt);
+            assert_eq!(batch.actor_active_mask.len(), bt);
         }
         if b_tbl > 0 {
             assert_eq!(batch.table_obs_f32.len(), b_tbl * TABLE_OBS_DIM);
@@ -1937,7 +2099,10 @@ impl TorchEngine {
                 },
                 ptr_or_null(bt > 0, &batch.valid_frame_mask),
                 ptr_or_null(bt > 0, &batch.actor_active_mask),
-                ptr_or_null(bt > 0 && batch.target_g16.len() == bt * 16, &batch.target_g16),
+                ptr_or_null(
+                    bt > 0 && batch.target_g16.len() == bt * 16,
+                    &batch.target_g16,
+                ),
                 ptr_or_null(has_ora, &batch.ora_sp),
                 ptr_or_null(has_ora, &batch.ora_gl),
                 ptr_or_null(has_aux, &batch.aux_wait_targets),
@@ -1957,7 +2122,10 @@ impl TorchEngine {
                     bt > 0 && batch.old_probs.len() == bt * NUM_V2_ACTIONS,
                     &batch.old_probs,
                 ),
-                ptr_or_null(bt > 0 && batch.old_log_probs.len() == bt, &batch.old_log_probs),
+                ptr_or_null(
+                    bt > 0 && batch.old_log_probs.len() == bt,
+                    &batch.old_log_probs,
+                ),
                 ptr_or_null(
                     bt > 0 && batch.tilde_advantages.len() == bt,
                     &batch.tilde_advantages,
@@ -1973,6 +2141,7 @@ impl TorchEngine {
                 m8.as_mut_ptr(),
             );
         }
+        check_ffi_error();
         V2TrainMetrics {
             policy_loss: m8[0],
             q_oracle_loss: m8[1],
@@ -2005,6 +2174,7 @@ impl TorchEngine {
                 gn2.as_mut_ptr(),
             );
         }
+        check_ffi_error();
         V2StepGradNorms {
             actor_grad_norm: gn2[0],
             critic_grad_norm: gn2[1],
@@ -2017,6 +2187,7 @@ impl TorchEngine {
         unsafe {
             janri_torch_v2_update_ema(guard.0, decay, i32::from(include_actor));
         }
+        check_ffi_error();
     }
 
     pub fn v2_export_grads(&self) -> JanriWeights {
@@ -2032,6 +2203,7 @@ impl TorchEngine {
         unsafe {
             janri_torch_v2_export_grads(guard.0, ptrs.as_ptr(), numels.as_ptr());
         }
+        check_ffi_error();
         out
     }
 
@@ -2049,6 +2221,7 @@ impl TorchEngine {
         unsafe {
             janri_torch_v2_import_grads(guard.0, ptrs.as_ptr(), numels.as_ptr());
         }
+        check_ffi_error();
     }
 
     pub fn v2_eval_seq_sl_no_grad(
@@ -2064,6 +2237,16 @@ impl TorchEngine {
         let b_tbl = batch.table_batch_size;
         if bt == 0 && b_tbl == 0 {
             return V2TrainMetrics::default();
+        }
+        if bt > 0 {
+            assert_eq!(batch.cells_i16.len(), bt * V2_NUM_ENTITIES * V2_MAX_SLOTS);
+            assert_eq!(batch.cont_f32.len(), bt * V2_NUM_ENTITIES * V2_CONT_DIM);
+            assert_eq!(batch.alphas_f32.len(), bt);
+            assert_eq!(batch.delta_w_f32.len(), b * 4);
+            assert_eq!(batch.legal_masks_u64.len(), bt * 11);
+            assert_eq!(batch.executed_actions.len(), bt);
+            assert_eq!(batch.valid_frame_mask.len(), bt);
+            assert_eq!(batch.actor_active_mask.len(), bt);
         }
         if b_tbl > 0 {
             assert_eq!(batch.table_obs_f32.len(), b_tbl * TABLE_OBS_DIM);
@@ -2118,7 +2301,10 @@ impl TorchEngine {
                 },
                 ptr_or_null(bt > 0, &batch.valid_frame_mask),
                 ptr_or_null(bt > 0, &batch.actor_active_mask),
-                ptr_or_null(bt > 0 && batch.target_g16.len() == bt * 16, &batch.target_g16),
+                ptr_or_null(
+                    bt > 0 && batch.target_g16.len() == bt * 16,
+                    &batch.target_g16,
+                ),
                 ptr_or_null(has_ora, &batch.ora_sp),
                 ptr_or_null(has_ora, &batch.ora_gl),
                 ptr_or_null(has_aux, &batch.aux_wait_targets),
@@ -2129,6 +2315,11 @@ impl TorchEngine {
                 } else {
                     std::ptr::null()
                 },
+                batch
+                    .target_policy_probs
+                    .as_ref()
+                    .filter(|v| bt > 0 && v.len() == bt * NUM_V2_ACTIONS)
+                    .map_or(std::ptr::null(), |v| v.as_ptr()),
                 denoms.w_active,
                 denoms.n_valid,
                 denoms.b_table_samples,
@@ -2136,6 +2327,7 @@ impl TorchEngine {
                 m8.as_mut_ptr(),
             );
         }
+        check_ffi_error();
         V2TrainMetrics {
             policy_loss: m8[0],
             q_oracle_loss: m8[1],
@@ -2154,21 +2346,41 @@ impl TorchEngine {
         if std::ptr::eq(self, src) {
             return;
         }
-        let dst_guard = self.handle.lock();
-        let src_guard = src.handle.lock();
+        let self_addr = self as *const Self as usize;
+        let src_addr = src as *const Self as usize;
+        let (dst_guard, src_guard) = if self_addr < src_addr {
+            let dg = self.handle.lock();
+            let sg = src.handle.lock();
+            (dg, sg)
+        } else {
+            let sg = src.handle.lock();
+            let dg = self.handle.lock();
+            (dg, sg)
+        };
         unsafe {
             janri_torch_v2_sync_weights_from(dst_guard.0, src_guard.0);
         }
+        check_ffi_error();
     }
 
     pub fn v2_add_grads_from(&self, src: &Self) {
         if std::ptr::eq(self, src) {
             return;
         }
-        let dst_guard = self.handle.lock();
-        let src_guard = src.handle.lock();
+        let self_addr = self as *const Self as usize;
+        let src_addr = src as *const Self as usize;
+        let (dst_guard, src_guard) = if self_addr < src_addr {
+            let dg = self.handle.lock();
+            let sg = src.handle.lock();
+            (dg, sg)
+        } else {
+            let sg = src.handle.lock();
+            let dg = self.handle.lock();
+            (dg, sg)
+        };
         unsafe {
             janri_torch_v2_add_grads_from(dst_guard.0, src_guard.0);
         }
+        check_ffi_error();
     }
 }

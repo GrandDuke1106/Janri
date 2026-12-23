@@ -31,6 +31,10 @@ pub struct PrivateDistanceResult {
     pub waits_after_discard: [u64; 34],
     /// 34-bit wait mask for current `3k+1` hand, filtered by `(hand + blocked) < 4`.
     pub waits_current: u64,
+    /// Uncapped structural 34-bit wait mask after discarding tile `t` (`0..34`), including 0-copy karaten waits for official furiten rules.
+    pub raw_waits_after_discard: [u64; 34],
+    /// Uncapped structural 34-bit wait mask for current `3k+1` hand, including 0-copy karaten waits for official furiten rules.
+    pub raw_waits_current: u64,
 }
 
 impl Default for PrivateDistanceResult {
@@ -40,6 +44,8 @@ impl Default for PrivateDistanceResult {
             seat_yaku: [DISTANCE_UNREACHABLE; NUM_DISTANCE_FAMILIES],
             waits_after_discard: [0u64; 34],
             waits_current: 0,
+            raw_waits_after_discard: [0u64; 34],
+            raw_waits_current: 0,
         }
     }
 }
@@ -443,56 +449,6 @@ fn physical_duplicate_dp(hand: &[i32], cap: &[i32], max_sets: usize) -> Rows {
     res
 }
 
-/// Unrestricted tanyao DP (matches Mikiri's exact `unrestricted_tanyao_suit_dp` when no tile in the suit has capacity < 4).
-fn unrestricted_tanyao_suit_dp(hand: &[i32]) -> Rows {
-    let mut cur = [DIST_INF as u8; ST_SIZE];
-    let mut nxt = [DIST_INF as u8; ST_SIZE];
-    cur[st_idx(0, 0, 0, 0)] = 0;
-
-    for idx in 0..7 {
-        nxt.fill(DIST_INF as u8);
-        let hr = hand[idx + 1] as usize;
-        let max_s = if idx <= 4 { 4 } else { 0 };
-        for c1 in 0..=4 {
-            for c2 in 0..=(4 - c1) {
-                let carry = c1 + c2;
-                for sets in carry..=4 {
-                    for pair in 0..=1 {
-                        let base = cur[st_idx(c1, c2, sets, pair)] as usize;
-                        if base >= DIST_INF as usize {
-                            continue;
-                        }
-                        let rem_sets = 4 - sets;
-                        let max_pair = 1 - pair;
-                        for pg in 0..=rem_sets {
-                            let s_lim = max_s.min(rem_sets - pg);
-                            for pr in 0..=max_pair {
-                                for s in 0..=s_lim {
-                                    let need = carry + 3 * pg + 2 * pr + s;
-                                    let add = need.saturating_sub(hr);
-                                    let nc = (base + add).min(DIST_INF as usize) as u8;
-                                    let ni = st_idx(s, c1, sets + pg + s, pair + pr);
-                                    if nc < nxt[ni] {
-                                        nxt[ni] = nc;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        cur = nxt;
-    }
-
-    let mut res = inf_rows();
-    for sets in 0..=4 {
-        res.cost[sets][0] = cur[st_idx(0, 0, sets, 0)] as i32;
-        res.cost[sets][1] = cur[st_idx(0, 0, sets, 1)] as i32;
-    }
-    res
-}
-
 fn capped_outside_wing_dp(h0: i32, h1: i32, h2: i32, c0: i32, c1: i32, c2: i32) -> Rows {
     let mut res = inf_rows();
     for a in 0..=4i32 {
@@ -665,7 +621,7 @@ fn compute_wait_mask_i32(hand34: &[i32; 34]) -> u64 {
 }
 
 #[inline]
-fn compute_wait_mask_capped(hand34: &[i32; 34], blocked34: &[i32; 34]) -> u64 {
+fn compute_wait_mask_pair(hand34: &[i32; 34], blocked34: &[i32; 34]) -> (u64, u64) {
     let raw = compute_wait_mask_i32(hand34);
     let mut filtered = 0u64;
     for t in 0..34 {
@@ -673,7 +629,7 @@ fn compute_wait_mask_capped(hand34: &[i32; 34], blocked34: &[i32; 34]) -> u64 {
             filtered |= 1u64 << t;
         }
     }
-    filtered
+    (raw, filtered)
 }
 
 /// Compute 16-family `$S_3$`-equivariant yaku/yakuman distances deducting **only the viewer's own melds**.
@@ -858,22 +814,18 @@ pub fn compute_private_distances_public_capped(
     };
 
     let suit_tanyao_dp = |sh: &[i32], s: usize| -> Rows {
-        if suit_blocked[s] {
-            let tcap = [
-                0,
-                capacity[9 * s + 1],
-                capacity[9 * s + 2],
-                capacity[9 * s + 3],
-                capacity[9 * s + 4],
-                capacity[9 * s + 5],
-                capacity[9 * s + 6],
-                capacity[9 * s + 7],
-                0,
-            ];
-            physical_suit_dp(sh, &tcap, true, num_sets)
-        } else {
-            unrestricted_tanyao_suit_dp(sh)
-        }
+        let tcap = [
+            0,
+            capacity[9 * s + 1],
+            capacity[9 * s + 2],
+            capacity[9 * s + 3],
+            capacity[9 * s + 4],
+            capacity[9 * s + 5],
+            capacity[9 * s + 6],
+            capacity[9 * s + 7],
+            0,
+        ];
+        physical_suit_dp(sh, &tcap, true, num_sets)
     };
 
     let suit_seq_only_dp = |sh: &[i32], s: usize| -> Rows {
@@ -1636,13 +1588,18 @@ pub fn compute_private_distances_public_capped(
         }
     }
 
-    out.waits_current = compute_wait_mask_capped(&hand34, &blocked);
+    let (raw_cur, filt_cur) = compute_wait_mask_pair(&hand34, &blocked);
+    out.raw_waits_current = raw_cur;
+    out.waits_current = filt_cur;
     for t in 0..34 {
         if hand34[t] > 0 {
             let mut cand = hand34;
             cand[t] -= 1;
-            out.waits_after_discard[t] = compute_wait_mask_capped(&cand, &blocked);
+            let (raw_t, filt_t) = compute_wait_mask_pair(&cand, &blocked);
+            out.raw_waits_after_discard[t] = raw_t;
+            out.waits_after_discard[t] = filt_t;
         } else {
+            out.raw_waits_after_discard[t] = out.raw_waits_current;
             out.waits_after_discard[t] = out.waits_current;
         }
     }

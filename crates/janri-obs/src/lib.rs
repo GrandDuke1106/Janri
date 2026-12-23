@@ -35,8 +35,8 @@ pub use v2_obs::{
     encode_v2_entity_obs_with_dp_into, permute_v2_entity_obs,
 };
 pub use v2_oracle_obs::{
-    V2OracleHandsView, V2OracleObs, V2OracleOpponentRef, decode_dp_prox,
-    encode_v2_oracle_obs_into, encode_v2_oracle_obs_with_dp_into, permute_v2_oracle_obs_s3,
+    V2OracleHandsView, V2OracleObs, V2OracleOpponentRef, decode_dp_prox, encode_v2_oracle_obs_into,
+    encode_v2_oracle_obs_with_dp_into, permute_v2_oracle_obs_s3,
 };
 
 #[cfg(test)]
@@ -428,5 +428,139 @@ mod tests {
 
     fn janri_obs_seat_offset_16() -> i16 {
         crate::v2_obs::V2_SEAT_OFFSETS[16]
+    }
+
+    #[test]
+    fn test_audit_exhausted_wait_discard_furiten_dama_post_discard_furiten_and_4p_zero_aka() {
+        use janri_core::{DiscardRecord, RankWeights};
+
+        // 1. `[HIGH-01]` Exhausted 4th-copy wait in own river MUST still trigger discard furiten!
+        //    Viewer (Seat 0) holds `11123m 456p 789s 11z` (structural waits `1m` & `4m`), and previously
+        //    discarded the 4th copy of `1m` (`0` remaining unseen copies of `1m`, so public-capped
+        //    `dist.waits_current` has bit `0` cleared, while `dist.raw_waits_current` retains bit `0`!).
+        let mut p0 = PlayerState {
+            hand: HandCounts::from_tenhou_str("11123m456p789s11z").unwrap(),
+            ..Default::default()
+        };
+        p0.discards.push(DiscardRecord {
+            tile: Tile34(0), // 4th copy of `1m` in viewer's own river!
+            is_aka: false,
+            tsumogiri: false,
+            is_riichi_declare: false,
+            was_called: false,
+            turn_idx: 0,
+            meld_count_at_discard: 0,
+        });
+        p0.furiten.record_own_discard(Tile34(0));
+
+        let mut ks = KyokuState::new_from_stream(
+            RulesetConfig::tenhou_hanchan(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            [25_000; 4],
+            Tile34(27), // 1z dora indicator (does not consume 1m)
+            [
+                p0,
+                PlayerState::default(),
+                PlayerState::default(),
+                PlayerState::default(),
+            ],
+        );
+        ks.phase = DecisionPhase::Claim {
+            discarder: 1,
+            tile: Tile34(3), // 4m (viewer's live wait, Ron illegal due to 1m discard furiten!)
+            is_aka: false,
+            is_kakan: false,
+            is_ankan: false,
+            is_kita: false,
+        };
+        let obs_claim = V2EntityObs::encode(&ks, 0, RankWeights::TENHOU, 0.003, false);
+        let fur_slot = V2_SEAT_SLOTS - 1;
+        let fur_kind = obs_claim.cells[34][fur_slot] - V2_SEAT_OFFSETS[fur_slot];
+        assert_eq!(
+            fur_kind, 1,
+            "Exhausted 4th-copy wait 1m in own river MUST encode fur_kind == 1 (discard furiten), got {fur_kind}"
+        );
+        let vf_4m = obs_claim.cells[3][18] - V2_TILE_OFFSETS[18];
+        assert_eq!(
+            vf_4m, 1,
+            "13-tile v_kind==0 viewer_furiten on live wait 4m MUST be 1 (furiten), got {vf_4m}"
+        );
+
+        // Now give viewer a 14th tile `9p` (`SelfTurn`, `v_kind == 1`): discarding `9p` keeps hand
+        // `11123m 456p 789s 11z` which is STILL discard-furiten on `1m` -> `viewer_furiten[9p] == 3`!
+        ks.players[0].hand.add(Tile34(17), false); // 9p
+        ks.players[0].last_drawn = Some((Tile34(17), false));
+        ks.phase = DecisionPhase::SelfTurn { actor: 0 };
+        let obs_turn = V2EntityObs::encode(&ks, 0, RankWeights::TENHOU, 0.003, false);
+        let vf_after_9p = obs_turn.cells[17][18] - V2_TILE_OFFSETS[18];
+        assert_eq!(
+            vf_after_9p, 3,
+            "14-tile post-discard viewer_furiten after discarding 9p MUST be 3 (furiten) due to exhausted 1m in river, got {vf_after_9p}"
+        );
+
+        // 2. `[HIGH-02]` On `v_kind == 1` (`14` tiles), non-riichi `temp_furiten` MUST NOT poison
+        //    post-discard `viewer_furiten[t]` (`2` = non-furiten), whereas Riichi permanent furiten
+        //    encodes `3` (furiten)!
+        let mut p0_dama = PlayerState {
+            hand: HandCounts::from_tenhou_str("123m4569p23789s33z").unwrap(), // 14 tiles, discarding 9p waits on 1s/4s (clean river!)
+            last_drawn: Some((Tile34(17), false)),
+            ..Default::default()
+        };
+        p0_dama.furiten.temp_furiten = true;
+        let mut ks_dama = KyokuState::new_from_stream(
+            RulesetConfig::tenhou_hanchan(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            [25_000; 4],
+            Tile34(27),
+            [
+                p0_dama,
+                PlayerState::default(),
+                PlayerState::default(),
+                PlayerState::default(),
+            ],
+        );
+        ks_dama.phase = DecisionPhase::SelfTurn { actor: 0 };
+        let obs_dama = V2EntityObs::encode(&ks_dama, 0, RankWeights::TENHOU, 0.003, false);
+        assert_eq!(
+            obs_dama.cells[17][18] - V2_TILE_OFFSETS[18],
+            2,
+            "Own discard in non-riichi dama clears temp_furiten -> post-discard viewer_furiten[9p] must be 2"
+        );
+        ks_dama.players[0].is_riichi = true;
+        let obs_riichi = V2EntityObs::encode(&ks_dama, 0, RankWeights::TENHOU, 0.003, false);
+        assert_eq!(
+            obs_riichi.cells[17][18] - V2_TILE_OFFSETS[18],
+            3,
+            "Riichi pass-furiten is permanent -> post-discard viewer_furiten[9p] must be 3"
+        );
+
+        // 3. `[LOW-02]` 4P `with_red_fives(0)` encodes `not_public[5p] == 4` (4 normal copies, 0 red copies)
+        //    instead of `9` (`4 + 5*1`):
+        let ks_4p_no_aka = KyokuState::new_from_stream(
+            RulesetConfig::tenhou_hanchan().with_red_fives(0),
+            0,
+            0,
+            0,
+            0,
+            0,
+            [25_000; 4],
+            Tile34(0),
+            Default::default(),
+        );
+        let obs_4p_no_aka =
+            V2EntityObs::encode(&ks_4p_no_aka, 0, RankWeights::TENHOU, 0.003, false);
+        assert_eq!(
+            obs_4p_no_aka.cells[13][60] - V2_TILE_OFFSETS[60],
+            4,
+            "4P zero-aka ruleset must encode 4 unseen non-red 5p copies (class 4), not 9 (3 normal + 1 red)"
+        );
     }
 }

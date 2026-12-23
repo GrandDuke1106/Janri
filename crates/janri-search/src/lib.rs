@@ -1396,13 +1396,8 @@ mod tests {
             "expected at least one legal atomic Riichi candidate"
         );
 
-        let user_obs = V2EntityObs::encode(
-            &ks,
-            0,
-            RankWeights::TENHOU,
-            V2_DEFAULT_EVAL_ALPHA,
-            false,
-        );
+        let user_obs =
+            V2EntityObs::encode(&ks, 0, RankWeights::TENHOU, V2_DEFAULT_EVAL_ALPHA, false);
         let _ = engine.v2_pool_forward_batch(
             &[0],
             true,
@@ -1733,7 +1728,11 @@ mod tests {
             expected_probes.push(probe_out.v_dp);
             expected_searches.push((
                 s_res.chosen_action,
-                s_res.candidates.iter().map(|c| c.score.to_bits()).collect::<Vec<u32>>(),
+                s_res
+                    .candidates
+                    .iter()
+                    .map(|c| c.score.to_bits())
+                    .collect::<Vec<u32>>(),
             ));
         }
 
@@ -1786,7 +1785,11 @@ mod tests {
                         ring,
                         probe_out.v_dp,
                         s_res.chosen_action,
-                        s_res.candidates.iter().map(|c| c.score.to_bits()).collect::<Vec<u32>>(),
+                        s_res
+                            .candidates
+                            .iter()
+                            .map(|c| c.score.to_bits())
+                            .collect::<Vec<u32>>(),
                     )
                 }));
             }
@@ -1810,8 +1813,14 @@ mod tests {
                     "Concurrent v2_probe_with_ring race on job {j}"
                 );
             }
-            assert_eq!(chosen, expected_searches[j].0, "Concurrent search action race on job {j}");
-            assert_eq!(*scores, expected_searches[j].1, "Concurrent search score race on job {j}");
+            assert_eq!(
+                chosen, expected_searches[j].0,
+                "Concurrent search action race on job {j}"
+            );
+            assert_eq!(
+                *scores, expected_searches[j].1,
+                "Concurrent search score race on job {j}"
+            );
         }
     }
 }

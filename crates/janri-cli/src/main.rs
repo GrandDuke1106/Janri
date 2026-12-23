@@ -13,8 +13,8 @@ use crate::bot::{
     run_bot,
 };
 use crate::review::{
-    ReviewFormat, convert_log_to_mjai_events, evaluate_game_review, read_log_file_text,
-    render_review_report,
+    ReviewFormat, convert_log_to_mjai_events, evaluate_game_review,
+    evaluate_game_review_with_oracle, read_log_file_text, render_review_report,
 };
 use crate::riichi_dev::{RiichiDevConfig, run_riichi_dev_daemon};
 use anyhow::{Context, Result, bail};
@@ -184,6 +184,9 @@ pub struct BotArgs {
     /// Enable All-Last `Minogashi` tactical gate in single-pass inference.
     #[arg(long)]
     pub minogashi_gate: bool,
+    /// Explicitly feed opponents' hidden hands into `Q_oracle` during single-pass V2 review (off by default to prevent hindsight leakage).
+    #[arg(long)]
+    pub omniscient_oracle: bool,
     /// Request `BF16` execution when compiled with `libtorch`.
     #[arg(long)]
     pub bf16: bool,
@@ -248,6 +251,9 @@ pub struct RiichiDevArgs {
     /// Enable All-Last `Minogashi` tactical gate in single-pass inference.
     #[arg(long)]
     pub minogashi_gate: bool,
+    /// Explicitly feed opponents' hidden hands into `Q_oracle` during single-pass V2 review (off by default to prevent hindsight leakage).
+    #[arg(long)]
+    pub omniscient_oracle: bool,
     /// Optional cap on completed ranked matches before clean shutdown.
     #[arg(long)]
     pub max_matches: Option<usize>,
@@ -306,6 +312,9 @@ pub struct ReviewArgs {
     /// Enable All-Last `Minogashi` tactical gate in single-pass inference.
     #[arg(long)]
     pub minogashi_gate: bool,
+    /// Explicitly feed opponents' hidden hands into `Q_oracle` during single-pass V2 review (off by default to prevent hindsight leakage).
+    #[arg(long)]
+    pub omniscient_oracle: bool,
     /// Request `BF16` execution when compiled with `libtorch`.
     #[arg(long)]
     pub bf16: bool,
@@ -950,7 +959,7 @@ pub struct TrainV2VrpoArgs {
     #[arg(long, default_value_t = 0.0038)]
     pub alpha_max: f32,
     /// Fixed cross-kyoku scoreboard bootstrap parameter `\lambda_{kyoku}` (`0.25` default).
-    #[arg(long, visible_alias = "kyoku-bootstrap-mix", default_value_t = 0.25)]
+    #[arg(long, default_value_t = 0.25)]
     pub lambda_kyoku: f32,
     #[arg(long, default_value_t = 1.0)]
     pub gamma: f32,
@@ -969,7 +978,7 @@ pub struct TrainV2VrpoArgs {
     #[arg(long, default_value_t = 0.25)]
     pub aux_loss_coef: f32,
     /// Host-RAM Cross-Epoch Critic Replay Buffer capacity in whole Hanchans (`8192` default, `< 100 MB` RAM).
-    #[arg(long, visible_alias = "critic-replay-kyokus", default_value_t = 8_192)]
+    #[arg(long, default_value_t = 8_192)]
     pub critic_replay_games: usize,
     /// Step 2 Critic optimization passes per epoch (`2` default: Pass 1 fresh + Pass 2 replay).
     #[arg(long, visible_alias = "critic-epochs")]
@@ -1688,7 +1697,8 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                     args.weights.display()
                 );
             }
-            let report = evaluate_game_review(
+            let _ = evaluate_game_review;
+            let report = evaluate_game_review_with_oracle(
                 source_format,
                 &events,
                 rules,
@@ -1697,6 +1707,7 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 &engine,
                 gating,
                 search_cfg.as_ref(),
+                args.omniscient_oracle,
             )?;
             let rendered = render_review_report(&report, args.format)?;
 
@@ -4954,6 +4965,7 @@ mod tests {
                     policy_entropy: Some(0.75),
                     clip_fraction: Some(0.06),
                     grad_norm: 0.31,
+                    critic_grad_norm: None,
                     top1_acc: None,
                     val_policy_loss: None,
                     learner_elo: Some(1512.0),
@@ -5955,12 +5967,9 @@ mod tests {
         let mut cfg4_ora = ModelConfig::tiny_smoke(ModelGeneration::V2);
         cfg4_ora.num_players = 4;
         cfg4_ora.has_oracle_critic = true;
-        let eng4_ora = InferenceEngine::from_weights(
-            JanriWeights::init(cfg4_ora, 2_026_122_407),
-            true,
-            false,
-        )
-        .unwrap();
+        let eng4_ora =
+            InferenceEngine::from_weights(JanriWeights::init(cfg4_ora, 2_026_122_407), true, false)
+                .unwrap();
 
         let make_log_with_opp_hands = |opp1: &str, opp2: &str, opp3: &str| -> String {
             [
@@ -6057,5 +6066,303 @@ mod tests {
                 assert_eq!(ca.q_value.to_bits(), cb.q_value.to_bits());
             }
         }
+    }
+
+    #[test]
+    fn test_audit_majsoul_dora_dedup_blind_single_pass_review_cli_aliases_and_riichi_fallback() {
+        use crate::bot::LiveMjaiSession;
+        use janri_core::{MjaiEvent, V2Action, V2TileFamily};
+        use serde_json::json;
+
+        // 1. `[HIGH-07]` Dangerous legacy CLI aliases `--kyoku-bootstrap-mix` & `--critic-replay-kyokus`
+        //    MUST be rejected, while documented production `train-v2-sl` & `train-v2-vrpo` commands parse cleanly!
+        assert!(
+            Cli::try_parse_from([
+                "janri",
+                "train-v2-vrpo",
+                "--kyoku-bootstrap-mix",
+                "0.70",
+                "--output",
+                "out.safetensors",
+            ])
+            .is_err(),
+            "--kyoku-bootstrap-mix alias must be removed to prevent semantic inversion!"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "janri",
+                "train-v2-vrpo",
+                "--critic-replay-kyokus",
+                "16384",
+                "--output",
+                "out.safetensors",
+            ])
+            .is_err(),
+            "--critic-replay-kyokus alias must be removed to prevent 2x unit confusion!"
+        );
+        let parsed_vrpo = Cli::try_parse_from([
+            "janri",
+            "train-v2-vrpo",
+            "--init-weights",
+            "models/janri_v2_sl.safetensors",
+            "--cuda",
+            "--cuda-devices",
+            "0,1",
+            "--bf16",
+            "--warmup-critic-epochs",
+            "12",
+            "--epochs",
+            "1000",
+            "--t-stable",
+            "500",
+            "--games-per-epoch",
+            "224",
+            "--macro-steps",
+            "16",
+            "--microbatch-kyokus",
+            "14",
+            "--ppo-epochs",
+            "1",
+            "--actor-lr",
+            "1.5e-4",
+            "--critic-lr",
+            "2.5e-4",
+            "--muon-wd",
+            "0.01",
+            "--alpha-min",
+            "0.0024",
+            "--alpha-max",
+            "0.0038",
+            "--lambda-kyoku",
+            "0.25",
+            "--gae-lambda",
+            "0.95",
+            "--clip-eps",
+            "0.10",
+            "--reverse-kl-kappa",
+            "0.02",
+            "--critic-replay-games",
+            "8192",
+            "--ema-decay",
+            "0.990",
+            "--tail-ema-decay",
+            "0.997",
+            "--output",
+            "models/janri_v2_rl_raw.safetensors",
+        ])
+        .expect("documented reproduction-guide train-v2-vrpo command must parse cleanly");
+        if let Commands::TrainV2Vrpo(a) = parsed_vrpo.command {
+            assert_eq!(a.ppo_epochs, 1);
+            assert_eq!(a.lambda_kyoku, 0.25);
+            assert_eq!(a.critic_replay_games, 8_192);
+        } else {
+            panic!("expected Commands::TrainV2Vrpo");
+        }
+
+        // 2. `[HIGH-08.1]` Majsoul JSON converter deduplicates cumulative `doras` across post-Kan
+        //    `RecordDealTile` events AND tracks actual non-red `5p` in `RecordAnGangAddGang`:
+        let majsoul_json = json!({
+            "head": { "uuid": "audit-ms-1" },
+            "accounts": [
+                { "seat": 0, "nickname": "Hero" },
+                { "seat": 1, "nickname": "Opp1" },
+                { "seat": 2, "nickname": "Opp2" },
+                { "seat": 3, "nickname": "Opp3" }
+            ],
+            "actions": [
+                {
+                    "name": "RecordNewRound",
+                    "data": {
+                        "chang": 0,
+                        "ju": 0,
+                        "ben": 0,
+                        "liqibang": 0,
+                        "doras": ["1z"],
+                        "scores": [25000, 25000, 25000, 25000],
+                        "tiles0": ["5p", "5p", "5p", "5p", "1m", "2m", "3m", "4m", "6m", "7m", "8m", "2s", "3s", "4s"],
+                        "tiles1": ["1p", "2p", "3p", "4p", "6p", "7p", "8p", "1s", "2s", "3s", "5z", "5z", "6z"],
+                        "tiles2": ["1p", "2p", "3p", "4p", "6p", "7p", "8p", "6s", "7s", "8s", "6z", "7z", "7z"],
+                        "tiles3": ["1m", "9m", "1p", "9p", "1s", "9s", "2z", "3z", "4z", "5z", "6z", "7z", "9m"]
+                    }
+                },
+                {
+                    "name": "RecordAnGangAddGang",
+                    "data": { "seat": 0, "type": 3, "tiles": "5p", "doras": ["1z", "2z"] }
+                },
+                {
+                    "name": "RecordDealTile",
+                    "data": { "seat": 0, "tile": "9s", "doras": ["1z", "2z"] }
+                },
+                {
+                    "name": "RecordDiscardTile",
+                    "data": { "seat": 0, "tile": "9s", "moqie": true, "is_liqi": false }
+                },
+                {
+                    "name": "RecordDealTile",
+                    "data": { "seat": 1, "tile": "9p", "doras": ["1z", "2z"] }
+                },
+                {
+                    "name": "RecordDiscardTile",
+                    "data": { "seat": 1, "tile": "9p", "moqie": true, "is_liqi": false }
+                },
+                {
+                    "name": "RecordDealTile",
+                    "data": { "seat": 2, "tile": "9s", "doras": ["1z", "2z"] }
+                },
+                {
+                    "name": "RecordNoTile",
+                    "data": {}
+                }
+            ]
+        })
+        .to_string();
+        let (_, ms_events) = review::convert_log_to_mjai_events(&majsoul_json).unwrap();
+        let dora_events: Vec<&str> = ms_events
+            .iter()
+            .filter_map(|e| match e {
+                MjaiEvent::Dora { dora_marker } => Some(dora_marker.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            dora_events,
+            vec!["S"],
+            "Post-Kan cumulative Majsoul doras=['1z','2z'] across 3 RecordDealTile events MUST emit 'S' (2z) ONCE!"
+        );
+        let ankan_consumed = ms_events
+            .iter()
+            .find_map(|e| match e {
+                MjaiEvent::Ankan { consumed, .. } => Some(consumed.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            ankan_consumed.iter().all(|t| t == "5p"),
+            "Ankan on 4 non-red '5p' tiles must NOT fabricate '5pr', got {ankan_consumed:?}"
+        );
+
+        // 3. `[HIGH-08.2]` Single-pass `evaluate_game_review` (`search_cfg = None`) on an unstripped
+        //    `has_oracle_critic = true` V2 model MUST be 100% blind by default (0-ULP invariant to opponents' hidden hands)!
+        let mut cfg4_ora = ModelConfig::tiny_smoke(ModelGeneration::V2);
+        cfg4_ora.num_players = 4;
+        cfg4_ora.has_oracle_critic = true;
+        let eng4_ora =
+            InferenceEngine::from_weights(JanriWeights::init(cfg4_ora, 2_026_122_555), true, false)
+                .unwrap();
+        let mk_log = |opp1: &str| {
+            [
+                r#"{"type":"start_game","id":0,"names":["Hero","Opp1","Opp2","Opp3"]}"#.to_string(),
+                format!(
+                    r#"{{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"dora_marker":"1z","scores":[25000,25000,25000,25000],"tehais":[["1m","2m","3m","4p","5p","6p","2s","3s","4s","6s","7s","5z","5z"],{opp1},["7m","8m","9m","2p","3p","4p","5s","5s","9s","9s","4z","4z","6z"],["1m","1m","5m","5m","8p","8p","1s","9s","2z","3z","4z","6z","7z"]]}}"#
+                ),
+                r#"{"type":"tsumo","actor":0,"pai":"9m"}"#.to_string(),
+                r#"{"type":"dahai","actor":0,"pai":"6s","tsumogiri":false}"#.to_string(),
+                r#"{"type":"end_kyoku"}"#.to_string(),
+                r#"{"type":"end_game"}"#.to_string(),
+            ]
+            .join("\n")
+        };
+        let (fa, ea) = review::convert_log_to_mjai_events(&mk_log(
+            r#"["4m","5m","6m","1p","2p","3p","7p","8p","9p","1s","1s","7z","7z"]"#,
+        ))
+        .unwrap();
+        let (fb, eb) = review::convert_log_to_mjai_events(&mk_log(
+            r#"["1m","1m","9m","1p","1p","9p","9p","1s","1s","9s","9s","6z","7z"]"#,
+        ))
+        .unwrap();
+        let ra = review::evaluate_game_review(
+            fa,
+            &ea,
+            RulesetConfig::tenhou_hanchan(),
+            "tenhou-hanchan",
+            Some(0),
+            &eng4_ora,
+            InferenceGatingConfig::default(),
+            None,
+        )
+        .unwrap();
+        let rb = review::evaluate_game_review(
+            fb,
+            &eb,
+            RulesetConfig::tenhou_hanchan(),
+            "tenhou-hanchan",
+            Some(0),
+            &eng4_ora,
+            InferenceGatingConfig::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ra.decisions.len(), 1);
+        assert_eq!(
+            ra.decisions[0].top_ai_action_id,
+            rb.decisions[0].top_ai_action_id
+        );
+        assert_eq!(
+            ra.decisions[0].ev_loss.to_bits(),
+            rb.decisions[0].ev_loss.to_bits(),
+            "Single-pass review leaked opponents' hidden hands into Q_oracle ev_loss!"
+        );
+
+        // 4. `[MED-06]` `riichi.dev` `"reach"` action mapping includes red-five Riichi families (5 & 7),
+        //    `evaluate_v2_custom_mask` reuses `v2_last_output` without re-probing `v2_ring`, and
+        //    fallback away from `"reach"` clears `v2_pending_riichi_dahai`!
+        let reach_acts = riichi_dev::mjai_value_to_v2_actions(&json!({"type": "reach"}), None, 0);
+        assert!(reach_acts.contains(&V2Action::from_tile_family(
+            Tile34(4),
+            V2TileFamily::RiichiTedashiRed
+        )));
+        assert!(reach_acts.contains(&V2Action::from_tile_family(
+            Tile34(4),
+            V2TileFamily::RiichiTsumogiriRed
+        )));
+
+        let mut sess = LiveMjaiSession::new(
+            0,
+            RulesetConfig::riichi_dev_openskill(),
+            janri_core::RankWeights::OPENSKILL,
+            InferenceGatingConfig::default(),
+            None,
+        );
+        for line in [
+            r#"{"type":"start_game","id":0,"names":["Hero","B","C","D"]}"#,
+            r#"{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"dora_marker":"1z","scores":[25000,25000,25000,25000],"tehais":[["1m","2m","3m","4p","5mr","6p","2s","3s","4s","6s","7s","5z","5z"],["?","?","?","?","?","?","?","?","?","?","?","?","?"],["?","?","?","?","?","?","?","?","?","?","?","?","?"],["?","?","?","?","?","?","?","?","?","?","?","?","?"]]}"#,
+            r#"{"type":"tsumo","actor":0,"pai":"8s"}"#,
+        ] {
+            let ev: MjaiEvent = serde_json::from_str(line).unwrap();
+            sess.ingest_event(&ev).unwrap();
+        }
+        let _ = sess.decide_response(&eng4_ora).unwrap();
+        // Force a simulated pending Riichi discard, then trigger `build_riichi_dev_response_json_value`
+        // fallback where `possible_actions` only permits `"dahai"` (no `"reach"`):
+        let ring_steps_before = sess.debug_v2_ring_steps();
+        *sess.v2_pending_riichi_dahai.borrow_mut() = Some(MjaiEvent::Dahai {
+            actor: 0,
+            pai: "5mr".to_string(),
+            tsumogiri: false,
+        });
+        assert!(sess.debug_has_v2_pending_riichi_dahai());
+        let allowed = vec![
+            json!({"type": "dahai", "actor": 0, "pai": "5mr", "tsumogiri": false}),
+            json!({"type": "dahai", "actor": 0, "pai": "8s", "tsumogiri": true}),
+        ];
+        let resp = riichi_dev::build_riichi_dev_response_json_value(
+            &MjaiEvent::Reach { actor: 0 },
+            &json!("req-1"),
+            Some(&allowed),
+            None,
+            &sess,
+            &eng4_ora,
+        )
+        .unwrap();
+        assert_eq!(resp.get("type").and_then(|v| v.as_str()), Some("dahai"));
+        assert!(
+            !sess.debug_has_v2_pending_riichi_dahai(),
+            "Fallback away from 'reach' MUST clear v2_pending_riichi_dahai!"
+        );
+        assert_eq!(
+            sess.debug_v2_ring_steps(),
+            ring_steps_before,
+            "evaluate_v2_custom_mask must reuse cached v2_last_output without advancing v2_ring!"
+        );
     }
 }

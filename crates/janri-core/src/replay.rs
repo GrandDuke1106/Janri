@@ -175,7 +175,7 @@ pub fn verify_mjai_stream<R: BufRead>(reader: R, rules: RulesetConfig) -> Result
                 }
 
                 tracked_scores = init_scores;
-                let (dora_t, _) = parse_known_tile(&dora_marker)?;
+                let (dora_t, dora_is_aka) = parse_known_tile(&dora_marker)?;
                 let mut players: [PlayerState; 4] = Default::default();
                 for seat in 0..p_cnt {
                     for ts in &tehais[seat] {
@@ -192,7 +192,7 @@ pub fn verify_mjai_stream<R: BufRead>(reader: R, rules: RulesetConfig) -> Result
                         }
                     }
                 }
-                current_kyoku = Some(KyokuState::new_from_stream(
+                let mut ks = KyokuState::new_from_stream(
                     rules,
                     rw,
                     k_idx,
@@ -202,7 +202,9 @@ pub fn verify_mjai_stream<R: BufRead>(reader: R, rules: RulesetConfig) -> Result
                     init_scores,
                     dora_t,
                     players,
-                ));
+                );
+                ks.record_dora_indicator_aka(dora_t, dora_is_aka);
+                current_kyoku = Some(ks);
                 pending_horas.clear();
             }
             MjaiEvent::Tsumo { actor, pai } => {

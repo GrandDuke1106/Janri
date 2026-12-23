@@ -882,7 +882,7 @@ fn select_best_allowed_fallback(
         .unwrap_or_else(|| json!({ "type": "none" }))
 }
 
-fn mjai_value_to_v2_actions(
+pub(crate) fn mjai_value_to_v2_actions(
     cand: &Value,
     kyoku: Option<&KyokuState>,
     hero_seat: u8,
@@ -915,17 +915,28 @@ fn mjai_value_to_v2_actions(
             }
             if out.is_empty() {
                 for t in 0..34u8 {
-                    if is_sanma && !Tile34(t).is_sanma_tile() {
+                    let tile = Tile34(t);
+                    if is_sanma && !tile.is_sanma_tile() {
                         continue;
                     }
                     out.push(V2Action::from_tile_family(
-                        Tile34(t),
+                        tile,
                         V2TileFamily::RiichiTedashi,
                     ));
                     out.push(V2Action::from_tile_family(
-                        Tile34(t),
+                        tile,
                         V2TileFamily::RiichiTsumogiri,
                     ));
+                    if tile.aka_slot().is_some() {
+                        out.push(V2Action::from_tile_family(
+                            tile,
+                            V2TileFamily::RiichiTedashiRed,
+                        ));
+                        out.push(V2Action::from_tile_family(
+                            tile,
+                            V2TileFamily::RiichiTsumogiriRed,
+                        ));
+                    }
                 }
             }
             out
@@ -1066,6 +1077,9 @@ fn select_best_allowed_fallback_v2(
     session: &LiveMjaiSession,
     engine: &InferenceEngine,
 ) -> Value {
+    // Clear any speculative `"reach"` follow-up discard armed by the primary policy before
+    // choosing among `allowed` (re-armed below iff the fallback itself selects `"reach"`).
+    session.clear_v2_pending_riichi_dahai();
     let kyoku_ref = session.kyoku.as_ref();
     let mut mask = V2LegalMask::EMPTY;
     let mut mapped: Vec<(usize, Vec<V2Action>)> = Vec::new();

@@ -18,9 +18,9 @@ pub mod v2_vrpo;
 pub use checkpoint::{
     LoadedRlCheckpoint, LoadedStepCheckpoint, RlCheckpointMeta, SavedLeagueEntryMeta,
     StepCheckpointMeta, fallback_t0_weights_from_checkpoint, prune_premature_tail_checkpoints,
-    restore_league_from_checkpoint, rl_resume_meta_path, save_rl_checkpoint, save_step_checkpoint,
-    save_v2_critic_replay_atomic, try_load_rl_checkpoint, try_load_step_checkpoint,
-    try_load_v2_critic_replay, v2_critic_replay_path,
+    prune_tail_checkpoints_outside_window, restore_league_from_checkpoint, rl_resume_meta_path,
+    save_rl_checkpoint, save_step_checkpoint, save_v2_critic_replay_atomic, try_load_rl_checkpoint,
+    try_load_step_checkpoint, try_load_v2_critic_replay, v2_critic_replay_path,
 };
 pub use optim::{CosineLrSchedule, EmaTracker, RlCooldownSchedule};
 pub use shard::{
@@ -52,8 +52,8 @@ pub use v2_shard::{
     write_v2_shard_file,
 };
 pub use v2_sl::{
-    V2SlConfig, V2SlReport, compute_v2_microbatches_global_denoms, pack_v2_sparse_sl_microbatch,
-    run_v2_sl,
+    V2SlConfig, V2SlReport, compute_v2_microbatches_global_denoms,
+    compute_v2_sl_effective_ema_decay, pack_v2_sparse_sl_microbatch, run_v2_sl,
 };
 pub use v2_vrpo::{
     V2SeatKyokuEval, V2TableKyokuEval, V2TableKyokuTargets, V2VrpoConfig, V2VrpoReport,
@@ -1006,8 +1006,22 @@ mod tests {
         // Expand ticks: [Active0, ForcedA, ForcedB, Active1, Active2, ForcedC, Active3, ForcedTail]
         // plus Seat 1 holding passive NOOP frames across all 8 ticks!
         let exp_forced = [false, true, true, false, false, true, false, true];
-        let wild_g16 = [[0.6, -0.2, -0.2, -0.2], [-0.2, 0.6, -0.2, -0.2], [-0.2, -0.2, 0.6, -0.2], [-0.2, -0.2, -0.2, 0.6]];
-        let active_map = [Some(0usize), None, None, Some(1), Some(2), None, Some(3), None];
+        let wild_g16 = [
+            [0.6, -0.2, -0.2, -0.2],
+            [-0.2, 0.6, -0.2, -0.2],
+            [-0.2, -0.2, 0.6, -0.2],
+            [-0.2, -0.2, -0.2, 0.6],
+        ];
+        let active_map = [
+            Some(0usize),
+            None,
+            None,
+            Some(1),
+            Some(2),
+            None,
+            Some(3),
+            None,
+        ];
         let exp_v_s0: Vec<[[f32; 4]; 4]> = active_map
             .iter()
             .map(|m| m.map_or(wild_g16, |i| v_rel_s0[i]))
@@ -2310,36 +2324,77 @@ mod tests {
                 [0.00, -0.10, 0.00, 0.10],
             ],
         ];
-        let make_centered_q = |j: usize, probs: &[f32], raw: &[[[f32; 4]; 4]]| -> Vec<[[f32; 4]; 4]> {
-            let mut mean = [[0.0f32; 4]; 4];
-            for (k, &p) in probs.iter().enumerate() {
-                for s in 0..4 {
-                    for r in 0..4 {
-                        mean[s][r] += p * raw[k][s][r];
+        let make_centered_q =
+            |j: usize, probs: &[f32], raw: &[[[f32; 4]; 4]]| -> Vec<[[f32; 4]; 4]> {
+                let mut mean = [[0.0f32; 4]; 4];
+                for (k, &p) in probs.iter().enumerate() {
+                    for s in 0..4 {
+                        for r in 0..4 {
+                            mean[s][r] += p * raw[k][s][r];
+                        }
                     }
                 }
-            }
-            (0..probs.len())
-                .map(|k| {
-                    std::array::from_fn(|s| {
-                        std::array::from_fn(|r| v_bar[j][s][r] + (raw[k][s][r] - mean[s][r]))
+                (0..probs.len())
+                    .map(|k| {
+                        std::array::from_fn(|s| {
+                            std::array::from_fn(|r| v_bar[j][s][r] + (raw[k][s][r] - mean[s][r]))
+                        })
                     })
-                })
-                .collect()
-        };
+                    .collect()
+            };
         let raw0 = [
-            [[0.30, -0.10, -0.10, -0.10], [-0.10, 0.10, 0.0, 0.0], [-0.10, 0.0, 0.10, 0.0], [-0.10, 0.0, 0.0, 0.10]],
-            [[-0.12, 0.22, -0.05, -0.05], [0.04, -0.12, 0.05, 0.03], [0.04, -0.05, 0.0, 0.01], [0.04, -0.05, 0.0, 0.01]],
-            [[-0.18, -0.02, 0.15, 0.05], [0.06, 0.02, -0.05, -0.03], [0.06, 0.0, -0.10, 0.04], [0.06, 0.0, 0.0, -0.06]],
+            [
+                [0.30, -0.10, -0.10, -0.10],
+                [-0.10, 0.10, 0.0, 0.0],
+                [-0.10, 0.0, 0.10, 0.0],
+                [-0.10, 0.0, 0.0, 0.10],
+            ],
+            [
+                [-0.12, 0.22, -0.05, -0.05],
+                [0.04, -0.12, 0.05, 0.03],
+                [0.04, -0.05, 0.0, 0.01],
+                [0.04, -0.05, 0.0, 0.01],
+            ],
+            [
+                [-0.18, -0.02, 0.15, 0.05],
+                [0.06, 0.02, -0.05, -0.03],
+                [0.06, 0.0, -0.10, 0.04],
+                [0.06, 0.0, 0.0, -0.06],
+            ],
         ];
         let raw1 = [
-            [[0.05, -0.15, 0.05, 0.05], [-0.20, 0.35, -0.10, -0.05], [0.10, -0.10, 0.05, -0.05], [0.05, -0.10, 0.0, 0.05]],
-            [[-0.08, 0.10, -0.02, 0.00], [0.12, -0.18, 0.04, 0.02], [-0.02, 0.04, -0.02, 0.00], [-0.02, 0.04, 0.0, -0.02]],
-            [[0.03, 0.05, -0.03, -0.05], [0.08, -0.17, 0.06, 0.03], [-0.08, 0.06, -0.03, 0.05], [-0.03, 0.06, 0.0, -0.03]],
+            [
+                [0.05, -0.15, 0.05, 0.05],
+                [-0.20, 0.35, -0.10, -0.05],
+                [0.10, -0.10, 0.05, -0.05],
+                [0.05, -0.10, 0.0, 0.05],
+            ],
+            [
+                [-0.08, 0.10, -0.02, 0.00],
+                [0.12, -0.18, 0.04, 0.02],
+                [-0.02, 0.04, -0.02, 0.00],
+                [-0.02, 0.04, 0.0, -0.02],
+            ],
+            [
+                [0.03, 0.05, -0.03, -0.05],
+                [0.08, -0.17, 0.06, 0.03],
+                [-0.08, 0.06, -0.03, 0.05],
+                [-0.03, 0.06, 0.0, -0.03],
+            ],
         ];
         let raw2 = [
-            [[-0.10, 0.0, 0.10, 0.0], [0.0, -0.10, 0.0, 0.10], [0.25, 0.05, -0.20, -0.10], [-0.15, 0.05, 0.10, 0.0]],
-            [[0.10, 0.0, -0.10, 0.0], [0.0, 0.10, 0.0, -0.10], [-0.25, -0.05, 0.20, 0.10], [0.15, -0.05, -0.10, 0.0]],
+            [
+                [-0.10, 0.0, 0.10, 0.0],
+                [0.0, -0.10, 0.0, 0.10],
+                [0.25, 0.05, -0.20, -0.10],
+                [-0.15, 0.05, 0.10, 0.0],
+            ],
+            [
+                [0.10, 0.0, -0.10, 0.0],
+                [0.0, 0.10, 0.0, -0.10],
+                [-0.25, -0.05, 0.20, 0.10],
+                [0.15, -0.05, -0.10, 0.0],
+            ],
         ];
         let q0 = make_centered_q(0, &pi0, &raw0);
         let q1 = make_centered_q(1, &pi1, &raw1);
@@ -2350,9 +2405,18 @@ mod tests {
         // AND `\mathbb{E}_{a \sim \pi}[\hat{A}_{k,j}] == \mathbb{E}_{a}[C_mikiri <w, G_{after}[j] - \bar{V}^{(j)}[j]> / rms(w)]`!
         let sim_tick = [V2TableTickRecord {
             seat_frames: [
-                Some(V2TickSeatFrameRef { frame_idx: 0, is_forced: false }),
-                Some(V2TickSeatFrameRef { frame_idx: 0, is_forced: false }),
-                Some(V2TickSeatFrameRef { frame_idx: 0, is_forced: false }),
+                Some(V2TickSeatFrameRef {
+                    frame_idx: 0,
+                    is_forced: false,
+                }),
+                Some(V2TickSeatFrameRef {
+                    frame_idx: 0,
+                    is_forced: false,
+                }),
+                Some(V2TickSeatFrameRef {
+                    frame_idx: 0,
+                    is_forced: false,
+                }),
                 None,
             ],
         }];
@@ -2369,9 +2433,24 @@ mod tests {
                 for a2 in 0..2 {
                     let p_minus_0 = pi1[a1] * pi2[a2];
                     let g_end: [[f32; 4]; 4] = match (a0 + a1 * 2 + a2 * 3) % 3 {
-                        0 => [[0.75, -0.25, -0.25, -0.25], [-0.25, 0.75, -0.25, -0.25], [-0.25, -0.25, 0.75, -0.25], [-0.25, -0.25, -0.25, 0.75]],
-                        1 => [[-0.25, 0.75, -0.25, -0.25], [-0.25, -0.25, 0.75, -0.25], [0.75, -0.25, -0.25, -0.25], [-0.25, -0.25, -0.25, 0.75]],
-                        _ => [[-0.25, -0.25, 0.75, -0.25], [0.75, -0.25, -0.25, -0.25], [-0.25, 0.75, -0.25, -0.25], [-0.25, -0.25, -0.25, 0.75]],
+                        0 => [
+                            [0.75, -0.25, -0.25, -0.25],
+                            [-0.25, 0.75, -0.25, -0.25],
+                            [-0.25, -0.25, 0.75, -0.25],
+                            [-0.25, -0.25, -0.25, 0.75],
+                        ],
+                        1 => [
+                            [-0.25, 0.75, -0.25, -0.25],
+                            [-0.25, -0.25, 0.75, -0.25],
+                            [0.75, -0.25, -0.25, -0.25],
+                            [-0.25, -0.25, -0.25, 0.75],
+                        ],
+                        _ => [
+                            [-0.25, -0.25, 0.75, -0.25],
+                            [0.75, -0.25, -0.25, -0.25],
+                            [-0.25, 0.75, -0.25, -0.25],
+                            [-0.25, -0.25, -0.25, 0.75],
+                        ],
                     };
                     let vb0_r = [rotate_abs_g16_to_rel(&v_bar[0], 0, 4)];
                     let vb1_r = [rotate_abs_g16_to_rel(&v_bar[1], 1, 4)];
@@ -2386,16 +2465,34 @@ mod tests {
                         next_kyoku_table_v_all: None,
                         ticks: &sim_tick,
                         seat_evals: [
-                            V2SeatKyokuEval { v_base_rel: &vb0_r, q_exec_rel: &q0_r, eval_log_probs: &lp0, beh_log_probs: &lp0 },
-                            V2SeatKyokuEval { v_base_rel: &vb1_r, q_exec_rel: &q1_r, eval_log_probs: &lp1, beh_log_probs: &lp1 },
-                            V2SeatKyokuEval { v_base_rel: &vb2_r, q_exec_rel: &q2_r, eval_log_probs: &lp2, beh_log_probs: &lp2 },
+                            V2SeatKyokuEval {
+                                v_base_rel: &vb0_r,
+                                q_exec_rel: &q0_r,
+                                eval_log_probs: &lp0,
+                                beh_log_probs: &lp0,
+                            },
+                            V2SeatKyokuEval {
+                                v_base_rel: &vb1_r,
+                                q_exec_rel: &q1_r,
+                                eval_log_probs: &lp1,
+                                beh_log_probs: &lp1,
+                            },
+                            V2SeatKyokuEval {
+                                v_base_rel: &vb2_r,
+                                q_exec_rel: &q2_r,
+                                eval_log_probs: &lp2,
+                                beh_log_probs: &lp2,
+                            },
                             empty_eval,
                         ],
                     }];
-                    let res = compute_whole_table_vrpo_hanchan_targets(4, rw, g_end, &ke, 0.25, 1.0, 1.0, 4.0, false);
+                    let res = compute_whole_table_vrpo_hanchan_targets(
+                        4, rw, g_end, &ke, 0.25, 1.0, 1.0, 4.0, false,
+                    );
                     for s in 0..4 {
                         for r in 0..4 {
-                            exp_y0_given_a0[a0][s][r] += p_minus_0 * res[0].seat_target_g16[0][0][s][r];
+                            exp_y0_given_a0[a0][s][r] +=
+                                p_minus_0 * res[0].seat_target_g16[0][0][s][r];
                             exp_true_given_a0[a0][s][r] += p_minus_0 * g_end[s][r];
                         }
                     }
@@ -2415,43 +2512,93 @@ mod tests {
         //    Verify `rho > 1` clips to `1.0`, `delta_ll = -2.0` shrinks by `exp(-2.0)`, and extreme `-80.0 - (-80.0)` / `-100.0` never NaNs!
         let two_ticks = [
             V2TableTickRecord {
-                seat_frames: [Some(V2TickSeatFrameRef { frame_idx: 0, is_forced: false }), None, None, None],
+                seat_frames: [
+                    Some(V2TickSeatFrameRef {
+                        frame_idx: 0,
+                        is_forced: false,
+                    }),
+                    None,
+                    None,
+                    None,
+                ],
             },
             V2TableTickRecord {
-                seat_frames: [Some(V2TickSeatFrameRef { frame_idx: 1, is_forced: false }), None, None, None],
+                seat_frames: [
+                    Some(V2TickSeatFrameRef {
+                        frame_idx: 1,
+                        is_forced: false,
+                    }),
+                    None,
+                    None,
+                    None,
+                ],
             },
         ];
         let v_seq = [
             [[0.0f32; 4]; 4],
-            [[0.10, 0.0, -0.10, 0.0], [-0.10, 0.0, 0.10, 0.0], [0.0; 4], [0.0; 4]],
+            [
+                [0.10, 0.0, -0.10, 0.0],
+                [-0.10, 0.0, 0.10, 0.0],
+                [0.0; 4],
+                [0.0; 4],
+            ],
         ];
         let q_seq = [
             [[0.0f32; 4]; 4],
-            [[-0.10, 0.0, 0.10, 0.0], [0.10, 0.0, -0.10, 0.0], [0.0; 4], [0.0; 4]],
+            [
+                [-0.10, 0.0, 0.10, 0.0],
+                [0.10, 0.0, -0.10, 0.0],
+                [0.0; 4],
+                [0.0; 4],
+            ],
         ];
-        let term = [[0.50f32, 0.0, -0.50, 0.0], [-0.50, 0.0, 0.50, 0.0], [0.0; 4], [0.0; 4]];
+        let term = [
+            [0.50f32, 0.0, -0.50, 0.0],
+            [-0.50, 0.0, 0.50, 0.0],
+            [0.0; 4],
+            [0.0; 4],
+        ];
         let eval_lp_hi = [-1.0f32, -0.5];
         let beh_lp_lo = [-1.0f32, -1.5];
         let ke_on = [V2TableKyokuEval {
             next_kyoku_table_v_all: None,
             ticks: &two_ticks,
             seat_evals: [
-                V2SeatKyokuEval { v_base_rel: &v_seq, q_exec_rel: &q_seq, eval_log_probs: &eval_lp_hi, beh_log_probs: &eval_lp_hi },
-                empty_eval, empty_eval, empty_eval,
+                V2SeatKyokuEval {
+                    v_base_rel: &v_seq,
+                    q_exec_rel: &q_seq,
+                    eval_log_probs: &eval_lp_hi,
+                    beh_log_probs: &eval_lp_hi,
+                },
+                empty_eval,
+                empty_eval,
+                empty_eval,
             ],
         }];
         let ke_clip1 = [V2TableKyokuEval {
             next_kyoku_table_v_all: None,
             ticks: &two_ticks,
             seat_evals: [
-                V2SeatKyokuEval { v_base_rel: &v_seq, q_exec_rel: &q_seq, eval_log_probs: &eval_lp_hi, beh_log_probs: &beh_lp_lo },
-                empty_eval, empty_eval, empty_eval,
+                V2SeatKyokuEval {
+                    v_base_rel: &v_seq,
+                    q_exec_rel: &q_seq,
+                    eval_log_probs: &eval_lp_hi,
+                    beh_log_probs: &beh_lp_lo,
+                },
+                empty_eval,
+                empty_eval,
+                empty_eval,
             ],
         }];
-        let g_on = compute_whole_table_vrpo_hanchan_targets(4, rw, term, &ke_on, 0.25, 1.0, 0.90, 4.0, false);
-        let g_clip1 = compute_whole_table_vrpo_hanchan_targets(4, rw, term, &ke_clip1, 0.25, 1.0, 0.90, 4.0, true);
+        let g_on = compute_whole_table_vrpo_hanchan_targets(
+            4, rw, term, &ke_on, 0.25, 1.0, 0.90, 4.0, false,
+        );
+        let g_clip1 = compute_whole_table_vrpo_hanchan_targets(
+            4, rw, term, &ke_clip1, 0.25, 1.0, 0.90, 4.0, true,
+        );
         assert!(
-            (g_on[0].seat_target_g16[0][0][0][0] - g_clip1[0].seat_target_g16[0][0][0][0]).abs() < 1e-6,
+            (g_on[0].seat_target_g16[0][0][0][0] - g_clip1[0].seat_target_g16[0][0][0][0]).abs()
+                < 1e-6,
             "Retrace rho > 1 must clip identically to on-policy rho = 1"
         );
         let eval_lp_shrunk = [-1.0f32, -3.0];
@@ -2460,11 +2607,20 @@ mod tests {
             next_kyoku_table_v_all: None,
             ticks: &two_ticks,
             seat_evals: [
-                V2SeatKyokuEval { v_base_rel: &v_seq, q_exec_rel: &q_seq, eval_log_probs: &eval_lp_shrunk, beh_log_probs: &beh_lp_base },
-                empty_eval, empty_eval, empty_eval,
+                V2SeatKyokuEval {
+                    v_base_rel: &v_seq,
+                    q_exec_rel: &q_seq,
+                    eval_log_probs: &eval_lp_shrunk,
+                    beh_log_probs: &beh_lp_base,
+                },
+                empty_eval,
+                empty_eval,
+                empty_eval,
             ],
         }];
-        let g_shrunk = compute_whole_table_vrpo_hanchan_targets(4, rw, term, &ke_shrunk, 0.25, 1.0, 0.90, 4.0, true);
+        let g_shrunk = compute_whole_table_vrpo_hanchan_targets(
+            4, rw, term, &ke_shrunk, 0.25, 1.0, 0.90, 4.0, true,
+        );
         let expected_g0 = v_seq[1][0][0] + 0.90 * (-2.0f32).exp() * (term[0][0] - q_seq[1][0][0]);
         assert!((g_shrunk[0].seat_target_g16[0][0][0][0] - expected_g0).abs() < 1e-6);
 
@@ -2475,11 +2631,20 @@ mod tests {
             next_kyoku_table_v_all: None,
             ticks: &two_ticks,
             seat_evals: [
-                V2SeatKyokuEval { v_base_rel: &v_seq, q_exec_rel: &q_seq, eval_log_probs: &eval_lp_tiny, beh_log_probs: &beh_lp_tiny },
-                empty_eval, empty_eval, empty_eval,
+                V2SeatKyokuEval {
+                    v_base_rel: &v_seq,
+                    q_exec_rel: &q_seq,
+                    eval_log_probs: &eval_lp_tiny,
+                    beh_log_probs: &beh_lp_tiny,
+                },
+                empty_eval,
+                empty_eval,
+                empty_eval,
             ],
         }];
-        let g_tiny = compute_whole_table_vrpo_hanchan_targets(4, rw, term, &ke_tiny, 0.25, 1.0, 0.90, 4.0, true);
+        let g_tiny = compute_whole_table_vrpo_hanchan_targets(
+            4, rw, term, &ke_tiny, 0.25, 1.0, 0.90, 4.0, true,
+        );
         assert!(g_tiny[0].seat_target_g16[0][0][0][0].is_finite());
 
         // 3) Continuous Zero-Sum Raw-Score Shaping (`compute_terminal_v_dp_with_score_bonus`):
@@ -2657,8 +2822,12 @@ mod tests {
                 for k_idx in 0..hc.kyokus.len() {
                     let mat_tbl = hc.materialize_table_kyoku(k_idx, true, true);
                     for s in 0..p_cnt {
-                        let mat_single = hc.materialize_single_seat_kyoku(k_idx, s as u8, true, true);
-                        assert_eq!(mat_single.frames.len(), hc.kyokus[k_idx].seat_frame_counts[s] as usize);
+                        let mat_single =
+                            hc.materialize_single_seat_kyoku(k_idx, s as u8, true, true);
+                        assert_eq!(
+                            mat_single.frames.len(),
+                            hc.kyokus[k_idx].seat_frame_counts[s] as usize
+                        );
                         let tbl_s = &mat_tbl.seat_kyokus[s];
                         assert_eq!(mat_single.frames.len(), tbl_s.frames.len());
                         for (fa, fb) in mat_single.frames.iter().zip(tbl_s.frames.iter()) {
@@ -2827,9 +2996,8 @@ mod tests {
             for b in 0..b_cnt {
                 let n_st = num_steps[b];
                 let term_key = if b == 0 { "term_0" } else { "term_1" };
-                let term_row: [f32; 4] = std::array::from_fn(|p| {
-                    g_gae[term_key][p].as_f64().unwrap() as f32
-                });
+                let term_row: [f32; 4] =
+                    std::array::from_fn(|p| g_gae[term_key][p].as_f64().unwrap() as f32);
                 // In `marvel`, player `p`'s scalar payoff is stored in `qvalues[..., p]`.
                 // Embed player `p`'s scalar payoff into rank slot `0` (`[val, -val, 0, 0]`) of seat `p`!
                 let pack_4p_payoff = |vec4: [f32; 4]| -> [[f32; 4]; 4] {
@@ -2847,9 +3015,8 @@ mod tests {
                     let pid = g_gae["player_ids"][b][t].as_i64().unwrap() as usize;
                     let act = g_gae["action_taken"][b][t].as_u64().unwrap() as usize;
                     let prob_taken = g_gae["avail_probs"][b][t][act].as_f64().unwrap() as f32;
-                    let vb4: [f32; 4] = std::array::from_fn(|p| {
-                        g_gae["v_base"][b][t][p].as_f64().unwrap() as f32
-                    });
+                    let vb4: [f32; 4] =
+                        std::array::from_fn(|p| g_gae["v_base"][b][t][p].as_f64().unwrap() as f32);
                     let qe4: [f32; 4] = std::array::from_fn(|p| {
                         g_gae["state_qvalues"][b][t][act][p].as_f64().unwrap() as f32
                     });
@@ -2894,7 +3061,8 @@ mod tests {
 
                 for t in 0..n_st {
                     let (pid, fi) = tick_actor_frame[t];
-                    let y_abs = rotate_rel_g16_to_abs(&res[0].seat_target_g16[pid][fi], pid as u8, 4);
+                    let y_abs =
+                        rotate_rel_g16_to_abs(&res[0].seat_target_g16[pid][fi], pid as u8, 4);
                     for p in 0..4 {
                         let py_q_lbd = g_gae["qvalue_lbd_true"][b][t][p].as_f64().unwrap() as f32;
                         let rust_q_lbd = y_abs[p][0];
@@ -2969,7 +3137,8 @@ mod tests {
                     }
                     legal_masks_u64[idx * 11..(idx + 1) * 11].copy_from_slice(&m.0);
                     executed_actions[idx] = g_loss["action_taken"][b][t].as_i64().unwrap();
-                    old_log_probs[idx] = g_loss["ref_taken_logprobs"][b][t].as_f64().unwrap() as f32;
+                    old_log_probs[idx] =
+                        g_loss["ref_taken_logprobs"][b][t].as_f64().unwrap() as f32;
                     let a_raw = g_loss["player_advantage"][b][t].as_f64().unwrap() as f32;
                     raw_adv_bt[idx] = a_raw;
                     if active {
@@ -2978,7 +3147,8 @@ mod tests {
                 }
             }
 
-            let (rust_mean, rust_sigma, rust_std) = compute_unbiased_epoch_mean_std(&active_raw_advs);
+            let (rust_mean, rust_sigma, rust_std) =
+                compute_unbiased_epoch_mean_std(&active_raw_advs);
             assert!(
                 (rust_mean - py_adv_mean).abs() < 1e-5,
                 "adv_mean mismatch: rust={rust_mean} vs py={py_adv_mean}"
@@ -3000,8 +3170,16 @@ mod tests {
                 .collect();
 
             let mut w_loss = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 2026);
-            w_loss.get_mut("ftt.readout.tile.weight").unwrap().data.fill(0.0);
-            w_loss.get_mut("ftt.readout.global.weight").unwrap().data.fill(0.0);
+            w_loss
+                .get_mut("ftt.readout.tile.weight")
+                .unwrap()
+                .data
+                .fill(0.0);
+            w_loss
+                .get_mut("ftt.readout.global.weight")
+                .unwrap()
+                .data
+                .fill(0.0);
             let tile_bias_20: Vec<f32> = g_loss["tile_bias_20"]
                 .as_array()
                 .unwrap()
@@ -3178,8 +3356,7 @@ mod tests {
                     let lp = raw_l[ai] - lse;
                     let p = lp.exp();
                     let ind = if ai == act { 1.0 } else { 0.0 };
-                    let g_val =
-                        (d_surr_d_lp * (ind - p) + reg_coef * p * (lp + ent)) / w_act_total;
+                    let g_val = (d_surr_d_lp * (ind - p) + reg_coef * p * (lp + ent)) / w_act_total;
                     if ai < 680 {
                         ana_tb_g[ai % 20] += g_val;
                     } else {
@@ -3259,7 +3436,11 @@ mod tests {
             }
             for &(case_key, tensor_name) in &mapping {
                 let g1 = parse_vec(&g_mu["cases"][case_key]["g1"]);
-                grads1.get_mut(tensor_name).unwrap().data.copy_from_slice(&g1);
+                grads1
+                    .get_mut(tensor_name)
+                    .unwrap()
+                    .data
+                    .copy_from_slice(&g1);
             }
             grads1
                 .get_mut("ftt.readout.tile.weight")
@@ -3313,7 +3494,11 @@ mod tests {
             }
             for &(case_key, tensor_name) in &mapping {
                 let g2 = parse_vec(&g_mu["cases"][case_key]["g2"]);
-                grads2.get_mut(tensor_name).unwrap().data.copy_from_slice(&g2);
+                grads2
+                    .get_mut(tensor_name)
+                    .unwrap()
+                    .data
+                    .copy_from_slice(&g2);
             }
             eng_mu.v2_import_grads(&grads2);
             let _ = eng_mu.v2_step_muon_adamw(&opt_cfg);
@@ -3369,23 +3554,54 @@ mod tests {
             let pi_ev_t3 = [0.55f32, 0.45];
             let pi_bh_t3 = [0.45f32, 0.55];
 
-            let term_outcome = |k0_a: usize, t0_a: usize, c1: usize, c2: usize, c3: usize, t3_a: usize| -> [[f32; 4]; 4] {
+            let term_outcome = |k0_a: usize,
+                                t0_a: usize,
+                                c1: usize,
+                                c2: usize,
+                                c3: usize,
+                                t3_a: usize|
+             -> [[f32; 4]; 4] {
                 let shift = if k0_a == 0 { 0.04f32 } else { -0.04f32 }
                     + if t0_a == 0 { 0.06f32 } else { -0.03f32 };
                 // Priority override: Ron (c3==0) > Pon (c2==0) > Chi (c1==0) > All-Pass (t3_a)
                 let base: [[f32; 4]; 4] = if c3 == 0 {
                     // Seat 3 Ron overrides Seat 2 Pon & Seat 1 Chi!
-                    [[-0.35, -0.15, 0.10, 0.40], [0.05, 0.10, -0.05, -0.10], [0.05, 0.10, -0.05, -0.10], [0.25, -0.05, 0.00, -0.20]]
+                    [
+                        [-0.35, -0.15, 0.10, 0.40],
+                        [0.05, 0.10, -0.05, -0.10],
+                        [0.05, 0.10, -0.05, -0.10],
+                        [0.25, -0.05, 0.00, -0.20],
+                    ]
                 } else if c2 == 0 {
                     // Seat 2 Pon overrides Seat 1 Chi!
-                    [[-0.10, -0.05, 0.05, 0.10], [-0.15, 0.05, 0.05, 0.05], [0.35, 0.05, -0.15, -0.25], [-0.10, -0.05, 0.05, 0.10]]
+                    [
+                        [-0.10, -0.05, 0.05, 0.10],
+                        [-0.15, 0.05, 0.05, 0.05],
+                        [0.35, 0.05, -0.15, -0.25],
+                        [-0.10, -0.05, 0.05, 0.10],
+                    ]
                 } else if c1 == 0 {
                     // Seat 1 Chi wins!
-                    [[-0.05, 0.00, 0.05, 0.00], [0.30, 0.05, -0.15, -0.20], [-0.15, -0.05, 0.05, 0.15], [-0.10, 0.00, 0.05, 0.05]]
+                    [
+                        [-0.05, 0.00, 0.05, 0.00],
+                        [0.30, 0.05, -0.15, -0.20],
+                        [-0.15, -0.05, 0.05, 0.15],
+                        [-0.10, 0.00, 0.05, 0.05],
+                    ]
                 } else if t3_a == 0 {
-                    [[0.40, 0.05, -0.15, -0.30], [-0.20, 0.05, 0.05, 0.10], [-0.10, -0.05, 0.05, 0.10], [-0.10, -0.05, 0.05, 0.10]]
+                    [
+                        [0.40, 0.05, -0.15, -0.30],
+                        [-0.20, 0.05, 0.05, 0.10],
+                        [-0.10, -0.05, 0.05, 0.10],
+                        [-0.10, -0.05, 0.05, 0.10],
+                    ]
                 } else {
-                    [[-0.20, 0.10, 0.05, 0.05], [0.25, -0.05, -0.05, -0.15], [0.05, -0.05, 0.00, 0.00], [-0.10, 0.00, 0.00, 0.10]]
+                    [
+                        [-0.20, 0.10, 0.05, 0.05],
+                        [0.25, -0.05, -0.05, -0.15],
+                        [0.05, -0.05, 0.00, 0.00],
+                        [-0.10, 0.00, 0.00, 0.10],
+                    ]
                 };
                 let mut out = base;
                 out[0][0] += shift;
@@ -3409,7 +3625,8 @@ mod tests {
                         q_true_t3[k0][t0][a3] = term_outcome(k0, t0, 1, 1, 1, a3);
                         for s in 0..4 {
                             for r in 0..4 {
-                                v_true_t3[k0][t0][s][r] += pi_ev_t3[a3] * q_true_t3[k0][t0][a3][s][r];
+                                v_true_t3[k0][t0][s][r] +=
+                                    pi_ev_t3[a3] * q_true_t3[k0][t0][a3][s][r];
                             }
                         }
                     }
@@ -3425,9 +3642,12 @@ mod tests {
                                 for s in 0..4 {
                                     for r in 0..4 {
                                         v_true_t2[k0][t0][s][r] += joint_p * val[s][r];
-                                        q_true_c[k0][t0][0][c1][s][r] += (pi_ev_c2[c2] * pi_ev_c3[c3]) * val[s][r];
-                                        q_true_c[k0][t0][1][c2][s][r] += (pi_ev_c1[c1] * pi_ev_c3[c3]) * val[s][r];
-                                        q_true_c[k0][t0][2][c3][s][r] += (pi_ev_c1[c1] * pi_ev_c2[c2]) * val[s][r];
+                                        q_true_c[k0][t0][0][c1][s][r] +=
+                                            (pi_ev_c2[c2] * pi_ev_c3[c3]) * val[s][r];
+                                        q_true_c[k0][t0][1][c2][s][r] +=
+                                            (pi_ev_c1[c1] * pi_ev_c3[c3]) * val[s][r];
+                                        q_true_c[k0][t0][2][c3][s][r] +=
+                                            (pi_ev_c1[c1] * pi_ev_c2[c2]) * val[s][r];
                                     }
                                 }
                             }
@@ -3443,7 +3663,10 @@ mod tests {
             }
 
             // Construct an IMPERFECT (perturbed, unconverged) Dueling Critic `\hat{Q}` centered wrt `\pi_{eval}`!
-            let make_duel_2 = |v_b: [[f32; 4]; 4], probs: [f32; 2], scale: f32| -> [[[f32; 4]; 4]; 2] {
+            let make_duel_2 = |v_b: [[f32; 4]; 4],
+                               probs: [f32; 2],
+                               scale: f32|
+             -> [[[f32; 4]; 4]; 2] {
                 let raw_d = [
                     [[0.18 * scale, -0.06 * scale, -0.04 * scale, -0.08 * scale]; 4],
                     [[-0.14 * scale, 0.08 * scale, 0.02 * scale, 0.04 * scale]; 4],
@@ -3452,7 +3675,9 @@ mod tests {
                     std::array::from_fn(|r| probs[0] * raw_d[0][s][r] + probs[1] * raw_d[1][s][r])
                 });
                 std::array::from_fn(|a| {
-                    std::array::from_fn(|s| std::array::from_fn(|r| v_b[s][r] + raw_d[a][s][r] - mean[s][r]))
+                    std::array::from_fn(|s| {
+                        std::array::from_fn(|r| v_b[s][r] + raw_d[a][s][r] - mean[s][r])
+                    })
                 })
             };
 
@@ -3497,7 +3722,10 @@ mod tests {
                                         // Kyoku 0: Seat 0 has 1 frame, Seats 1..=3 have 0 frames!
                                         let k0_ticks = [V2TableTickRecord {
                                             seat_frames: [
-                                                Some(V2TickSeatFrameRef { frame_idx: 0, is_forced: false }),
+                                                Some(V2TickSeatFrameRef {
+                                                    frame_idx: 0,
+                                                    is_forced: false,
+                                                }),
                                                 None,
                                                 None,
                                                 None,
@@ -3513,14 +3741,20 @@ mod tests {
                                             V2TableTickRecord {
                                                 seat_frames: [
                                                     None,
-                                                    Some(V2TickSeatFrameRef { frame_idx: 0, is_forced: false }),
+                                                    Some(V2TickSeatFrameRef {
+                                                        frame_idx: 0,
+                                                        is_forced: false,
+                                                    }),
                                                     None,
                                                     None,
                                                 ],
                                             },
                                             V2TableTickRecord {
                                                 seat_frames: [
-                                                    Some(V2TickSeatFrameRef { frame_idx: 0, is_forced: true }),
+                                                    Some(V2TickSeatFrameRef {
+                                                        frame_idx: 0,
+                                                        is_forced: true,
+                                                    }),
                                                     None,
                                                     None,
                                                     None,
@@ -3528,10 +3762,22 @@ mod tests {
                                             },
                                             V2TableTickRecord {
                                                 seat_frames: [
-                                                    Some(V2TickSeatFrameRef { frame_idx: 1, is_forced: true }), // passive NOOP on Seat 0 to read G_{before 2}!
-                                                    Some(V2TickSeatFrameRef { frame_idx: 1, is_forced: false }),
-                                                    Some(V2TickSeatFrameRef { frame_idx: 0, is_forced: false }),
-                                                    Some(V2TickSeatFrameRef { frame_idx: 0, is_forced: false }),
+                                                    Some(V2TickSeatFrameRef {
+                                                        frame_idx: 1,
+                                                        is_forced: true,
+                                                    }), // passive NOOP on Seat 0 to read G_{before 2}!
+                                                    Some(V2TickSeatFrameRef {
+                                                        frame_idx: 1,
+                                                        is_forced: false,
+                                                    }),
+                                                    Some(V2TickSeatFrameRef {
+                                                        frame_idx: 0,
+                                                        is_forced: false,
+                                                    }),
+                                                    Some(V2TickSeatFrameRef {
+                                                        frame_idx: 0,
+                                                        is_forced: false,
+                                                    }),
                                                 ],
                                             },
                                         ];
@@ -3543,13 +3789,17 @@ mod tests {
                                             rotate_abs_g16_to_rel(&q_t0[t0], 1, 4),
                                             rotate_abs_g16_to_rel(&q_c1[c1], 1, 4),
                                         ];
-                                        let mut s1_ev_lp = vec![pi_ev_t0[t0].ln(), pi_ev_c1[c1].ln()];
+                                        let mut s1_ev_lp =
+                                            vec![pi_ev_t0[t0].ln(), pi_ev_c1[c1].ln()];
                                         let mut s1_bh_lp = vec![p_t0[t0].ln(), p_c1[c1].ln()];
                                         if all_pass {
                                             k1_ticks.push(V2TableTickRecord {
                                                 seat_frames: [
                                                     None,
-                                                    Some(V2TickSeatFrameRef { frame_idx: 2, is_forced: false }),
+                                                    Some(V2TickSeatFrameRef {
+                                                        frame_idx: 2,
+                                                        is_forced: false,
+                                                    }),
                                                     None,
                                                     None,
                                                 ],
@@ -3637,21 +3887,50 @@ mod tests {
                                             is_off_policy,
                                         );
 
-                                        let y_k0_abs = rotate_rel_g16_to_abs(&out[0].seat_target_g16[0][0], 0, 4);
-                                        let y_t0_abs = rotate_rel_g16_to_abs(&out[1].seat_target_g16[1][0], 1, 4);
-                                        let y_c1_abs = rotate_rel_g16_to_abs(&out[1].seat_target_g16[1][1], 1, 4);
-                                        let y_c2_abs = rotate_rel_g16_to_abs(&out[1].seat_target_g16[2][0], 2, 4);
-                                        let y_c3_abs = rotate_rel_g16_to_abs(&out[1].seat_target_g16[3][0], 3, 4);
-                                        let gbef2_abs = rotate_rel_g16_to_abs(&out[1].seat_target_g16[0][1], 0, 4);
+                                        let y_k0_abs = rotate_rel_g16_to_abs(
+                                            &out[0].seat_target_g16[0][0],
+                                            0,
+                                            4,
+                                        );
+                                        let y_t0_abs = rotate_rel_g16_to_abs(
+                                            &out[1].seat_target_g16[1][0],
+                                            1,
+                                            4,
+                                        );
+                                        let y_c1_abs = rotate_rel_g16_to_abs(
+                                            &out[1].seat_target_g16[1][1],
+                                            1,
+                                            4,
+                                        );
+                                        let y_c2_abs = rotate_rel_g16_to_abs(
+                                            &out[1].seat_target_g16[2][0],
+                                            2,
+                                            4,
+                                        );
+                                        let y_c3_abs = rotate_rel_g16_to_abs(
+                                            &out[1].seat_target_g16[3][0],
+                                            3,
+                                            4,
+                                        );
+                                        let gbef2_abs = rotate_rel_g16_to_abs(
+                                            &out[1].seat_target_g16[0][1],
+                                            0,
+                                            4,
+                                        );
 
                                         for s in 0..4 {
                                             for r in 0..4 {
-                                                exp_y_k0[k0][s][r] += (p_t0[t0] * w_claims) * y_k0_abs[s][r];
+                                                exp_y_k0[k0][s][r] +=
+                                                    (p_t0[t0] * w_claims) * y_k0_abs[s][r];
                                                 exp_y_t0[k0][t0][s][r] += w_claims * y_t0_abs[s][r];
-                                                exp_gbef_t2[k0][t0][s][r] += w_claims * gbef2_abs[s][r];
-                                                exp_y_c[k0][t0][0][c1][s][r] += (p_c2[c2] * p_c3[c3] * w_t3) * y_c1_abs[s][r];
-                                                exp_y_c[k0][t0][1][c2][s][r] += (p_c1[c1] * p_c3[c3] * w_t3) * y_c2_abs[s][r];
-                                                exp_y_c[k0][t0][2][c3][s][r] += (p_c1[c1] * p_c2[c2] * w_t3) * y_c3_abs[s][r];
+                                                exp_gbef_t2[k0][t0][s][r] +=
+                                                    w_claims * gbef2_abs[s][r];
+                                                exp_y_c[k0][t0][0][c1][s][r] +=
+                                                    (p_c2[c2] * p_c3[c3] * w_t3) * y_c1_abs[s][r];
+                                                exp_y_c[k0][t0][1][c2][s][r] +=
+                                                    (p_c1[c1] * p_c3[c3] * w_t3) * y_c2_abs[s][r];
+                                                exp_y_c[k0][t0][2][c3][s][r] +=
+                                                    (p_c1[c1] * p_c2[c2] * w_t3) * y_c3_abs[s][r];
                                             }
                                         }
                                     }
@@ -3684,7 +3963,10 @@ mod tests {
                             for cl in 0..3 {
                                 for act in 0..2 {
                                     assert!(
-                                        (on_c[k0][t0][cl][act][s][r] - q_true_c[k0][t0][cl][act][s][r]).abs() < 1e-5,
+                                        (on_c[k0][t0][cl][act][s][r]
+                                            - q_true_c[k0][t0][cl][act][s][r])
+                                            .abs()
+                                            < 1e-5,
                                         "On-policy simultaneous-claim (Ron>Pon>Chi) bias at cl={cl} act={act}: {} vs {}",
                                         on_c[k0][t0][cl][act][s][r],
                                         q_true_c[k0][t0][cl][act][s][r]
@@ -3712,21 +3994,24 @@ mod tests {
                         for r in 0..4 {
                             // Seat 3 Ron (`cl = 2, act = 0`)
                             assert!(
-                                (off_c[k0][t0][2][0][s][r] - q_true_c[k0][t0][2][0][s][r]).abs() < 1e-5,
+                                (off_c[k0][t0][2][0][s][r] - q_true_c[k0][t0][2][0][s][r]).abs()
+                                    < 1e-5,
                                 "Off-policy doubly-robust Seat 3 Ron mismatch: {} vs {}",
                                 off_c[k0][t0][2][0][s][r],
                                 q_true_c[k0][t0][2][0][s][r]
                             );
                             // Seat 2 Pon (`cl = 1, act = 0`, overridden when Seat 3 Rons under \pi_{eval}!)
                             assert!(
-                                (off_c[k0][t0][1][0][s][r] - q_true_c[k0][t0][1][0][s][r]).abs() < 1e-5,
+                                (off_c[k0][t0][1][0][s][r] - q_true_c[k0][t0][1][0][s][r]).abs()
+                                    < 1e-5,
                                 "Off-policy doubly-robust Seat 2 Pon (Ron>Pon override) mismatch: {} vs {}",
                                 off_c[k0][t0][1][0][s][r],
                                 q_true_c[k0][t0][1][0][s][r]
                             );
                             // Seat 1 Chi (`cl = 0, act = 0`, overridden when Seat 3 Rons OR Seat 2 Pons under \pi_{eval}!)
                             assert!(
-                                (off_c[k0][t0][0][0][s][r] - q_true_c[k0][t0][0][0][s][r]).abs() < 1e-5,
+                                (off_c[k0][t0][0][0][s][r] - q_true_c[k0][t0][0][0][s][r]).abs()
+                                    < 1e-5,
                                 "Off-policy doubly-robust Seat 1 Chi (Ron>Pon>Chi override) mismatch: {} vs {}",
                                 off_c[k0][t0][0][0][s][r],
                                 q_true_c[k0][t0][0][0][s][r]
@@ -3780,9 +4065,7 @@ mod tests {
         // Build `16` synthetic seat-kyoku sequences mixing short `8`-frame kyokus and full `96`-frame kyokus
         // under `M-League` (`\Delta w != 0`) & `OpenSkill` (`\Delta w != 0`), PLUS `20` scoreboard samples
         // (`B_tbl = 20 > B = 16`, simulating a Turn-1 Tenhou/Kyuushu kyoku with `0`-frame idle seats)!
-        let seq_lengths: [usize; 16] = [
-            8, 96, 8, 96, 12, 8, 96, 16, 8, 96, 8, 24, 96, 8, 12, 96,
-        ];
+        let seq_lengths: [usize; 16] = [8, 96, 8, 96, 12, 8, 96, 16, 8, 96, 8, 24, 96, 8, 12, 96];
         struct RawSeqItem {
             frames: Vec<V2EntityObs>,
             oras: Vec<V2OracleObs>,
@@ -3797,9 +4080,14 @@ mod tests {
             tilde_advs: Vec<f32>,
         }
 
-        let eval_eng =
-            TrainEngine::new(&init_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
-                .unwrap();
+        let eval_eng = TrainEngine::new(
+            &init_w,
+            OptimGroupConfig::online_rl(),
+            use_cuda,
+            false,
+            false,
+        )
+        .unwrap();
 
         let mut items: Vec<RawSeqItem> = Vec::with_capacity(16);
         for (si, &slen) in seq_lengths.iter().enumerate() {
@@ -3905,7 +4193,9 @@ mod tests {
             all_tbl_term.push([0.40, 0.10, -0.20, -0.30]);
         }
 
-        let pack_subset = |sub: &[&RawSeqItem], tbl_range: std::ops::Range<usize>| -> V2SeqTrainMicroBatch {
+        let pack_subset = |sub: &[&RawSeqItem],
+                           tbl_range: std::ops::Range<usize>|
+         -> V2SeqTrainMicroBatch {
             let b = sub.len();
             let t_max = sub.iter().map(|s| s.frames.len()).max().unwrap_or(1);
             let bt = b * t_max;
@@ -3954,8 +4244,7 @@ mod tests {
                             .copy_from_slice(&item.frames[ti].cont[ent]);
                     }
                     alphas_f32[idx] = item.frames[ti].alpha;
-                    legal_masks_u64[idx * 11..(idx + 1) * 11]
-                        .copy_from_slice(&item.masks[ti].0);
+                    legal_masks_u64[idx * 11..(idx + 1) * 11].copy_from_slice(&item.masks[ti].0);
                     executed_actions[idx] = item.acts[ti];
                     target_g16[idx * 16..(idx + 1) * 16].copy_from_slice(&item.g16);
                     ora_sp[idx * V2_ORACLE_SPATIAL_FLOATS..(idx + 1) * V2_ORACLE_SPATIAL_FLOATS]
@@ -4030,12 +4319,22 @@ mod tests {
 
         // Part A: Checkpointed vs Uncheckpointed all-200+-tensor autograd parity under `M-League` (`\Delta w != 0`)
         {
-            let e_ckpt =
-                TrainEngine::new(&init_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
-                    .unwrap();
-            let e_nockpt =
-                TrainEngine::new(&init_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
-                    .unwrap();
+            let e_ckpt = TrainEngine::new(
+                &init_w,
+                OptimGroupConfig::online_rl(),
+                use_cuda,
+                false,
+                false,
+            )
+            .unwrap();
+            let e_nockpt = TrainEngine::new(
+                &init_w,
+                OptimGroupConfig::online_rl(),
+                use_cuda,
+                false,
+                false,
+            )
+            .unwrap();
             e_ckpt.v2_zero_grad();
             let _ = e_ckpt.v2_accum_seq_microbatch_with_ckpt(
                 &mbs_8[0],
@@ -4093,21 +4392,46 @@ mod tests {
 
         // Part B: Cross-microbatch (`mb=8`, `mb=14`, 2-engine `v2_add_grads_from`, single unsplit) parity `< 1e-5`
         // across ALL 4 `V2TrainMode`s (`JointSl`, `ActorOnly`, `CriticWithPubAux`, `CriticOnlyNoAux`)!
-        let eng_single =
-            TrainEngine::new(&init_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
-                .unwrap();
-        let eng_mb8 =
-            TrainEngine::new(&init_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
-                .unwrap();
-        let eng_mb14 =
-            TrainEngine::new(&init_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
-                .unwrap();
-        let eng_dp0 =
-            TrainEngine::new(&init_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
-                .unwrap();
-        let eng_dp1 =
-            TrainEngine::new(&init_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
-                .unwrap();
+        let eng_single = TrainEngine::new(
+            &init_w,
+            OptimGroupConfig::online_rl(),
+            use_cuda,
+            false,
+            false,
+        )
+        .unwrap();
+        let eng_mb8 = TrainEngine::new(
+            &init_w,
+            OptimGroupConfig::online_rl(),
+            use_cuda,
+            false,
+            false,
+        )
+        .unwrap();
+        let eng_mb14 = TrainEngine::new(
+            &init_w,
+            OptimGroupConfig::online_rl(),
+            use_cuda,
+            false,
+            false,
+        )
+        .unwrap();
+        let eng_dp0 = TrainEngine::new(
+            &init_w,
+            OptimGroupConfig::online_rl(),
+            use_cuda,
+            false,
+            false,
+        )
+        .unwrap();
+        let eng_dp1 = TrainEngine::new(
+            &init_w,
+            OptimGroupConfig::online_rl(),
+            use_cuda,
+            false,
+            false,
+        )
+        .unwrap();
 
         for mode in [
             V2TrainMode::JointSl,
@@ -4116,35 +4440,35 @@ mod tests {
             V2TrainMode::CriticOnlyNoAux,
         ] {
             eng_single.v2_zero_grad();
-            let m_single = eng_single.v2_accum_seq_microbatch(
-                &mb_single, mode, denoms, 0.10, 1.25, 0.02, 1.0, 0.25,
-            );
+            let m_single = eng_single
+                .v2_accum_seq_microbatch(&mb_single, mode, denoms, 0.10, 1.25, 0.02, 1.0, 0.25);
 
             eng_mb8.v2_zero_grad();
             let mut m_8 = V2TrainMetrics::default();
             for mb in &mbs_8 {
-                m_8.add_assign_micro(&eng_mb8.v2_accum_seq_microbatch(
-                    mb, mode, denoms, 0.10, 1.25, 0.02, 1.0, 0.25,
-                ));
+                m_8.add_assign_micro(
+                    &eng_mb8.v2_accum_seq_microbatch(mb, mode, denoms, 0.10, 1.25, 0.02, 1.0, 0.25),
+                );
             }
 
             eng_mb14.v2_zero_grad();
             let mut m_14 = V2TrainMetrics::default();
             for mb in &mbs_14 {
-                m_14.add_assign_micro(&eng_mb14.v2_accum_seq_microbatch(
-                    mb, mode, denoms, 0.10, 1.25, 0.02, 1.0, 0.25,
-                ));
+                m_14.add_assign_micro(
+                    &eng_mb14
+                        .v2_accum_seq_microbatch(mb, mode, denoms, 0.10, 1.25, 0.02, 1.0, 0.25),
+                );
             }
 
             eng_dp0.v2_zero_grad();
             eng_dp1.v2_sync_weights_from(&eng_dp0);
             eng_dp1.v2_zero_grad();
-            let mut m_dp = eng_dp0.v2_accum_seq_microbatch(
-                &mbs_8[0], mode, denoms, 0.10, 1.25, 0.02, 1.0, 0.25,
+            let mut m_dp = eng_dp0
+                .v2_accum_seq_microbatch(&mbs_8[0], mode, denoms, 0.10, 1.25, 0.02, 1.0, 0.25);
+            m_dp.add_assign_micro(
+                &eng_dp1
+                    .v2_accum_seq_microbatch(&mbs_8[1], mode, denoms, 0.10, 1.25, 0.02, 1.0, 0.25),
             );
-            m_dp.add_assign_micro(&eng_dp1.v2_accum_seq_microbatch(
-                &mbs_8[1], mode, denoms, 0.10, 1.25, 0.02, 1.0, 0.25,
-            ));
             eng_dp0.v2_add_grads_from(&eng_dp1);
 
             for (lbl, m_other) in [("mb=8", m_8), ("mb=14", m_14), ("2-engine-dp", m_dp)] {
@@ -4222,12 +4546,22 @@ mod tests {
                 max_grad_norm: 0.05, // force active gradient clipping on both groups!
                 ..V2MuonAdamwConfig::stage1_sl(1.5e-3)
             };
-            let e_q1 =
-                TrainEngine::new(&init_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
-                    .unwrap();
-            let e_q100 =
-                TrainEngine::new(&init_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
-                    .unwrap();
+            let e_q1 = TrainEngine::new(
+                &init_w,
+                OptimGroupConfig::online_rl(),
+                use_cuda,
+                false,
+                false,
+            )
+            .unwrap();
+            let e_q100 = TrainEngine::new(
+                &init_w,
+                OptimGroupConfig::online_rl(),
+                use_cuda,
+                false,
+                false,
+            )
+            .unwrap();
             e_q1.v2_zero_grad();
             let m_q1 = e_q1.v2_accum_seq_microbatch(
                 &mbs_8[0],
@@ -4282,9 +4616,14 @@ mod tests {
         let tmp = unique_test_dir("gate4_cuda_ckpt_and_16step_locks");
         {
             let sl_opt = V2MuonAdamwConfig::stage1_sl(1.5e-3);
-            let e_cont =
-                TrainEngine::new(&init_w, OptimGroupConfig::online_rl(), use_cuda, true, false)
-                    .unwrap();
+            let e_cont = TrainEngine::new(
+                &init_w,
+                OptimGroupConfig::online_rl(),
+                use_cuda,
+                true,
+                false,
+            )
+            .unwrap();
             e_cont.v2_zero_grad();
             let m1 = e_cont.v2_accum_seq_microbatch(
                 &mbs_8[0],
@@ -4312,8 +4651,12 @@ mod tests {
                 false,
             )
             .unwrap();
-            e_res_sl.import_ema_weights(&loaded_step.ema_weights).unwrap();
-            e_res_sl.import_optimizer_state(&loaded_step.optim_state).unwrap();
+            e_res_sl
+                .import_ema_weights(&loaded_step.ema_weights)
+                .unwrap();
+            e_res_sl
+                .import_optimizer_state(&loaded_step.optim_state)
+                .unwrap();
 
             let rl_dir = tmp.join("rl_ckpt");
             let dummy_anchor = std::sync::Arc::new(
@@ -4324,10 +4667,8 @@ mod tests {
                 )
                 .unwrap(),
             );
-            let dummy_league = janri_arena::OpponentLeague::new(
-                2,
-                janri_arena::SeatAssignmentConfig::default(),
-            );
+            let dummy_league =
+                janri_arena::OpponentLeague::new(2, janri_arena::SeatAssignmentConfig::default());
             let ema_now = e_cont.export_ema_weights();
             save_rl_checkpoint(
                 &rl_dir,
@@ -4360,7 +4701,9 @@ mod tests {
             )
             .unwrap();
             e_res_rl.import_ema_weights(&loaded_rl.ema_weights).unwrap();
-            e_res_rl.import_optimizer_state(&loaded_rl.optim_state).unwrap();
+            e_res_rl
+                .import_optimizer_state(&loaded_rl.optim_state)
+                .unwrap();
 
             for e in [&e_cont, &e_res_sl, &e_res_rl] {
                 e.v2_zero_grad();
@@ -4469,8 +4812,7 @@ mod tests {
             assert_eq!(rep_sc.vrpo_rl_epochs_run, 1);
             assert!(rep_sc.last_pre_step1_q_oracle_hash.is_some());
             assert_eq!(
-                rep_sc.last_pre_step1_q_oracle_hash,
-                rep_sc.last_post_step1_q_oracle_hash,
+                rep_sc.last_pre_step1_q_oracle_hash, rep_sc.last_post_step1_q_oracle_hash,
                 "Gate 4 state lock failed: Q_oracle mutated during Step 1 Actor update!"
             );
             assert!(
@@ -4693,7 +5035,8 @@ mod tests {
         for step in 0..300usize {
             let ev = eng.v2_eval_sequences_no_grad(&eval_2states);
             let p_def_row = &ev.old_probs[0..janri_core::NUM_V2_ACTIONS];
-            let p_bg_row = &ev.old_probs[janri_core::NUM_V2_ACTIONS..2 * janri_core::NUM_V2_ACTIONS];
+            let p_bg_row =
+                &ev.old_probs[janri_core::NUM_V2_ACTIONS..2 * janri_core::NUM_V2_ACTIONS];
 
             let pi_d = [p_def_row[0], p_def_row[1], p_def_row[2]];
             let lp_d = [
@@ -4747,7 +5090,11 @@ mod tests {
 
             // 2) `57,344` background frames (`zero-mean`, `\sigma_{bg} = 4.0 pt_7d`)
             for global_fi in N_DEFENSE..N_EPOCH {
-                raw_advs[global_fi] = if global_fi % 2 == 0 { bg_plus } else { bg_minus };
+                raw_advs[global_fi] = if global_fi % 2 == 0 {
+                    bg_plus
+                } else {
+                    bg_minus
+                };
                 if global_fi < FRAMES_GPU {
                     let chosen_bg = if rng.random::<f32>() < pi_b[0] {
                         10usize
@@ -4837,7 +5184,9 @@ mod tests {
         let mut cfg4 = ModelConfig::tiny_smoke(ModelGeneration::V2);
         cfg4.has_oracle_critic = true;
         let w4 = JanriWeights::init(cfg4, 7070);
-        let eng4 = Arc::new(InferenceEngine::new_pure_cpu(w4.clone().strip_oracle_critic()));
+        let eng4 = Arc::new(InferenceEngine::new_pure_cpu(
+            w4.clone().strip_oracle_critic(),
+        ));
         let mut league4 = OpponentLeague::new(2, SeatAssignmentConfig::v2_vrpo());
         let (games4, _) = run_v2_self_play_compact_hanchans_updating_league(
             &eng4,
@@ -4889,7 +5238,10 @@ mod tests {
             let m0 = orig.materialize_table_kyoku(0, false, false);
             let m1 = rest.materialize_table_kyoku(0, false, false);
             assert_eq!(m0.ticks, m1.ticks);
-            assert_eq!(m0.seat_kyokus[0].frames.len(), m1.seat_kyokus[0].frames.len());
+            assert_eq!(
+                m0.seat_kyokus[0].frames.len(),
+                m1.seat_kyokus[0].frames.len()
+            );
         }
 
         // Verify `max_games` truncation keeps the newest trajectories
@@ -4917,12 +5269,267 @@ mod tests {
             seat_assignment: SeatAssignmentConfig::v2_rnad(),
             use_cuda: false,
             use_bf16: false,
+            allow_pure_cpu_smoke: true,
             ..V2VrpoConfig::default()
         };
         let err = v2_vrpo::run_v2_vrpo(&bad_cfg).unwrap_err();
         assert!(
             err.to_string().contains("ModelGeneration::V2"),
             "expected explicit V2 generation rejection error, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_audit_v2_sl_ema_ramp_disjoint_elite_sampler_double_ron_bc_and_cross_dir_resume() {
+        use crate::checkpoint::prune_tail_checkpoints_outside_window;
+        use crate::v2_shard::{
+            StreamingV2KyokuSampler, V2CompactGame, V2CompactKyoku, write_v2_shard_file,
+        };
+        use janri_core::V2TableStepper;
+        use janri_core::{
+            DecisionPhase, KyokuState, MjaiEvent, SeatGameHistory, V2DecodedAction, V2TileFamily,
+            Wall,
+        };
+
+        // 1. `[HIGH-03]` SL EMA cold-start ramp formula:
+        //    - `--init-weights` warm-start: NO cold-start wipeout (`step 1` keeps exact `0.9992`)!
+        assert_eq!(compute_v2_sl_effective_ema_decay(0.9992, 1, true), 0.9992);
+        //    - From scratch (`has_init_weights = false`): `step 1` retains `10/19 > 52%`,
+        //      reaches `0.9992` before `step 1,500`, and hits full `0.9998` well before Phase 2 (`step 27,001`)!
+        let d_step1 = compute_v2_sl_effective_ema_decay(0.9992, 1, false);
+        assert!((d_step1 - 10.0 / 19.0).abs() < 1e-6);
+        assert_eq!(
+            compute_v2_sl_effective_ema_decay(0.9992, 1_500, false),
+            0.9992
+        );
+        assert_eq!(
+            compute_v2_sl_effective_ema_decay(0.9998, 27_001, false),
+            0.9998
+        );
+
+        // 2. `[HIGH-04.1]` Frame-budget micro-batch chunking bounds ultra-long 144-frame multi-claim kyoku VRAM spikes:
+        let long_lens = [144usize; 16]; // 16 * 144 = 2,304 frames > 16 * 96 = 1,536 budget
+        let ranges = v2_vrpo::bounded_seq_microbatch_ranges(long_lens.len(), |i| long_lens[i], 16);
+        assert_eq!(ranges, vec![(0, 10), (10, 16)]);
+        for &(s, e) in &ranges {
+            let max_t = long_lens[s..e].iter().copied().max().unwrap();
+            assert!((e - s) * max_t <= 16 * 96);
+        }
+
+        // 3. `[MED-04]` Disjoint `elite_pool` vs `broad_pool` in `StreamingV2KyokuSampler`:
+        //    Build a 50% elite (`year=2024, eb_pt=+2.50, w_sl=2.0`) / 50% non-elite (`year=2015, eb_pt=-1.00, w_sl=0.5`)
+        //    `.jv2shard`. Under old duplicate-insertion code, `elite_mix = 0.70` drew `0.70 + 0.30*0.50 = 85%` elite!
+        //    With disjoint pools, every 20-kyoku macro-batch draws exact `round(20 * 0.70) == 14` elite + `6` non-elite!
+        let tmp = std::env::temp_dir().join(format!(
+            "janri_audit_train_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let rules = RulesetConfig::tenhou_hanchan();
+        let make_compact_kyoku = |seed: u64| -> V2CompactKyoku {
+            let wall = Wall::from_seed_for_players(seed, 0, 4);
+            let wall_tiles = wall.raw_tiles().map(|t| t.0);
+            let mut ks = KyokuState::new_with_wall(rules, 0, 0, 0, 0, [25_000; 4], wall);
+            let mut stepper = V2TableStepper::new(&ks, [true; 4]);
+            let mut active_actions = Vec::new();
+            while ks.phase != DecisionPhase::Finished {
+                let pm = stepper.pending_v2_frames_mask();
+                let mut tick_acts: [Option<(janri_core::V2Action, bool)>; 4] = [None; 4];
+                for s in 0..4u8 {
+                    if (pm & (1u8 << s)) != 0 {
+                        let m = stepper.pending_v2_legal_mask(&ks, s);
+                        // Pick `PASS` in claim windows (last action) or first discard so all ticks stay simple & fast
+                        let act = if m.contains(janri_core::V2Action::PASS) {
+                            janri_core::V2Action::PASS
+                        } else {
+                            m.first_action().unwrap()
+                        };
+                        let forced = m.is_forced();
+                        if !forced {
+                            active_actions.push(act.0);
+                        }
+                        tick_acts[s as usize] = Some((act, forced));
+                    }
+                }
+                for (s, entry) in tick_acts.iter().enumerate() {
+                    if let Some((act, true)) = *entry {
+                        assert!(stepper.submit_v2_action(&mut ks, s as u8, act));
+                    }
+                }
+                for (s, entry) in tick_acts.iter().enumerate() {
+                    if let Some((act, false)) = *entry {
+                        assert!(stepper.submit_v2_action(&mut ks, s as u8, act));
+                    }
+                }
+            }
+            V2CompactKyoku {
+                round_wind: 0,
+                kyoku_idx: 0,
+                honba: 0,
+                kyotaku: 0,
+                start_scores: [25_000; 4],
+                post_scores: ks.scores,
+                post_kyotaku: ks.kyotaku,
+                pre_table_history: [SeatGameHistory::default(); 4],
+                wall_tiles,
+                active_actions,
+            }
+        };
+        let ck_a = make_compact_kyoku(10_001);
+        let ck_b = make_compact_kyoku(10_002);
+        let mut shard_games = Vec::with_capacity(64);
+        for i in 0..32 {
+            shard_games.push(V2CompactGame {
+                year: 2024,
+                seat_w_sl_milli: [2000; 4], // marker w_sl = 2.0 for elite
+                seat_eb_pt_centi: [250; 4], // +2.50 pt >= +1.00 pt
+                seat_valid_kyoku_mask: [1; 4],
+                final_scores: [40_000, 30_000, 20_000, 10_000],
+                final_kyotaku: 0,
+                kyokus: vec![ck_a.clone()],
+            });
+            shard_games.push(V2CompactGame {
+                year: 2015,
+                seat_w_sl_milli: [500; 4], // marker w_sl = 0.5 for non-elite
+                seat_eb_pt_centi: [-100; 4], // -1.00 pt
+                seat_valid_kyoku_mask: [1; 4],
+                final_scores: [40_000, 30_000, 20_000, 10_000],
+                final_kyotaku: 0,
+                kyokus: vec![ck_b.clone()],
+            });
+            let _ = i;
+        }
+        let shard_path = tmp.join("disjoint_pool_test.jv2shard");
+        write_v2_shard_file(&shard_path, &shard_games).unwrap();
+        let sampler = StreamingV2KyokuSampler::spawn(
+            std::slice::from_ref(&shard_path),
+            20,
+            rules,
+            false,
+            0.003,
+            0.003,
+            2019,
+            1.0,
+            0.70,
+            20261223,
+        )
+        .unwrap();
+        for _ in 0..4 {
+            let batch = sampler.next_macro_batch().unwrap();
+            assert_eq!(batch.len(), 20);
+            let elite_cnt = batch.iter().filter(|k| (k.w_sl - 2.0).abs() < 1e-4).count();
+            assert_eq!(
+                elite_cnt, 14,
+                "Disjoint Phase 2 sampler must draw exact 14/20 (70%) elite kyokus, got {elite_cnt}/20"
+            );
+        }
+        drop(sampler);
+
+        // 4. `[HIGH-06]` `--mjson-bc` replay extractor handles Double-Ron (both winners labeled `Ron`,
+        //    NOT `PASS`!) AND `Hora { pai: None }` Tsumo (`last_drawn` fallback):
+        let double_ron_lines = [
+            r#"{"type":"start_game","id":0,"names":["A","B","C","D"]}"#,
+            r#"{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"dora_marker":"1z","scores":[25000,25000,25000,25000],"tehais":[["1p","9m","9m","9p","9p","1s","1s","9s","9s","2z","5z","6z","7z"],["2p","3p","2m","3m","4m","5m","6m","7m","2s","3s","4s","3z","3z"],["2p","3p","4p","5p","6p","2s","3s","4s","6s","7s","8s","4z","4z"],["1m","1m","8m","8m","1p","1p","8p","8p","1s","9s","2z","5z","6z"]]}"#,
+            r#"{"type":"tsumo","actor":0,"pai":"7z"}"#,
+            r#"{"type":"dahai","actor":0,"pai":"1p","tsumogiri":false}"#,
+            r#"{"type":"hora","actor":1,"target":0,"pai":"1p","hora_points":1000,"scores":[23000,26000,26000,25000]}"#,
+            r#"{"type":"hora","actor":2,"target":0,"pai":"1p","hora_points":1000,"scores":[23000,26000,26000,25000]}"#,
+            r#"{"type":"end_kyoku"}"#,
+            r#"{"type":"start_kyoku","bakaze":"E","kyoku":2,"honba":0,"kyotaku":0,"oya":1,"dora_marker":"1z","scores":[23000,26000,26000,25000],"tehais":[["1m","1m","8m","8m","1p","1p","8p","8p","1s","9s","2z","5z","6z"],["2p","3p","2m","3m","4m","5m","6m","7m","2s","3s","4s","3z","3z"],["1p","9m","9m","9p","9p","1s","1s","9s","9s","2z","5z","6z","7z"],["2p","3p","4p","5p","6p","2s","3s","4s","6s","7s","8s","4z","4z"]]}"#,
+            r#"{"type":"tsumo","actor":1,"pai":"1p"}"#,
+            r#"{"type":"hora","actor":1,"target":1,"hora_points":1500,"scores":[22500,27500,25500,24500]}"#,
+            r#"{"type":"end_kyoku"}"#,
+            r#"{"type":"end_game"}"#,
+        ];
+        let mjai_evs: Vec<MjaiEvent> = double_ron_lines
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let bc_kyokus =
+            v2_vrpo::replay_mjai_events_into_v2_kyokus(&mjai_evs, rules, 1).expect("parse BC log");
+        let ron_seat1 = bc_kyokus
+            .iter()
+            .find(|k| k.kyoku_seq == 0 && k.seat == 1)
+            .unwrap();
+        let ron_seat2 = bc_kyokus
+            .iter()
+            .find(|k| k.kyoku_seq == 0 && k.seat == 2)
+            .unwrap();
+        assert!(matches!(
+            ron_seat1.frames.last().unwrap().executed_action.decode(),
+            Some(V2DecodedAction::Tile {
+                family: V2TileFamily::Ron,
+                ..
+            })
+        ));
+        assert!(
+            matches!(
+                ron_seat2.frames.last().unwrap().executed_action.decode(),
+                Some(V2DecodedAction::Tile {
+                    family: V2TileFamily::Ron,
+                    ..
+                })
+            ),
+            "Second winner in Double-Ron MUST be labeled V2TileFamily::Ron, NOT PASS!"
+        );
+        let tsumo_seat1 = bc_kyokus
+            .iter()
+            .find(|k| k.kyoku_seq == 1 && k.seat == 1)
+            .unwrap();
+        assert!(
+            matches!(
+                tsumo_seat1.frames.last().unwrap().executed_action.decode(),
+                Some(V2DecodedAction::Tile {
+                    family: V2TileFamily::Tsumo,
+                    ..
+                })
+            ),
+            "Hora with omitted pai=None MUST fall back to last_drawn and label V2TileFamily::Tsumo!"
+        );
+
+        // 5. `[MED-02]` Premature `tail_epoch_*.safetensors` pruning & `[MED-07.2]` 3P `--eval-anchor` rejection in 4P:
+        let tail_dir = tmp.join("tail_prune");
+        std::fs::create_dir_all(&tail_dir).unwrap();
+        let p40 = tail_dir.join("tail_epoch_0040.safetensors");
+        let p60 = tail_dir.join("tail_epoch_0060.safetensors");
+        std::fs::write(&p40, b"old").unwrap();
+        std::fs::write(&p60, b"keep").unwrap();
+        let mut tracked = vec![p40.clone(), p60.clone()];
+        let pruned =
+            prune_tail_checkpoints_outside_window(Some(&tail_dir), 51, 1_000, &mut tracked);
+        assert_eq!(pruned, 1);
+        assert_eq!(tracked, vec![p60.clone()]);
+        assert!(!p40.exists());
+        assert!(p60.exists());
+
+        let mut cfg3 = ModelConfig::tiny_smoke(ModelGeneration::V2);
+        cfg3.num_players = 3;
+        let anchor_3p_path = tmp.join("anchor_3p.safetensors");
+        JanriWeights::init(cfg3, 123)
+            .save_safetensors(&anchor_3p_path, janri_nn::SafetensorsDtype::F32, false)
+            .unwrap();
+        let bad_4p_vrpo = V2VrpoConfig {
+            model_config: ModelConfig::tiny_smoke(ModelGeneration::V2),
+            eval_anchor_path: Some(anchor_3p_path),
+            output_path: tmp.join("out_bad.safetensors"),
+            epochs: 1,
+            games_per_epoch: 1,
+            use_cuda: false,
+            use_bf16: false,
+            allow_pure_cpu_smoke: true,
+            ..V2VrpoConfig::default()
+        };
+        let anchor_err = v2_vrpo::run_v2_vrpo(&bad_4p_vrpo).unwrap_err();
+        assert!(
+            anchor_err.to_string().contains("Sanma"),
+            "4P VRPO must reject 3P Sanma --eval-anchor, got: {anchor_err}"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

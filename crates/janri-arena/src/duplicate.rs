@@ -2650,7 +2650,8 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                     );
                     chosen_v2_by_tbl[r.table_idx][r.seat as usize] = Some(act);
                 } else {
-                    chosen_v2_by_tbl[r.table_idx][r.seat as usize] = Some(out.greedy_action(r.mask));
+                    chosen_v2_by_tbl[r.table_idx][r.seat as usize] =
+                        Some(out.greedy_action(r.mask));
                 }
             }
         }
@@ -2737,7 +2738,6 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
             });
     }
 
-    ring_pool.release_slot(base_eng, aivat_v2_slot);
     finished_tables.sort_by_key(|t| t.flat_idx);
 
     // Batch-evaluate 13-tile N-hand rotation AIVAT across all finished duplicate games!
@@ -2817,6 +2817,7 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
             start = end;
         }
     }
+    ring_pool.release_slot(base_eng, aivat_v2_slot);
 
     finished_tables
         .into_iter()

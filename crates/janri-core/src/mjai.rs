@@ -491,6 +491,11 @@ impl KyokuState {
 
     /// Incrementally advance `KyokuState` on an incoming `MjaiEvent` in live `mjai` Bot,
     /// `riichi.dev` WebSocket client, or omniscient game Reviewer mode.
+    ///
+    /// Note for omniscient no-wall (`wall.is_none()`) callers: `Dahai` opens `DecisionPhase::Claim`
+    /// only when at least one known opponent hand has a legal claim (`!m.is_forced()`). Callers
+    /// extracting V2 claim-window frames (`LiveMjaiSession` / `evaluate_game_review`) should defer
+    /// `Dahai` resolution or drive `V2TableStepper` so claim-window frames align 1:1 with training.
     pub fn apply_live_mjai_event(&mut self, ev: &MjaiEvent) -> Result<()> {
         let p_u8 = self.rules.active_players() as u8;
         match ev {
@@ -501,6 +506,10 @@ impl KyokuState {
                 }
                 self.auto_pass_pending_claims();
                 self.live_remaining = self.live_remaining.saturating_sub(1);
+                let act_usize = *actor as usize;
+                if !self.players[act_usize].is_riichi && !self.players[act_usize].reach_declared {
+                    self.players[act_usize].furiten.temp_furiten = false;
+                }
                 self.phase = DecisionPhase::SelfTurn { actor: *actor };
                 match Tile34::parse_mjai(pai) {
                     Some(MjaiTile::Known { tile, is_aka }) => {

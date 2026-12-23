@@ -317,14 +317,10 @@ pub fn permute_v2_oracle_obs_s3(obs: &V2OracleObs, suit_perm: [usize; 3]) -> V2O
 #[allow(clippy::needless_range_loop)]
 mod tests {
     use super::*;
-    use crate::symmetry::{
-        S2_SANMA_PERMUTATIONS, S3_SUIT_PERMUTATIONS, permute_tile34,
-    };
+    use crate::symmetry::{S2_SANMA_PERMUTATIONS, S3_SUIT_PERMUTATIONS, permute_tile34};
     use crate::v2_obs::V2EntityObs;
     use janri_core::{DiscardRecord, GameState, PlayerState, RankWeights, RulesetConfig, meld};
-    use janri_shanten::{
-        DISTANCE_ABSENT, MeldKind, Tile34,
-    };
+    use janri_shanten::{DISTANCE_ABSENT, MeldKind, Tile34};
 
     #[test]
     fn test_v2_oracle_dp_monotonicity_karaten_filter_wall_non_spoiler_and_shared_dp() {
@@ -346,7 +342,8 @@ mod tests {
             hand: HandCounts::from_tenhou_str("23p456789s556z").unwrap(),
             ..Default::default()
         };
-        p1.melds.push(meld::make_meld(MeldKind::Chi, Tile34(0), 0, Some(0)));
+        p1.melds
+            .push(meld::make_meld(MeldKind::Chi, Tile34(0), 0, Some(0)));
 
         // Seat 2 (`opp_idx = 1`): 13-tile Tenpai hand `23m 234p 345s 22233z` waiting on `1m` & `4m`!
         // We will put ALL 4 copies of `1m` dead on the table (`1` in p1's Chi + `3` uncalled discards by p3),
@@ -412,7 +409,10 @@ mod tests {
             );
             assert_eq!(e_standalone.cells, e_shared.cells);
             assert_eq!(e_standalone.cont, e_shared.cont);
-            assert_eq!(e_standalone.cont[38][14], 0.0, "rc[14] must be 0.0 at alpha=0.003");
+            assert_eq!(
+                e_standalone.cont[38][14], 0.0,
+                "rc[14] must be 0.0 at alpha=0.003"
+            );
 
             let view_a = V2OracleHandsView::from_kyoku(&ks, s);
             let view_b = V2OracleHandsView::from_kyoku_with_dead_counts(&ks, s, dead);
@@ -426,7 +426,10 @@ mod tests {
                     &dists[(h + 3) % 4],
                 ],
             );
-            assert_eq!(o_standalone, o_shared, "shared-DP V2OracleObs must be bit-identical");
+            assert_eq!(
+                o_standalone, o_shared,
+                "shared-DP V2OracleObs must be bit-identical"
+            );
         }
 
         // Check DP raw codes & monotonic proximity chain from Hero = Seat 0's perspective:
@@ -498,19 +501,29 @@ mod tests {
         // Karaten filter check on Seat 2 (`opp_idx = 1`):
         // `1m` (`t = 0`, 4 copies publicly dead!) must have `0.0` live wait and `0.0` deal-in danger even though Hero holds `1m` (hypothetical) & `4m`;
         // `4m` (`t = 3`, live!) has `> 0.0` live wait and `1.0` direct deal-in danger!
-        assert_eq!(get_sp(&ora0, 1, 6, 0), 0.0, "4-dead karaten wait must be 0.0");
+        assert_eq!(
+            get_sp(&ora0, 1, 6, 0),
+            0.0,
+            "4-dead karaten wait must be 0.0"
+        );
         assert_eq!(
             get_sp(&ora0, 1, 7, 0),
             0.0,
             "4-dead karaten deal-in danger must be 0.0"
         );
         assert!(get_sp(&ora0, 1, 6, 3) > 0.0);
-        assert_eq!(get_sp(&ora0, 1, 7, 3), 1.0, "live 4m held by hero must be 1.0 danger");
+        assert_eq!(
+            get_sp(&ora0, 1, 7, 3),
+            1.0,
+            "live 4m held by hero must be 1.0 danger"
+        );
 
         // Now mark Seat 2 as having previously discarded `1m` (karaten discard-furiten!):
         // Even though `1m` is 4-dead, official rules make Seat 2 furiten, locking out Ron danger on live `4m`!
         let mut ks_karaten_fur = ks.clone();
-        ks_karaten_fur.players[2].furiten.record_own_discard(Tile34(0));
+        ks_karaten_fur.players[2]
+            .furiten
+            .record_own_discard(Tile34(0));
         let ora0_fur = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks_karaten_fur, 0));
         assert_eq!(
             ora0_fur.global[24 + 5],
@@ -589,7 +602,8 @@ mod tests {
             hand: HandCounts::from_tenhou_str("406789m2234z").unwrap(),
             ..Default::default()
         };
-        p1.melds.push(meld::make_meld(MeldKind::Chi, Tile34(0), 0, Some(0)));
+        p1.melds
+            .push(meld::make_meld(MeldKind::Chi, Tile34(0), 0, Some(0)));
         let mut p2 = PlayerState {
             hand: HandCounts::from_tenhou_str("23m234067p345s33z").unwrap(),
             ..Default::default()
@@ -617,7 +631,10 @@ mod tests {
                 let oa = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks4, hero));
                 let ob = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks4_p, hero));
                 let oa_p = permute_v2_oracle_obs_s3(&oa, perm);
-                assert_eq!(oa_p, ob, "4P V2OracleObs failed S_3 equivariance for perm={perm:?} hero={hero}");
+                assert_eq!(
+                    oa_p, ob,
+                    "4P V2OracleObs failed S_3 equivariance for perm={perm:?} hero={hero}"
+                );
             }
         }
 
@@ -638,7 +655,8 @@ mod tests {
             kita_count: 2,
             ..Default::default()
         };
-        sp2.melds.push(meld::make_meld(MeldKind::Pon, Tile34(9 + 7), 0, Some(0)));
+        sp2.melds
+            .push(meld::make_meld(MeldKind::Pon, Tile34(9 + 7), 0, Some(0)));
         let ks3 = KyokuState::new_from_stream(
             RulesetConfig::tenhou_sanma_hanchan(),
             1,
@@ -657,7 +675,10 @@ mod tests {
                 let oa = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks3, hero));
                 let ob = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks3_p, hero));
                 let oa_p = permute_v2_oracle_obs_s3(&oa, perm);
-                assert_eq!(oa_p, ob, "3P Sanma V2OracleObs failed S_2 equivariance for perm={perm:?} hero={hero}");
+                assert_eq!(
+                    oa_p, ob,
+                    "3P Sanma V2OracleObs failed S_2 equivariance for perm={perm:?} hero={hero}"
+                );
 
                 // Dummy 3rd opponent (`opp_idx = 2`, channels `48..72` and globals `48..72`) strictly `0.0`!
                 assert!(oa.spatial[48 * 34..72 * 34].iter().all(|&v| v == 0.0));

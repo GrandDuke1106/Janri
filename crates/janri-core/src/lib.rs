@@ -748,4 +748,91 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_audit_dama_draw_clears_temp_furiten_majsoul_suukantsu_pao_and_dora_cap() {
+        // 1. `[MED-05.2]` Mahjong Soul 4P & 3P presets disable `suukantsu_pao`:
+        assert!(!RulesetConfig::mahjong_soul_hanchan().suukantsu_pao);
+        assert!(!RulesetConfig::mahjong_soul_sanma_hanchan().suukantsu_pao);
+        assert!(RulesetConfig::tenhou_hanchan().suukantsu_pao);
+
+        // 2. `[HIGH-08.1]` `push_revealed_dora` enforces physical `<= 5` indicator cap:
+        let mut g_dora = GameState::new(RulesetConfig::tenhou_hanchan(), 12345);
+        for i in 0..8u8 {
+            g_dora.kyoku.push_revealed_dora(Tile34(i), false);
+        }
+        assert_eq!(g_dora.kyoku.dora_indicators.len(), 5);
+
+        // 3. `[HIGH-02]` Non-riichi dama `temp_furiten` MUST clear immediately upon own draw
+        //    (both in `GameState`/wall simulation AND in `apply_live_mjai_event`), while Riichi
+        //    permanent furiten NEVER clears on draw!
+        let mut g = GameState::new(RulesetConfig::tenhou_hanchan(), 54321);
+        // Put Seat 1 in dama tenpai waiting on `1s/4s` (`123m 456p 789s 23s 55z`), and Seat 0 discards `1s`.
+        g.kyoku.players[0].hand = HandCounts::from_tenhou_str("1199m1199p199s112z").unwrap();
+        g.kyoku.players[0].last_drawn = Some((Tile34(18), false)); // 1s
+        g.kyoku.players[1].hand = HandCounts::from_tenhou_str("123m456p23789s55z").unwrap();
+        g.kyoku.players[2].hand = HandCounts::from_tenhou_str("119m228p19s12346z").unwrap();
+        g.kyoku.players[3].hand = HandCounts::from_tenhou_str("199m288p19s23467z").unwrap();
+        g.kyoku.phase = DecisionPhase::SelfTurn { actor: 0 };
+
+        g.kyoku.players[1].hand = HandCounts::from_tenhou_str("123m456p23789s33z").unwrap(); // 33z West pair -> Pinfu!
+        assert!(
+            g.kyoku
+                .apply_action(0, Action::from_discard(Tile34(18), false))
+        );
+        assert!(g.kyoku.legal_actions(1).contains(Action::HORA));
+        // Seat 1 passes on `1s` -> `temp_furiten` becomes `true`, then turn advances to Seat 1's own draw!
+        for s in 1..4u8 {
+            if !g.kyoku.legal_actions(s).is_empty() {
+                assert!(g.kyoku.apply_action(s, Action::PASS));
+            }
+        }
+        assert_eq!(g.kyoku.phase, DecisionPhase::SelfTurn { actor: 1 });
+        assert!(
+            !g.kyoku.players[1].furiten.temp_furiten,
+            "Dama temp_furiten MUST be cleared immediately upon Seat 1's own draw (before SelfTurn obs encoding)!"
+        );
+
+        // Also verify `apply_live_mjai_event(MjaiEvent::Tsumo)` clears `temp_furiten` for dama, NOT for Riichi:
+        let mut ks_live = KyokuState::new_from_stream(
+            RulesetConfig::tenhou_hanchan(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            [25_000; 4],
+            Tile34(0),
+            [
+                PlayerState::default(),
+                PlayerState {
+                    hand: HandCounts::from_tenhou_str("123m456p23789s33z").unwrap(),
+                    ..Default::default()
+                },
+                PlayerState::default(),
+                PlayerState::default(),
+            ],
+        );
+        ks_live.players[1].furiten.temp_furiten = true;
+        ks_live
+            .apply_live_mjai_event(&MjaiEvent::Tsumo {
+                actor: 1,
+                pai: "9m".to_string(),
+            })
+            .unwrap();
+        assert!(!ks_live.players[1].furiten.temp_furiten);
+
+        ks_live.players[2].is_riichi = true;
+        ks_live.players[2].furiten.temp_furiten = true;
+        ks_live
+            .apply_live_mjai_event(&MjaiEvent::Tsumo {
+                actor: 2,
+                pai: "9p".to_string(),
+            })
+            .unwrap();
+        assert!(
+            ks_live.players[2].furiten.temp_furiten,
+            "Riichi pass-furiten must remain permanent across subsequent draws!"
+        );
+    }
 }

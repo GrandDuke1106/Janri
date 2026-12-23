@@ -940,9 +940,9 @@ impl V2CompactHanchanReplay {
             non_forced_actions.push(r.read_u16::<LittleEndian>()?);
         }
         let n_lps = r.read_u32::<LittleEndian>()? as usize;
-        if n_lps != n_acts {
+        if n_lps > n_acts {
             bail!(
-                "corrupt V2CompactHanchanReplay beh_log_probs len ({n_lps}) != non_forced_actions len ({n_acts})"
+                "corrupt V2CompactHanchanReplay beh_log_probs len ({n_lps}) > non_forced_actions len ({n_acts})"
             );
         }
         let mut beh_log_probs = Vec::with_capacity(n_lps);
@@ -1014,7 +1014,6 @@ pub fn read_v2_critic_replay_stream(r: &mut impl Read) -> Result<Vec<Arc<V2Compa
 }
 
 impl V2CompactHanchanReplay {
-
     /// Deterministically materialize any subset of seats (`seat_mask` bitmask over `0..4`) for
     /// `kyoku_idx`, optionally recording synchronous `V2TableTickRecord`s.
     ///
@@ -1881,6 +1880,16 @@ pub(crate) fn replay_compact_v2_self_play_game_hanchan(
             pkt.table_alpha
         );
     }
+    for r in 0..4 {
+        if (setup.game.rules.rank_weights.0[r] - pkt.rank_weights[r]).abs() > 1e-4 {
+            bail!(
+                "CompactV2SelfPlayGame rank_weights mismatch on game_idx={}: expected {:?}, got {:?}",
+                pkt.game_idx,
+                setup.game.rules.rank_weights.0,
+                pkt.rank_weights
+            );
+        }
+    }
 
     let p_cnt = setup.game.rules.active_players();
     let p_u8 = setup.game.rules.num_players;
@@ -1897,6 +1906,9 @@ pub(crate) fn replay_compact_v2_self_play_game_hanchan(
     });
 
     let mut game = setup.game;
+    let wire_rw = janri_core::RankWeights(pkt.rank_weights);
+    game.rules.rank_weights = wire_rw;
+    game.kyoku.rules.rank_weights = wire_rw;
     let mut stepper = V2TableStepper::new(&game.kyoku, is_v2_seat);
     let mut kyoku_idx_cursor = 0usize;
     let mut act_cursor = 0usize;

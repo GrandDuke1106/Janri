@@ -1039,6 +1039,7 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
                 policy_entropy: Some(final_metrics.policy_entropy),
                 clip_fraction: Some(final_metrics.clip_fraction),
                 grad_norm: final_metrics.grad_norm,
+                critic_grad_norm: None,
                 top1_acc: None,
                 val_policy_loss: None,
                 learner_elo: Some(league.learner_elo()),

@@ -410,7 +410,8 @@ impl Drop for V2EphemeralSlotLease<'_> {
     fn drop(&mut self) {
         match self.engine {
             InferenceEngine::PureCpu(e) => {
-                e.write().v2_free_ephemeral_slots(self.base_slot, self.count);
+                e.write()
+                    .v2_free_ephemeral_slots(self.base_slot, self.count);
             }
             #[cfg(feature = "libtorch")]
             InferenceEngine::Torch(_) => {}
@@ -2049,6 +2050,16 @@ mod tests {
                     assert_eq!(&t3.data[32..48], &[0.0; 16]);
                     assert_eq!(&t3.data[48..64], &t4.data[48..64]);
                 }
+                name if name.contains(".cond_gb.")
+                    || name.contains(".output_cond_gb.")
+                    || name.contains(".out_cond_gb.") =>
+                {
+                    assert!(
+                        t3.data.iter().all(|&v| v == 0.0),
+                        "AdaRMSNorm(Δw) gate {} must be reset to zero on 4P->3P transfer",
+                        t3.name
+                    );
+                }
                 _ => assert_eq!(
                     t3.data, t4.data,
                     "non-KITA tensor {} must be bit-identical",
@@ -2061,6 +2072,12 @@ mod tests {
         assert!(!w_3p.adapt_4p_to_3p_sanma().unwrap());
         assert_eq!(w_3p.get("ftt.readout.global.bias").unwrap().data[2], 3.25);
         w_3p.get_mut("ftt.readout.global.bias").unwrap().data[2] = 2.5;
+        // Re-populate non-zero `cond_gb` weights on the 3P model so Section 3 exercises active `AdaRMSNorm(Δw)` S_2 equivariance too!
+        for (t4, t3) in w_4p.tensors.iter().zip(w_3p.tensors.iter_mut()) {
+            if t3.name.contains("cond_gb.") {
+                t3.data.copy_from_slice(&t4.data);
+            }
+        }
 
         // 3. End-to-end `$S_2$` (`perm = [0, 2, 1]`, Manzu fixed, Pinzu <-> Souzu) hard equivariance (`< 1e-5`)
         //    across multi-step `V2RingHistory`, `V2RingProbe`, `684` actions (including `682: KITA` and Robbing Kita!),
@@ -2144,14 +2161,20 @@ mod tests {
             let out = engine.v2_forward_with_ring(&mut ring_ref, &obs, Some(&ora), mask, rw, true);
 
             // Gate 2 Sanma active-[0..3] zero-sum and `rank = 3` / `rel = 3` strict 0.0 assertions!
-            assert_eq!(out.v_dp[3], 0.0, "Sanma pub_value rank=3 must be strictly 0.0");
+            assert_eq!(
+                out.v_dp[3], 0.0,
+                "Sanma pub_value rank=3 must be strictly 0.0"
+            );
             assert!(out.v_dp[0..3].iter().sum::<f32>().abs() < 1e-5);
             let oq = out.oracle_q.as_ref().unwrap();
             for rel in 0..3 {
                 assert_eq!(oq.v_base[rel][3], 0.0);
                 assert!(oq.v_base[rel][0..3].iter().sum::<f32>().abs() < 1e-5);
             }
-            assert_eq!(oq.v_base[3], [0.0; 4], "Sanma dummy seat rel=3 must be strictly 0.0");
+            assert_eq!(
+                oq.v_base[3], [0.0; 4],
+                "Sanma dummy seat rel=3 must be strictly 0.0"
+            );
             for r in 0..3 {
                 let col_sum: f32 = (0..3).map(|rel| oq.v_base[rel][r]).sum();
                 assert!(col_sum.abs() < 1e-5);
@@ -2204,7 +2227,10 @@ mod tests {
         let out2_ref =
             engine.v2_probe_with_ring(&mut probe_ref, &obs2_ref, Some(&ora2_ref), mask2_ref, rw);
         let tbl_ref = engine.v2_forward_table_values(&[table_obs_of(&ks2, 0)], &[rw])[0];
-        assert_eq!(tbl_ref[3], 0.0, "Sanma TableValueHead rank=3 must be strictly 0.0");
+        assert_eq!(
+            tbl_ref[3], 0.0,
+            "Sanma TableValueHead rank=3 must be strictly 0.0"
+        );
         assert!(tbl_ref[0..3].iter().sum::<f32>().abs() < 1e-5);
 
         for perm in S2_SANMA_PERMUTATIONS {
@@ -2443,14 +2469,12 @@ mod tests {
                         );
                         for rel in 0..4 {
                             for r in 0..4 {
-                                let d_q = (ref_pool_outs[step][bi]
-                                    .oracle_q
-                                    .as_ref()
-                                    .unwrap()
-                                    .q_actions[a][rel][r]
-                                    - commit_out[bi].oracle_q.as_ref().unwrap().q_actions[a][rel]
-                                        [r])
-                                    .abs();
+                                let d_q =
+                                    (ref_pool_outs[step][bi].oracle_q.as_ref().unwrap().q_actions
+                                        [a][rel][r]
+                                        - commit_out[bi].oracle_q.as_ref().unwrap().q_actions[a]
+                                            [rel][r])
+                                        .abs();
                                 assert!(
                                     d_q < 1e-5,
                                     "Gate 2 {bname} step={step} bi={bi} action={a} rel={rel} r={r} Q_oracle parity error: {d_q}"
@@ -3106,8 +3130,14 @@ mod tests {
         cfg.has_oracle_critic = true;
         let weights = JanriWeights::init(cfg, 2_026_122_301);
         let use_cuda = TorchEngine::cuda_is_available();
-        let eng = TrainEngine::new(&weights, OptimGroupConfig::online_rl(), use_cuda, false, false)
-            .unwrap();
+        let eng = TrainEngine::new(
+            &weights,
+            OptimGroupConfig::online_rl(),
+            use_cuda,
+            false,
+            false,
+        )
+        .unwrap();
 
         // Sequence of `B = 2` trajectories, `T = 2` frames:
         // - `t = 0`: ACTIVE 2-action state (`A_legal = {0, 1}`).
@@ -3479,8 +3509,7 @@ mod tests {
         ] {
             tr_fp32.v2_zero_grad();
             tr_bf16.v2_zero_grad();
-            let mf =
-                tr_fp32.v2_accum_seq_microbatch(&mb, mode, denoms, 0.10, 1.0, 0.02, 1.0, 0.05);
+            let mf = tr_fp32.v2_accum_seq_microbatch(&mb, mode, denoms, 0.10, 1.0, 0.02, 1.0, 0.05);
             let mb16 =
                 tr_bf16.v2_accum_seq_microbatch(&mb, mode, denoms, 0.10, 1.0, 0.02, 1.0, 0.05);
             assert!(
@@ -3717,6 +3746,163 @@ mod tests {
                     "Sanma ghost entities leaked into LibTorch Q_oracle sequence path"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_audit_v2_exact_param_counts_3p_cond_zeroing_1d_fp32_bf16_rmsnorm_and_ffi_guard() {
+        // 1. `[HIGH-07]` Lock exact production `ModelConfig::v2_default()` parameter counts to `hyperparameters.md`:
+        let w_full = JanriWeights::init(ModelConfig::v2_default(), 42);
+        let w_stripped = w_full.strip_oracle_critic();
+        assert_eq!(w_full.total_parameters(), 69_839_253);
+        assert_eq!(w_stripped.total_parameters(), 48_154_545);
+
+        // 2. `[MED-08]` `adapt_4p_to_3p_sanma` MUST zero all trained `AdaRMSNorm(Δw)` gates
+        //    (`*.cond_gb.*`, `*.output_cond_gb.*`, `*.out_cond_gb.*`) to prevent 2x OOD extrapolation:
+        let mut w_4p = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 777);
+        let mut touched_gates = 0usize;
+        for pt in &mut w_4p.tensors {
+            if pt.name.contains("cond_gb.") {
+                pt.data.fill(0.42);
+                touched_gates += 1;
+            }
+        }
+        assert_eq!(touched_gates, 6);
+        w_4p.adapt_4p_to_3p_sanma().unwrap();
+        for pt in &w_4p.tensors {
+            if pt.name.contains("cond_gb.") {
+                assert!(
+                    pt.data.iter().all(|&x| x == 0.0),
+                    "adapt_4p_to_3p_sanma left non-zero AdaRMSNorm gate in '{}'",
+                    pt.name
+                );
+            }
+        }
+
+        // 3. `[MED-09.1]` `SafetensorsDtype::BF16` preserves 1D norm/bias tensors in exact lossless `FP32`:
+        let mut w_1d = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 888);
+        let exact_sub_bf16_val = 1.000_123_4_f32; // differs from 1.0 by 1.2e-4 << BF16 step 7.8e-3!
+        w_1d.get_mut("ftt.blocks.0.pre_spatial.q_norm.weight")
+            .unwrap()
+            .data[0] = exact_sub_bf16_val;
+        let bf16_bytes = w_1d
+            .to_safetensors_bytes(SafetensorsDtype::BF16, false)
+            .unwrap();
+        let w_1d_loaded = JanriWeights::load_safetensors_from_bytes(&bf16_bytes).unwrap();
+        assert_eq!(
+            w_1d_loaded
+                .get("ftt.blocks.0.pre_spatial.q_norm.weight")
+                .unwrap()
+                .data[0]
+                .to_bits(),
+            exact_sub_bf16_val.to_bits(),
+            "1D RMSNorm weight must remain lossless FP32 inside SafetensorsDtype::BF16!"
+        );
+
+        // 4. `[MED-10.1]`, `[HIGH-05]`, `[LOW-03]`, `[MED-01]` LibTorch C++ FFI regression checks:
+        #[cfg(feature = "libtorch")]
+        {
+            use janri_core::{GameState, RulesetConfig, V2Action, V2LegalMask};
+
+            let use_cuda = TorchEngine::cuda_is_available();
+            let game = GameState::new(RulesetConfig::tenhou_hanchan(), 2026);
+            let obs = V2EntityObs::encode(
+                &game.kyoku,
+                0,
+                RankWeights::TENHOU,
+                V2_DEFAULT_EVAL_ALPHA,
+                false,
+            );
+            let mut mask = V2LegalMask::EMPTY;
+            mask.set(V2Action(0));
+            mask.set(V2Action(20));
+
+            // 4a. `[MED-10.1]` Sub-BF16 perturbation (`+0.002`) in `q_norm.weight` MUST change BF16 forward logits!
+            let w_base = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 901)
+                .strip_oracle_critic();
+            let mut w_pert = w_base.clone();
+            for v in &mut w_pert
+                .get_mut("ftt.blocks.0.pre_spatial.q_norm.weight")
+                .unwrap()
+                .data
+            {
+                *v += 0.002; // 1.000 vs 1.002 both round to 1.0 in BF16 if weight_fp32 were cast to BF16 first!
+            }
+            let eng_a = InferenceEngine::from_weights(w_base.clone(), use_cuda, true).unwrap();
+            let eng_b = InferenceEngine::from_weights(w_pert.clone(), use_cuda, true).unwrap();
+            let mut ra = eng_a.v2_new_ring();
+            let mut rb = eng_b.v2_new_ring();
+            let oa =
+                eng_a.v2_forward_with_ring(&mut ra, &obs, None, mask, RankWeights::TENHOU, true);
+            let ob =
+                eng_b.v2_forward_with_ring(&mut rb, &obs, None, mask, RankWeights::TENHOU, true);
+            let max_diff = (oa.policy_logits[0] - ob.policy_logits[0])
+                .abs()
+                .max((oa.policy_logits[20] - ob.policy_logits[20]).abs());
+            assert!(
+                max_diff > 1e-6,
+                "rmsnorm_fp32 in BF16 mode quantized weight_fp32 before multiplication (max_diff={max_diff})"
+            );
+
+            // 4b. `[MED-01]` `TorchEngine::v2_sync_weights_from` MUST refresh `bf16_infer_params`!
+            let dst_te = TorchEngine::new_infer(&w_base, use_cuda, true).unwrap();
+            let mut w_big = w_base.clone();
+            for v in &mut w_big
+                .get_mut("ftt.blocks.0.post_ffn.up.weight")
+                .unwrap()
+                .data
+            {
+                *v *= -2.5;
+            }
+            let src_te = TorchEngine::new_infer(&w_big, use_cuda, true).unwrap();
+            dst_te.v2_pool_reset_slots(&[0]);
+            let before_sync = dst_te.v2_pool_forward_batch(
+                &[0],
+                false,
+                std::slice::from_ref(&obs),
+                None,
+                &[mask],
+                &[RankWeights::TENHOU],
+            );
+            dst_te.v2_sync_weights_from(&src_te);
+            let after_sync = dst_te.v2_pool_forward_batch(
+                &[0],
+                false,
+                std::slice::from_ref(&obs),
+                None,
+                &[mask],
+                &[RankWeights::TENHOU],
+            );
+            assert!(
+                (before_sync[0].policy_logits[0] - after_sync[0].policy_logits[0]).abs() > 1e-4,
+                "v2_sync_weights_from failed to refresh bf16_infer_params!"
+            );
+
+            // 4c. `[HIGH-05]` & `[LOW-03]` C++ `TORCH_CHECK` on duplicate `slot_ids` with `commit = true`
+            //     MUST be caught at the `extern "C"` boundary and converted into a catchable Rust panic!
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = dst_te.v2_pool_forward_batch(
+                    &[0, 0],
+                    true,
+                    &[obs, obs],
+                    None,
+                    &[mask, mask],
+                    &[RankWeights::TENHOU, RankWeights::TENHOU],
+                );
+            }));
+            let err_payload =
+                caught.expect_err("duplicate slot_ids with commit=true must panic cleanly");
+            let msg = if let Some(s) = err_payload.downcast_ref::<String>() {
+                s.as_str()
+            } else if let Some(s) = err_payload.downcast_ref::<&str>() {
+                s
+            } else {
+                ""
+            };
+            assert!(
+                msg.contains("duplicate slot_id"),
+                "expected caught C++ FFI error mentioning 'duplicate slot_id', got: {msg}"
+            );
         }
     }
 }

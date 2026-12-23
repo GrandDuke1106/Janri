@@ -35,9 +35,9 @@ pub use runner::{
 };
 pub use v2_runner::{
     CompactV2SelfPlayGame, MAX_CONCURRENT_V2_SELF_PLAY_TABLES, MaterializedV2TableKyoku,
-    V2CompactHanchanReplay, V2CompactSeatKyoku, V2CompactTableKyoku, V2FrameRecord, V2KyokuRecord,
-    V2PlayerEpisode, V2SelfPlayConfig, V2TableTickRecord, V2TickSeatFrameRef,
-    V2_CRITIC_REPLAY_MAGIC, aggregate_v2_compact_hanchans_stats, apply_stepper_tick_actions,
+    V2_CRITIC_REPLAY_MAGIC, V2CompactHanchanReplay, V2CompactSeatKyoku, V2CompactTableKyoku,
+    V2FrameRecord, V2KyokuRecord, V2PlayerEpisode, V2SelfPlayConfig, V2TableTickRecord,
+    V2TickSeatFrameRef, aggregate_v2_compact_hanchans_stats, apply_stepper_tick_actions,
     classify_v2_kyoku_ending, extract_v2_aux_targets, generate_v1_teacher_distill_episodes,
     map_v1_teacher_probs_to_v2_684, permute_aux_tile3_s3, permute_oracle_obs_s3,
     permute_v2_entity_obs_s3, read_v2_critic_replay_stream, rotate_abs_g16_to_rel,
@@ -2234,5 +2234,75 @@ mod tests {
             rep1.challenger_search_triggered_decisions,
             rep2.challenger_search_triggered_decisions
         );
+    }
+
+    #[test]
+    fn test_audit_compact_replay_mixed_gen_read_and_1d_fp32_bf16_xor_delta_hash() {
+        use crate::v2_runner::V2CompactHanchanReplay;
+        use janri_nn::SafetensorsDtype;
+
+        // 1. `[MED-07.1]` `V2CompactHanchanReplay::read_binary` accepts `beh_log_probs.len() < actions.len()`
+        //    (mixed V1/V2 cross-gen tables) while still rejecting `beh_log_probs.len() > actions.len()`:
+        let learner_eng = make_tiny_ftt_v2_engine(9301);
+        let (games, _) = run_v2_self_play_compact_hanchans_updating_league(
+            &learner_eng,
+            None,
+            &V2SelfPlayConfig {
+                num_games: 1,
+                ruleset_mix: RulesetMixConfig::v1_tenhou_only(),
+                base_seed: 44_444,
+                ..V2SelfPlayConfig::default()
+            },
+        )
+        .unwrap();
+        let mut mixed_game = (*games[0]).clone();
+        assert!(mixed_game.non_forced_actions.len() > 2);
+        mixed_game.beh_log_probs = vec![mixed_game.beh_log_probs[0]].into_boxed_slice();
+        for ky in &mut mixed_game.kyokus {
+            ky.lp_start = ky.lp_start.min(1);
+            ky.lp_end = ky.lp_end.min(1);
+        }
+        mixed_game.is_v2_seat = [true, false, false, false];
+        mixed_game.is_learner = [true, false, false, false];
+
+        let mut buf = Vec::new();
+        mixed_game.write_binary(&mut buf).unwrap();
+        let mut slice = buf.as_slice();
+        let decoded = V2CompactHanchanReplay::read_binary(&mut slice).unwrap();
+        assert_eq!(decoded, mixed_game);
+
+        // And `beh_log_probs.len() > non_forced_actions.len()` MUST still be rejected:
+        let mut corrupt_game = (*games[0]).clone();
+        corrupt_game.beh_log_probs =
+            vec![-0.5f32; corrupt_game.non_forced_actions.len() + 2].into_boxed_slice();
+        let mut bad_buf = Vec::new();
+        corrupt_game.write_binary(&mut bad_buf).unwrap();
+        let mut bad_slice = bad_buf.as_slice();
+        assert!(V2CompactHanchanReplay::read_binary(&mut bad_slice).is_err());
+
+        // 2. `[MED-09.1]` `hash_janri_weights(..., BF16)` and `encode_safetensors_xor_delta_gz`
+        //    distinguish and losslessly reconstruct sub-BF16 (`1e-5`) updates on 1D `RMSNorm` weights:
+        let w_a = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 9302);
+        let mut w_b = w_a.clone();
+        w_b.get_mut("ftt.blocks.0.temporal.q_norm.weight")
+            .unwrap()
+            .data[0] += 1.0e-5;
+        let ha = hash_janri_weights(&w_a, SafetensorsDtype::BF16);
+        let hb = hash_janri_weights(&w_b, SafetensorsDtype::BF16);
+        assert_ne!(
+            ha, hb,
+            "hash_janri_weights(BF16) must hash 1D tensors in lossless FP32!"
+        );
+        let bytes_a = w_a
+            .to_safetensors_bytes(SafetensorsDtype::BF16, false)
+            .unwrap();
+        let bytes_b = w_b
+            .to_safetensors_bytes(SafetensorsDtype::BF16, false)
+            .unwrap();
+        let delta = encode_safetensors_xor_delta_gz(&ha, &bytes_a, &bytes_b).unwrap();
+        let rec_b =
+            decode_safetensors_xor_delta_gz(&delta, |k| (k == ha).then_some(bytes_a.as_slice()))
+                .unwrap();
+        assert_eq!(rec_b, bytes_b);
     }
 }

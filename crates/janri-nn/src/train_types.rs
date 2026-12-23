@@ -805,6 +805,10 @@ pub struct RlStepMetrics {
     pub table_value_loss: f32,
     #[serde(default)]
     pub hl_gauss_loss: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_loss: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critic_grad_norm: Option<f32>,
 }
 
 /// Serializable AdamW first/second moments (`exp_avg`, `exp_avg_sq`) and per-parameter step counters
@@ -1350,6 +1354,8 @@ impl PureCpuSmokeTrainer {
             clip_fraction: clip_frac,
             table_value_loss: tbl_val_loss,
             hl_gauss_loss: 0.0,
+            aux_loss: None,
+            critic_grad_norm: None,
         }
     }
 }
@@ -1947,8 +1953,7 @@ impl PureCpuSmokeTrainer {
                         let legal_cnt = (mask.count() as f32).max(1.0);
                         let kl_unif = legal_cnt.ln() - ent_f;
                         let reg_coef = obs.alpha / sigma_epoch.max(1e-8);
-                        pol_loss +=
-                            w_act * (-s1.min(s2) + reg_coef * kl_unif) / active_denom;
+                        pol_loss += w_act * (-s1.min(s2) + reg_coef * kl_unif) / active_denom;
                         for la in mask.iter() {
                             let a = la.index();
                             let ind = if a == act { 1.0 } else { 0.0 };
@@ -2266,9 +2271,33 @@ impl PureCpuSmokeTrainer {
                 let w_act = batch.actor_active_mask[idx] * batch.valid_frame_mask[idx];
                 if w_act > 0.0 {
                     entropy_sum += w_act * inf.policy_entropy(mask) / active_denom;
-                    pol_loss -= w_act * inf.masked_log_probs[act] / active_denom;
-                    if inf.greedy_action(mask).index() == act {
-                        top1_sum += w_act / active_denom;
+                    if let Some(ref tp) = batch.target_policy_probs
+                        && tp.len() >= (idx + 1) * NUM_V2_ACTIONS
+                    {
+                        let tp_row = &tp[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
+                        let mut ce = 0.0f32;
+                        let mut best_t_act = act;
+                        let mut best_t_p = f32::NEG_INFINITY;
+                        for la in mask.iter() {
+                            let ai = la.index();
+                            let p_t = tp_row[ai];
+                            if p_t > 0.0 && inf.masked_log_probs[ai].is_finite() {
+                                ce -= p_t * inf.masked_log_probs[ai];
+                            }
+                            if p_t > best_t_p {
+                                best_t_p = p_t;
+                                best_t_act = ai;
+                            }
+                        }
+                        pol_loss += w_act * ce / active_denom;
+                        if inf.greedy_action(mask).index() == best_t_act {
+                            top1_sum += w_act / active_denom;
+                        }
+                    } else {
+                        pol_loss -= w_act * inf.masked_log_probs[act] / active_denom;
+                        if inf.greedy_action(mask).index() == act {
+                            top1_sum += w_act / active_denom;
+                        }
                     }
                 }
                 if batch.target_g16.len() >= (idx + 1) * 16 {

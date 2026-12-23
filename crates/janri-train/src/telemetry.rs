@@ -87,6 +87,8 @@ pub enum TelemetryRecord {
         clip_fraction: Option<f32>,
         grad_norm: f32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        critic_grad_norm: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         top1_acc: Option<f32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         val_policy_loss: Option<f32>,

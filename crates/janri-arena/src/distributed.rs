@@ -251,9 +251,15 @@ pub fn hash_janri_weights(weights: &JanriWeights, wire_dtype: SafetensorsDtype) 
                     }
                 }
                 SafetensorsDtype::BF16 => {
-                    for &v in &pt.data {
-                        let bits = half::bf16::from_f32(v).to_bits();
-                        h.update(&bits.to_le_bytes());
+                    if pt.shape.len() <= 1 {
+                        for &v in &pt.data {
+                            h.update(&v.to_le_bytes());
+                        }
+                    } else {
+                        for &v in &pt.data {
+                            let bits = half::bf16::from_f32(v).to_bits();
+                            h.update(&bits.to_le_bytes());
+                        }
                     }
                 }
             }
@@ -2956,11 +2962,7 @@ fn collect_v2_compact_self_play_outcomes_distributed(
 
     let sync_every = coord.cfg.worker_sync_every.max(1) as u64;
     let allow_rollover = coord.cfg.allow_rollover_overshoot;
-    let max_lag = if allow_rollover {
-        sync_every.max(1)
-    } else {
-        0
-    };
+    let max_lag = if allow_rollover { sync_every.max(1) } else { 0 };
     let master_participates = coord.cfg.master_participates;
 
     let mut ready_packets: Vec<(CompactV2SelfPlayGame, Arc<V2SelfPlayEpochContext>)> =

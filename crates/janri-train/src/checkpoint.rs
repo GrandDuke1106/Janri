@@ -113,8 +113,13 @@ pub fn save_v2_critic_replay_atomic(
         )?;
         writer.flush()?;
     }
-    fs::rename(&tmp_path, &dst_path)
-        .with_context(|| format!("failed renaming {} -> {}", tmp_path.display(), dst_path.display()))?;
+    fs::rename(&tmp_path, &dst_path).with_context(|| {
+        format!(
+            "failed renaming {} -> {}",
+            tmp_path.display(),
+            dst_path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -128,8 +133,8 @@ pub fn try_load_v2_critic_replay(
     if !path.is_file() || max_games == 0 {
         return Ok(VecDeque::with_capacity(max_games.min(32_768)));
     }
-    let file = fs::File::open(&path)
-        .with_context(|| format!("failed opening {}", path.display()))?;
+    let file =
+        fs::File::open(&path).with_context(|| format!("failed opening {}", path.display()))?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut games = read_v2_critic_replay_stream(&mut reader)
         .with_context(|| format!("failed decoding {}", path.display()))?;
@@ -528,31 +533,60 @@ pub fn fallback_t0_weights_from_checkpoint(ckpt: &LoadedRlCheckpoint) -> JanriWe
     ckpt.magnet_weights.clone()
 }
 
-/// Remove premature `tail_epoch_*.safetensors` files from `save_dir` and clear `tail_checkpoints_saved`
-/// when a user dynamically extends `--epochs` on `--resume` so the resumed epoch is back before the tail cooldown phase.
-pub fn prune_premature_tail_checkpoints(
+/// Remove premature `tail_epoch_*.safetensors` files (`epoch < min_keep_epoch` or `epoch > max_keep_epoch`)
+/// from `save_dir` and `tail_checkpoints_saved` when `--t-stable` or `--epochs` is adjusted on `--resume`.
+pub fn prune_tail_checkpoints_outside_window(
     save_dir: Option<&Path>,
+    min_keep_epoch: usize,
+    max_keep_epoch: usize,
     tail_checkpoints_saved: &mut Vec<PathBuf>,
 ) -> usize {
+    let parse_tail_epoch = |fname: &str| -> Option<usize> {
+        let rest = fname.strip_prefix("tail_epoch_")?;
+        let digits = rest.strip_suffix(".safetensors")?;
+        digits.parse::<usize>().ok()
+    };
+    let should_prune = |p: &Path| -> bool {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .and_then(parse_tail_epoch)
+            .is_none_or(|ep| ep < min_keep_epoch || ep > max_keep_epoch)
+    };
+
     let mut removed = 0usize;
-    for p in tail_checkpoints_saved.drain(..) {
-        if p.is_file() && fs::remove_file(&p).is_ok() {
-            removed += 1;
+    tail_checkpoints_saved.retain(|p| {
+        if should_prune(p) {
+            if p.is_file() && fs::remove_file(p).is_ok() {
+                removed += 1;
+            }
+            false
+        } else {
+            p.is_file()
         }
-    }
+    });
     if let Some(dir) = save_dir
         && let Ok(rd) = fs::read_dir(dir)
     {
         for item in rd.flatten() {
+            let path = item.path();
             let fname = item.file_name();
             if let Some(s) = fname.to_str()
-                && s.starts_with("tail_epoch_")
-                && s.ends_with(".safetensors")
-                && fs::remove_file(item.path()).is_ok()
+                && let Some(ep) = parse_tail_epoch(s)
+                && (ep < min_keep_epoch || ep > max_keep_epoch)
+                && fs::remove_file(&path).is_ok()
             {
                 removed += 1;
             }
         }
     }
     removed
+}
+
+/// Remove premature `tail_epoch_*.safetensors` files from `save_dir` and clear `tail_checkpoints_saved`
+/// when a user dynamically extends `--epochs` on `--resume` so the resumed epoch is back before the tail cooldown phase.
+pub fn prune_premature_tail_checkpoints(
+    save_dir: Option<&Path>,
+    tail_checkpoints_saved: &mut Vec<PathBuf>,
+) -> usize {
+    prune_tail_checkpoints_outside_window(save_dir, usize::MAX, 0, tail_checkpoints_saved)
 }

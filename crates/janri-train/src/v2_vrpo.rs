@@ -670,7 +670,9 @@ fn to_legacy_rl_metrics(m: V2TrainMetrics) -> RlStepMetrics {
         policy_entropy: m.policy_entropy,
         clip_fraction: m.clip_fraction,
         table_value_loss: m.table_value_loss,
-        hl_gauss_loss: m.aux_loss,
+        hl_gauss_loss: 0.0,
+        aux_loss: Some(m.aux_loss),
+        critic_grad_norm: Some(m.critic_grad_norm),
     }
 }
 
@@ -680,12 +682,12 @@ fn from_legacy_rl_metrics(m: RlStepMetrics) -> V2TrainMetrics {
         q_oracle_loss: m.oracle_value_loss,
         pub_value_loss: m.value_loss,
         table_value_loss: m.table_value_loss,
-        aux_loss: m.hl_gauss_loss,
+        aux_loss: m.aux_loss.unwrap_or(m.hl_gauss_loss),
         policy_entropy: m.policy_entropy,
         clip_fraction: m.clip_fraction,
         top1_acc: 0.0,
         grad_norm: m.grad_norm,
-        critic_grad_norm: 0.0,
+        critic_grad_norm: m.critic_grad_norm.unwrap_or(0.0),
     }
 }
 
@@ -779,7 +781,7 @@ pub fn eval_centered_4seat_table_boundaries(
 /// Partition a length-sorted sequence slice (`0..total`) into `(start, end)` microbatch ranges
 /// bounded by BOTH `max_seqs` (`mb_size`) AND `max_padded_frames` (`mb_size * 96`) so ultra-long
 /// `140+`-frame multi-claim kyokus never blow up GPU VRAM while `V2GlobalDenoms` keeps gradients exact.
-fn bounded_seq_microbatch_ranges<F: Fn(usize) -> usize>(
+pub(crate) fn bounded_seq_microbatch_ranges<F: Fn(usize) -> usize>(
     total: usize,
     frame_len_at: F,
     max_seqs: usize,
@@ -969,7 +971,11 @@ fn evaluate_hanchans_vrpo_streaming(
     let mut actor_storage: Vec<Vec<[Option<FlatActorSeatTargets>; 4]>> = if !for_critic_pass {
         hanchans
             .iter()
-            .map(|hc| (0..hc.kyokus.len()).map(|_| [None, None, None, None]).collect())
+            .map(|hc| {
+                (0..hc.kyokus.len())
+                    .map(|_| [None, None, None, None])
+                    .collect()
+            })
             .collect()
     } else {
         Vec::new()
@@ -977,7 +983,11 @@ fn evaluate_hanchans_vrpo_streaming(
     let mut critic_storage: Vec<Vec<[Option<FlatCriticSeatTargets>; 4]>> = if for_critic_pass {
         hanchans
             .iter()
-            .map(|hc| (0..hc.kyokus.len()).map(|_| [None, None, None, None]).collect())
+            .map(|hc| {
+                (0..hc.kyokus.len())
+                    .map(|_| [None, None, None, None])
+                    .collect()
+            })
             .collect()
     } else {
         Vec::new()
@@ -1094,7 +1104,11 @@ fn evaluate_hanchans_vrpo_streaming(
         }
         let mut unpacked: Vec<Vec<[Option<UnpackedSeatEval>; 4]>> = chunk_slice
             .iter()
-            .map(|hc| (0..hc.kyokus.len()).map(|_| [None, None, None, None]).collect())
+            .map(|hc| {
+                (0..hc.kyokus.len())
+                    .map(|_| [None, None, None, None])
+                    .collect()
+            })
             .collect();
 
         for ((kc, mb), out) in key_chunks.iter().zip(eval_mbs.iter()).zip(eval_outs.iter()) {
@@ -1194,8 +1208,7 @@ fn evaluate_hanchans_vrpo_streaming(
                 });
             }
 
-            let has_non_learner_seat =
-                (0..p_cnt).any(|s| !hc.is_learner[s] || !hc.is_v2_seat[s]);
+            let has_non_learner_seat = (0..p_cnt).any(|s| !hc.is_learner[s] || !hc.is_v2_seat[s]);
             let is_off_policy = for_critic_pass || force_off_policy || has_non_learner_seat;
             let ky_targets = compute_whole_table_vrpo_hanchan_targets(
                 hc.rules.num_players,
@@ -1867,12 +1880,8 @@ fn run_step1_actor_macro_steps(
             let materialized: Vec<V2KyokuRecord> = ms_seqs
                 .par_iter()
                 .map(|sr| {
-                    hanchans[sr.h_idx].materialize_single_seat_kyoku(
-                        sr.k_idx,
-                        sr.seat,
-                        false,
-                        false,
-                    )
+                    hanchans[sr.h_idx]
+                        .materialize_single_seat_kyoku(sr.k_idx, sr.seat, false, false)
                 })
                 .collect();
 
@@ -1886,15 +1895,10 @@ fn run_step1_actor_macro_steps(
                     (rec, tgt)
                 })
                 .collect();
-            let mb_ranges = bounded_seq_microbatch_ranges(
-                paired.len(),
-                |i| paired[i].0.frames.len(),
-                mb_size,
-            );
-            let mb_slices: Vec<&[(&V2KyokuRecord, &FlatActorSeatTargets)]> = mb_ranges
-                .into_iter()
-                .map(|(a, b)| &paired[a..b])
-                .collect();
+            let mb_ranges =
+                bounded_seq_microbatch_ranges(paired.len(), |i| paired[i].0.frames.len(), mb_size);
+            let mb_slices: Vec<&[(&V2KyokuRecord, &FlatActorSeatTargets)]> =
+                mb_ranges.into_iter().map(|(a, b)| &paired[a..b]).collect();
             let packed_mbs: Vec<V2SeqTrainMicroBatch> = mb_slices
                 .par_iter()
                 .map(|c| pack_v2_actor_only_microbatch(c))
@@ -2033,15 +2037,10 @@ fn run_step2_critic_macro_steps(
                 (rec, tgt)
             })
             .collect();
-        let mb_ranges = bounded_seq_microbatch_ranges(
-            paired.len(),
-            |i| paired[i].0.frames.len(),
-            mb_size,
-        );
-        let mb_slices: Vec<&[(&V2KyokuRecord, &FlatCriticSeatTargets)]> = mb_ranges
-            .into_iter()
-            .map(|(a, b)| &paired[a..b])
-            .collect();
+        let mb_ranges =
+            bounded_seq_microbatch_ranges(paired.len(), |i| paired[i].0.frames.len(), mb_size);
+        let mb_slices: Vec<&[(&V2KyokuRecord, &FlatCriticSeatTargets)]> =
+            mb_ranges.into_iter().map(|(a, b)| &paired[a..b]).collect();
         let n_mbs = mb_slices.len().max(1);
         let tbl_sub_ranges = even_macro_step_ranges(ms_tbl.len(), n_mbs);
 
@@ -2148,7 +2147,7 @@ fn parse_bakaze_idx(s: &str) -> u8 {
     }
 }
 
-fn replay_mjai_events_into_v2_kyokus(
+pub(crate) fn replay_mjai_events_into_v2_kyokus(
     events: &[MjaiEvent],
     rules: RulesetConfig,
     game_id: u64,
@@ -2230,36 +2229,35 @@ fn replay_mjai_events_into_v2_kyokus(
                     ks.live_remaining = ks.live_remaining.saturating_sub(1);
                     ks.phase = DecisionPhase::SelfTurn { actor: *actor };
 
+                    let mask = ks.legal_v2_actions(*actor);
                     if let Some((v2_act, _)) =
-                        match_next_self_turn_v2_action(&events[idx + 1..], *actor)
+                        match_next_self_turn_v2_action(ks, &events[idx + 1..], *actor, mask)
+                        && mask.contains(v2_act)
                     {
-                        let mask = ks.legal_v2_actions(*actor);
-                        if mask.contains(v2_act) {
-                            let is_forced = mask.is_forced();
-                            let obs = V2EntityObs::encode(
-                                ks,
-                                *actor,
-                                rules.rank_weights,
-                                V2_DEFAULT_EVAL_ALPHA,
-                                false,
-                            );
-                            let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, *actor));
-                            let (aw, ao, ad) = extract_v2_aux_targets(ks, *actor);
-                            let mut dist = Box::new([0.0f32; NUM_V2_ACTIONS]);
-                            dist[v2_act.index()] = 1.0;
-                            cur_frames[a].push(V2FrameRecord {
-                                obs,
-                                ora_obs: Some(ora),
-                                legal_mask: mask,
-                                executed_action: v2_act,
-                                is_forced,
-                                worker_old_log_prob: 0.0,
-                                aux_wait: aw,
-                                aux_own: ao,
-                                aux_danger: ad,
-                                teacher_policy_probs: (!is_forced).then_some(dist),
-                            });
-                        }
+                        let is_forced = mask.is_forced();
+                        let obs = V2EntityObs::encode(
+                            ks,
+                            *actor,
+                            rules.rank_weights,
+                            V2_DEFAULT_EVAL_ALPHA,
+                            false,
+                        );
+                        let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, *actor));
+                        let (aw, ao, ad) = extract_v2_aux_targets(ks, *actor);
+                        let mut dist = Box::new([0.0f32; NUM_V2_ACTIONS]);
+                        dist[v2_act.index()] = 1.0;
+                        cur_frames[a].push(V2FrameRecord {
+                            obs,
+                            ora_obs: Some(ora),
+                            legal_mask: mask,
+                            executed_action: v2_act,
+                            is_forced,
+                            worker_old_log_prob: 0.0,
+                            aux_wait: aw,
+                            aux_own: ao,
+                            aux_danger: ad,
+                            teacher_policy_probs: (!is_forced).then_some(dist),
+                        });
                     }
                 }
             }
@@ -2532,25 +2530,52 @@ fn replay_mjai_events_into_v2_kyokus(
     (!flat.is_empty()).then_some(flat)
 }
 
-fn match_next_self_turn_v2_action(tail: &[MjaiEvent], actor: u8) -> Option<(V2Action, usize)> {
-    let first = tail.first()?;
+fn match_next_self_turn_v2_action(
+    ks: &KyokuState,
+    tail: &[MjaiEvent],
+    actor: u8,
+    mask: V2LegalMask,
+) -> Option<(V2Action, usize)> {
+    let mut non_none = tail
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !matches!(e, MjaiEvent::None | MjaiEvent::Dora { .. }));
+    let (first_off, first) = non_none.next()?;
     match first {
         MjaiEvent::Reach { actor: a } if *a == actor => {
-            if let Some(MjaiEvent::Dahai {
-                actor: a2,
-                pai,
-                tsumogiri,
-            }) = tail.get(1)
+            if let Some((
+                dahai_off,
+                MjaiEvent::Dahai {
+                    actor: a2,
+                    pai,
+                    tsumogiri,
+                },
+            )) = non_none.next()
                 && *a2 == actor
             {
                 let (t, is_aka) = parse_known_mjai(pai)?;
-                let fam = match (*tsumogiri, is_aka) {
-                    (false, false) => V2TileFamily::RiichiTedashi,
-                    (false, true) => V2TileFamily::RiichiTedashiRed,
-                    (true, false) => V2TileFamily::RiichiTsumogiri,
-                    (true, true) => V2TileFamily::RiichiTsumogiriRed,
-                };
-                return Some((V2Action::from_tile_family(t, fam), 1));
+                let primary = V2Action::from_tile_family(
+                    t,
+                    match (*tsumogiri, is_aka) {
+                        (false, false) => V2TileFamily::RiichiTedashi,
+                        (false, true) => V2TileFamily::RiichiTedashiRed,
+                        (true, false) => V2TileFamily::RiichiTsumogiri,
+                        (true, true) => V2TileFamily::RiichiTsumogiriRed,
+                    },
+                );
+                if mask.contains(primary) {
+                    return Some((primary, dahai_off));
+                }
+                let alt = V2Action::from_tile_family(
+                    t,
+                    match (!*tsumogiri, is_aka) {
+                        (false, false) => V2TileFamily::RiichiTedashi,
+                        (false, true) => V2TileFamily::RiichiTedashiRed,
+                        (true, false) => V2TileFamily::RiichiTsumogiri,
+                        (true, true) => V2TileFamily::RiichiTsumogiriRed,
+                    },
+                );
+                return Some((if mask.contains(alt) { alt } else { primary }, dahai_off));
             }
             None
         }
@@ -2560,23 +2585,38 @@ fn match_next_self_turn_v2_action(tail: &[MjaiEvent], actor: u8) -> Option<(V2Ac
             tsumogiri,
         } if *a == actor => {
             let (t, is_aka) = parse_known_mjai(pai)?;
-            let fam = match (*tsumogiri, is_aka) {
-                (false, false) => V2TileFamily::Tedashi,
-                (false, true) => V2TileFamily::TedashiRed,
-                (true, false) => V2TileFamily::Tsumogiri,
-                (true, true) => V2TileFamily::TsumogiriRed,
-            };
-            Some((V2Action::from_tile_family(t, fam), 0))
+            let primary = V2Action::from_tile_family(
+                t,
+                match (*tsumogiri, is_aka) {
+                    (false, false) => V2TileFamily::Tedashi,
+                    (false, true) => V2TileFamily::TedashiRed,
+                    (true, false) => V2TileFamily::Tsumogiri,
+                    (true, true) => V2TileFamily::TsumogiriRed,
+                },
+            );
+            if mask.contains(primary) {
+                return Some((primary, first_off));
+            }
+            let alt = V2Action::from_tile_family(
+                t,
+                match (!*tsumogiri, is_aka) {
+                    (false, false) => V2TileFamily::Tedashi,
+                    (false, true) => V2TileFamily::TedashiRed,
+                    (true, false) => V2TileFamily::Tsumogiri,
+                    (true, true) => V2TileFamily::TsumogiriRed,
+                },
+            );
+            Some((if mask.contains(alt) { alt } else { primary }, first_off))
         }
         MjaiEvent::Ankan {
             actor: a, consumed, ..
         } if *a == actor => {
             let (t, _) = parse_known_mjai(&consumed[0])?;
-            Some((V2Action::from_tile_family(t, V2TileFamily::Kan), 0))
+            Some((V2Action::from_tile_family(t, V2TileFamily::Kan), first_off))
         }
         MjaiEvent::Kakan { actor: a, pai, .. } if *a == actor => {
             let (t, _) = parse_known_mjai(pai)?;
-            Some((V2Action::from_tile_family(t, V2TileFamily::Kan), 0))
+            Some((V2Action::from_tile_family(t, V2TileFamily::Kan), first_off))
         }
         MjaiEvent::Hora {
             actor: a,
@@ -2584,12 +2624,21 @@ fn match_next_self_turn_v2_action(tail: &[MjaiEvent], actor: u8) -> Option<(V2Ac
             pai,
             ..
         } if *a == actor && *target == actor => {
-            let t = pai.as_deref().and_then(parse_known_mjai).map(|(x, _)| x)?;
-            Some((V2Action::from_tile_family(t, V2TileFamily::Tsumo), 0))
+            let t = if let Some(p_str) = pai.as_deref() {
+                parse_known_mjai(p_str)?.0
+            } else {
+                ks.players[(actor as usize) & 3].last_drawn?.0
+            };
+            Some((
+                V2Action::from_tile_family(t, V2TileFamily::Tsumo),
+                first_off,
+            ))
         }
-        MjaiEvent::Kita { actor: a, .. } if *a == actor => Some((V2Action::KITA, 0)),
-        MjaiEvent::Ryukyoku { reason, .. } if reason.as_deref() == Some("kyushukyuhai") => {
-            Some((V2Action::KYUUSHU, 0))
+        MjaiEvent::Kita { actor: a, .. } if *a == actor => Some((V2Action::KITA, first_off)),
+        MjaiEvent::Ryukyoku { reason, .. }
+            if reason.as_deref() == Some("kyushukyuhai") || mask.contains(V2Action::KYUUSHU) =>
+        {
+            Some((V2Action::KYUUSHU, first_off))
         }
         _ => None,
     }
@@ -2605,11 +2654,102 @@ fn record_mjai_claim_window_frames(
     let DecisionPhase::Claim { tile: ct, .. } = ks.phase else {
         return;
     };
-    let next_action_ev = tail
-        .iter()
-        .find(|e| !matches!(e, MjaiEvent::ReachAccepted { .. } | MjaiEvent::Dora { .. }));
+    let mut cur = 0usize;
+    while cur < tail.len()
+        && matches!(
+            tail[cur],
+            MjaiEvent::ReachAccepted { .. } | MjaiEvent::Dora { .. } | MjaiEvent::None
+        )
+    {
+        cur += 1;
+    }
 
     let p_u8 = ks.rules.active_players() as u8;
+    let mut choices = [V2Action::PASS; 4];
+    if let Some(first_ev) = tail.get(cur) {
+        match first_ev {
+            MjaiEvent::Hora { target, .. } if *target == discarder => {
+                // Collect ALL consecutive Ron `Hora` events in this claim window (Double / Triple Ron)!
+                let mut scan = cur;
+                while scan < tail.len() {
+                    match &tail[scan] {
+                        MjaiEvent::Hora { actor, target, .. } if *target == discarder => {
+                            choices[(*actor as usize) & 3] =
+                                V2Action::from_tile_family(ct, V2TileFamily::Ron);
+                            scan += 1;
+                        }
+                        MjaiEvent::ReachAccepted { .. }
+                        | MjaiEvent::Dora { .. }
+                        | MjaiEvent::None => {
+                            scan += 1;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            MjaiEvent::Ryukyoku { reason, .. } => {
+                let ron_act = V2Action::from_tile_family(ct, V2TileFamily::Ron);
+                let ron_capable: Vec<u8> = (0..p_u8)
+                    .filter(|&s| s != discarder && ks.legal_v2_actions(s).contains(ron_act))
+                    .collect();
+                if reason.as_deref() == Some("sanchahou")
+                    || (ron_capable.len() == 3 && ks.live_remaining > 0)
+                {
+                    for s in ron_capable {
+                        choices[s as usize] = ron_act;
+                    }
+                }
+            }
+            MjaiEvent::Pon {
+                actor, consumed, ..
+            } => {
+                let own_red = consumed
+                    .iter()
+                    .any(|s| parse_known_mjai(s).is_some_and(|(_, aka)| aka));
+                choices[(*actor as usize) & 3] = V2Action::from_tile_family(
+                    ct,
+                    if own_red {
+                        V2TileFamily::PonRed
+                    } else {
+                        V2TileFamily::Pon
+                    },
+                );
+            }
+            MjaiEvent::Daiminkan { actor, .. } => {
+                choices[(*actor as usize) & 3] =
+                    V2Action::from_tile_family(ct, V2TileFamily::OpenKan);
+            }
+            MjaiEvent::Chi {
+                actor, consumed, ..
+            } => {
+                let (p1, a1) = parse_known_mjai(&consumed[0]).unwrap_or((ct, false));
+                let (p2, a2) = parse_known_mjai(&consumed[1]).unwrap_or((ct, false));
+                let own_red = a1 || a2;
+                let min_p = p1.0.min(p2.0);
+                let max_p = p1.0.max(p2.0);
+                let fam = if ct.0 < min_p {
+                    if own_red {
+                        V2TileFamily::ChiLowRed
+                    } else {
+                        V2TileFamily::ChiLow
+                    }
+                } else if ct.0 > max_p {
+                    if own_red {
+                        V2TileFamily::ChiHighRed
+                    } else {
+                        V2TileFamily::ChiHigh
+                    }
+                } else if own_red {
+                    V2TileFamily::ChiMidRed
+                } else {
+                    V2TileFamily::ChiMid
+                };
+                choices[(*actor as usize) & 3] = V2Action::from_tile_family(ct, fam);
+            }
+            _ => {}
+        }
+    }
+
     for seat in 0..p_u8 {
         if seat == discarder {
             continue;
@@ -2619,59 +2759,7 @@ fn record_mjai_claim_window_frames(
         let chosen = if is_forced {
             mask.first_action().unwrap_or(V2Action::NOOP)
         } else {
-            let picked = match next_action_ev {
-                Some(MjaiEvent::Hora { actor, target, .. })
-                    if *actor == seat && *target == discarder =>
-                {
-                    V2Action::from_tile_family(ct, V2TileFamily::Ron)
-                }
-                Some(MjaiEvent::Pon {
-                    actor, consumed, ..
-                }) if *actor == seat => {
-                    let own_red = consumed
-                        .iter()
-                        .any(|s| parse_known_mjai(s).is_some_and(|(_, aka)| aka));
-                    V2Action::from_tile_family(
-                        ct,
-                        if own_red {
-                            V2TileFamily::PonRed
-                        } else {
-                            V2TileFamily::Pon
-                        },
-                    )
-                }
-                Some(MjaiEvent::Daiminkan { actor, .. }) if *actor == seat => {
-                    V2Action::from_tile_family(ct, V2TileFamily::OpenKan)
-                }
-                Some(MjaiEvent::Chi {
-                    actor, consumed, ..
-                }) if *actor == seat => {
-                    let (p1, a1) = parse_known_mjai(&consumed[0]).unwrap_or((ct, false));
-                    let (p2, a2) = parse_known_mjai(&consumed[1]).unwrap_or((ct, false));
-                    let own_red = a1 || a2;
-                    let min_p = p1.0.min(p2.0);
-                    let max_p = p1.0.max(p2.0);
-                    let fam = if ct.0 < min_p {
-                        if own_red {
-                            V2TileFamily::ChiLowRed
-                        } else {
-                            V2TileFamily::ChiLow
-                        }
-                    } else if ct.0 > max_p {
-                        if own_red {
-                            V2TileFamily::ChiHighRed
-                        } else {
-                            V2TileFamily::ChiHigh
-                        }
-                    } else if own_red {
-                        V2TileFamily::ChiMidRed
-                    } else {
-                        V2TileFamily::ChiMid
-                    };
-                    V2Action::from_tile_family(ct, fam)
-                }
-                _ => V2Action::PASS,
-            };
+            let picked = choices[seat as usize];
             if mask.contains(picked) {
                 picked
             } else {
@@ -2724,9 +2812,11 @@ fn record_mjai_meld_discard_frames(
                 aux_danger: ad,
                 teacher_policy_probs: None,
             });
-        } else if let Some((v2_act, _)) = match_next_self_turn_v2_action(tail, caller) {
+        } else {
             let mask = ks.legal_v2_actions(caller);
-            if mask.contains(v2_act) {
+            if let Some((v2_act, _)) = match_next_self_turn_v2_action(ks, tail, caller, mask)
+                && mask.contains(v2_act)
+            {
                 let is_forced = mask.is_forced();
                 let obs = V2EntityObs::encode(ks, caller, rw, V2_DEFAULT_EVAL_ALPHA, false);
                 let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, caller));
@@ -2907,6 +2997,11 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             } else {
                 bail!("3-player Sanma --eval-anchor must be ModelGeneration::V2");
             }
+        } else if !is_sanma && aw.config.is_sanma() {
+            bail!(
+                "--eval-anchor '{}' is a 3-player Sanma checkpoint (num_players=3); pass --sanma or a 4-player anchor",
+                ep.display()
+            );
         }
         aw
     } else if let Some(ref te) = teacher_eng {
@@ -2972,6 +3067,11 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             }
             if is_sanma && !ex_w.config.is_sanma() {
                 ex_w.adapt_4p_to_3p_sanma()?;
+            } else if !is_sanma && ex_w.config.is_sanma() {
+                bail!(
+                    "--examiner-weights '{}' is a 3-player Sanma checkpoint (num_players=3); pass --sanma or a 4-player examiner",
+                    ex_p.display()
+                );
             }
             let ex_eng = Arc::new(InferenceEngine::from_weights_on_device(
                 ex_w,
@@ -3027,6 +3127,19 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     let mut tail_checkpoints_saved = loaded_resume
         .as_ref()
         .map_or_else(Vec::new, |c| c.meta.tail_checkpoints_saved.clone());
+    if loaded_resume.is_some() {
+        let min_tail_epoch =
+            cfg.distill_epochs + cfg.warmup_critic_epochs + cfg.t_stable.max(1) + 1;
+        if start_epoch_done < min_tail_epoch {
+            entered_tail_logged = false;
+        }
+        crate::checkpoint::prune_tail_checkpoints_outside_window(
+            cfg.save_dir.as_deref(),
+            min_tail_epoch,
+            start_epoch_done,
+            &mut tail_checkpoints_saved,
+        );
+    }
 
     if let Some(ref sdir) = cfg.save_dir {
         std::fs::create_dir_all(sdir)?;
@@ -3072,14 +3185,13 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed ^ ((start_epoch_done as u64) * 0x9E37_79B9));
 
     // Compact whole-Hanchan Cross-Epoch Critic Replay Buffer (`~6-12 KB/game`, `8,192` games `< 100 MB` RAM)
-    let mut critic_replay_buf: VecDeque<Arc<V2CompactHanchanReplay>> =
-        if loaded_resume.is_some()
-            && let Some(ref sdir) = cfg.save_dir
-        {
-            try_load_v2_critic_replay(sdir, cfg.critic_replay_games)?
-        } else {
-            VecDeque::with_capacity(cfg.critic_replay_games.min(32_768))
-        };
+    let mut critic_replay_buf: VecDeque<Arc<V2CompactHanchanReplay>> = if loaded_resume.is_some()
+        && let Some(rdir) = resume_root
+    {
+        try_load_v2_critic_replay(rdir, cfg.critic_replay_games)?
+    } else {
+        VecDeque::with_capacity(cfg.critic_replay_games.min(32_768))
+    };
 
     for epoch in (start_epoch_done + 1)..=cfg.epochs {
         let ep_t0 = Instant::now();
@@ -3222,10 +3334,11 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             for (st, en) in ranges {
                 let mut sub: Vec<&V2KyokuRecord> = distill_kyokus[st..en].iter().collect();
                 sub.sort_by_key(|k| k.frames.len());
-                let chunks: Vec<&[&V2KyokuRecord]> = sub.chunks(mb_size).collect();
-                let mbs: Vec<V2SeqTrainMicroBatch> = chunks
+                let mb_ranges =
+                    bounded_seq_microbatch_ranges(sub.len(), |i| sub[i].frames.len(), mb_size);
+                let mbs: Vec<V2SeqTrainMicroBatch> = mb_ranges
                     .par_iter()
-                    .map(|c| pack_v2_distill_joint_microbatch(c))
+                    .map(|&(ms, me)| pack_v2_distill_joint_microbatch(&sub[ms..me]))
                     .collect();
                 let denoms = compute_v2_microbatches_global_denoms(&mbs);
                 let m = execute_v2_macro_step(
@@ -3629,6 +3742,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 policy_entropy: Some(cur_metrics.policy_entropy),
                 clip_fraction: Some(cur_metrics.clip_fraction),
                 grad_norm: cur_metrics.grad_norm,
+                critic_grad_norm: Some(cur_metrics.critic_grad_norm),
                 top1_acc: Some(cur_metrics.top1_acc),
                 val_policy_loss: None,
                 learner_elo: use_league.then(|| league.learner_elo()),

@@ -156,11 +156,11 @@ pub struct LiveMjaiSession {
     /// echoed `reach` event or a direct follow-up discard prompt (`none` or empty-events `request_action`).
     pending_hero_reach_echo: Cell<bool>,
     /// Stateful `W = 128` temporal KV ring buffer allocated lazily when driving a `ModelGeneration::V2` FTT engine.
-    v2_ring: RefCell<Option<V2RingHistory>>,
+    pub(crate) v2_ring: RefCell<Option<V2RingHistory>>,
     /// Queued `(obs, mask)` frames emitted since the previous `decide_response` call under the V2 Frame Emission Contract.
     pub(crate) v2_pending_frames: RefCell<Vec<(V2EntityObs, V2LegalMask)>>,
     /// Cached follow-up `MjaiEvent::Dahai` chosen by a V2 atomic `Riichi*` (`4..=7`) action so step 2 replies in 0 extra frames.
-    v2_pending_riichi_dahai: RefCell<Option<MjaiEvent>>,
+    pub(crate) v2_pending_riichi_dahai: RefCell<Option<MjaiEvent>>,
     /// Most recent root [`V2InferenceOutput`] evaluated on the active prompt (used by `riichi.dev` zero-forfeit fallback).
     v2_last_output: RefCell<Option<Box<V2InferenceOutput>>>,
 }
@@ -319,6 +319,7 @@ impl LiveMjaiSession {
             | MjaiEvent::Daiminkan { .. } => {
                 self.pending_hero_reach_echo.set(false);
                 *self.v2_pending_riichi_dahai.borrow_mut() = None;
+                *self.v2_last_output.borrow_mut() = None;
                 if let Some(ks) = self.kyoku.as_mut() {
                     ks.apply_live_mjai_event(ev)?;
                     self.tracked_scores = ks.scores;
@@ -332,6 +333,7 @@ impl LiveMjaiSession {
             | MjaiEvent::Kita { .. } => {
                 self.pending_hero_reach_echo.set(false);
                 *self.v2_pending_riichi_dahai.borrow_mut() = None;
+                *self.v2_last_output.borrow_mut() = None;
                 let mut deferred_claim = false;
                 if let Some(ks) = self.kyoku.as_mut() {
                     let p_cnt = ks.rules.active_players();
@@ -386,9 +388,7 @@ impl LiveMjaiSession {
                             );
                             deferred_claim = true;
                         }
-                        MjaiEvent::Kita { actor, pai }
-                            if ks.rules.is_sanma() && *actor < p_u8 =>
-                        {
+                        MjaiEvent::Kita { actor, pai } if ks.rules.is_sanma() && *actor < p_u8 => {
                             if !pai.is_empty() && pai != "N" && pai != "4z" {
                                 ks.apply_live_mjai_event(ev)?;
                             } else {
@@ -758,8 +758,9 @@ impl LiveMjaiSession {
         Some(engine.forward_single(&pub_obs, None, mask, self.rank_weights, self.gating))
     }
 
-    /// Return the most recent V2 root [`V2InferenceOutput`] or run a non-mutating [`V2RingHistory::probe`]
-    /// over `custom_mask` (used by `riichi.dev` zero-forfeit `possible_actions` fallback).
+    /// Re-mask the most recent committed V2 root [`V2InferenceOutput`] over `custom_mask` (zero
+    /// duplicate temporal `t + 1` forward pass!), falling back to a non-mutating [`V2RingHistory::probe`]
+    /// only when called before `decide_response` has evaluated the current prompt.
     pub fn evaluate_v2_custom_mask(
         &self,
         engine: &InferenceEngine,
@@ -771,17 +772,53 @@ impl LiveMjaiSession {
         {
             return None;
         }
+        if let Some(ref cached) = *self.v2_last_output.borrow() {
+            let mut remasked = cached.clone();
+            remasked.masked_log_probs.fill(f32::NEG_INFINITY);
+            remasked.probs.fill(0.0);
+            let mut max_logit = f32::NEG_INFINITY;
+            for act in custom_mask.iter() {
+                let l = remasked.policy_logits[act.index()];
+                if l > max_logit {
+                    max_logit = l;
+                }
+            }
+            if max_logit.is_finite() {
+                let mut sum_exp = 0.0f64;
+                for act in custom_mask.iter() {
+                    let e = ((remasked.policy_logits[act.index()] - max_logit) as f64).exp();
+                    remasked.probs[act.index()] = e as f32;
+                    sum_exp += e;
+                }
+                let log_z = (max_logit as f64) + sum_exp.max(1e-30).ln();
+                let inv_z = (1.0 / sum_exp.max(1e-30)) as f32;
+                for act in custom_mask.iter() {
+                    let idx = act.index();
+                    remasked.probs[idx] *= inv_z;
+                    remasked.masked_log_probs[idx] =
+                        ((remasked.policy_logits[idx] as f64) - log_z) as f32;
+                }
+            }
+            return Some(remasked);
+        }
         let ks = self.kyoku.as_ref()?;
         let mut ring_borrow = self.v2_ring.borrow_mut();
         let ring = ring_borrow.get_or_insert_with(|| engine.v2_new_ring());
         let mut probe = ring.probe();
-        let obs = V2EntityObs::encode(
-            ks,
-            self.hero_seat,
-            self.rank_weights,
-            V2_DEFAULT_EVAL_ALPHA,
-            false,
-        );
+        let pending = self.v2_pending_frames.borrow();
+        let prior_count = pending.len().saturating_sub(1);
+        for (f_obs, f_mask) in pending.iter().take(prior_count) {
+            let _ = engine.v2_probe_with_ring(&mut probe, f_obs, None, *f_mask, self.rank_weights);
+        }
+        let obs = pending.last().map(|(o, _)| *o).unwrap_or_else(|| {
+            V2EntityObs::encode(
+                ks,
+                self.hero_seat,
+                self.rank_weights,
+                V2_DEFAULT_EVAL_ALPHA,
+                false,
+            )
+        });
         let out = engine.v2_probe_with_ring(&mut probe, &obs, None, custom_mask, self.rank_weights);
         Some(Box::new(out))
     }
@@ -790,6 +827,22 @@ impl LiveMjaiSession {
     pub fn set_v2_pending_riichi_dahai(&self, dahai: MjaiEvent) {
         *self.v2_pending_riichi_dahai.borrow_mut() = Some(dahai);
         self.pending_hero_reach_echo.set(true);
+    }
+
+    /// Clear any pending V2 Riichi declaration discard when an external fallback overrides `"reach"`.
+    pub fn clear_v2_pending_riichi_dahai(&self) {
+        *self.v2_pending_riichi_dahai.borrow_mut() = None;
+        self.pending_hero_reach_echo.set(false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_has_v2_pending_riichi_dahai(&self) -> bool {
+        self.v2_pending_riichi_dahai.borrow().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_v2_ring_steps(&self) -> usize {
+        self.v2_ring.borrow().as_ref().map_or(0, |r| r.total_steps)
     }
 
     #[cfg(test)]

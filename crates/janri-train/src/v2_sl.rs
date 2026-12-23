@@ -308,6 +308,21 @@ pub struct V2SlReport {
     pub output_path: PathBuf,
 }
 
+/// Compute Stage 1 (`train-v2-sl`) effective EMA decay at 1-based `step`:
+/// - When `has_init_weights == true` (warm-starting from an existing V2 checkpoint, e.g. 4P -> 3P Sanma),
+///   preserves `cur_ema` immediately from `step = 1` without wiping out 90.9% of pretrained EMA weights;
+/// - From random initialization (`has_init_weights == false`), ramps via `(1 + 9*step) / (10 + 9*step)`,
+///   reaching `0.9992` by `step = 1,388` and unlocking Phase 2 `tail_ema_decay = 0.9998` by `step = 5,555`.
+#[inline]
+pub fn compute_v2_sl_effective_ema_decay(cur_ema: f32, step: usize, has_init_weights: bool) -> f32 {
+    if has_init_weights {
+        cur_ema
+    } else {
+        let s = step as f32;
+        cur_ema.min((1.0 + 9.0 * s) / (10.0 + 9.0 * s))
+    }
+}
+
 fn evaluate_v2_sl_validation(
     trainer: &TrainEngine,
     val_mbs: &[V2SeqTrainMicroBatch],
@@ -497,22 +512,26 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
                 cfg.seed,
             )?;
             let refs: Vec<&SampledV2SlKyoku> = val_samples.iter().collect();
-            let chunks: Vec<&[&SampledV2SlKyoku]> = refs.chunks(mb_kyokus).collect();
+            let val_ranges = crate::v2_vrpo::bounded_seq_microbatch_ranges(
+                refs.len(),
+                |i| refs[i].record.frames.len(),
+                mb_kyokus,
+            );
             eprintln!(
                 "[v2-sl] preloaded {} fixed validation kyokus ({} micro-batches) from {:?}",
                 val_samples.len(),
-                chunks.len(),
+                val_ranges.len(),
                 cfg.val_shard_paths
             );
-            chunks
+            val_ranges
                 .par_iter()
-                .map(|c| pack_v2_sparse_sl_microbatch(c))
+                .map(|&(st, en)| pack_v2_sparse_sl_microbatch(&refs[st..en]))
                 .collect()
         } else {
             Vec::new()
         };
 
-        let val_denoms = compute_v2_microbatches_global_denoms(&val_mbs);
+    let val_denoms = compute_v2_microbatches_global_denoms(&val_mbs);
 
     let eval_anchor_client: Option<BatchClient> = if let Some(ref ap) = cfg.eval_anchor_path {
         let mut aw = JanriWeights::load_safetensors(ap)?.strip_oracle_critic();
@@ -522,6 +541,11 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
             } else {
                 bail!("3-player Sanma --eval-anchor must be ModelGeneration::V2");
             }
+        } else if !is_sanma && aw.config.is_sanma() {
+            bail!(
+                "--eval-anchor '{}' is a 3-player Sanma checkpoint (num_players=3); pass --sanma or a 4-player anchor",
+                ap.display()
+            );
         }
         let ae = Arc::new(InferenceEngine::from_weights_on_device(
             aw,
@@ -595,6 +619,7 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| v.get("best_val_top1_acc")?.as_f64().map(|x| x as f32));
     let mut latest_val_policy_loss: Option<f32> = best_val_policy_loss;
+    let mut best_val_ema_mem: Option<JanriWeights> = None;
 
     let mut entered_elite_phase = start_step + 1 >= elite_start_step;
     let wall_start = Instant::now();
@@ -636,10 +661,14 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
         // round-robin across GPUs so every GPU gets an equal mix of short & long kyokus!
         macro_items.sort_by_key(|it| it.record.frames.len());
         let item_refs: Vec<&SampledV2SlKyoku> = macro_items.iter().collect();
-        let mb_slices: Vec<&[&SampledV2SlKyoku]> = item_refs.chunks(mb_kyokus).collect();
-        let packed_mbs: Vec<V2SeqTrainMicroBatch> = mb_slices
+        let mb_ranges = crate::v2_vrpo::bounded_seq_microbatch_ranges(
+            item_refs.len(),
+            |i| item_refs[i].record.frames.len(),
+            mb_kyokus,
+        );
+        let packed_mbs: Vec<V2SeqTrainMicroBatch> = mb_ranges
             .par_iter()
-            .map(|c| pack_v2_sparse_sl_microbatch(c))
+            .map(|&(st, en)| pack_v2_sparse_sl_microbatch(&item_refs[st..en]))
             .collect();
 
         let step_denoms = compute_v2_microbatches_global_denoms(&packed_mbs);
@@ -719,7 +748,8 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
             max_grad_norm: cfg.max_grad_norm,
         };
         let gnorms = master.v2_step_muon_adamw(&opt_cfg);
-        let eff_ema_decay = cur_ema.min((step as f32) / ((step as f32) + 10.0));
+        let eff_ema_decay =
+            compute_v2_sl_effective_ema_decay(cur_ema, step, cfg.init_weights_path.is_some());
         master.v2_update_ema(eff_ema_decay, true);
 
         let mut pol = 0.0f32;
@@ -770,14 +800,16 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
             if is_new_best {
                 best_val_policy_loss = Some(vm.policy_loss);
                 best_val_top1_acc = Some(vm.top1_acc);
+                let ema_w = master.export_ema_weights();
                 if let Some(ref bp) = best_val_path {
-                    let ema_w = master.export_ema_weights();
                     save_safetensors_atomic(
                         &ema_w,
                         bp,
                         SafetensorsDtype::F32,
                         cfg.strip_oracle_critic_on_output,
                     )?;
+                } else {
+                    best_val_ema_mem = Some(ema_w);
                 }
                 if let Some(ref bmp) = best_val_meta_path {
                     let j = serde_json::json!({
@@ -851,6 +883,7 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
                 policy_entropy: Some(step_m.policy_entropy),
                 clip_fraction: Some(0.0),
                 grad_norm: step_m.grad_norm,
+                critic_grad_norm: Some(step_m.critic_grad_norm),
                 top1_acc: Some(step_m.top1_acc),
                 val_policy_loss: latest_val_policy_loss,
                 learner_elo: None,
@@ -927,11 +960,13 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
         }
     }
 
-    // Export best-validation EMA checkpoint (if available on disk) or final EMA weights to `output_path`!
+    // Export best-validation EMA checkpoint (from disk or in-memory cache) or final EMA weights to `output_path`!
     let final_export = if let Some(ref bp) = best_val_path
         && bp.is_file()
     {
         JanriWeights::load_safetensors(bp)?
+    } else if let Some(best_mem) = best_val_ema_mem {
+        best_mem
     } else {
         master.export_ema_weights()
     };

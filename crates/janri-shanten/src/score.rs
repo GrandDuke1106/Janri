@@ -238,8 +238,14 @@ pub fn settle_hora_deltas_for_table(
         let rem_base = (score.base_points - pao_base).max(0);
 
         if is_tsumo {
-            // Pao seat pays 100% of the Ron-equivalent Pao portion + all honba!
-            let pao_total = compute_hand_points(pao_base, is_dealer, false) + honba_pts;
+            // Pao seat pays 100% of the Tsumo hand total (respecting 3P Sanma `tsumo_loss`) + all honba!
+            let pao_rules = ScoringRules {
+                is_sanma: p_cnt == 3,
+                tsumo_loss,
+                ..ScoringRules::tenhou()
+            };
+            let pao_total =
+                compute_hand_points_for_rules(pao_base, is_dealer, true, pao_rules) + honba_pts;
             deltas[p] -= pao_total;
             deltas[w] += pao_total;
 

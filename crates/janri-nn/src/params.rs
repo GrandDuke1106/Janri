@@ -1063,6 +1063,17 @@ impl JanriWeights {
             q_gb.data[32..48].fill(0.0);
         }
 
+        // Zero `AdaRMSNorm(\Delta w)` conditioning projections across Actor & `Q_oracle` so
+        // cross-mode transfer from multi-ruleset 4P VRPO starts cleanly at `\Delta w` neutrality.
+        for pt in &mut self.tensors {
+            if pt.name.contains(".cond_gb.")
+                || pt.name.contains(".output_cond_gb.")
+                || pt.name.contains(".out_cond_gb.")
+            {
+                pt.data.fill(0.0);
+            }
+        }
+
         self.config.num_players = 3;
         Ok(true)
     }

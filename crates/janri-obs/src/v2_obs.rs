@@ -620,8 +620,8 @@ pub fn encode_v2_entity_obs_with_dp_into(
                     dead_outside_viewer_hand[t] = dead_outside_viewer_hand[t].saturating_add(4);
                     visible_all[t] = visible_all[t].saturating_add(4);
                     let is_closed = mi.kind == MeldKind::Ankan;
-                    let has_rule_aka = !is_sanma
-                        || mi
+                    let has_rule_aka = !(is_sanma && t < 9)
+                        && mi
                             .base_tile
                             .aka_slot()
                             .is_some_and(|slot| kyoku.rules.aka_fives[slot]);
@@ -675,15 +675,10 @@ pub fn encode_v2_entity_obs_with_dp_into(
             not_public[t] = 0;
             continue;
         }
-        let has_red = if is_sanma {
-            match t {
-                13 => kyoku.rules.aka_fives[1],
-                22 => kyoku.rules.aka_fives[2],
-                _ => false,
-            }
-        } else {
-            is_five_type(t)
-        };
+        let has_red = !(is_sanma && t < 9)
+            && Tile34(t as u8)
+                .aka_slot()
+                .is_some_and(|slot| kyoku.rules.aka_fives[slot]);
         let mut played = 0i32;
         for s in 0..p_cnt {
             played += tedashi[s][t] + tsumogiri[s][t];
@@ -737,15 +732,32 @@ pub fn encode_v2_entity_obs_with_dp_into(
         }
     }
 
+    const SANMA_VALID_WAIT_MASK: u64 = !0b1111_1110u64; // exclude non-existent 2m..=8m (bits 1..=7) in 3P Sanma
+    let valid_wait_domain = if is_sanma {
+        SANMA_VALID_WAIT_MASK
+    } else {
+        !0u64
+    };
+    let struct_waits_current = dist.raw_waits_current & valid_wait_domain;
+
     let pass_fur = vs.furiten.temp_furiten || vs.furiten.riichi_furiten;
-    let pre_draw_furiten = (dist.waits_current & viewer_seen_bits) != 0;
+    let perm_fur = vs.furiten.riichi_furiten
+        || (vs.furiten.temp_furiten && (vs.is_riichi || vs.reach_declared));
+    let pre_draw_furiten = (struct_waits_current & viewer_seen_bits) != 0;
     let mut viewer_furiten = [0i32; 34];
     for t in 0..34 {
         if dist.tile_struct[t][0] < 0 {
             viewer_furiten[t] = -1;
         } else {
-            let df = (dist.waits_after_discard[t] & (viewer_seen_bits | (1u64 << t))) != 0;
-            let fur = (if v_kind == 0 { pre_draw_furiten } else { df }) || pass_fur;
+            let struct_after = dist.raw_waits_after_discard[t] & valid_wait_domain;
+            let df = (struct_after & (viewer_seen_bits | (1u64 << t))) != 0;
+            // On `v_kind == 1` (`SelfTurn` / `MeldDiscard`), `viewer_furiten[t]` encodes post-discard
+            // furiten AFTER discarding `t`; own discard always clears non-riichi `temp_furiten`.
+            let fur = if v_kind == 0 {
+                pre_draw_furiten || pass_fur
+            } else {
+                df || perm_fur
+            };
             viewer_furiten[t] = v_kind * 2 + i32::from(fur);
         }
     }
@@ -912,7 +924,9 @@ pub fn encode_v2_entity_obs_with_dp_into(
         };
 
         w(viewer_hand_cls[t]);
-        w(i32::from(pass_fur && ((dist.waits_current >> t) & 1) != 0));
+        w(i32::from(
+            pass_fur && ((struct_waits_current >> t) & 1) != 0,
+        ));
         for f in 0..NUM_DISTANCE_FAMILIES {
             w(dist.tile_struct[t][f] as i32);
         }
@@ -1100,13 +1114,11 @@ pub fn encode_v2_entity_obs_with_dp_into(
         &kyoku.rules,
     );
 
-    let perm_fur = vs.furiten.riichi_furiten
-        || (vs.furiten.temp_furiten && (vs.is_riichi || vs.reach_declared));
     let fur_kind = if perm_fur {
         3
     } else if vs.furiten.temp_furiten {
         2
-    } else if vs.furiten.is_discard_furiten(dist.waits_current) {
+    } else if vs.furiten.is_discard_furiten(struct_waits_current) {
         1
     } else {
         0
@@ -1737,18 +1749,40 @@ mod tests {
                 "waits_after_discard mismatch at iter {iter}"
             );
 
-            // Families 0..15 MUST match 100% identically!
-            assert_eq!(
-                &janri_r.seat_yaku[..15],
-                &m_sy[..15],
-                "seat_yaku[0..15] mismatch at iter {iter}"
-            );
+            // Families 0, 1, 3..15 MUST match 100% identically; family 2 (Tanyao) enforces exact
+            // 4-copy physical caps `[0,4,4,4,4,4,4,4,0]` even without exposed melds (`janri >= mikiri`)!
+            for f in 0..15 {
+                if f == 2 {
+                    assert!(
+                        janri_r.seat_yaku[2] >= m_sy[2],
+                        "Tanyao seat_yaku[2] {} < Mikiri {} at iter {iter}",
+                        janri_r.seat_yaku[2],
+                        m_sy[2]
+                    );
+                } else {
+                    assert_eq!(
+                        janri_r.seat_yaku[f], m_sy[f],
+                        "seat_yaku[{f}] mismatch at iter {iter}"
+                    );
+                }
+            }
             for t in 0..34 {
-                assert_eq!(
-                    &janri_r.tile_struct[t][..15],
-                    &m_ts[t * 16..t * 16 + 15],
-                    "tile_struct[{t}][0..15] mismatch at iter {iter}"
-                );
+                for f in 0..15 {
+                    if f == 2 {
+                        assert!(
+                            janri_r.tile_struct[t][2] >= m_ts[t * 16 + 2],
+                            "Tanyao tile_struct[{t}][2] {} < Mikiri {} at iter {iter}",
+                            janri_r.tile_struct[t][2],
+                            m_ts[t * 16 + 2]
+                        );
+                    } else {
+                        assert_eq!(
+                            janri_r.tile_struct[t][f],
+                            m_ts[t * 16 + f],
+                            "tile_struct[{t}][{f}] mismatch at iter {iter}"
+                        );
+                    }
+                }
             }
 
             // Family 15 (Yakuman): whenever hand+melds contain zero green tiles (guaranteed non-Ryuuiisou

@@ -348,6 +348,7 @@ pub fn run_v1_mpo(cfg: &V1MpoConfig) -> Result<V1MpoReport> {
                     policy_entropy: None,
                     clip_fraction: None,
                     grad_norm: metrics.grad_norm,
+                    critic_grad_norm: None,
                     top1_acc: Some(metrics.top1_acc),
                     val_policy_loss: None,
                     learner_elo: None,

@@ -456,9 +456,12 @@ impl KyokuState {
         }
     }
 
-    /// Reveal a new Kan-Dora indicator, updating `dora_indicators`, `dora_indicator_aka_mask`, and `events`.
+    /// Reveal a new Kan-Dora indicator (capped at official 5 indicators), updating `dora_indicators`, `dora_indicator_aka_mask`, and `events`.
     #[inline]
     pub fn push_revealed_dora(&mut self, tile: Tile34, is_aka: bool) {
+        if self.dora_indicators.len() >= 5 {
+            return;
+        }
         self.dora_indicators.push(tile);
         self.record_dora_indicator_aka(tile, is_aka);
         self.push_public_event(self.oya, PublicEventKind::DoraReveal, tile, is_aka);
@@ -1509,12 +1512,15 @@ impl KyokuState {
         } else {
             let p_u8 = self.rules.active_players() as u8;
             let next_seat = (discarder + 1) % p_u8;
+            let ns = next_seat as usize;
+            if !self.players[ns].is_riichi && !self.players[ns].reach_declared {
+                self.players[ns].furiten.temp_furiten = false;
+            }
             let rules = self.rules;
             if let Some(wall) = self.wall.as_mut() {
                 let drawn = wall.draw_live().expect("live_remaining > 0");
                 let drawn_aka = rules.card_is_aka(drawn);
                 self.live_remaining = wall.live_remaining();
-                let ns = next_seat as usize;
                 self.players[ns].hand.add(drawn.tile34(), drawn_aka);
                 self.players[ns].last_drawn = Some((drawn.tile34(), drawn_aka));
             }

@@ -672,7 +672,8 @@ pub fn v2_gated_action_score(
                         )
                         .is_none();
                         if terminates_game {
-                            let (post_ranks, _) = ks.rules.settle_final_game(sim.scores, sim.kyotaku);
+                            let (post_ranks, _) =
+                                ks.rules.settle_final_game(sim.scores, sim.kyotaku);
                             if post_ranks[hero_seat as usize] == p_u8 - 1 {
                                 score -= 100.0;
                             }

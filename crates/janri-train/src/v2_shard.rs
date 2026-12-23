@@ -1954,8 +1954,7 @@ pub fn replay_v2_compact_kyoku_for_seat(
                     Some(&hero_dp),
                     &mut obs,
                 );
-                let view =
-                    V2OracleHandsView::from_kyoku_with_dead_counts(&ks, hero_seat, pub_dead);
+                let view = V2OracleHandsView::from_kyoku_with_dead_counts(&ks, hero_seat, pub_dead);
                 let mut ora = if p_cnt == 3 {
                     let s1 = (hero + 1) % 3;
                     let s2 = (hero + 2) % 3;
@@ -2153,10 +2152,19 @@ impl StreamingV2KyokuSampler {
                 let lo_ln = alpha_min.clamp(1e-5, 1.0).ln();
                 let hi_ln = alpha_max.clamp(alpha_min.max(1e-5), 1.0).ln();
                 let pool_target = 8_192.min((batch_n * 32).max(256));
+                const MAX_POOL_CAP: usize = 32_768;
+                let max_waves_per_step = files.len().div_ceil(4).max(1);
 
                 while !ctrl_bg.stop_flag.load(Ordering::Relaxed) {
-                    // Refill compact task pools when below `pool_target` tasks by loading 4 random shards in parallel!
-                    while broad_pool.len() < pool_target {
+                    let elite_prob = ctrl_bg.elite_mix().clamp(0.0, 1.0);
+                    let min_elite_needed = if elite_prob > 0.0 { batch_n + 8 } else { 0 };
+                    let mut waves_loaded = 0usize;
+                    // Refill disjoint `elite_pool` and non-elite `broad_pool` in parallel 4-shard waves!
+                    while waves_loaded < max_waves_per_step
+                        && (broad_pool.len() + elite_pool.len() < pool_target
+                            || (min_elite_needed > 0 && elite_pool.len() < min_elite_needed))
+                    {
+                        waves_loaded += 1;
                         if file_cursor >= file_order.len() {
                             file_order.shuffle(&mut rng);
                             file_cursor = 0;
@@ -2211,14 +2219,16 @@ impl StreamingV2KyokuSampler {
                                         is_modern_elite: is_el,
                                         game_uid: uid,
                                     };
-                                    if is_el && elite_pool.len() + new_elite.len() < 24_576 {
-                                        new_elite.push(task.clone());
+                                    // Strictly disjoint partition: never push an elite kyoku into both pools!
+                                    if is_el {
+                                        new_elite.push(task);
+                                    } else {
+                                        new_broad.push(task);
                                     }
-                                    new_broad.push(task);
                                 }
                             }
                         }
-                        if new_broad.is_empty() {
+                        if new_broad.is_empty() && new_elite.is_empty() {
                             let _ = tx.send(Err(anyhow::anyhow!(
                                 "loaded .jv2shard wave contained 0 valid non-AFK kyokus"
                             )));
@@ -2228,11 +2238,17 @@ impl StreamingV2KyokuSampler {
                         new_elite.shuffle(&mut rng);
                         broad_pool.extend(new_broad);
                         elite_pool.extend(new_elite);
-                        broad_pool.shuffle(&mut rng);
+                        if broad_pool.len() > MAX_POOL_CAP {
+                            broad_pool.shuffle(&mut rng);
+                            broad_pool.truncate(MAX_POOL_CAP);
+                        }
+                        if elite_pool.len() > MAX_POOL_CAP {
+                            elite_pool.shuffle(&mut rng);
+                            elite_pool.truncate(MAX_POOL_CAP);
+                        }
                     }
 
-                    let elite_prob = ctrl_bg.elite_mix();
-                    let n_elite_want = if elite_prob > 0.0 && !elite_pool.is_empty() {
+                    let n_elite_want = if elite_prob > 0.0 {
                         ((batch_n as f32) * elite_prob).round() as usize
                     } else {
                         0
@@ -2241,13 +2257,27 @@ impl StreamingV2KyokuSampler {
                     let suit_perms = suit_permutations_for_players(rules.num_players);
                     let mut specs = Vec::with_capacity(batch_n + 8);
                     for i in 0..(batch_n + 8) {
-                        let task = if i < n_elite_want && !elite_pool.is_empty() {
+                        let total_rem = elite_pool.len() + broad_pool.len();
+                        if total_rem == 0 {
+                            break;
+                        }
+                        let take_elite = if elite_prob <= 0.0 {
+                            // Phase 1 (`elite_mix == 0`): uniform draw across `elite_pool ⊔ broad_pool`
+                            // preserves exact natural corpus proportion AND continuously refreshes both pools!
+                            rng.random_range(0..total_rem) < elite_pool.len()
+                        } else if i < batch_n {
+                            // Phase 2 (`elite_mix > 0`): exact `n_elite_want : (batch_n - n_elite_want)` ratio
+                            (i < n_elite_want && !elite_pool.is_empty()) || broad_pool.is_empty()
+                        } else {
+                            (rng.random::<f32>() < elite_prob && !elite_pool.is_empty())
+                                || broad_pool.is_empty()
+                        };
+                        let task = if take_elite && !elite_pool.is_empty() {
                             let pick = rng.random_range(0..elite_pool.len());
                             elite_pool.swap_remove(pick)
-                        } else if !broad_pool.is_empty() {
-                            broad_pool.pop().unwrap()
                         } else {
-                            break;
+                            let pick = rng.random_range(0..broad_pool.len());
+                            broad_pool.swap_remove(pick)
                         };
                         let _ = task.is_modern_elite;
                         let perm = if suit_augment {
@@ -2261,6 +2291,10 @@ impl StreamingV2KyokuSampler {
                             rng.random_range(lo_ln..=hi_ln).exp()
                         };
                         specs.push((task, perm, alpha));
+                    }
+                    if elite_prob > 0.0 && specs.len() > 1 {
+                        let head_len = batch_n.min(specs.len());
+                        specs[..head_len].shuffle(&mut rng);
                     }
 
                     let mut decoded: Vec<SampledV2SlKyoku> = specs

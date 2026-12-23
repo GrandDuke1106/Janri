@@ -45,12 +45,22 @@ impl JanriWeights {
                     raw_buffers.push((pt.name.clone(), pt.shape.clone(), Dtype::F32, bytes));
                 }
                 SafetensorsDtype::BF16 => {
-                    let mut bytes = Vec::with_capacity(pt.data.len() * 2);
-                    for &v in &pt.data {
-                        let b = bf16::from_f32(v).to_bits();
-                        bytes.extend_from_slice(&b.to_le_bytes());
+                    // Keep 1D norms, biases, and LayerScale vectors in lossless `F32` (< 1.5% size)
+                    // while compressing 2D+ matrices/embeddings to `BF16`.
+                    if pt.shape.len() <= 1 {
+                        let mut bytes = Vec::with_capacity(pt.data.len() * 4);
+                        for &v in &pt.data {
+                            bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                        raw_buffers.push((pt.name.clone(), pt.shape.clone(), Dtype::F32, bytes));
+                    } else {
+                        let mut bytes = Vec::with_capacity(pt.data.len() * 2);
+                        for &v in &pt.data {
+                            let b = bf16::from_f32(v).to_bits();
+                            bytes.extend_from_slice(&b.to_le_bytes());
+                        }
+                        raw_buffers.push((pt.name.clone(), pt.shape.clone(), Dtype::BF16, bytes));
                     }
-                    raw_buffers.push((pt.name.clone(), pt.shape.clone(), Dtype::BF16, bytes));
                 }
             }
         }

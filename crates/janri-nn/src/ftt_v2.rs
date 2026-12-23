@@ -846,7 +846,8 @@ impl PureCpuEngine {
                     if is_sanma && ((1..=7).contains(&j) || j == 37) {
                         scores[j] = -1.0e9;
                     } else {
-                        let kj = &k_normed[j * s_dim + h * head_dim..j * s_dim + (h + 1) * head_dim];
+                        let kj =
+                            &k_normed[j * s_dim + h * head_dim..j * s_dim + (h + 1) * head_dim];
                         let rel_id = V2_SPATIAL_REL_MATRIX[i][j] as usize;
                         scores[j] = dot_f32(qi, kj) * scale + rb_h[rel_id];
                     }
@@ -1450,7 +1451,8 @@ impl PureCpuEngine {
         for a in 0..NUM_V2_ACTIONS {
             for rel in 0..p_cnt {
                 for r in 0..p_cnt {
-                    q_actions[a][rel][r] = v_base[rel][r] + (q_actions[a][rel][r] - pi_mean[rel][r]);
+                    q_actions[a][rel][r] =
+                        v_base[rel][r] + (q_actions[a][rel][r] - pi_mean[rel][r]);
                 }
             }
         }
@@ -2007,11 +2009,7 @@ impl PureCpuEngine {
     }
 
     pub(crate) fn v2_alloc_ephemeral_slots(&mut self, count: u32) -> u32 {
-        if let Some(pos) = self
-            .v2_ephemeral_free
-            .iter()
-            .position(|&(_, c)| c >= count)
-        {
+        if let Some(pos) = self.v2_ephemeral_free.iter().position(|&(_, c)| c >= count) {
             let (base, cap) = self.v2_ephemeral_free.swap_remove(pos);
             if cap > count {
                 self.v2_ephemeral_free.push((base + count, cap - count));

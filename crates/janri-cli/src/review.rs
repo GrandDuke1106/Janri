@@ -1679,6 +1679,9 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
     });
 
     let mut kyoku_open = false;
+    let mut revealed_dora_count: usize = 0;
+    let mut seat_hand_aka = [[false; 3]; 4];
+    let mut seat_pon_aka = [[false; 3]; 4];
     let mut last_discard: Option<(u8, String)> = None;
     let mut pending_reach_seat: Option<u8> = None;
     let mut tracked_scores = [25_000i32; 4];
@@ -1698,6 +1701,8 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                     events.push(MjaiEvent::EndKyoku);
                 }
                 pending_reach_seat = None;
+                seat_hand_aka = [[false; 3]; 4];
+                seat_pon_aka = [[false; 3]; 4];
                 let chang = data.get("chang").and_then(Value::as_u64).unwrap_or(0) as u8;
                 let ju = data.get("ju").and_then(Value::as_u64).unwrap_or(0) as u8;
                 let ben = data.get("ben").and_then(Value::as_u64).unwrap_or(0) as u8;
@@ -1739,14 +1744,28 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                         bail!("{key} has {} < 13 tiles", arr.len());
                     }
                     for i in 0..13 {
-                        seat_tehai[i] = majsoul_tile_str_to_mjai(
+                        let mj = majsoul_tile_str_to_mjai(
                             arr[i].as_str().context("tile string expected")?,
                         )?;
+                        if let Ok((t34, is_aka)) = parse_known_tile(&mj)
+                            && is_aka
+                            && let Some(sl) = t34.aka_slot()
+                        {
+                            seat_hand_aka[s & 3][sl] = true;
+                        }
+                        seat_tehai[i] = mj;
                     }
                     if s == ju as usize && arr.len() >= 14 {
-                        dealer_14th = Some(majsoul_tile_str_to_mjai(
+                        let mj14 = majsoul_tile_str_to_mjai(
                             arr[13].as_str().context("14th tile string expected")?,
-                        )?);
+                        )?;
+                        if let Ok((t34, is_aka)) = parse_known_tile(&mj14)
+                            && is_aka
+                            && let Some(sl) = t34.aka_slot()
+                        {
+                            seat_hand_aka[s & 3][sl] = true;
+                        }
+                        dealer_14th = Some(mj14);
                     }
                 }
 
@@ -1760,6 +1779,18 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                     scores: Some(tracked_scores),
                     tehais,
                 });
+                revealed_dora_count = 1;
+                if let Some(doras) = data.get("doras").and_then(Value::as_array) {
+                    let cap = doras.len().min(5);
+                    while revealed_dora_count < cap {
+                        if let Some(d_str) = doras[revealed_dora_count].as_str() {
+                            events.push(MjaiEvent::Dora {
+                                dora_marker: majsoul_tile_str_to_mjai(d_str)?,
+                            });
+                        }
+                        revealed_dora_count += 1;
+                    }
+                }
                 if let Some(first_draw) = dealer_14th {
                     events.push(MjaiEvent::Tsumo {
                         actor: ju,
@@ -1774,32 +1805,60 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                     &mut tracked_scores,
                     &mut events,
                 );
-                if let Some(doras) = data.get("doras").and_then(Value::as_array)
-                    && let Some(last_d) = doras.last().and_then(Value::as_str)
-                {
-                    let marker = majsoul_tile_str_to_mjai(last_d)?;
-                    // Only emit if new Kan-Dora was revealed on DealTile
-                    if data
-                        .get("doras")
-                        .and_then(Value::as_array)
-                        .is_some_and(|a| a.len() > 1)
-                    {
-                        events.push(MjaiEvent::Dora {
-                            dora_marker: marker,
-                        });
+                if let Some(doras) = data.get("doras").and_then(Value::as_array) {
+                    let cap = doras.len().min(5);
+                    while revealed_dora_count < cap {
+                        if let Some(d_str) = doras[revealed_dora_count].as_str() {
+                            events.push(MjaiEvent::Dora {
+                                dora_marker: majsoul_tile_str_to_mjai(d_str)?,
+                            });
+                        }
+                        revealed_dora_count += 1;
                     }
                 }
                 let actor = data.get("seat").and_then(Value::as_u64).unwrap_or(0) as u8;
                 let pai = majsoul_tile_str_to_mjai(
                     data.get("tile").and_then(Value::as_str).unwrap_or("1m"),
                 )?;
+                if let Ok((t34, is_aka)) = parse_known_tile(&pai)
+                    && is_aka
+                    && let Some(sl) = t34.aka_slot()
+                {
+                    seat_hand_aka[(actor as usize) & 3][sl] = true;
+                }
                 events.push(MjaiEvent::Tsumo { actor, pai });
+            }
+            "RecordDora" => {
+                if let Some(doras) = data.get("doras").and_then(Value::as_array) {
+                    let cap = doras.len().min(5);
+                    while revealed_dora_count < cap {
+                        if let Some(d_str) = doras[revealed_dora_count].as_str() {
+                            events.push(MjaiEvent::Dora {
+                                dora_marker: majsoul_tile_str_to_mjai(d_str)?,
+                            });
+                        }
+                        revealed_dora_count += 1;
+                    }
+                } else if let Some(d_str) = data.get("dora").and_then(Value::as_str)
+                    && revealed_dora_count < 5
+                {
+                    events.push(MjaiEvent::Dora {
+                        dora_marker: majsoul_tile_str_to_mjai(d_str)?,
+                    });
+                    revealed_dora_count += 1;
+                }
             }
             "RecordDiscardTile" => {
                 let actor = data.get("seat").and_then(Value::as_u64).unwrap_or(0) as u8;
                 let pai = majsoul_tile_str_to_mjai(
                     data.get("tile").and_then(Value::as_str).unwrap_or("1m"),
                 )?;
+                if let Ok((t34, is_aka)) = parse_known_tile(&pai)
+                    && is_aka
+                    && let Some(sl) = t34.aka_slot()
+                {
+                    seat_hand_aka[(actor as usize) & 3][sl] = false;
+                }
                 let is_liqi = data
                     .get("is_liqi")
                     .or_else(|| data.get("is_wliqi"))
@@ -1855,6 +1914,23 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                     .enumerate()
                     .filter_map(|(idx, t)| (idx != called_idx).then_some(t))
                     .collect();
+                for c_mj in &cons {
+                    if let Ok((ct34, c_aka)) = parse_known_tile(c_mj)
+                        && c_aka
+                        && let Some(sl) = ct34.aka_slot()
+                    {
+                        seat_hand_aka[(actor as usize) & 3][sl] = false;
+                    }
+                }
+                if kind == 1
+                    && let Ok((pt34, p_aka)) = parse_known_tile(&pai)
+                    && let Some(sl) = pt34.aka_slot()
+                {
+                    let cons_aka = cons
+                        .iter()
+                        .any(|c_mj| parse_known_tile(c_mj).is_ok_and(|(_, a)| a));
+                    seat_pon_aka[(actor as usize) & 3][sl] = p_aka || cons_aka;
+                }
                 match kind {
                     0 => events.push(MjaiEvent::Chi {
                         actor,
@@ -1881,26 +1957,35 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                 let kind = data.get("type").and_then(Value::as_u64).unwrap_or(3);
                 let raw_t = data.get("tiles").and_then(Value::as_str).unwrap_or("1m");
                 let pai = majsoul_tile_str_to_mjai(raw_t)?;
-                let (t34, _) = parse_known_tile(&pai)?;
-                let has_aka = t34.aka_slot().is_some();
+                let (t34, raw_is_aka) = parse_known_tile(&pai)?;
+                let a_idx = (actor as usize) & 3;
                 if kind == 2 {
-                    // Kakan (`AddGang`)
-                    let added_aka = pai.ends_with('r');
+                    // Kakan (`AddGang`): only include red five in `consumed` if the existing `Pon` actually held it!
+                    let added_aka = raw_is_aka;
+                    if added_aka && let Some(sl) = t34.aka_slot() {
+                        seat_hand_aka[a_idx][sl] = false;
+                    }
+                    let pon_had_aka = t34.aka_slot().is_some_and(|sl| seat_pon_aka[a_idx][sl]);
                     events.push(MjaiEvent::Kakan {
                         actor,
                         pai: pai.clone(),
                         consumed: [
-                            t34.to_mjai_str(has_aka && !added_aka).to_string(),
+                            t34.to_mjai_str(pon_had_aka && !added_aka).to_string(),
                             t34.to_mjai_str(false).to_string(),
                             t34.to_mjai_str(false).to_string(),
                         ],
                     });
                 } else {
-                    // Ankan (`AnGang`)
+                    // Ankan (`AnGang`): include red five iff `raw_t` was red or `actor`'s tracked hand held that red five!
+                    let ankan_has_aka =
+                        raw_is_aka || t34.aka_slot().is_some_and(|sl| seat_hand_aka[a_idx][sl]);
+                    if let Some(sl) = t34.aka_slot() {
+                        seat_hand_aka[a_idx][sl] = false;
+                    }
                     events.push(MjaiEvent::Ankan {
                         actor,
                         consumed: [
-                            t34.to_mjai_str(has_aka).to_string(),
+                            t34.to_mjai_str(ankan_has_aka).to_string(),
                             t34.to_mjai_str(false).to_string(),
                             t34.to_mjai_str(false).to_string(),
                             t34.to_mjai_str(false).to_string(),
@@ -2239,9 +2324,9 @@ fn capture_passed_open_claims(
     }
 }
 
-/// Replay `events`, evaluate every non-forced decision for `reviewed_seat` (`None` = all known seats),
-/// optionally refine critical turns with blind `PublicObs` posterior search (`search_cfg`),
-/// and build a full [`ReviewReport`].
+/// Replay `events`, evaluate every non-forced decision for `reviewed_seat` (`None` = all known seats)
+/// strictly from Hero's blind public+own-hand perspective (`omniscient_oracle = false`), optionally
+/// refining critical turns with blind posterior search (`search_cfg`), and build a [`ReviewReport`].
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_game_review(
     source_format: DetectedLogFormat,
@@ -2252,6 +2337,33 @@ pub fn evaluate_game_review(
     engine: &InferenceEngine,
     gating: InferenceGatingConfig,
     search_cfg: Option<&SearchConfig>,
+) -> Result<ReviewReport> {
+    evaluate_game_review_with_oracle(
+        source_format,
+        events,
+        rules,
+        ruleset_name,
+        reviewed_seat,
+        engine,
+        gating,
+        search_cfg,
+        false,
+    )
+}
+
+/// Replay `events` and build a [`ReviewReport`], allowing optional opt-in to omniscient `Q_oracle`
+/// advantages (`omniscient_oracle = true`) when `search_cfg` is `None` and the checkpoint retains `ftt.q_oracle.*`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_game_review_with_oracle(
+    source_format: DetectedLogFormat,
+    events: &[MjaiEvent],
+    rules: RulesetConfig,
+    ruleset_name: &str,
+    reviewed_seat: Option<u8>,
+    engine: &InferenceEngine,
+    gating: InferenceGatingConfig,
+    search_cfg: Option<&SearchConfig>,
+    omniscient_oracle: bool,
 ) -> Result<ReviewReport> {
     let max_seats = rules.active_players() as u8;
     if let Some(s) = reviewed_seat
@@ -2274,6 +2386,7 @@ pub fn evaluate_game_review(
             engine,
             gating,
             search_cfg,
+            omniscient_oracle,
         );
     }
 
@@ -3269,6 +3382,7 @@ fn evaluate_game_review_v2(
     engine: &InferenceEngine,
     gating: InferenceGatingConfig,
     search_cfg: Option<&SearchConfig>,
+    omniscient_oracle: bool,
 ) -> Result<ReviewReport> {
     let p_cnt = rules.active_players();
     let p_u8 = p_cnt as u8;
@@ -3314,9 +3428,13 @@ fn evaluate_game_review_v2(
             return;
         }
         let all_known = ks.players[..p_cnt].iter().all(|p| p.unknown_tiles == 0);
-        // Strictly disable omniscient `Q_oracle` when `--search` is enabled so posterior search
-        // review remains 100% blind to opponents' hidden closed hands across all frames.
-        let ora_opt = (search_cfg.is_none() && all_known && engine.config().has_oracle_critic)
+        // Strictly disable omniscient `Q_oracle` by default (and unconditionally when `--search` is enabled)
+        // so `janri review` stays 100% blind to opponents' hidden hands and consistent with `top_ai_act`
+        // unless the user explicitly passes `--omniscient-oracle`.
+        let ora_opt = (omniscient_oracle
+            && search_cfg.is_none()
+            && all_known
+            && engine.config().has_oracle_critic)
             .then(|| V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, seat)));
 
         let is_reviewable = review_seats[seat as usize]
@@ -3635,14 +3753,7 @@ fn evaluate_game_review_v2(
                         let p_act =
                             match_v2_self_turn_action_in_log(&events[idx + 1..], *actor, legal);
                         eval_v2_seat_frame(
-                            ks,
-                            *actor,
-                            legal,
-                            false,
-                            p_act,
-                            k_idx,
-                            k_lbl,
-                            &mut rings,
+                            ks, *actor, legal, false, p_act, k_idx, k_lbl, &mut rings,
                         );
                     }
                 }
@@ -3714,20 +3825,10 @@ fn evaluate_game_review_v2(
                             }
                             if s == *actor {
                                 let mask = ks.legal_v2_actions(s);
-                                let p_act = match_v2_self_turn_action_in_log(
-                                    &events[idx + 1..],
-                                    s,
-                                    mask,
-                                );
+                                let p_act =
+                                    match_v2_self_turn_action_in_log(&events[idx + 1..], s, mask);
                                 eval_v2_seat_frame(
-                                    ks,
-                                    s,
-                                    mask,
-                                    false,
-                                    p_act,
-                                    k_idx,
-                                    k_lbl,
-                                    &mut rings,
+                                    ks, s, mask, false, p_act, k_idx, k_lbl, &mut rings,
                                 );
                             } else {
                                 eval_v2_seat_frame(

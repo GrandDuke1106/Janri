@@ -152,18 +152,20 @@ mkdir -p /data/tenhou/v2_shards checkpoints/v2_sl
   --max-train-year 2025 \
   --threads 32
 
-# 2. 双卡数据并行 FTT 序列预训练（单 24GB 卡可改用 --cuda-devices 0 --microbatch-kyokus 16）
+# 2. 双卡数据并行 FTT 序列预训练（单 24GB 卡可改用 --cuda-devices 0 --microbatch-kyokus 8 --grad-accum-per-gpu 6）
 ./target/release/janri train-v2-sl \
   --shard-dir /data/tenhou/v2_shards/train \
   --val-shard-dir /data/tenhou/v2_shards/val \
-  --microbatch-kyokus 24 \
-  --grad-accum-per-gpu 2 \
+  --microbatch-kyokus 16 \
+  --grad-accum-per-gpu 3 \
   --max-steps 36000 \
   --warmup-steps 1000 \
-  --peak-muon-lr 1.2e-3 \
+  --peak-muon-lr 1.5e-3 \
   --min-muon-lr 5e-5 \
-  --peak-lr-actor 5e-4 \
-  --peak-lr-critic 8e-4 \
+  --peak-lr-actor 1.5e-3 \
+  --peak-lr-critic 1.5e-3 \
+  --ema-decay 0.9992 \
+  --tail-ema-decay 0.9998 \
   --elite-tail-fraction 0.25 \
   --elite-mix-prob 0.70 \
   --elite-min-year 2019 \
@@ -182,9 +184,9 @@ mkdir -p /data/tenhou/v2_shards checkpoints/v2_sl
   --output checkpoints/v2_sl/v2_sl_best.safetensors
 ```
 
-### 2.2 路线 A（阶段二）：`0%` 锚点多赛制纯自博弈 (`train-v2-vrpo`)
+### 2.2 路线 A（阶段二）：全桌联合 `Q-Boosting` 纯自博弈 (`train-v2-vrpo`)
 
-加载 `v2_sl_best.safetensors`（包含已预热的 `v2.oracle_critic.*`），先运行 `8` 轮冻结 Actor 的 Critic 对齐，随后进入不设任何人类或 `v1` 常驻对手与 KL 惩罚的纯自博弈 `Soft-VRPO + TableValueHead + Muon`，每 `100` 轮在 4 个主流赛制上与 `janri_v1_ppo` 运行 `2,000` 半庄复式 `AIVAT` 评测：
+加载 `v2_sl_best.safetensors`（包含已预热的独立 6 层 `ftt.q_oracle.*`），先运行 `12` 轮冻结 Actor 的 Critic 对齐（`CRITIC_WARMUP`），随后进入 `100%` 纯当前策略零滞后自博弈（`--pfsp-ratio 0.0`、`1 pass × 16 macro-steps`、`C_mikiri` 锁温 QRE、`FP32 Muon + AdamW`），每 `100` 轮在 4 个主流赛制上与 `janri_v1_ppo` 运行复式 `AIVAT` 评测：
 
 ```bash
 mkdir -p checkpoints/v2_vrpo models
@@ -192,45 +194,41 @@ mkdir -p checkpoints/v2_vrpo models
 ./target/release/janri train-v2-vrpo \
   --init-weights checkpoints/v2_sl/v2_sl_best.safetensors \
   --distill-epochs 0 \
-  --warmup-critic-epochs 8 \
-  --epochs 3000 \
+  --warmup-critic-epochs 12 \
+  --t-stable 500 \
+  --epochs 1000 \
   --games-per-epoch 224 \
+  --macro-steps 16 \
   --microbatch-kyokus 14 \
-  --grad-accum-steps 110 \
-  --critic-epochs 2 \
-  --critic-replay-kyokus 16384 \
-  --ppo-epochs 2 \
-  --q-boost-mix 0.50 \
+  --ppo-epochs 1 \
+  --critic-passes 2 \
+  --critic-replay-games 8192 \
   --raw-score-bonus 0.0 \
-  --muon-lr 3.5e-4 \
-  --muon-critic-lr 4.5e-4 \
-  --lr-actor 2.0e-4 \
-  --lr-critic 3.8e-4 \
-  --wd-actor 0.01 \
-  --wd-critic 0.01 \
-  --alpha-min 0.0020 \
-  --alpha-max 0.020 \
-  --kyoku-bootstrap-mix 0.70 \
+  --actor-lr 1.5e-4 \
+  --critic-lr 2.5e-4 \
+  --muon-wd 0.01 \
+  --max-grad-norm 1.0 \
+  --alpha-min 0.0024 \
+  --alpha-max 0.0038 \
+  --lambda-kyoku 0.25 \
   --gamma 1.0 \
   --gae-lambda 0.95 \
-  --clip-eps 0.18 \
+  --clip-eps 0.10 \
+  --reverse-kl-kappa 0.02 \
+  --sim-claim-rho-max 4.0 \
   --q-loss-coef 1.0 \
   --aux-loss-coef 0.25 \
   --rulesets tenhou-hanchan,riichi-dev-openskill,mahjong-soul,m-league,dirichlet \
   --ruleset-probs 0.30,0.25,0.25,0.10,0.10 \
-  --pfsp-ratio 0.15 \
-  --active-league-cohort 2 \
-  --league-snapshot-interval 10 \
-  --max-league-snapshots 10 \
-  --ema-decay 0.996 \
-  --tail-fraction 0.15 \
-  --tail-lr-scale 0.20 \
-  --tail-ema-decay 0.9992 \
+  --pfsp-ratio 0.0 \
+  --ema-decay 0.990 \
+  --tail-ema-decay 0.997 \
+  --tail-save-interval 10 \
   --eval-anchor models/janri_v1_ppo.safetensors \
   --eval-rulesets tenhou-hanchan,riichi-dev-openskill,mahjong-soul,m-league \
   --eval-interval 100 \
   --eval-wall-sets 125 \
-  --checkpoint-interval 5 \
+  --checkpoint-interval 10 \
   --threads 20 \
   --resume \
   --cuda \
@@ -242,18 +240,18 @@ mkdir -p checkpoints/v2_vrpo models
 
 ### 2.3 路线 B / C / 三麻迁移：无牌谱在线蒸馏、零先验直训或三人麻将训练
 
-- **三人麻将（Sanma）热迁移与自博弈训练**：可通过 `janri adapt-4p-to-3p-sanma --input models/janri_v2_ftt.safetensors --output checkpoints/v2_sanma_init.safetensors` 将四麻 `Janri v2` 基座热迁移为三麻元数据权重（或使用 `make-v2-shards --sanma` 打包天凤三麻 `00b9` 牌谱跑 `train-v2-sl`），随后在 `train-v2-vrpo` 中附加 `--sanma` 启动三麻多赛制自博弈；
-- **无牌谱在线序列蒸馏预热**：将 `2.2` 中的 `--init-weights ... --distill-epochs 0` 替换为 `--distill-teacher models/janri_v1_ppo.safetensors --distill-epochs 54 --distill-muon-lr 1.2e-3`（可选附加 `--examiner-floor-prob 0.25 --examiner-retire-epochs 100`）；
+- **三人麻将（Sanma）热迁移与自博弈训练**：可通过 `janri adapt-4p-to-3p-sanma --input models/janri_v2_ftt.safetensors --output checkpoints/v2_sanma_init.safetensors` 将四麻 `Janri v2` 基座热迁移为三麻元数据权重（自动清零多规则调制层 `cond_gb` 防止跨模式外推，或使用 `make-v2-shards --sanma` 打包天凤三麻 `00b9` 牌谱跑 `train-v2-sl --sanma`），随后在 `train-v2-vrpo` 中附加 `--sanma` 启动三麻多赛制自博弈；
+- **无牌谱在线序列蒸馏预热**：将 `2.2` 中的 `--init-weights ... --distill-epochs 0` 替换为 `--distill-teacher models/janri_v1_ppo.safetensors --distill-epochs 54 --distill-muon-lr 1.2e-3`；
 - **直接读取少量 `.mjson(.gz)` 做 Stage A 预热**：使用 `--mjson-bc /path/to/mjson_dir --distill-epochs 8`；
-- **零先验从随机初始化直训**：省略 `--init-weights`、`--distill-teacher` 与 `--mjson-bc`，显式传入 `--distill-epochs 0 --warmup-critic-epochs 0`，并将总轮次相应调大。
+- **零先验从随机初始化直训**：省略 `--init-weights`、`--distill-teacher` 与 `--mjson-bc`，显式传入 `--distill-epochs 0 --warmup-critic-epochs 0`，并将 `--t-stable` 与 `--epochs` 相应调大。
 
-### 2.4 原子断点续训 (`--resume`) 与动态总轮数调整
+### 2.4 原子断点续训 (`--resume`) 与动态退火窗口调整
 
-每隔 `--checkpoint-interval` 轮，`train-v2-vrpo` 向 `<save_dir>/resume/` 原子写出 `master.safetensors`、`ema.safetensors`、`optim_exp_avg.safetensors`、`optim_exp_avg_sq.safetensors`、`league/*.safetensors` 与 `resume_state.json`，并在 `<save_dir>/` 同步更新 `latest_ema.safetensors`（无损 `FP32`）与 `latest_deploy_bf16.safetensors`（已剥离 `ftt.q_oracle.*` 的半体积部署权重）。
+每隔 `--checkpoint-interval` 轮，`train-v2-vrpo` 向 `<save_dir>/resume/` 原子写出 `master.safetensors`、`ema.safetensors`、`optim_exp_avg.safetensors`、`optim_exp_avg_sq.safetensors`、`critic_replay.bin`、`league/*.safetensors` 与 `resume_state.json`（支持 `--resume-dir A --save-dir B` 跨机/跨目录无损迁移 `8,192` 场回放池），并在 `<save_dir>/` 同步更新 `latest_ema.safetensors`（无损 `FP32`）与 `latest_deploy_bf16.safetensors`（已剥离 `ftt.q_oracle.*` 的半体积部署权重）。
 
 携带 `--resume` 重启时：
-- **提前进入尾段退火**：若在第 $E_{\text{ckpt}}$ 轮观察到评测净胜曲线已趋于平稳，可将 `--epochs` 调整为 $\lceil E_{\text{ckpt}} / (1 - \text{tail\_fraction}) \rceil$ 重启，立即进入 `0.20x` 余弦降学习率与 `EMA(0.9999)` 尾段候选采集；
-- **中途延长总轮数**：若将 `--epochs` 调大后当前轮次重新落回新尾段起点 `tail_start_epoch` 之前，训练器会自动清理此前提前生成的旧 `tail_epoch_*.safetensors` 快照，保证尾段目录仅包含新收官窗口内的候选文件。
+- **进入 `FTT` Eq. (C.3) 逆比例退火尾段**：当纯自博弈轮次 $i > T_{\text{stable}}$（`--t-stable`，默认 `500`）时，Actor 学习率与裁剪阈值按 $f(i) = \min(1, T_{\text{stable}} / i)$ 退火、Critic 学习率按 $\sqrt{f(i)}$ 退火，同时切换为每轮单次 `--tail-ema-decay 0.997` 并每隔 `--tail-save-interval` 轮落盘 `tail_epoch_*.safetensors`；
+- **中途调大 `--t-stable`**：若续训时调大 `--t-stable` 使当前轮次重新落回新退火起点之前，训练器会自动清理早产的旧 `tail_epoch_*.safetensors` 快照，保证候选目录仅包含新退火窗口内的检查点。
 
 ---
 
