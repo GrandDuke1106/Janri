@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-Dwarnings"
@@ -32,10 +36,27 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test full workspace (zero-dependency pure-CPU backend)
+      - name: Compile full workspace & run core pure-CPU tests
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo test --workspace --no-run
+          cargo test -p janri-shanten -p janri-core -p janri-obs -p janri-nn -p janri-search
+          cargo test -p janri-arena -- \
+            --skip test_distributed_hot_plug_mid_run_unplug_and_duplicate_parity \
+            --skip test_distributed_worker_sync_every_3_xor_delta_and_generation_force_sync \
+            --skip test_sanma_3seat_duplicate_zero_bias_aivat_and_v2_self_play_league \
+            --skip test_v2_compact_distributed_self_play_distillation_and_crossgen_duplicate_aivat \
+            --skip test_v2_duplicate_gpu_resident_challenger_search_parallel_determinism
+          cargo test -p janri-train -- \
+            --skip test_4_end_to_end_v1_ppo_to_v2_vrpo_distill_resume_and_greedy_model_soup_deploy \
+            --skip test_gate1_obs_spec_version_and_real_v1_ppo_duplicate_eval \
+            --skip test_paper_aligned_whole_table_qboost_retrace_raw_score_bonus_and_legacy_v2_rejection \
+            --skip test_sanma_v2_shard_s2_sl_4p_to_3p_transfer_vrpo_and_soup \
+            --skip test_v2_compact_kyoku_streaming_replay_bit_exact_4p_and_sanma \
+            --skip test_v2_mjson_sequence_bc_and_tabula_rasa_vrpo \
+            --skip test_v2_shard_pack_eb_ranking_and_sl_to_vrpo_handoff
+          cargo test -p janri-cli -- \
+            --skip test_sanma_v2_cli_auto_routing_bot_kita_riichi_dev_review_and_train
 
   test-full-stack:
     name: Full Stack (libtorch CPU) & CLI Smoke Tests

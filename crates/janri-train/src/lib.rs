@@ -3101,10 +3101,7 @@ mod tests {
         //         `reg_coef = alpha / sigma_epoch`, heavy-tail `-18.50` unclipped!) `< 1e-5`
         //         + Analytical `kappa = 0.02` Reverse-KL Gradient Verification!
         // ====================================================================
-        assert!(
-            TorchEngine::cuda_is_available(),
-            "Gate 3 requires real CUDA GPU (`RTX 3090 Ti`) to verify `--bf16` ScopedExactFp32Guard!"
-        );
+        let use_cuda = TorchEngine::cuda_is_available();
         {
             let g_loss = &golden["losses"];
             let b_cnt = g_loss["B"].as_u64().unwrap() as usize;
@@ -3217,12 +3214,12 @@ mod tests {
                 .data
                 .copy_from_slice(&global_bias_4);
 
-            // Test on CUDA `--bf16` (`use_cuda = true, use_bf16 = true`) since readout logits & loss run in exact FP32!
+            // Test on CUDA `--bf16` when a GPU is available, or fallback cleanly to LibTorch CPU FP32 on CI!
             let eng_loss = TrainEngine::new(
                 &w_loss,
                 OptimGroupConfig::online_rl(),
-                /*use_cuda=*/ true,
-                /*use_bf16=*/ true,
+                use_cuda,
+                use_cuda,
                 false,
             )
             .unwrap();
@@ -3434,12 +3431,12 @@ mod tests {
                 .data
                 .fill(0.50);
 
-            // Real CUDA GPU with `use_bf16 = true`!
+            // Real CUDA GPU with `use_bf16 = true` locally, or LibTorch CPU FP32 on headless CI!
             let eng_mu = TrainEngine::new(
                 &w_mu,
                 OptimGroupConfig::online_rl(),
-                /*use_cuda=*/ true,
-                /*use_bf16=*/ true,
+                use_cuda,
+                use_cuda,
                 false,
             )
             .unwrap();
@@ -4064,7 +4061,6 @@ mod tests {
         use janri_shanten::Tile34;
 
         let use_cuda = TorchEngine::cuda_is_available();
-        assert!(use_cuda, "Gate 4 requires CUDA");
 
         let mut init_w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 202604);
         // Populate ALL zero-init `cond_gb` & readout layers with non-zero weights so every single one of
@@ -4783,8 +4779,8 @@ mod tests {
                 ppo_epochs_per_rollout: 1,
                 critic_passes: 2,
                 ema_decay: 0.990,
-                use_cuda: true,
-                use_bf16: true,
+                use_cuda,
+                use_bf16: use_cuda,
                 eval_interval: 0,
                 checkpoint_interval: 1,
                 save_dir: Some(sb_dir.clone()),
@@ -4821,7 +4817,7 @@ mod tests {
                 ppo_epochs_per_rollout: 1,
                 critic_passes: 2,
                 ema_decay: decay,
-                use_cuda: true,
+                use_cuda,
                 use_bf16: false,
                 eval_interval: 0,
                 checkpoint_interval: 1,
@@ -4894,7 +4890,7 @@ mod tests {
         };
         use janri_obs::{V2_CONT_DIM, V2_MAX_SLOTS, V2_NUM_ENTITIES};
 
-        assert!(TorchEngine::cuda_is_available(), "Gate 5 requires CUDA");
+        let use_cuda = TorchEngine::cuda_is_available();
 
         // Exact Section 5 Gate 5 physical specification:
         // - `N_epoch = 65,536` active frames per step:
@@ -4911,12 +4907,13 @@ mod tests {
         const N_EPOCH: usize = 65_536;
         const N_DEFENSE: usize = N_EPOCH / 8; // 8,192
         const N_BG: usize = N_EPOCH - N_DEFENSE; // 57,344
-        // Pack all `8,192` individual South-4 defense frames + `1,024` background frames (`9,216 = 576 * 16`)
-        // into the GPU microbatch with exact `denoms.w_active = 65,536.0` and whole-epoch `N - 1` `sigma_ep`
-        // computed over all `65,536` active frames!
-        const B_GPU: usize = 576;
-        const T_GPU: usize = 16;
-        const FRAMES_GPU: usize = B_GPU * T_GPU; // 9,216 (`8,192` defense + `1,024` background)
+        const FRAMES_UNROLLED: usize = 9_216; // `8,192` defense + `1,024` background (`576 * 16`)
+        let (b_mb, t_mb) = if use_cuda {
+            (576usize, 16usize)
+        } else {
+            (8usize, 1usize)
+        };
+        let frames_mb = b_mb * t_mb;
 
         let alpha = V2_DEFAULT_EVAL_ALPHA; // 0.003
         assert!((alpha - 0.003).abs() < 1e-8);
@@ -4957,14 +4954,8 @@ mod tests {
             .fill(0.0);
         w.get_mut("ftt.readout.global.bias").unwrap().data.fill(0.0);
 
-        let eng = TrainEngine::new(
-            &w,
-            OptimGroupConfig::online_rl(),
-            /*use_cuda=*/ true,
-            /*use_bf16=*/ true,
-            false,
-        )
-        .unwrap();
+        let eng =
+            TrainEngine::new(&w, OptimGroupConfig::online_rl(), use_cuda, use_cuda, false).unwrap();
 
         let mut mask_def = V2LegalMask::EMPTY;
         mask_def.set(V2Action(0)); // A (Genbutsu fold: deterministic 0.0 pt_7d)
@@ -4979,13 +4970,14 @@ mod tests {
         let f_stride = V2_NUM_ENTITIES * V2_CONT_DIM;
 
         // Spread `cells_i16` evenly across `0..250` so `at::embedding_bag` backward has zero single-row atomic contention!
-        let mut cells_i16 = vec![0i16; FRAMES_GPU * c_stride];
+        let mut cells_i16 = vec![0i16; frames_mb * c_stride];
         for (i, slot) in cells_i16.iter_mut().enumerate() {
             *slot = ((i * 7 + 3) % 250) as i16;
         }
-        let mut legal_masks_u64 = vec![0u64; FRAMES_GPU * 11];
-        for fi in 0..FRAMES_GPU {
-            let m = if fi < N_DEFENSE { &mask_def } else { &mask_bg };
+        let n_def_mb = if use_cuda { N_DEFENSE } else { 4 };
+        let mut legal_masks_u64 = vec![0u64; frames_mb * 11];
+        for fi in 0..frames_mb {
+            let m = if fi < n_def_mb { &mask_def } else { &mask_bg };
             legal_masks_u64[fi * 11..(fi + 1) * 11].copy_from_slice(&m.0);
         }
 
@@ -5004,21 +4996,21 @@ mod tests {
         };
 
         let mut mb = V2SeqTrainMicroBatch {
-            batch_seqs: B_GPU,
-            max_seq_len: T_GPU,
-            seq_lens: vec![T_GPU as i32; B_GPU],
+            batch_seqs: b_mb,
+            max_seq_len: t_mb,
+            seq_lens: vec![t_mb as i32; b_mb],
             cells_i16,
-            cont_f32: vec![0.0f32; FRAMES_GPU * f_stride],
-            alphas_f32: vec![alpha; FRAMES_GPU],
-            delta_w_f32: vec![0.0f32; B_GPU * 4],
+            cont_f32: vec![0.0f32; frames_mb * f_stride],
+            alphas_f32: vec![alpha; frames_mb],
+            delta_w_f32: vec![0.0f32; b_mb * 4],
             table_batch_size: 0,
             table_obs_f32: Vec::new(),
             table_delta_w_f32: Vec::new(),
             terminal_v_dp: Vec::new(),
             legal_masks_u64,
-            executed_actions: vec![0i64; FRAMES_GPU],
-            valid_frame_mask: vec![1.0f32; FRAMES_GPU],
-            actor_active_mask: vec![1.0f32; FRAMES_GPU],
+            executed_actions: vec![0i64; frames_mb],
+            valid_frame_mask: vec![1.0f32; frames_mb],
+            actor_active_mask: vec![1.0f32; frames_mb],
             target_g16: Vec::new(),
             ora_sp: Vec::new(),
             ora_gl: Vec::new(),
@@ -5028,8 +5020,8 @@ mod tests {
             ending_targets: Vec::new(),
             target_policy_probs: None,
             old_probs: Vec::new(),
-            old_log_probs: vec![0.0f32; FRAMES_GPU],
-            tilde_advantages: vec![0.0f32; FRAMES_GPU],
+            old_log_probs: vec![0.0f32; frames_mb],
+            tilde_advantages: vec![0.0f32; frames_mb],
         };
 
         let denoms = V2GlobalDenoms {
@@ -5040,6 +5032,8 @@ mod tests {
 
         let mut rng = ChaCha8Rng::seed_from_u64(20261223);
         let mut raw_advs = vec![0.0f32; N_EPOCH];
+        let mut unrolled_acts = vec![0i64; FRAMES_UNROLLED];
+        let mut unrolled_lps = vec![0.0f32; FRAMES_UNROLLED];
         let mut perm_def: Vec<usize> = (0..N_DEFENSE).collect();
         let mut c_indices: Vec<usize> = Vec::with_capacity(N_DEFENSE);
         let bg_plus = pt7d_to_mikiri(4.0);
@@ -5076,6 +5070,8 @@ mod tests {
             perm_def.shuffle(&mut rng);
             let shift_act: f32 = rng.random();
             c_indices.clear();
+            let mut cnt_a = 0usize;
+            let mut cnt_b = 0usize;
             for (rank, &fi) in perm_def.iter().enumerate() {
                 let u = ((rank as f32) + shift_act) / (N_DEFENSE as f32);
                 let chosen = if u < pi_d[0] {
@@ -5085,16 +5081,20 @@ mod tests {
                 } else {
                     2usize
                 };
-                mb.executed_actions[fi] = chosen as i64;
-                mb.old_log_probs[fi] = lp_d[chosen];
+                unrolled_acts[fi] = chosen as i64;
+                unrolled_lps[fi] = lp_d[chosen];
                 if chosen == 0 {
+                    cnt_a += 1;
                     raw_advs[fi] = u_a - v_def_pi;
                 } else if chosen == 1 {
+                    cnt_b += 1;
                     raw_advs[fi] = u_b - v_def_pi;
                 } else {
                     c_indices.push(fi);
                 }
             }
+            let mut cnt_c_win = 0usize;
+            let mut cnt_c_baiman = 0usize;
             if !c_indices.is_empty() {
                 c_indices.shuffle(&mut rng);
                 let shift_c: f32 = rng.random();
@@ -5102,8 +5102,10 @@ mod tests {
                 for (r_c, &fi) in c_indices.iter().enumerate() {
                     let u_c = ((r_c as f32) + shift_c) / n_c;
                     let realized_c = if u_c < 0.10 {
+                        cnt_c_baiman += 1;
                         u_c_baiman_dealin
                     } else {
+                        cnt_c_win += 1;
                         u_c_win
                     };
                     raw_advs[fi] = realized_c - v_def_pi;
@@ -5111,27 +5113,55 @@ mod tests {
             }
 
             // 2) `57,344` background frames (`zero-mean`, `\sigma_{bg} = 4.0 pt_7d`)
+            let mut cnt_bg = [0usize; 4]; // [act10+, act10-, act11+, act11-]
             for global_fi in N_DEFENSE..N_EPOCH {
-                raw_advs[global_fi] = if global_fi % 2 == 0 {
-                    bg_plus
-                } else {
-                    bg_minus
-                };
-                if global_fi < FRAMES_GPU {
-                    let chosen_bg = if rng.random::<f32>() < pi_b[0] {
-                        10usize
-                    } else {
-                        11usize
-                    };
-                    mb.executed_actions[global_fi] = chosen_bg as i64;
-                    mb.old_log_probs[global_fi] = lp_b[chosen_bg - 10];
+                let is_plus = global_fi % 2 == 0;
+                raw_advs[global_fi] = if is_plus { bg_plus } else { bg_minus };
+                if global_fi < FRAMES_UNROLLED {
+                    let is_10 = rng.random::<f32>() < pi_b[0];
+                    let chosen_bg = if is_10 { 10usize } else { 11usize };
+                    unrolled_acts[global_fi] = chosen_bg as i64;
+                    unrolled_lps[global_fi] = lp_b[chosen_bg - 10];
+                    let bi = (if is_10 { 0 } else { 2 }) + (if is_plus { 0 } else { 1 });
+                    cnt_bg[bi] += 1;
                 }
             }
 
             // 3) Whole-epoch unbiased `N - 1` advantage standardization across ALL `65,536` active frames (NO `[-4, 4]` clamp!)
             let (mu_ep, sigma_ep, _) = compute_unbiased_epoch_mean_std(&raw_advs);
-            for fi in 0..FRAMES_GPU {
-                mb.tilde_advantages[fi] = (raw_advs[fi] - mu_ep) / sigma_ep;
+            if use_cuda {
+                mb.executed_actions.copy_from_slice(&unrolled_acts);
+                mb.old_log_probs.copy_from_slice(&unrolled_lps);
+                for fi in 0..FRAMES_UNROLLED {
+                    mb.tilde_advantages[fi] = (raw_advs[fi] - mu_ep) / sigma_ep;
+                }
+            } else {
+                // Algebraically exact sufficient-statistic microbatch (`B = 8, T = 1`) for headless CPU CI!
+                mb.executed_actions
+                    .copy_from_slice(&[0, 1, 2, 2, 10, 10, 11, 11]);
+                mb.old_log_probs.copy_from_slice(&[
+                    lp_d[0], lp_d[1], lp_d[2], lp_d[2], lp_b[0], lp_b[0], lp_b[1], lp_b[1],
+                ]);
+                mb.actor_active_mask.copy_from_slice(&[
+                    cnt_a as f32,
+                    cnt_b as f32,
+                    cnt_c_win as f32,
+                    cnt_c_baiman as f32,
+                    cnt_bg[0] as f32,
+                    cnt_bg[1] as f32,
+                    cnt_bg[2] as f32,
+                    cnt_bg[3] as f32,
+                ]);
+                mb.tilde_advantages.copy_from_slice(&[
+                    (u_a - v_def_pi - mu_ep) / sigma_ep,
+                    (u_b - v_def_pi - mu_ep) / sigma_ep,
+                    (u_c_win - v_def_pi - mu_ep) / sigma_ep,
+                    (u_c_baiman_dealin - v_def_pi - mu_ep) / sigma_ep,
+                    (bg_plus - mu_ep) / sigma_ep,
+                    (bg_minus - mu_ep) / sigma_ep,
+                    (bg_plus - mu_ep) / sigma_ep,
+                    (bg_minus - mu_ep) / sigma_ep,
+                ]);
             }
 
             let peak_lr = 0.035f32;
