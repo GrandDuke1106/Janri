@@ -2305,4 +2305,196 @@ mod tests {
                 .unwrap();
         assert_eq!(rec_b, bytes_b);
     }
+
+    #[test]
+    fn test_v2_zero_overshoot_ws_reconnect_no_deadlock_and_bf16_pf_readout_parity() {
+        use janri_nn::SafetensorsDtype;
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. Sub-BF16 (`1e-5`) updates to V2 `pf(...)` 2D readout/embed/cond_gb matrices MUST
+        //    alter `hash_janri_weights(..., BF16)` and round-trip losslessly via `ZZ16` XOR delta:
+        let w0 = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 9411);
+        for pf_name in [
+            "ftt.readout.tile.weight",
+            "ftt.embed.cell",
+            "ftt.blocks.0.cond_gb.weight",
+            "ftt.blocks.0.pre_spatial.rel_bias",
+        ] {
+            let mut w1 = w0.clone();
+            w1.get_mut(pf_name).unwrap().data[0] += 1.0e-5;
+            let h0 = hash_janri_weights(&w0, SafetensorsDtype::BF16);
+            let h1 = hash_janri_weights(&w1, SafetensorsDtype::BF16);
+            assert_ne!(
+                h0, h1,
+                "hash_janri_weights(BF16) must track sub-BF16 updates on V2 pf(...) tensor '{pf_name}'"
+            );
+            let b0 = w0
+                .to_safetensors_bytes(SafetensorsDtype::BF16, false)
+                .unwrap();
+            let b1 = w1
+                .to_safetensors_bytes(SafetensorsDtype::BF16, false)
+                .unwrap();
+            let delta = encode_safetensors_xor_delta_gz(&h0, &b0, &b1).unwrap();
+            let rec =
+                decode_safetensors_xor_delta_gz(&delta, |k| (k == h0).then_some(b0.as_slice()))
+                    .unwrap();
+            assert_eq!(rec, b1);
+        }
+
+        // 2. Zero-overshoot (`allow_rollover_overshoot: false`, `master_participates: false`)
+        //    same-instance Worker WebSocket drop mid-epoch (after prefetching all `num_games = 6`
+        //    seeds into `v2_sp_seed_queue` with `num_envs = 2`) MUST NOT deadlock on reconnect!
+        let cache_dir = unique_arena_test_dir("v2_zero_overshoot_reconnect");
+        let coord = WorkerCoordinator::bind(WorkerCoordinatorConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            auth_token: Some("reconnect_v2_tok".to_string()),
+            wire_bf16: true,
+            master_participates: false,
+            allow_rollover_overshoot: false,
+            worker_sync_every: 1,
+            ..WorkerCoordinatorConfig::default()
+        })
+        .expect("bind zero-overshoot coordinator");
+        let coord_addr = coord.local_addr();
+
+        // Spawn a local TCP proxy that forcibly severs the FIRST WebSocket connection 80ms after
+        // handshake (right after initial `RequestLease` prefetches all 4-6 seeds into `v2_sp_seed_queue`!),
+        // then cleanly forwards the reconnected session (`conn_idx >= 1`).
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        proxy_listener.set_nonblocking(true).unwrap();
+        let proxy_stop = Arc::new(AtomicBool::new(false));
+        let proxy_stop_cl = Arc::clone(&proxy_stop);
+        let accepted_conns = Arc::new(AtomicUsize::new(0));
+        let accepted_conns_cl = Arc::clone(&accepted_conns);
+
+        let proxy_handle = thread::spawn(move || {
+            while !proxy_stop_cl.load(Ordering::Relaxed) {
+                match proxy_listener.accept() {
+                    Ok((cli, _)) => {
+                        let conn_idx = accepted_conns_cl.fetch_add(1, Ordering::SeqCst);
+                        let srv = match TcpStream::connect(coord_addr) {
+                            Ok(s) => s,
+                            Err(_) => continue,
+                        };
+                        let _ = cli.set_nodelay(true);
+                        let _ = srv.set_nodelay(true);
+                        let kill_first = conn_idx == 0;
+                        let drop_flag = Arc::new(AtomicBool::new(false));
+                        if kill_first {
+                            let cli_kill = cli.try_clone().unwrap();
+                            let srv_kill = srv.try_clone().unwrap();
+                            let df = Arc::clone(&drop_flag);
+                            thread::spawn(move || {
+                                // Wait until initial weight upload + lease grant finishes, then cut TCP!
+                                thread::sleep(std::time::Duration::from_millis(120));
+                                df.store(true, Ordering::SeqCst);
+                                let _ = cli_kill.shutdown(Shutdown::Both);
+                                let _ = srv_kill.shutdown(Shutdown::Both);
+                            });
+                        }
+                        let mut c_r = cli.try_clone().unwrap();
+                        let mut s_w = srv.try_clone().unwrap();
+                        let df1 = Arc::clone(&drop_flag);
+                        thread::spawn(move || {
+                            let mut buf = [0u8; 16384];
+                            while !df1.load(Ordering::Relaxed) {
+                                match c_r.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if s_w.write_all(&buf[..n]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = s_w.shutdown(Shutdown::Both);
+                        });
+                        let mut s_r = srv;
+                        let mut c_w = cli;
+                        let df2 = Arc::clone(&drop_flag);
+                        thread::spawn(move || {
+                            let mut buf = [0u8; 16384];
+                            while !df2.load(Ordering::Relaxed) {
+                                match s_r.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if c_w.write_all(&buf[..n]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = c_w.shutdown(Shutdown::Both);
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let w_stop = Arc::new(AtomicBool::new(false));
+        let w_stop_cl = Arc::clone(&w_stop);
+        let w_url = format!("ws://{proxy_addr}");
+        let w_cache = cache_dir.join("w_reconnect");
+        let w_handle = thread::spawn(move || {
+            let _ = run_worker(WorkerClientConfig {
+                connect_url: w_url,
+                auth_token: Some("reconnect_v2_tok".to_string()),
+                worker_name: "v2-reconnect-worker".to_string(),
+                use_cuda: false,
+                cuda_device: 0,
+                use_bf16: true,
+                num_envs: 2, // prefetches `2 * 2 = 4` seeds -> 2 in slots, 2 queued in `v2_sp_seed_queue`!
+                cache_dir: w_cache,
+                max_sessions: None, // Persistent multi-session worker with fixed `worker_instance_id`!
+                stop_flag: w_stop_cl,
+            });
+        });
+
+        let v2_learner = make_tiny_ftt_v2_engine(9412);
+        let sp_cfg = V2SelfPlayConfig {
+            num_games: 5,
+            alpha_min: 0.003,
+            alpha_max: 0.003,
+            fixed_alpha: None,
+            temperature: 1.0,
+            collect_oracle_obs: true,
+            ruleset_mix: RulesetMixConfig::v1_tenhou_only(),
+            base_seed: 777_100,
+            raw_score_bonus_per_10k: 0.0,
+        };
+
+        let (hanchans, stats) = run_v2_self_play_compact_hanchans_distributed(
+            &v2_learner,
+            None,
+            &sp_cfg,
+            1,
+            1,
+            Some(&coord),
+        )
+        .expect("zero-overshoot distributed V2 self-play across mid-epoch TCP drop");
+
+        assert_eq!(hanchans.len(), 5);
+        assert_eq!(stats.games_completed, 5);
+        assert!(
+            accepted_conns.load(Ordering::SeqCst) >= 2,
+            "proxy must have severed conn 0 and reconnected conn >= 1"
+        );
+        let mut game_ids: Vec<u64> = hanchans.iter().map(|h| h.game_id).collect();
+        game_ids.sort_unstable();
+        assert_eq!(game_ids, vec![777_100, 777_101, 777_102, 777_103, 777_104]);
+
+        w_stop.store(true, Ordering::SeqCst);
+        proxy_stop.store(true, Ordering::SeqCst);
+        drop(coord);
+        let _ = w_handle.join();
+        let _ = proxy_handle.join();
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
 }

@@ -59,7 +59,7 @@ use flate2::write::GzEncoder;
 use janri_core::{Action, DecisionPhase, LegalActionMask, NUM_ACTIONS, RankWeights};
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, InferenceOutput, JanriWeights, ModelGeneration,
-    SafetensorsDtype,
+    SafetensorsDtype, keep_tensor_fp32_in_bf16_safetensors,
 };
 use janri_obs::{HandsOnlyOracleObs, OracleHandsView, PublicObs, TABLE_OBS_DIM, encode_table_obs};
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -251,7 +251,7 @@ pub fn hash_janri_weights(weights: &JanriWeights, wire_dtype: SafetensorsDtype) 
                     }
                 }
                 SafetensorsDtype::BF16 => {
-                    if pt.shape.len() <= 1 {
+                    if keep_tensor_fp32_in_bf16_safetensors(&pt.name, &pt.shape) {
                         for &v in &pt.data {
                             h.update(&v.to_le_bytes());
                         }
@@ -916,6 +916,7 @@ struct SpLeaseRecord {
     job_id: u64,
     epoch_rev: u64,
     remaining_seeds: Vec<u32>,
+    leased_at: Instant,
     disconnected_at: Option<Instant>,
 }
 
@@ -964,6 +965,7 @@ struct CoordSharedState {
     current_generation_id: u64,
     sp_target_games: usize,
     sp_next_game_idx: u32,
+    sp_backup_cursor: usize,
     sp_requeued_seeds: VecDeque<u32>,
     sp_leases: HashMap<u64, SpLeaseRecord>,
     revoked_lease_ids: VecDeque<u64>,
@@ -1013,6 +1015,7 @@ impl CoordSharedState {
             current_generation_id: 0,
             sp_target_games: 0,
             sp_next_game_idx: 0,
+            sp_backup_cursor: 0,
             sp_requeued_seeds: VecDeque::new(),
             sp_leases: HashMap::new(),
             revoked_lease_ids: VecDeque::new(),
@@ -1162,6 +1165,42 @@ impl CoordSharedState {
         resumed_seeds
     }
 
+    fn reap_idle_worker_orphan_sp_leases_locked(&mut self, worker_id: u64) -> usize {
+        let cur_rev = self.current_epoch_rev;
+        let cur_job_id = match &self.active_job {
+            ActiveJobSpec::SelfPlay { job_id, .. } | ActiveJobSpec::V2SelfPlay { job_id, .. } => {
+                Some(*job_id)
+            }
+            _ => None,
+        };
+        let mut orphan_lids = Vec::new();
+        for (&lid, rec) in &self.sp_leases {
+            if rec.worker_id == worker_id
+                && rec.disconnected_at.is_none()
+                && rec.leased_at.elapsed() >= Duration::from_secs(3)
+            {
+                orphan_lids.push(lid);
+            }
+        }
+        let mut sp_requeued = 0usize;
+        for lid in orphan_lids {
+            if let Some(rec) = self.sp_leases.remove(&lid) {
+                self.record_revoked_lease(lid);
+                if Some(rec.job_id) == cur_job_id && rec.epoch_rev == cur_rev {
+                    for seed in rec.remaining_seeds.into_iter().rev() {
+                        if !self.sp_completed_keys.contains(&(cur_rev, seed))
+                            && !self.sp_requeued_seeds.contains(&seed)
+                        {
+                            self.sp_requeued_seeds.push_front(seed);
+                            sp_requeued += 1;
+                        }
+                    }
+                }
+            }
+        }
+        sp_requeued
+    }
+
     fn claim_sp_seeds_locked(&mut self, max_items: usize, cap_total: u32) -> Vec<u32> {
         let base_grace = self.sp_reconnect_grace;
         let _ = self.reap_expired_sp_leases_locked(base_grace);
@@ -1169,21 +1208,54 @@ impl CoordSharedState {
         let mut out = Vec::with_capacity(max_items);
         while out.len() < max_items {
             if let Some(requeued) = self.sp_requeued_seeds.pop_front() {
-                if !self.sp_completed_keys.contains(&(cur_rev, requeued)) {
+                if !self.sp_completed_keys.contains(&(cur_rev, requeued)) && !out.contains(&requeued)
+                {
                     out.push(requeued);
                 }
             } else if self.sp_next_game_idx < cap_total {
                 let candidate = self.sp_next_game_idx;
                 self.sp_next_game_idx += 1;
-                if !self.sp_completed_keys.contains(&(cur_rev, candidate)) {
+                if !self.sp_completed_keys.contains(&(cur_rev, candidate))
+                    && !out.contains(&candidate)
+                {
                     out.push(candidate);
                 }
             } else {
-                // Epoch seed ceiling reached: accelerate grace expiry for disconnected workers so
-                // a genuinely dead VM never holds up end-of-epoch completion.
+                // Epoch seed ceiling reached:
+                // 1) Accelerate grace expiry for disconnected workers so a dead VM never blocks epoch end.
                 let tail_grace = (base_grace / 3).min(Duration::from_secs(5));
                 if self.reap_expired_sp_leases_locked(tail_grace) > 0 {
                     continue;
+                }
+                // 2) Speculative straggler tail backup (analogous to `DuplicateEval` tail backup):
+                //    when `allow_rollover_overshoot == false` caps primary seeds at `cap_total`,
+                //    allow fast idle GPUs to redundantly race up to 4 in-flight seeds held >3s by
+                //    slower WAN workers (`sp_completed_keys` guarantees exact `{0..cap_total}` 1:1
+                //    deduplication with zero short-game bias and zero tail stall).
+                let mut straggler_pool = Vec::new();
+                for rec in self.sp_leases.values() {
+                    if rec.epoch_rev == cur_rev
+                        && rec.leased_at.elapsed() >= Duration::from_secs(3)
+                    {
+                        for &seed in &rec.remaining_seeds {
+                            if !self.sp_completed_keys.contains(&(cur_rev, seed))
+                                && !out.contains(&seed)
+                                && !straggler_pool.contains(&seed)
+                            {
+                                straggler_pool.push(seed);
+                            }
+                        }
+                    }
+                }
+                if !straggler_pool.is_empty() {
+                    straggler_pool.sort_unstable();
+                    let take_backup = (max_items - out.len()).min(4).min(straggler_pool.len());
+                    let pool_len = straggler_pool.len();
+                    let start_c = self.sp_backup_cursor % pool_len;
+                    for offset in 0..take_backup {
+                        out.push(straggler_pool[(start_c + offset) % pool_len]);
+                    }
+                    self.sp_backup_cursor = start_c.wrapping_add(take_backup);
                 }
                 break;
             }
@@ -1844,7 +1916,17 @@ fn handle_worker_control_msg(
     allow_rollover_overshoot: bool,
 ) -> Result<()> {
     match msg {
-        WorkerToCoordMsg::Hello { .. } | WorkerToCoordMsg::Heartbeat { .. } => Ok(()),
+        WorkerToCoordMsg::Hello { .. } => Ok(()),
+        WorkerToCoordMsg::Heartbeat { active_tables, .. } => {
+            if active_tables == 0 {
+                let (lock, cvar) = &**shared;
+                let mut st = lock.lock();
+                if st.reap_idle_worker_orphan_sp_leases_locked(worker_id) > 0 {
+                    cvar.notify_all();
+                }
+            }
+            Ok(())
+        }
         WorkerToCoordMsg::FetchModel {
             model_key,
             base_model_key,
@@ -1955,6 +2037,7 @@ fn handle_worker_control_msg(
                                     job_id,
                                     epoch_rev: ep_rev,
                                     remaining_seeds: seeds.clone(),
+                                    leased_at: Instant::now(),
                                     disconnected_at: None,
                                 },
                             );
@@ -2005,6 +2088,7 @@ fn handle_worker_control_msg(
                                     job_id,
                                     epoch_rev: ep_rev,
                                     remaining_seeds: seeds.clone(),
+                                    leased_at: Instant::now(),
                                     disconnected_at: None,
                                 },
                             );
@@ -2262,6 +2346,7 @@ pub fn run_self_play_games_distributed(
         st.current_generation_id = generation_id;
         st.sp_target_games = target_games;
         st.sp_next_game_idx = 0;
+        st.sp_backup_cursor = 0;
         st.sp_requeued_seeds.clear();
         st.sp_leases.clear();
 
@@ -2987,6 +3072,7 @@ fn collect_v2_compact_self_play_outcomes_distributed(
         st.current_generation_id = generation_id;
         st.sp_target_games = target_games;
         st.sp_next_game_idx = 0;
+        st.sp_backup_cursor = 0;
         st.sp_requeued_seeds.clear();
         st.sp_leases.clear();
 
@@ -4569,6 +4655,7 @@ pub fn run_worker(cfg: WorkerClientConfig) -> Result<()> {
         .context("failed to spawn janri-worker-compute thread")?;
 
     let worker_instance_id = rand::random::<u64>() | 1;
+    let mut pending_outbound_frames: VecDeque<Vec<u8>> = VecDeque::new();
     let mut sessions_run = 0usize;
     let mut backoff_ms = 250u64;
     let mut fatal_err: Option<anyhow::Error> = None;
@@ -4588,6 +4675,7 @@ pub fn run_worker(cfg: WorkerClientConfig) -> Result<()> {
             &model_cache,
             &cmd_tx,
             &res_rx,
+            &mut pending_outbound_frames,
         ) {
             Ok(()) => {
                 backoff_ms = 250;
@@ -4626,6 +4714,29 @@ pub fn run_worker(cfg: WorkerClientConfig) -> Result<()> {
     Ok(())
 }
 
+fn flush_pending_worker_frames(
+    ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    pending_outbound_frames: &mut VecDeque<Vec<u8>>,
+) -> Result<()> {
+    while let Some(front) = pending_outbound_frames.front() {
+        let msg = Message::Binary(front.clone().into());
+        ws_send_worker(ws, msg)?;
+        pending_outbound_frames.pop_front();
+    }
+    Ok(())
+}
+
+fn enqueue_pending_worker_frame(
+    pending_outbound_frames: &mut VecDeque<Vec<u8>>,
+    frame: Vec<u8>,
+) {
+    const MAX_PENDING_OUTBOUND_FRAMES: usize = 1024;
+    if pending_outbound_frames.len() >= MAX_PENDING_OUTBOUND_FRAMES {
+        pending_outbound_frames.pop_front();
+    }
+    pending_outbound_frames.push_back(frame);
+}
+
 fn run_single_worker_session(
     cfg: &WorkerClientConfig,
     device_info: &str,
@@ -4633,6 +4744,7 @@ fn run_single_worker_session(
     model_cache: &Arc<RwLock<WorkerModelCache>>,
     cmd_tx: &Sender<ComputeJobCmd>,
     res_rx: &Receiver<ComputeResultMsg>,
+    pending_outbound_frames: &mut VecDeque<Vec<u8>>,
 ) -> Result<()> {
     let mut req = cfg
         .connect_url
@@ -4700,6 +4812,10 @@ fn run_single_worker_session(
     }
 
     set_maybe_tls_read_timeout(&ws, Some(Duration::from_millis(15)));
+
+    // Immediately retransmit any completed result frames whose `ws_send_worker` failed on the
+    // previous dropped WebSocket connection (`sp_completed_keys` & `dup_completed` deduplicate).
+    flush_pending_worker_frames(&mut ws, pending_outbound_frames)?;
 
     let mut pending_job: Option<ActiveJobSpec> = None;
     let mut prev_epoch_retain_keys: Vec<String> = Vec::new();
@@ -4926,7 +5042,9 @@ fn run_single_worker_session(
                 ComputeResultMsg::SelfPlayGames(games) => {
                     if !games.is_empty() {
                         let frame = encode_self_play_batch_frame(&games)?;
-                        if let Err(e) = ws_send_worker(&mut ws, Message::Binary(frame.into())) {
+                        enqueue_pending_worker_frame(pending_outbound_frames, frame);
+                        if let Err(e) = flush_pending_worker_frames(&mut ws, pending_outbound_frames)
+                        {
                             session_err = Some(e);
                             break;
                         }
@@ -4935,7 +5053,9 @@ fn run_single_worker_session(
                 ComputeResultMsg::V2SelfPlayGames(games) => {
                     if !games.is_empty() {
                         let frame = encode_v2_self_play_batch_frame(&games)?;
-                        if let Err(e) = ws_send_worker(&mut ws, Message::Binary(frame.into())) {
+                        enqueue_pending_worker_frame(pending_outbound_frames, frame);
+                        if let Err(e) = flush_pending_worker_frames(&mut ws, pending_outbound_frames)
+                        {
                             session_err = Some(e);
                             break;
                         }
@@ -4948,7 +5068,9 @@ fn run_single_worker_session(
                 } => {
                     if !items.is_empty() {
                         let frame = encode_duplicate_batch_frame(job_id, lease_id, &items)?;
-                        if let Err(e) = ws_send_worker(&mut ws, Message::Binary(frame.into())) {
+                        enqueue_pending_worker_frame(pending_outbound_frames, frame);
+                        if let Err(e) = flush_pending_worker_frames(&mut ws, pending_outbound_frames)
+                        {
                             session_err = Some(e);
                             break;
                         }
@@ -5415,7 +5537,14 @@ fn run_worker_compute_loop(
                     }
                     active_dup_count = 0;
 
-                    sp_seed_queue.clear();
+                    let same_sp_job = cur_sp_spec.as_ref().is_some_and(|prev| {
+                        prev.job_id == new_spec.job_id
+                            && prev.epoch_rev == new_spec.epoch_rev
+                            && prev.generation_id == new_spec.generation_id
+                    });
+                    if !same_sp_job {
+                        sp_seed_queue.clear();
+                    }
                     // Enforce `max_lag <= new_spec.max_epoch_lag` AND generation boundary (`Warmup Unfreeze` / `Magnet Promotion`)!
                     let allowed_lag = new_spec.max_epoch_lag.max(1);
                     for slot_opt in &mut sp_slots {
@@ -5457,7 +5586,14 @@ fn run_worker_compute_loop(
                     }
                     active_dup_count = 0;
 
-                    v2_sp_seed_queue.clear();
+                    let same_v2_job = cur_v2_sp_spec.as_ref().is_some_and(|prev| {
+                        prev.job_id == new_v2_spec.job_id
+                            && prev.epoch_rev == new_v2_spec.epoch_rev
+                            && prev.generation_id == new_v2_spec.generation_id
+                    });
+                    if !same_v2_job {
+                        v2_sp_seed_queue.clear();
+                    }
                     let allowed_lag = new_v2_spec.max_epoch_lag;
                     for slot_opt in &mut v2_sp_slots {
                         let keep = slot_opt.as_ref().is_some_and(|sl| {

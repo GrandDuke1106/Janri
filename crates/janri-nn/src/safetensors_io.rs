@@ -18,6 +18,30 @@ pub enum SafetensorsDtype {
     BF16,
 }
 
+/// Returns `true` iff `name` (`shape`) must remain lossless `F32` inside [`SafetensorsDtype::BF16`].
+///
+/// - Preserves all 1D norm weights, biases, and LayerScale vectors (`shape.len() <= 1`);
+/// - For `Janri v2` (`ftt.*`), preserves all non-backbone `pf(...)` matrices executed in exact
+///   `FP32` by `libtorch_bridge.cpp` (`ftt.embed.*`, `ftt.cond.*`, `ftt.readout.*`,
+///   `ftt.q_oracle.embed.*`, `ftt.q_oracle.cond.*`, `*cond_gb.weight`, and `ftt.*.rel_bias`)
+///   so distributed `wire_bf16 = true` Workers match Master `FP32` readouts bit-for-bit without
+///   sub-ULP `AdamW` staircase quantization or Macro-Step 1 `log_rho != 0` drift, while leaving
+///   `Janri v1` tensors untouched.
+#[inline]
+pub fn keep_tensor_fp32_in_bf16_safetensors(name: &str, shape: &[usize]) -> bool {
+    if shape.len() <= 1 {
+        return true;
+    }
+    if !name.starts_with("ftt.") || name.starts_with("ftt.q_oracle.") {
+        return false;
+    }
+    name.starts_with("ftt.embed.")
+        || name.starts_with("ftt.cond.")
+        || name.starts_with("ftt.readout.")
+        || name.ends_with("cond_gb.weight")
+        || name.ends_with(".rel_bias")
+}
+
 impl JanriWeights {
     /// Serialize weights directly into an in-memory `.safetensors` byte buffer (`FP32` or `BF16`,
     /// optionally stripping `v2.oracle_critic.*` for inference/deployment).
@@ -45,9 +69,10 @@ impl JanriWeights {
                     raw_buffers.push((pt.name.clone(), pt.shape.clone(), Dtype::F32, bytes));
                 }
                 SafetensorsDtype::BF16 => {
-                    // Keep 1D norms, biases, and LayerScale vectors in lossless `F32` (< 1.5% size)
-                    // while compressing 2D+ matrices/embeddings to `BF16`.
-                    if pt.shape.len() <= 1 {
+                    // Keep 1D vectors and V2 `pf(...)` exact-FP32 embedding/conditioning/readout
+                    // matrices in lossless `F32` (~4% size) while compressing 96% Transformer
+                    // backbone `pc(...)` matrices to `BF16`.
+                    if keep_tensor_fp32_in_bf16_safetensors(&pt.name, &pt.shape) {
                         let mut bytes = Vec::with_capacity(pt.data.len() * 4);
                         for &v in &pt.data {
                             bytes.extend_from_slice(&v.to_le_bytes());

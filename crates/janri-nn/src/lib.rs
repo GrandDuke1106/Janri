@@ -31,7 +31,7 @@ pub use params::{JanriWeights, MuonParamKind, ParamGroupKind, ParamTensor};
 pub use pure_cpu::{
     PureCpuEngine, apply_deal_in_risk_gating, apply_minogashi_gate, compute_masked_log_softmax,
 };
-pub use safetensors_io::SafetensorsDtype;
+pub use safetensors_io::{SafetensorsDtype, keep_tensor_fp32_in_bf16_safetensors};
 #[cfg(feature = "libtorch")]
 pub use torch_backend::TorchEngine;
 pub use train_types::{
@@ -3779,24 +3779,54 @@ mod tests {
             }
         }
 
-        // 3. `[MED-09.1]` `SafetensorsDtype::BF16` preserves 1D norm/bias tensors in exact lossless `FP32`:
+        // 3. `[MED-09.1]` & V2 `pf(...)` parity: `SafetensorsDtype::BF16` preserves 1D norm/bias
+        //    vectors AND V2 `pf(...)` 2D readout/embed/cond_gb/rel_bias matrices in lossless `FP32`
+        //    while compressing backbone `pc(...)` FFN/QKV matrices to `BF16`:
         let mut w_1d = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 888);
         let exact_sub_bf16_val = 1.000_123_4_f32; // differs from 1.0 by 1.2e-4 << BF16 step 7.8e-3!
-        w_1d.get_mut("ftt.blocks.0.pre_spatial.q_norm.weight")
+        for exact_name in [
+            "ftt.blocks.0.pre_spatial.q_norm.weight",
+            "ftt.readout.tile.weight",
+            "ftt.readout.global.weight",
+            "ftt.embed.cell",
+            "ftt.cond.fc1.weight",
+            "ftt.blocks.0.cond_gb.weight",
+            "ftt.blocks.0.pre_spatial.rel_bias",
+            "ftt.output_cond_gb.weight",
+        ] {
+            w_1d.get_mut(exact_name).unwrap().data[0] = exact_sub_bf16_val;
+        }
+        w_1d.get_mut("ftt.blocks.0.post_ffn.up.weight")
             .unwrap()
             .data[0] = exact_sub_bf16_val;
         let bf16_bytes = w_1d
             .to_safetensors_bytes(SafetensorsDtype::BF16, false)
             .unwrap();
         let w_1d_loaded = JanriWeights::load_safetensors_from_bytes(&bf16_bytes).unwrap();
-        assert_eq!(
+        for exact_name in [
+            "ftt.blocks.0.pre_spatial.q_norm.weight",
+            "ftt.readout.tile.weight",
+            "ftt.readout.global.weight",
+            "ftt.embed.cell",
+            "ftt.cond.fc1.weight",
+            "ftt.blocks.0.cond_gb.weight",
+            "ftt.blocks.0.pre_spatial.rel_bias",
+            "ftt.output_cond_gb.weight",
+        ] {
+            assert_eq!(
+                w_1d_loaded.get(exact_name).unwrap().data[0].to_bits(),
+                exact_sub_bf16_val.to_bits(),
+                "V2 pf(...) tensor '{exact_name}' must remain lossless FP32 inside SafetensorsDtype::BF16!"
+            );
+        }
+        assert_ne!(
             w_1d_loaded
-                .get("ftt.blocks.0.pre_spatial.q_norm.weight")
+                .get("ftt.blocks.0.post_ffn.up.weight")
                 .unwrap()
                 .data[0]
                 .to_bits(),
             exact_sub_bf16_val.to_bits(),
-            "1D RMSNorm weight must remain lossless FP32 inside SafetensorsDtype::BF16!"
+            "Backbone pc(...) FFN matrix must still compress to BF16 inside SafetensorsDtype::BF16!"
         );
 
         // 3b. `[NEW-LOW-01]` `V2RingHistory` independent `ora_total_steps` guard:
