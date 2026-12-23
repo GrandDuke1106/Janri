@@ -1512,8 +1512,15 @@ impl TorchEngine {
             * cfg.head_dim();
         assert_eq!(ring.k_cache.len(), expected_actor_kv);
         assert_eq!(ring.v_cache.len(), expected_actor_kv);
-        let has_ora_cache = !ring.ora_k_cache.is_empty() || !ring.ora_v_cache.is_empty();
-        if has_ora_cache && cfg.has_oracle_critic {
+        let has_ora_cache = (!ring.ora_k_cache.is_empty() || !ring.ora_v_cache.is_empty())
+            && cfg.has_oracle_critic
+            && ring.ora_total_steps == ring.total_steps;
+        if (!ring.ora_k_cache.is_empty() || !ring.ora_v_cache.is_empty()) && cfg.has_oracle_critic {
+            assert_eq!(
+                ring.ora_total_steps, ring.total_steps,
+                "v2_pool_import_slot: V2RingHistory Q_oracle steps ({}) desynchronized from Actor steps ({})",
+                ring.ora_total_steps, ring.total_steps
+            );
             let ohd = cfg.oracle_dim / cfg.oracle_heads.max(1);
             let expected_ora_kv = cfg.oracle_layers
                 * V2_NUM_ENTITIES
@@ -1532,12 +1539,12 @@ impl TorchEngine {
                 i32::try_from(ring.total_steps).expect("ring.total_steps overflows i32"),
                 ring.k_cache.as_ptr(),
                 ring.v_cache.as_ptr(),
-                if ring.ora_k_cache.is_empty() {
+                if !has_ora_cache {
                     std::ptr::null()
                 } else {
                     ring.ora_k_cache.as_ptr()
                 },
-                if ring.ora_v_cache.is_empty() {
+                if !has_ora_cache {
                     std::ptr::null()
                 } else {
                     ring.ora_v_cache.as_ptr()
@@ -1786,6 +1793,11 @@ impl TorchEngine {
         assert_eq!(ring.v_cache.len(), expected_actor_kv);
         let eval_ora = cfg.has_oracle_critic && ora_obs.is_some();
         if eval_ora {
+            assert_eq!(
+                ring.ora_total_steps, ring.total_steps,
+                "V2RingHistory Q_oracle steps ({}) desynchronized from Actor steps ({})",
+                ring.ora_total_steps, ring.total_steps
+            );
             ring.ensure_ora_cache();
             let ohd = cfg.oracle_dim / cfg.oracle_heads.max(1);
             let expected_ora_kv = cfg.oracle_layers
@@ -1796,6 +1808,9 @@ impl TorchEngine {
             assert_eq!(ring.ora_k_cache.len(), expected_ora_kv);
             assert_eq!(ring.ora_v_cache.len(), expected_ora_kv);
         }
+        let sync_ora = cfg.has_oracle_critic
+            && !ring.ora_k_cache.is_empty()
+            && ring.ora_total_steps == ring.total_steps;
         // Hold a single mutex guard across `import -> forward -> export` on scratch slot `0`
         // so concurrent Rayon threads sharing `TorchEngine` never clobber each other's KV ring.
         let guard = self.handle.lock();
@@ -1806,15 +1821,15 @@ impl TorchEngine {
                 i32::try_from(ring.total_steps).expect("ring.total_steps overflows i32"),
                 ring.k_cache.as_ptr(),
                 ring.v_cache.as_ptr(),
-                if ring.ora_k_cache.is_empty() {
-                    std::ptr::null()
-                } else {
+                if sync_ora {
                     ring.ora_k_cache.as_ptr()
-                },
-                if ring.ora_v_cache.is_empty() {
-                    std::ptr::null()
                 } else {
+                    std::ptr::null()
+                },
+                if sync_ora {
                     ring.ora_v_cache.as_ptr()
+                } else {
+                    std::ptr::null()
                 },
             );
         }
@@ -1835,20 +1850,23 @@ impl TorchEngine {
                     0,
                     ring.k_cache.as_mut_ptr(),
                     ring.v_cache.as_mut_ptr(),
-                    if ring.ora_k_cache.is_empty() {
-                        std::ptr::null_mut()
-                    } else {
+                    if eval_ora {
                         ring.ora_k_cache.as_mut_ptr()
-                    },
-                    if ring.ora_v_cache.is_empty() {
-                        std::ptr::null_mut()
                     } else {
+                        std::ptr::null_mut()
+                    },
+                    if eval_ora {
                         ring.ora_v_cache.as_mut_ptr()
+                    } else {
+                        std::ptr::null_mut()
                     },
                 )
             };
             check_ffi_error();
             ring.total_steps = steps.max(0) as usize;
+            if eval_ora {
+                ring.ora_total_steps = ring.total_steps;
+            }
         }
         drop(guard);
         vec.pop().expect("single ring step output")
@@ -1871,7 +1889,13 @@ impl TorchEngine {
             * cfg.head_dim();
         assert_eq!(materialized.k_cache.len(), expected_actor_kv);
         assert_eq!(materialized.v_cache.len(), expected_actor_kv);
-        if cfg.has_oracle_critic && ora_obs.is_some() {
+        let eval_ora = cfg.has_oracle_critic && ora_obs.is_some();
+        if eval_ora {
+            assert_eq!(
+                materialized.ora_total_steps, materialized.total_steps,
+                "V2RingProbe Q_oracle steps ({}) desynchronized from Actor steps ({})",
+                materialized.ora_total_steps, materialized.total_steps
+            );
             materialized.ensure_ora_cache();
             let ohd = cfg.oracle_dim / cfg.oracle_heads.max(1);
             let expected_ora_kv = cfg.oracle_layers
@@ -1882,6 +1906,9 @@ impl TorchEngine {
             assert_eq!(materialized.ora_k_cache.len(), expected_ora_kv);
             assert_eq!(materialized.ora_v_cache.len(), expected_ora_kv);
         }
+        let sync_ora = cfg.has_oracle_critic
+            && !materialized.ora_k_cache.is_empty()
+            && materialized.ora_total_steps == materialized.total_steps;
         // Hold a single mutex guard across `import -> forward -> export` on scratch slot `1`
         // so concurrent Rayon threads sharing `TorchEngine` never clobber each other's probe KV ring.
         let guard = self.handle.lock();
@@ -1893,15 +1920,15 @@ impl TorchEngine {
                     .expect("materialized.total_steps overflows i32"),
                 materialized.k_cache.as_ptr(),
                 materialized.v_cache.as_ptr(),
-                if materialized.ora_k_cache.is_empty() {
-                    std::ptr::null()
-                } else {
+                if sync_ora {
                     materialized.ora_k_cache.as_ptr()
-                },
-                if materialized.ora_v_cache.is_empty() {
-                    std::ptr::null()
                 } else {
+                    std::ptr::null()
+                },
+                if sync_ora {
                     materialized.ora_v_cache.as_ptr()
+                } else {
+                    std::ptr::null()
                 },
             );
         }
@@ -1921,21 +1948,24 @@ impl TorchEngine {
                 1,
                 materialized.k_cache.as_mut_ptr(),
                 materialized.v_cache.as_mut_ptr(),
-                if materialized.ora_k_cache.is_empty() {
-                    std::ptr::null_mut()
-                } else {
+                if eval_ora {
                     materialized.ora_k_cache.as_mut_ptr()
-                },
-                if materialized.ora_v_cache.is_empty() {
-                    std::ptr::null_mut()
                 } else {
+                    std::ptr::null_mut()
+                },
+                if eval_ora {
                     materialized.ora_v_cache.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
                 },
             )
         };
         check_ffi_error();
         drop(guard);
         materialized.total_steps = steps.max(0) as usize;
+        if eval_ora {
+            materialized.ora_total_steps = materialized.total_steps;
+        }
         probe.record_committed_ring_step(&materialized);
         vec.pop().expect("single probe step output")
     }

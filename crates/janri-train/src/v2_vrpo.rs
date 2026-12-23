@@ -3128,6 +3128,13 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         .as_ref()
         .map_or_else(Vec::new, |c| c.meta.tail_checkpoints_saved.clone());
     if loaded_resume.is_some() {
+        if resume_root != cfg.save_dir.as_deref() {
+            tail_checkpoints_saved.retain(|p| {
+                cfg.save_dir
+                    .as_deref()
+                    .is_some_and(|dir| p.parent() == Some(dir))
+            });
+        }
         let min_tail_epoch =
             cfg.distill_epochs + cfg.warmup_critic_epochs + cfg.t_stable.max(1) + 1;
         if start_epoch_done < min_tail_epoch {

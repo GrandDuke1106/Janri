@@ -250,8 +250,14 @@ pub fn write_v2_shard_file(path: &Path, games: &[V2CompactGame]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) static TEST_V2_SHARD_READS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Read all [`V2CompactGame`]s from a `.jv2shard` file.
 pub fn read_v2_shard_file(path: &Path) -> Result<Vec<V2CompactGame>> {
+    #[cfg(test)]
+    TEST_V2_SHARD_READS.fetch_add(1, Ordering::Relaxed);
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let magic_peek = reader.fill_buf()?;
@@ -2154,20 +2160,28 @@ impl StreamingV2KyokuSampler {
                 let pool_target = 8_192.min((batch_n * 32).max(256));
                 const MAX_POOL_CAP: usize = 32_768;
                 let max_waves_per_step = files.len().div_ceil(4).max(1);
+                let mut elite_added_in_pass = 0usize;
+                let mut full_pass_lacks_elite = false;
 
                 while !ctrl_bg.stop_flag.load(Ordering::Relaxed) {
                     let elite_prob = ctrl_bg.elite_mix().clamp(0.0, 1.0);
                     let min_elite_needed = if elite_prob > 0.0 { batch_n + 8 } else { 0 };
                     let mut waves_loaded = 0usize;
                     // Refill disjoint `elite_pool` and non-elite `broad_pool` in parallel 4-shard waves!
+                    // If a full pass across `file_order` yielded `< min_elite_needed` elite tasks (e.g. pre-2019
+                    // or unrated custom corpus), suppress forced elite-hunting waves once total pool >= `pool_target`
+                    // to prevent O(all_shards) disk rescans on every Phase 2 step.
                     while waves_loaded < max_waves_per_step
                         && (broad_pool.len() + elite_pool.len() < pool_target
-                            || (min_elite_needed > 0 && elite_pool.len() < min_elite_needed))
+                            || (min_elite_needed > 0
+                                && !full_pass_lacks_elite
+                                && elite_pool.len() < min_elite_needed))
                     {
                         waves_loaded += 1;
                         if file_cursor >= file_order.len() {
                             file_order.shuffle(&mut rng);
                             file_cursor = 0;
+                            elite_added_in_pass = 0;
                         }
                         let wave = (file_order.len() - file_cursor).clamp(1, 4);
                         let slice = &file_order[file_cursor..file_cursor + wave];
@@ -2233,6 +2247,12 @@ impl StreamingV2KyokuSampler {
                                 "loaded .jv2shard wave contained 0 valid non-AFK kyokus"
                             )));
                             return;
+                        }
+                        elite_added_in_pass = elite_added_in_pass.saturating_add(new_elite.len());
+                        if min_elite_needed > 0 && elite_added_in_pass >= min_elite_needed {
+                            full_pass_lacks_elite = false;
+                        } else if file_cursor >= file_order.len() && min_elite_needed > 0 {
+                            full_pass_lacks_elite = elite_added_in_pass < min_elite_needed;
                         }
                         new_broad.shuffle(&mut rng);
                         new_elite.shuffle(&mut rng);

@@ -5509,6 +5509,76 @@ mod tests {
         assert!(!p40.exists());
         assert!(p60.exists());
 
+        // 5b. `[NEW-MED-02]` Forked cross-directory resume (`--resume-dir A --save-dir B`) MUST NEVER
+        //     delete `tail_epoch_*.safetensors` files residing inside read-only source directory `A`:
+        let src_dir_a = tmp.join("fork_src_a");
+        let dst_dir_b = tmp.join("fork_dst_b");
+        std::fs::create_dir_all(&src_dir_a).unwrap();
+        std::fs::create_dir_all(&dst_dir_b).unwrap();
+        let src_p40 = src_dir_a.join("tail_epoch_0040.safetensors");
+        let dst_p45 = dst_dir_b.join("tail_epoch_0045.safetensors");
+        std::fs::write(&src_p40, b"source_a_must_survive").unwrap();
+        std::fs::write(&dst_p45, b"dest_b_premature").unwrap();
+        let mut forked_tracked = vec![src_p40.clone(), dst_p45.clone()];
+        let _ =
+            prune_tail_checkpoints_outside_window(Some(&dst_dir_b), 51, 1_000, &mut forked_tracked);
+        assert!(
+            src_p40.is_file(),
+            "Cross-directory prune MUST NOT delete source directory A's tail_epoch_0040.safetensors!"
+        );
+        assert!(!dst_p45.exists());
+        assert!(forked_tracked.is_empty());
+
+        // 5c. `[NEW-MED-01]` Zero-elite corpus in Phase 2 (`elite_mix = 0.70`) MUST NOT rescan all shards every step!
+        let no_elite_dir = tmp.join("no_elite_shards");
+        std::fs::create_dir_all(&no_elite_dir).unwrap();
+        let mut non_elite_games = Vec::with_capacity(48);
+        for _ in 0..48 {
+            non_elite_games.push(V2CompactGame {
+                year: 2015,
+                seat_w_sl_milli: [1000; 4],
+                seat_eb_pt_centi: [-50; 4],
+                seat_valid_kyoku_mask: [1; 4],
+                final_scores: [40_000, 30_000, 20_000, 10_000],
+                final_kyotaku: 0,
+                kyokus: vec![ck_b.clone()],
+            });
+        }
+        for s_idx in 0..8usize {
+            write_v2_shard_file(
+                &no_elite_dir.join(format!("train_{s_idx:04}.jv2shard")),
+                &non_elite_games,
+            )
+            .unwrap();
+        }
+        let reads_before =
+            crate::v2_shard::TEST_V2_SHARD_READS.load(std::sync::atomic::Ordering::Relaxed);
+        let no_el_sampler = StreamingV2KyokuSampler::spawn(
+            std::slice::from_ref(&no_elite_dir),
+            8,
+            rules,
+            false,
+            0.003,
+            0.003,
+            2019,
+            1.0,
+            0.70,
+            20261224,
+        )
+        .unwrap();
+        for _ in 0..10 {
+            let b = no_el_sampler.next_macro_batch().unwrap();
+            assert_eq!(b.len(), 8);
+        }
+        drop(no_el_sampler);
+        let reads_delta = crate::v2_shard::TEST_V2_SHARD_READS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(reads_before);
+        assert!(
+            reads_delta <= 16,
+            "Zero-elite Phase 2 sampler rescanned shards excessively: {reads_delta} shard reads across 10 steps (old bug >= 80)"
+        );
+
         let mut cfg3 = ModelConfig::tiny_smoke(ModelGeneration::V2);
         cfg3.num_players = 3;
         let anchor_3p_path = tmp.join("anchor_3p.safetensors");

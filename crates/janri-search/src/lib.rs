@@ -1822,5 +1822,90 @@ mod tests {
                 "Concurrent search score race on job {j}"
             );
         }
+
+        // `[NEW-LOW-02]` External caller invoking `search_v2_from_committed_pool_slot` on slot `5`
+        // WITHOUT calling `v2_pool_init` beforehand MUST have slot `5` auto-protected from ephemeral slots!
+        let (ref ks, seat, mask, ref root_obs) = job_states[0];
+        let w_clone = engine.export_weights();
+        let fresh_eng = InferenceEngine::from_weights(w_clone.clone(), true, false).unwrap();
+        let ref_eng = InferenceEngine::from_weights(w_clone, true, false).unwrap();
+        ref_eng.v2_pool_init(8);
+        let scfg = SearchConfig {
+            force_trigger: true,
+            horizon_decisions: 3,
+            top_k_candidates: 2,
+            sampler: BeliefSamplerConfig {
+                num_worlds: 2,
+                gibbs_sweeps: 0,
+                prior_temperature: 1.0,
+                riichi_resample_tries: 4,
+            },
+            seed: 7_999,
+            ..Default::default()
+        };
+        let base_fresh = fresh_eng.v2_pool_forward_batch(
+            &[5],
+            true,
+            std::slice::from_ref(root_obs),
+            None,
+            &[mask],
+            &[RankWeights::TENHOU],
+        );
+        let base_ref = ref_eng.v2_pool_forward_batch(
+            &[5],
+            true,
+            std::slice::from_ref(root_obs),
+            None,
+            &[mask],
+            &[RankWeights::TENHOU],
+        );
+        let s_fresh = PosteriorSearchEngine::search_v2_from_committed_pool_slot(
+            &fresh_eng,
+            5,
+            base_fresh[0].clone(),
+            ks,
+            seat,
+            mask,
+            false,
+            RankWeights::TENHOU,
+            V2_DEFAULT_EVAL_ALPHA,
+            InferenceGatingConfig::default(),
+            &scfg,
+        );
+        let s_ref = PosteriorSearchEngine::search_v2_from_committed_pool_slot(
+            &ref_eng,
+            5,
+            base_ref[0].clone(),
+            ks,
+            seat,
+            mask,
+            false,
+            RankWeights::TENHOU,
+            V2_DEFAULT_EVAL_ALPHA,
+            InferenceGatingConfig::default(),
+            &scfg,
+        );
+        assert_eq!(s_fresh.chosen_action, s_ref.chosen_action);
+        let post_fresh = fresh_eng.v2_pool_forward_batch(
+            &[5],
+            false,
+            std::slice::from_ref(root_obs),
+            None,
+            &[mask],
+            &[RankWeights::TENHOU],
+        );
+        let post_ref = ref_eng.v2_pool_forward_batch(
+            &[5],
+            false,
+            std::slice::from_ref(root_obs),
+            None,
+            &[mask],
+            &[RankWeights::TENHOU],
+        );
+        assert_eq!(
+            post_fresh[0].v_dp[0].to_bits(),
+            post_ref[0].v_dp[0].to_bits(),
+            "search_v2_from_committed_pool_slot without prior v2_pool_init clobbered user slot 5!"
+        );
     }
 }

@@ -555,6 +555,11 @@ pub fn prune_tail_checkpoints_outside_window(
 
     let mut removed = 0usize;
     tail_checkpoints_saved.retain(|p| {
+        // Never touch or retain paths pointing outside `save_dir` (e.g. forked `--resume-dir A --save-dir B`).
+        let in_save_dir = save_dir.is_some_and(|dir| p.parent() == Some(dir));
+        if !in_save_dir {
+            return false;
+        }
         if should_prune(p) {
             if p.is_file() && fs::remove_file(p).is_ok() {
                 removed += 1;

@@ -1680,6 +1680,28 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
 
     let mut kyoku_open = false;
     let mut revealed_dora_count: usize = 0;
+    let emit_incremental_majsoul_doras =
+        |data: &Value, revealed_cnt: &mut usize, out_evs: &mut Vec<MjaiEvent>| -> Result<()> {
+            if let Some(doras) = data.get("doras").and_then(Value::as_array) {
+                let cap = doras.len().min(5);
+                while *revealed_cnt < cap {
+                    if let Some(d_str) = doras[*revealed_cnt].as_str() {
+                        out_evs.push(MjaiEvent::Dora {
+                            dora_marker: majsoul_tile_str_to_mjai(d_str)?,
+                        });
+                    }
+                    *revealed_cnt += 1;
+                }
+            } else if let Some(d_str) = data.get("dora").and_then(Value::as_str)
+                && *revealed_cnt < 5
+            {
+                out_evs.push(MjaiEvent::Dora {
+                    dora_marker: majsoul_tile_str_to_mjai(d_str)?,
+                });
+                *revealed_cnt += 1;
+            }
+            Ok(())
+        };
     let mut seat_hand_aka = [[false; 3]; 4];
     let mut seat_pon_aka = [[false; 3]; 4];
     let mut last_discard: Option<(u8, String)> = None;
@@ -1780,17 +1802,7 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                     tehais,
                 });
                 revealed_dora_count = 1;
-                if let Some(doras) = data.get("doras").and_then(Value::as_array) {
-                    let cap = doras.len().min(5);
-                    while revealed_dora_count < cap {
-                        if let Some(d_str) = doras[revealed_dora_count].as_str() {
-                            events.push(MjaiEvent::Dora {
-                                dora_marker: majsoul_tile_str_to_mjai(d_str)?,
-                            });
-                        }
-                        revealed_dora_count += 1;
-                    }
-                }
+                emit_incremental_majsoul_doras(data, &mut revealed_dora_count, &mut events)?;
                 if let Some(first_draw) = dealer_14th {
                     events.push(MjaiEvent::Tsumo {
                         actor: ju,
@@ -1805,17 +1817,7 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                     &mut tracked_scores,
                     &mut events,
                 );
-                if let Some(doras) = data.get("doras").and_then(Value::as_array) {
-                    let cap = doras.len().min(5);
-                    while revealed_dora_count < cap {
-                        if let Some(d_str) = doras[revealed_dora_count].as_str() {
-                            events.push(MjaiEvent::Dora {
-                                dora_marker: majsoul_tile_str_to_mjai(d_str)?,
-                            });
-                        }
-                        revealed_dora_count += 1;
-                    }
-                }
+                emit_incremental_majsoul_doras(data, &mut revealed_dora_count, &mut events)?;
                 let actor = data.get("seat").and_then(Value::as_u64).unwrap_or(0) as u8;
                 let pai = majsoul_tile_str_to_mjai(
                     data.get("tile").and_then(Value::as_str).unwrap_or("1m"),
@@ -1829,24 +1831,7 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                 events.push(MjaiEvent::Tsumo { actor, pai });
             }
             "RecordDora" => {
-                if let Some(doras) = data.get("doras").and_then(Value::as_array) {
-                    let cap = doras.len().min(5);
-                    while revealed_dora_count < cap {
-                        if let Some(d_str) = doras[revealed_dora_count].as_str() {
-                            events.push(MjaiEvent::Dora {
-                                dora_marker: majsoul_tile_str_to_mjai(d_str)?,
-                            });
-                        }
-                        revealed_dora_count += 1;
-                    }
-                } else if let Some(d_str) = data.get("dora").and_then(Value::as_str)
-                    && revealed_dora_count < 5
-                {
-                    events.push(MjaiEvent::Dora {
-                        dora_marker: majsoul_tile_str_to_mjai(d_str)?,
-                    });
-                    revealed_dora_count += 1;
-                }
+                emit_incremental_majsoul_doras(data, &mut revealed_dora_count, &mut events)?;
             }
             "RecordDiscardTile" => {
                 let actor = data.get("seat").and_then(Value::as_u64).unwrap_or(0) as u8;
@@ -1875,6 +1860,8 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                     tsumogiri: moqie,
                 });
                 last_discard = Some((actor, pai));
+                // Delayed Daiminkan/Kakan Kan-dora in raw `liqi.proto` `RecordDiscardTile.doras` flips after `Dahai`:
+                emit_incremental_majsoul_doras(data, &mut revealed_dora_count, &mut events)?;
             }
             "RecordChiPengGang" => {
                 flush_majsoul_pending_reach(
@@ -1991,6 +1978,8 @@ fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                             t34.to_mjai_str(false).to_string(),
                         ],
                     });
+                    // Immediate Ankan Kan-dora in raw `liqi.proto` `RecordAnGangAddGang.doras`:
+                    emit_incremental_majsoul_doras(data, &mut revealed_dora_count, &mut events)?;
                 }
                 last_discard = Some((actor, pai));
             }

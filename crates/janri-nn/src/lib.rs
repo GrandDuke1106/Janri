@@ -3799,6 +3799,77 @@ mod tests {
             "1D RMSNorm weight must remain lossless FP32 inside SafetensorsDtype::BF16!"
         );
 
+        // 3b. `[NEW-LOW-01]` `V2RingHistory` independent `ora_total_steps` guard:
+        //     Advancing 1 committed step with `ora_obs = None` and then passing `ora_obs = Some`
+        //     mid-kyoku MUST fail with explicit desynchronization assertion on BOTH PureCpu & LibTorch!
+        {
+            use janri_core::{GameState, RulesetConfig, V2Action, V2LegalMask};
+            use janri_obs::V2OracleHandsView;
+
+            let mut cfg_ora = ModelConfig::tiny_smoke(ModelGeneration::V2);
+            cfg_ora.has_oracle_critic = true;
+            let w_ora = JanriWeights::init(cfg_ora, 912);
+            let gs = GameState::new(RulesetConfig::tenhou_hanchan(), 31415);
+            let obs = V2EntityObs::encode(
+                &gs.kyoku,
+                0,
+                RankWeights::TENHOU,
+                V2_DEFAULT_EVAL_ALPHA,
+                false,
+            );
+            let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&gs.kyoku, 0));
+            let mut m = V2LegalMask::EMPTY;
+            m.set(V2Action(0));
+
+            let cpu_e = InferenceEngine::new_pure_cpu(w_ora.clone());
+            let mut cpu_r = cpu_e.v2_new_ring();
+            let _ =
+                cpu_e.v2_forward_with_ring(&mut cpu_r, &obs, None, m, RankWeights::TENHOU, true);
+            assert_eq!(cpu_r.total_steps(), 1);
+            assert_eq!(cpu_r.ora_total_steps(), 0);
+            let cpu_desync = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut r2 = cpu_r.clone();
+                let _ = cpu_e.v2_forward_with_ring(
+                    &mut r2,
+                    &obs,
+                    Some(&ora),
+                    m,
+                    RankWeights::TENHOU,
+                    true,
+                );
+            }));
+            assert!(
+                cpu_desync.is_err(),
+                "PureCpuEngine must reject mid-kyoku None->Some ora_obs desync"
+            );
+
+            #[cfg(feature = "libtorch")]
+            {
+                let use_cuda = TorchEngine::cuda_is_available();
+                let th_e = InferenceEngine::from_weights(w_ora, use_cuda, false).unwrap();
+                let mut th_r = th_e.v2_new_ring();
+                let _ =
+                    th_e.v2_forward_with_ring(&mut th_r, &obs, None, m, RankWeights::TENHOU, true);
+                assert_eq!(th_r.total_steps(), 1);
+                assert_eq!(th_r.ora_total_steps(), 0);
+                let th_desync = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut r2 = th_r.clone();
+                    let _ = th_e.v2_forward_with_ring(
+                        &mut r2,
+                        &obs,
+                        Some(&ora),
+                        m,
+                        RankWeights::TENHOU,
+                        true,
+                    );
+                }));
+                assert!(
+                    th_desync.is_err(),
+                    "TorchEngine must reject mid-kyoku None->Some ora_obs desync"
+                );
+            }
+        }
+
         // 4. `[MED-10.1]`, `[HIGH-05]`, `[LOW-03]`, `[MED-01]` LibTorch C++ FFI regression checks:
         #[cfg(feature = "libtorch")]
         {

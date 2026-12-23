@@ -885,6 +885,7 @@ impl PosteriorSearchEngine {
         gating: InferenceGatingConfig,
         cfg: &SearchConfig,
     ) -> V2SearchResult {
+        engine.v2_pool_init((committed_hero_slot as usize) + 1);
         Self::run_v2_search_from_root(
             engine,
             HeroRootSource::PoolSlot(committed_hero_slot),

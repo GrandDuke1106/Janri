@@ -184,9 +184,6 @@ pub struct BotArgs {
     /// Enable All-Last `Minogashi` tactical gate in single-pass inference.
     #[arg(long)]
     pub minogashi_gate: bool,
-    /// Explicitly feed opponents' hidden hands into `Q_oracle` during single-pass V2 review (off by default to prevent hindsight leakage).
-    #[arg(long)]
-    pub omniscient_oracle: bool,
     /// Request `BF16` execution when compiled with `libtorch`.
     #[arg(long)]
     pub bf16: bool,
@@ -251,9 +248,6 @@ pub struct RiichiDevArgs {
     /// Enable All-Last `Minogashi` tactical gate in single-pass inference.
     #[arg(long)]
     pub minogashi_gate: bool,
-    /// Explicitly feed opponents' hidden hands into `Q_oracle` during single-pass V2 review (off by default to prevent hindsight leakage).
-    #[arg(long)]
-    pub omniscient_oracle: bool,
     /// Optional cap on completed ranked matches before clean shutdown.
     #[arg(long)]
     pub max_matches: Option<usize>,
@@ -6229,6 +6223,83 @@ mod tests {
             vec!["S"],
             "Post-Kan cumulative Majsoul doras=['1z','2z'] across 3 RecordDealTile events MUST emit 'S' (2z) ONCE!"
         );
+
+        // `[NEW-LOW-03]` `--omniscient-oracle` exists ONLY on `janri review` (rejected on `bot` / `riichi-dev`),
+        // and raw `liqi.proto` Majsoul JSON omitting `RecordDealTile.doras` still emits `Ankan` (`RecordAnGangAddGang.doras`)
+        // and delayed `Daiminkan` (`RecordDiscardTile.doras`) Kan-dora indicators accurately!
+        assert!(Cli::try_parse_from(["janri", "bot", "--omniscient-oracle"]).is_err());
+        assert!(Cli::try_parse_from(["janri", "riichi-dev", "--omniscient-oracle"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "janri",
+                "review",
+                "--input",
+                "demo.mjson",
+                "--omniscient-oracle"
+            ])
+            .is_ok()
+        );
+        let raw_proto_ms_json = json!({
+            "head": { "uuid": "audit-ms-proto" },
+            "accounts": [
+                { "seat": 0, "nickname": "Hero" },
+                { "seat": 1, "nickname": "Opp1" },
+                { "seat": 2, "nickname": "Opp2" },
+                { "seat": 3, "nickname": "Opp3" }
+            ],
+            "actions": [
+                {
+                    "name": "RecordNewRound",
+                    "data": {
+                        "chang": 0, "ju": 0, "ben": 0, "liqibang": 0,
+                        "doras": ["1z"],
+                        "scores": [25000, 25000, 25000, 25000],
+                        "tiles0": ["5p", "5p", "5p", "5p", "1m", "2m", "3m", "4m", "6m", "7m", "8m", "2s", "3s", "4s"],
+                        "tiles1": ["9m", "9m", "9m", "1p", "2p", "3p", "4p", "6p", "7p", "8p", "5z", "5z", "6z"],
+                        "tiles2": ["1p", "2p", "3p", "4p", "6p", "7p", "8p", "6s", "7s", "8s", "6z", "7z", "7z"],
+                        "tiles3": ["1m", "9m", "1p", "9p", "1s", "9s", "2z", "3z", "4z", "5z", "6z", "7z", "8s"]
+                    }
+                },
+                {
+                    "name": "RecordAnGangAddGang",
+                    "data": { "seat": 0, "type": 3, "tiles": "5p", "doras": ["1z", "2z"] }
+                },
+                {
+                    "name": "RecordDealTile",
+                    "data": { "seat": 0, "tile": "9m", "doras": [] }
+                },
+                {
+                    "name": "RecordDiscardTile",
+                    "data": { "seat": 0, "tile": "9m", "moqie": true, "is_liqi": false }
+                },
+                {
+                    "name": "RecordChiPengGang",
+                    "data": { "seat": 1, "type": 2, "tiles": ["9m", "9m", "9m", "9m"], "froms": [1, 1, 1, 0] }
+                },
+                {
+                    "name": "RecordDealTile",
+                    "data": { "seat": 1, "tile": "9p", "doras": [] }
+                },
+                {
+                    "name": "RecordDiscardTile",
+                    "data": { "seat": 1, "tile": "9p", "moqie": true, "is_liqi": false, "doras": ["1z", "2z", "3z"] }
+                },
+                {
+                    "name": "RecordNoTile",
+                    "data": {}
+                }
+            ]
+        })
+        .to_string();
+        let (_, proto_evs) = review::convert_log_to_mjai_events(&raw_proto_ms_json).unwrap();
+        let proto_doras: Vec<&str> = proto_evs
+            .iter()
+            .filter_map(|e| match e {
+                MjaiEvent::Dora { dora_marker } => Some(dora_marker.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(proto_doras, vec!["S", "W"]);
         let ankan_consumed = ms_events
             .iter()
             .find_map(|e| match e {

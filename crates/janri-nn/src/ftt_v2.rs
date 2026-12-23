@@ -71,6 +71,7 @@ pub struct V2RingHistory {
     pub ora_k_cache: Vec<f32>,
     pub ora_v_cache: Vec<f32>,
     pub total_steps: usize,
+    pub ora_total_steps: usize,
 }
 
 impl V2RingHistory {
@@ -101,6 +102,7 @@ impl V2RingHistory {
             ora_k_cache: Vec::new(),
             ora_v_cache: Vec::new(),
             total_steps: 0,
+            ora_total_steps: 0,
         }
     }
 
@@ -119,6 +121,7 @@ impl V2RingHistory {
             ora_k_cache: Vec::new(),
             ora_v_cache: Vec::new(),
             total_steps: 0,
+            ora_total_steps: 0,
         }
     }
 
@@ -139,11 +142,17 @@ impl V2RingHistory {
     #[inline]
     pub fn reset(&mut self) {
         self.total_steps = 0;
+        self.ora_total_steps = 0;
     }
 
     #[inline]
     pub const fn total_steps(&self) -> usize {
         self.total_steps
+    }
+
+    #[inline]
+    pub const fn ora_total_steps(&self) -> usize {
+        self.ora_total_steps
     }
 
     #[inline]
@@ -167,6 +176,7 @@ impl V2RingHistory {
             overlay_ora_k: Vec::new(),
             overlay_ora_v: Vec::new(),
             delta_steps: 0,
+            ora_delta_steps: 0,
         }
     }
 
@@ -206,6 +216,7 @@ pub struct V2RingProbe<'a> {
     overlay_ora_k: Vec<f32>,
     overlay_ora_v: Vec<f32>,
     delta_steps: usize,
+    ora_delta_steps: usize,
 }
 
 impl<'a> V2RingProbe<'a> {
@@ -229,6 +240,7 @@ impl<'a> V2RingProbe<'a> {
             overlay_ora_k: self.overlay_ora_k.clone(),
             overlay_ora_v: self.overlay_ora_v.clone(),
             delta_steps: self.delta_steps,
+            ora_delta_steps: self.ora_delta_steps,
         }
     }
 
@@ -240,6 +252,7 @@ impl<'a> V2RingProbe<'a> {
         self.overlay_ora_k.clear();
         self.overlay_ora_v.clear();
         self.delta_steps = 0;
+        self.ora_delta_steps = 0;
     }
 
     #[cfg(feature = "libtorch")]
@@ -284,6 +297,7 @@ impl<'a> V2RingProbe<'a> {
             }
         }
         ring.total_steps = self.parent.total_steps + self.delta_steps;
+        ring.ora_total_steps = self.parent.ora_total_steps + self.ora_delta_steps;
         ring
     }
 
@@ -306,7 +320,10 @@ impl<'a> V2RingProbe<'a> {
                 }
             }
         }
-        if !updated.ora_k_cache.is_empty() && updated.ora_layers > 0 {
+        if !updated.ora_k_cache.is_empty()
+            && updated.ora_layers > 0
+            && updated.ora_total_steps == updated.total_steps
+        {
             let ohd = updated.ora_head_dim;
             let ora_stride = self.ora_frame_stride();
             self.overlay_ora_k.resize((cur_delta + 1) * ora_stride, 0.0);
@@ -323,6 +340,7 @@ impl<'a> V2RingProbe<'a> {
                     }
                 }
             }
+            self.ora_delta_steps += 1;
         }
         self.delta_steps += 1;
     }
@@ -1110,12 +1128,27 @@ impl PureCpuEngine {
         let p_cnt = cfg.active_players();
 
         match &mut ora_ctx {
-            OracleTemporalCtx::Ring { ring, .. } => {
+            OracleTemporalCtx::Ring { ring, pos, .. } => {
+                assert_eq!(
+                    ring.ora_total_steps, *pos,
+                    "V2RingHistory Q_oracle steps ({}) desynchronized from Actor steps ({})",
+                    ring.ora_total_steps, *pos
+                );
                 ring.ensure_ora_cache();
             }
             OracleTemporalCtx::Probe {
                 probe, cur_delta, ..
             } => {
+                assert_eq!(
+                    probe.parent.ora_total_steps, probe.parent.total_steps,
+                    "V2RingProbe parent Q_oracle steps ({}) desynchronized from Actor steps ({})",
+                    probe.parent.ora_total_steps, probe.parent.total_steps
+                );
+                assert_eq!(
+                    probe.ora_delta_steps, *cur_delta,
+                    "V2RingProbe Q_oracle delta steps ({}) desynchronized from Actor delta steps ({})",
+                    probe.ora_delta_steps, *cur_delta
+                );
                 let ora_stride = probe.ora_frame_stride();
                 probe
                     .overlay_ora_k
@@ -1673,6 +1706,7 @@ impl PureCpuEngine {
             );
         }
 
+        let eval_ora = cfg.has_oracle_critic && ora_obs.is_some();
         let out = self.v2_readout_heads(
             obs,
             &seq,
@@ -1685,6 +1719,9 @@ impl PureCpuEngine {
         );
         if commit {
             ring.total_steps += 1;
+            if eval_ora {
+                ring.ora_total_steps += 1;
+            }
         }
         out
     }
@@ -1901,6 +1938,7 @@ impl PureCpuEngine {
             );
         }
 
+        let eval_ora = cfg.has_oracle_critic && ora_obs.is_some();
         let out = self.v2_readout_heads(
             obs,
             &seq,
@@ -1916,6 +1954,9 @@ impl PureCpuEngine {
             rank_weights,
         );
         probe.delta_steps += 1;
+        if eval_ora {
+            probe.ora_delta_steps += 1;
+        }
         out
     }
 
