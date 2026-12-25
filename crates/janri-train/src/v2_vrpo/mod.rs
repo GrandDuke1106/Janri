@@ -890,7 +890,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         )?;
 
         // Periodic N-seat symmetric cross-gen / same-gen duplicate AIVAT evaluation
-        if cfg.eval_interval > 0 && epoch.is_multiple_of(cfg.eval_interval) {
+        if !is_critic_warmup && cfg.eval_interval > 0 && epoch.is_multiple_of(cfg.eval_interval) {
             let ema_eval_w = trainer.export_ema_weights().strip_oracle_critic();
             let ema_eval_eng = Arc::new(InferenceEngine::from_weights_on_device(
                 ema_eval_w,
@@ -903,15 +903,26 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 "tenhou-sanma-hanchan".to_string(),
                 RulesetConfig::tenhou_sanma_hanchan(),
             )];
-            let active_eval_rulesets: &[(String, RulesetConfig)] =
-                if is_sanma && cfg.eval_rulesets.iter().any(|(_, rs)| !rs.is_sanma()) {
-                    &fallback_sanma_eval
-                } else {
-                    &cfg.eval_rulesets
-                };
+            let using_fallback_sanma =
+                is_sanma && cfg.eval_rulesets.iter().any(|(_, rs)| !rs.is_sanma());
+            let active_eval_rulesets: &[(String, RulesetConfig)] = if using_fallback_sanma {
+                &fallback_sanma_eval
+            } else {
+                &cfg.eval_rulesets
+            };
             for (r_idx, (r_name, ruleset)) in active_eval_rulesets.iter().enumerate() {
+                let r_wall_sets = if !using_fallback_sanma {
+                    cfg.eval_ruleset_wall_sets
+                        .get(r_idx)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(cfg.eval_wall_sets)
+                } else {
+                    cfg.eval_wall_sets
+                }
+                .max(1);
                 let dup_cfg = DuplicateConfig {
-                    num_wall_sets: cfg.eval_wall_sets.max(1),
+                    num_wall_sets: r_wall_sets,
                     ruleset: *ruleset,
                     base_seed: cfg
                         .seed

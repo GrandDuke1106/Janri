@@ -1025,7 +1025,7 @@ pub struct TrainV2VrpoArgs {
     pub eval_interval: Option<usize>,
     #[arg(long, default_value_t = 125)]
     pub eval_wall_sets: usize,
-    /// Optional comma-separated rulesets for periodic duplicate evaluation (defaults to `tenhou-hanchan,riichi-dev-openskill,mahjong-soul,m-league`).
+    /// Optional comma-separated rulesets for periodic duplicate evaluation, with optional `:WALL_SETS` per item (e.g. `tenhou-hanchan:2500,riichi-dev-openskill:1000,m-league:500,mahjong-soul:500`).
     #[arg(long)]
     pub eval_rulesets: Option<String>,
     #[arg(long, default_value_t = 10)]
@@ -1045,6 +1045,9 @@ pub struct TrainV2VrpoArgs {
     /// Force gradient checkpointing on every V2 microbatch (sets `max_uncheckpointed_bt = 0`).
     #[arg(long)]
     pub force_grad_checkpoint: bool,
+    /// Verify non-Actor tensor SHA-256 invariance across Step 1 Actor updates each epoch.
+    #[arg(long)]
+    pub verify_epoch_state_locks: bool,
     #[arg(long, default_value_t = 2027)]
     pub seed: u64,
     #[arg(long)]

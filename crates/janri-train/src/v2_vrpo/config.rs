@@ -148,6 +148,9 @@ pub struct V2VrpoConfig {
     pub eval_interval: usize,
     pub eval_wall_sets: usize,
     pub eval_rulesets: Vec<(String, RulesetConfig)>,
+    /// Optional per-ruleset `num_wall_sets` overrides aligned with `eval_rulesets` (`None` uses `eval_wall_sets`).
+    #[serde(default)]
+    pub eval_ruleset_wall_sets: Vec<Option<usize>>,
     pub checkpoint_interval: usize,
     pub resume: bool,
     pub resume_dir: Option<PathBuf>,
@@ -264,6 +267,7 @@ impl Default for V2VrpoConfig {
                 ),
                 ("m-league".to_string(), RulesetConfig::m_league()),
             ],
+            eval_ruleset_wall_sets: Vec::new(),
             checkpoint_interval: 10,
             resume: false,
             resume_dir: None,

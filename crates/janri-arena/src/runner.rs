@@ -44,15 +44,15 @@ impl RulesetMixConfig {
         if self.is_sanma { 3 } else { 4 }
     }
 
-    /// `Janri v2-Apex` 4-player multi-ruleset curriculum (`30%` Tenhou, `25%` Mahjong Soul `κ=0.12`,
-    /// `20%` official M-League `κ=0.50`, `15%` OpenSkill, `10%` symmetric Dirichlet with `κ ~ U(0.05, 0.60)`).
+    /// `Janri v2-Apex` 4-player multi-ruleset curriculum (`30%` Tenhou, `20%` `riichi.dev` OpenSkill,
+    /// `20%` Mahjong Soul `κ=0.12`, `20%` official M-League `κ=0.50`, `10%` symmetric Dirichlet with `κ ~ U(0.05, 0.60)`).
     pub const fn v2_multi_ruleset() -> Self {
         Self {
             is_sanma: false,
             tenhou_prob: 0.30,
             tonpu_prob: 0.0,
-            openskill_prob: 0.15,
-            majsoul_prob: 0.25,
+            openskill_prob: 0.20,
+            majsoul_prob: 0.20,
             m_league_prob: 0.20,
             dirichlet_prob: 0.10,
         }

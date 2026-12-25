@@ -3235,3 +3235,67 @@
             "evaluate_v2_custom_mask must reuse cached v2_last_output without advancing v2_ring!"
         );
     }
+
+    #[test]
+    fn test_v2_multi_ruleset_probs_and_per_ruleset_eval_wall_sets() {
+        let mix = janri_arena::RulesetMixConfig::v2_multi_ruleset();
+        assert!(!mix.is_sanma);
+        assert!((mix.tenhou_prob - 0.30).abs() < 1e-6);
+        assert!((mix.tonpu_prob - 0.00).abs() < 1e-6);
+        assert!((mix.openskill_prob - 0.20).abs() < 1e-6);
+        assert!((mix.majsoul_prob - 0.20).abs() < 1e-6);
+        assert!((mix.m_league_prob - 0.20).abs() < 1e-6);
+        assert!((mix.dirichlet_prob - 0.10).abs() < 1e-6);
+        let sum = mix.tenhou_prob
+            + mix.tonpu_prob
+            + mix.openskill_prob
+            + mix.majsoul_prob
+            + mix.m_league_prob
+            + mix.dirichlet_prob;
+        assert!((sum - 1.0).abs() < 1e-6);
+
+        let (rulesets, overrides) = cmd_train_eval::parse_eval_rulesets_with_wall_sets(
+            "tenhou-hanchan:2500,riichi-dev-openskill:1000,m-league:500,mahjong-soul",
+            false,
+        )
+        .unwrap();
+        let labels: Vec<&str> = rulesets.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "tenhou-hanchan",
+                "riichi-dev-openskill",
+                "m-league",
+                "mahjong-soul"
+            ]
+        );
+        assert_eq!(overrides, vec![Some(2500), Some(1000), Some(500), None]);
+
+        assert!(cmd_train_eval::parse_eval_rulesets_with_wall_sets("tenhou-hanchan:0", false).is_err());
+        assert!(
+            cmd_train_eval::parse_eval_rulesets_with_wall_sets("tenhou-sanma-hanchan:500", false)
+                .is_err()
+        );
+        assert!(cmd_train_eval::parse_eval_rulesets_with_wall_sets(" , ", false).is_err());
+
+        let cli = Cli::try_parse_from([
+            "janri",
+            "train-v2-vrpo",
+            "--output",
+            "out.safetensors",
+            "--eval-rulesets",
+            "tenhou-hanchan:2500,riichi-dev-openskill:1000",
+            "--verify-epoch-state-locks",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::TrainV2Vrpo(a) => {
+                assert_eq!(
+                    a.eval_rulesets.as_deref(),
+                    Some("tenhou-hanchan:2500,riichi-dev-openskill:1000")
+                );
+                assert!(a.verify_epoch_state_locks);
+            }
+            _ => panic!("expected TrainV2Vrpo"),
+        }
+    }

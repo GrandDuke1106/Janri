@@ -1,6 +1,6 @@
 use crate::bot::build_optional_search_config_with_tuning;
 use crate::cli_args::*;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use janri_arena::{
     BatchClient, BatchInferenceQueue, DuplicateConfig, DuplicateParticipant, ExternalMjaiPool,
     RulesetMixConfig, SeatAssignmentConfig, WorkerCoordinator, WorkerCoordinatorConfig,
@@ -614,6 +614,46 @@ pub(crate) fn run_train_v2_sl(args: TrainV2SlArgs) -> Result<()> {
 
 }
 
+pub(crate) fn parse_eval_rulesets_with_wall_sets(
+    rs_list: &str,
+    is_sanma: bool,
+) -> Result<(Vec<(String, RulesetConfig)>, Vec<Option<usize>>)> {
+    let mut eval_rulesets = Vec::new();
+    let mut eval_ruleset_wall_sets = Vec::new();
+    for item in rs_list.split(',') {
+        let t = item.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let (name_part, opt_ws) = if let Some((n, ws_str)) = t.split_once(':') {
+            let ws_trimmed = ws_str.trim();
+            let ws = ws_trimmed.parse::<usize>().with_context(|| {
+                format!("invalid wall-set count '{ws_trimmed}' in --eval-rulesets item '{t}'")
+            })?;
+            if ws == 0 {
+                bail!("--eval-rulesets item '{t}' wall-set count must be >= 1");
+            }
+            (n.trim(), Some(ws))
+        } else {
+            (t, None)
+        };
+        let rs = parse_ruleset_name(name_part)?;
+        if rs.is_sanma() != is_sanma {
+            bail!(
+                "--eval-rulesets '{}' num_players ({}) mismatches train-v2-vrpo mode (is_sanma={is_sanma})",
+                name_part,
+                rs.num_players
+            );
+        }
+        eval_rulesets.push((name_part.to_string(), rs));
+        eval_ruleset_wall_sets.push(opt_ws);
+    }
+    if eval_rulesets.is_empty() {
+        bail!("--eval-rulesets must specify at least 1 ruleset");
+    }
+    Ok((eval_rulesets, eval_ruleset_wall_sets))
+}
+
 pub(crate) fn run_train_v2_vrpo(args: TrainV2VrpoArgs) -> Result<()> {
             configure_rayon_threads(args.threads);
             let ruleset_mix = parse_ruleset_mix(
@@ -633,50 +673,48 @@ pub(crate) fn run_train_v2_vrpo(args: TrainV2VrpoArgs) -> Result<()> {
                 None if args.tiny_smoke => 0,
                 None => 48,
             };
-            let mut eval_rulesets = Vec::new();
-            if let Some(ref rs_list) = args.eval_rulesets {
-                for item in rs_list.split(',') {
-                    let t = item.trim();
-                    if !t.is_empty() {
-                        let rs = parse_ruleset_name(t)?;
-                        if rs.is_sanma() != is_sanma {
-                            bail!(
-                                "--eval-rulesets '{}' num_players ({}) mismatches train-v2-vrpo mode (is_sanma={is_sanma})",
-                                t,
-                                rs.num_players
-                            );
-                        }
-                        eval_rulesets.push((t.to_string(), rs));
-                    }
-                }
+            let (eval_rulesets, eval_ruleset_wall_sets) = if let Some(ref rs_list) =
+                args.eval_rulesets
+            {
+                parse_eval_rulesets_with_wall_sets(rs_list, is_sanma)?
             } else if is_sanma {
-                eval_rulesets.push((
-                    "tenhou-sanma-hanchan".to_string(),
-                    RulesetConfig::tenhou_sanma_hanchan(),
-                ));
-                eval_rulesets.push((
-                    "sanma-openskill".to_string(),
-                    RulesetConfig::sanma_openskill(),
-                ));
-                eval_rulesets.push((
-                    "majsoul-sanma".to_string(),
-                    RulesetConfig::mahjong_soul_sanma_hanchan(),
-                ));
+                (
+                    vec![
+                        (
+                            "tenhou-sanma-hanchan".to_string(),
+                            RulesetConfig::tenhou_sanma_hanchan(),
+                        ),
+                        (
+                            "sanma-openskill".to_string(),
+                            RulesetConfig::sanma_openskill(),
+                        ),
+                        (
+                            "majsoul-sanma".to_string(),
+                            RulesetConfig::mahjong_soul_sanma_hanchan(),
+                        ),
+                    ],
+                    Vec::new(),
+                )
             } else {
-                eval_rulesets.push((
-                    "tenhou-hanchan".to_string(),
-                    RulesetConfig::tenhou_hanchan(),
-                ));
-                eval_rulesets.push((
-                    "riichi-dev-openskill".to_string(),
-                    RulesetConfig::riichi_dev_openskill(),
-                ));
-                eval_rulesets.push((
-                    "mahjong-soul".to_string(),
-                    RulesetConfig::mahjong_soul_hanchan(),
-                ));
-                eval_rulesets.push(("m-league".to_string(), RulesetConfig::m_league()));
-            }
+                (
+                    vec![
+                        (
+                            "tenhou-hanchan".to_string(),
+                            RulesetConfig::tenhou_hanchan(),
+                        ),
+                        (
+                            "riichi-dev-openskill".to_string(),
+                            RulesetConfig::riichi_dev_openskill(),
+                        ),
+                        (
+                            "mahjong-soul".to_string(),
+                            RulesetConfig::mahjong_soul_hanchan(),
+                        ),
+                        ("m-league".to_string(), RulesetConfig::m_league()),
+                    ],
+                    Vec::new(),
+                )
+            };
             let pfsp_ratio = args.pfsp_ratio.clamp(0.0, 1.0);
             let worker_sync_every = args.worker_sync_every.unwrap_or(1).max(1);
             let critic_passes = args
@@ -758,6 +796,7 @@ pub(crate) fn run_train_v2_vrpo(args: TrainV2VrpoArgs) -> Result<()> {
                     .unwrap_or(if args.tiny_smoke { 0 } else { 100 }),
                 eval_wall_sets: args.eval_wall_sets,
                 eval_rulesets,
+                eval_ruleset_wall_sets,
                 checkpoint_interval: args.checkpoint_interval,
                 resume: args.resume,
                 resume_dir: args.resume_dir,
@@ -769,7 +808,7 @@ pub(crate) fn run_train_v2_vrpo(args: TrainV2VrpoArgs) -> Result<()> {
                 },
                 strip_oracle_critic_on_output: !args.keep_oracle_critic,
                 output_path: args.output,
-                verify_epoch_state_locks: false,
+                verify_epoch_state_locks: args.verify_epoch_state_locks,
                 materialize_cache_max_games: args.materialize_cache_max_games,
                 max_uncheckpointed_bt: if args.force_grad_checkpoint {
                     0
