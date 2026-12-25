@@ -64,7 +64,10 @@ pub use targets::{
 };
 
 use config::{from_legacy_rl_metrics, to_legacy_rl_metrics};
-use eval::{EvaluatedPassTargets, evaluate_hanchans_vrpo_streaming};
+use eval::{
+    EvaluatedPassTargets, evaluate_hanchans_vrpo_streaming,
+    materialize_hanchans_for_learner_seats,
+};
 use steps::{run_step1_actor_macro_steps, run_step2_critic_macro_steps};
 
 /// Run the paper-aligned `Janri v2` Stage 2 Whole-Table Pure Self-Play `VRPO` training pipeline.
@@ -220,6 +223,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         cfg.use_bf16 && eval_on_gpu,
     )?);
     let eval_anchor_client = BatchClient::direct(Arc::clone(&eval_anchor_eng));
+    drop(init_weights);
 
     // Distributed WebSocket Coordinator with STRICT zero-lag (`allow_rollover_overshoot = false`, `Section 4.1.3`)!
     let coordinator = match &cfg.worker_listen {
@@ -378,6 +382,8 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     } else {
         VecDeque::with_capacity(cfg.critic_replay_games.min(32_768))
     };
+    drop(loaded_resume);
+    trim_process_heap();
 
     for epoch in (start_epoch_done + 1)..=cfg.epochs {
         let ep_t0 = Instant::now();
@@ -491,6 +497,9 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             total_games += stats.games_completed;
             total_kyokus += stats.kyokus_completed;
 
+            let mut fresh_mat = (epoch_hanchans.len() <= cfg.materialize_cache_max_games)
+                .then(|| materialize_hanchans_for_learner_seats(&epoch_hanchans, true, true));
+
             let pre_step1_hash = cfg
                 .verify_epoch_state_locks
                 .then(|| hash_v2_non_actor_tensors(&trainer.export_weights()));
@@ -509,6 +518,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                     high_alpha_ent,
                 } = evaluate_hanchans_vrpo_streaming(
                     &epoch_hanchans,
+                    fresh_mat.as_ref(),
                     &rollout_eng,
                     &trainer,
                     &replicas,
@@ -548,6 +558,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 let reg_alpha_eff = cur_reg_alpha / sigma_epoch.max(1e-4);
                 let (am, a_steps, clip1, clip_rest) = run_step1_actor_macro_steps(
                     &epoch_hanchans,
+                    fresh_mat.as_ref(),
                     &actor_targets,
                     reg_alpha_eff,
                     &actor_opt_cfg,
@@ -621,10 +632,28 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                     rollout_eng.import_weights(&stripped_now)?;
                 }
 
+                let replay_mat = if c_pass > 0
+                    && pass_hanchans.len() <= cfg.materialize_cache_max_games
+                {
+                    Some(materialize_hanchans_for_learner_seats(
+                        pass_hanchans,
+                        true,
+                        false,
+                    ))
+                } else {
+                    None
+                };
+                let pass_cache = if c_pass == 0 {
+                    fresh_mat.as_ref()
+                } else {
+                    replay_mat.as_ref()
+                };
+
                 let EvaluatedPassTargets::Critic {
                     per_hanchan: critic_targets,
                 } = evaluate_hanchans_vrpo_streaming(
                     pass_hanchans,
+                    pass_cache,
                     &rollout_eng,
                     &trainer,
                     &replicas,
@@ -651,6 +680,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 };
                 let (cm, c_steps) = run_step2_critic_macro_steps(
                     pass_hanchans,
+                    pass_cache,
                     &critic_targets,
                     pass_mode,
                     &critic_opt_cfg,
@@ -661,10 +691,17 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                     &all_train_engines,
                     &mut rng,
                 );
+                drop(critic_targets);
                 total_optim_steps += c_steps;
                 if c_pass == 0 {
                     critic_m.pub_value_loss = cm.pub_value_loss;
                     critic_m.aux_loss = cm.aux_loss;
+                    if fresh_mat.take().is_some() {
+                        trim_process_heap();
+                    }
+                } else if replay_mat.is_some() {
+                    drop(replay_mat);
+                    trim_process_heap();
                 }
                 let w_s = c_steps as f32;
                 critic_m.q_oracle_loss += cm.q_oracle_loss * w_s;

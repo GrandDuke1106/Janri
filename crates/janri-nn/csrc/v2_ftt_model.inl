@@ -321,13 +321,13 @@ void TorchEngineImpl::ftt_ensure_ring_pool(int32_t min_slots) {
         ring_pool_v.resize(static_cast<size_t>(num_layers));
         for (int l = 0; l < num_layers; ++l) {
             const size_t ul = static_cast<size_t>(l);
-            auto nk = torch::zeros({new_cap, kV2Entities, h_kv, w_cap, t_hd}, opts);
+            auto nk = torch::zeros({new_cap, w_cap, kV2Entities, h_kv, t_hd}, opts);
             if (ring_pool_max_slots > 0 && ring_pool_k[ul].defined()) {
                 nk.slice(0, 0, ring_pool_max_slots).copy_(ring_pool_k[ul]);
             }
             ring_pool_k[ul] = std::move(nk);
 
-            auto nv = torch::zeros({new_cap, kV2Entities, h_kv, w_cap, t_hd}, opts);
+            auto nv = torch::zeros({new_cap, w_cap, kV2Entities, h_kv, t_hd}, opts);
             if (ring_pool_max_slots > 0 && ring_pool_v[ul].defined()) {
                 nv.slice(0, 0, ring_pool_max_slots).copy_(ring_pool_v[ul]);
             }
@@ -358,13 +358,13 @@ void TorchEngineImpl::ftt_ensure_ora_ring_pool(int32_t min_slots) {
         ring_pool_ora_v.resize(static_cast<size_t>(oracle_layers));
         for (int ol = 0; ol < oracle_layers; ++ol) {
             const size_t uol = static_cast<size_t>(ol);
-            auto nk = torch::zeros({new_cap, kV2Entities, oh_kv, w_cap, ohd}, opts);
+            auto nk = torch::zeros({new_cap, w_cap, kV2Entities, oh_kv, ohd}, opts);
             if (ring_pool_ora_max_slots > 0 && ring_pool_ora_k[uol].defined()) {
                 nk.slice(0, 0, ring_pool_ora_max_slots).copy_(ring_pool_ora_k[uol]);
             }
             ring_pool_ora_k[uol] = std::move(nk);
 
-            auto nv = torch::zeros({new_cap, kV2Entities, oh_kv, w_cap, ohd}, opts);
+            auto nv = torch::zeros({new_cap, w_cap, kV2Entities, oh_kv, ohd}, opts);
             if (ring_pool_ora_max_slots > 0 && ring_pool_ora_v[uol].defined()) {
                 nv.slice(0, 0, ring_pool_ora_max_slots).copy_(ring_pool_ora_v[uol]);
             }
@@ -589,13 +589,19 @@ torch::Tensor TorchEngineImpl::ftt_forward_block_seq(
 
         const double t_sc = 1.0 / std::sqrt(static_cast<double>(T_hd));
         auto band_mask = ftt_make_seq_band_mask(T);
+        const bool expand_gqa = band_mask.has_value() && (H_q != H_kv);
+        if (expand_gqa) {
+            const int64_t gqa_rep = H_q / H_kv;
+            k_rot = k_rot.repeat_interleave(gqa_rep, 1);
+            v_4d = v_4d.repeat_interleave(gqa_rep, 1);
+        }
         auto t_attn = at::scaled_dot_product_attention(
             q_rot, k_rot, v_4d,
             /*attn_mask=*/band_mask,
             /*dropout_p=*/0.0,
             /*is_causal=*/!band_mask.has_value(),
             /*scale=*/t_sc,
-            /*enable_gqa=*/true
+            /*enable_gqa=*/!expand_gqa
         ).view({B, kV2Entities, H_q, T, T_hd}).permute({0, 3, 1, 2, 4}).contiguous().view({B, T, kV2Entities, T_q});
         auto t_out = F::linear(t_attn, pc(blk.temporal.out_w));
         x = x + ((t_out.scalar_type() == torch::kFloat32) ? t_out : t_out.to(torch::kFloat32));
@@ -671,18 +677,70 @@ torch::Tensor TorchEngineImpl::ftt_forward_ring_blocks(
         auto r_cos = ftt_rope_cos.index_select(0, t_pos_rope).view({B, 1, 1, half_hd});
         auto r_sin = ftt_rope_sin.index_select(0, t_pos_rope).view({B, 1, 1, half_hd});
 
-        auto j_grid = torch::arange(max_len, torch::TensorOptions().dtype(torch::kInt64).device(device)).unsqueeze(0); // [1, max_len]
-        auto ring_idx = (t_start.unsqueeze(1) + j_grid).remainder(W); // [B, max_len]
-        auto gather_idx = ring_idx.view({B, 1, 1, max_len, 1}).expand({B, kV2Entities, H_kv, max_len, T_hd});
-        auto w_idx = t_write.view({B, 1, 1, 1, 1}).expand({B, kV2Entities, H_kv, 1, T_hd});
-
-        std::optional<torch::Tensor> attn_mask_opt = std::nullopt;
-        if (!uniform_len) {
-            auto valid_bool = (j_grid < t_len.unsqueeze(1)).view({B, 1, 1, 1, max_len});
-            auto z_bias = torch::zeros({1}, torch::TensorOptions().dtype(compute_dtype).device(device));
-            auto neg_bias = torch::full({1}, static_cast<float>(-1e9f), torch::TensorOptions().dtype(compute_dtype).device(device));
-            attn_mask_opt = torch::where(valid_bool, z_bias, neg_bias).expand({B, kV2Entities, 1, 1, max_len}).reshape({B * kV2Entities, 1, 1, max_len});
+        auto i64_dev = torch::TensorOptions().dtype(torch::kInt64).device(device);
+        constexpr int64_t kRingTemporalChunk = 64;
+        struct RingTemporalChunkPlan {
+            int64_t s;
+            int64_t e;
+            int64_t bc;
+            int64_t max_len;
+            bool expand_gqa;
+            torch::Tensor ring_1d;
+            torch::Tensor local_write_1d;
+            std::optional<torch::Tensor> attn_mask_opt;
+        };
+        std::vector<RingTemporalChunkPlan> chunks;
+        chunks.reserve(static_cast<size_t>((B + kRingTemporalChunk - 1) / kRingTemporalChunk));
+        auto z_bias_opt = torch::Tensor();
+        auto neg_bias_opt = torch::Tensor();
+        for (int64_t s = 0; s < B; s += kRingTemporalChunk) {
+            const int64_t e = std::min<int64_t>(B, s + kRingTemporalChunk);
+            const int64_t bc = e - s;
+            int64_t sub_max_len = 1;
+            bool sub_uniform_len = true;
+            for (int64_t b = s; b < e; ++b) {
+                const int64_t ln = h_len[static_cast<size_t>(b)];
+                if (ln > sub_max_len) sub_max_len = ln;
+                if (b > s && ln != h_len[static_cast<size_t>(s)]) sub_uniform_len = false;
+            }
+            if (sub_uniform_len && h_len[static_cast<size_t>(s)] != sub_max_len) {
+                sub_uniform_len = false;
+            }
+            auto t_slots_sub = t_slots.slice(0, s, e);
+            auto t_start_sub = t_start.slice(0, s, e);
+            auto t_len_sub = t_len.slice(0, s, e);
+            auto j_grid = torch::arange(sub_max_len, i64_dev).unsqueeze(0); // [1, sub_max_len]
+            auto ring_idx = (t_start_sub.unsqueeze(1) + j_grid).remainder(W); // [bc, sub_max_len]
+            auto ring_1d = (t_slots_sub.unsqueeze(1) * W + ring_idx).reshape({bc * sub_max_len});
+            torch::Tensor local_write_1d;
+            if (!commit) {
+                // CRITICAL: use (t_len_sub - 1), NEVER (sub_max_len - 1), so shorter slots write at their own valid tail!
+                local_write_1d = torch::arange(bc, i64_dev) * sub_max_len + (t_len_sub - 1);
+            }
+            std::optional<torch::Tensor> attn_mask_opt = std::nullopt;
+            if (!sub_uniform_len) {
+                if (!z_bias_opt.defined()) {
+                    z_bias_opt = torch::zeros({1}, torch::TensorOptions().dtype(compute_dtype).device(device));
+                    neg_bias_opt = torch::full({1}, static_cast<float>(-1e9f), torch::TensorOptions().dtype(compute_dtype).device(device));
+                }
+                auto valid_bool = (j_grid < t_len_sub.unsqueeze(1)).view({bc, 1, 1, 1, sub_max_len});
+                attn_mask_opt = torch::where(valid_bool, z_bias_opt, neg_bias_opt)
+                                    .expand({bc, kV2Entities, 1, 1, sub_max_len})
+                                    .reshape({bc * kV2Entities, 1, 1, sub_max_len});
+            }
+            const bool expand_gqa = attn_mask_opt.has_value() && (H_q != H_kv);
+            chunks.push_back(RingTemporalChunkPlan{
+                s,
+                e,
+                bc,
+                sub_max_len,
+                expand_gqa,
+                std::move(ring_1d),
+                std::move(local_write_1d),
+                std::move(attn_mask_opt)
+            });
         }
+        auto write_1d = t_slots * W + t_write; // [B]
 
         auto x = x_in_b39d;
         const double t_sc = 1.0 / std::sqrt(static_cast<double>(T_hd));
@@ -709,30 +767,57 @@ torch::Tensor TorchEngineImpl::ftt_forward_ring_blocks(
                 auto z1 = z.slice(-1, half_hd, T_hd);
                 return torch::cat({z0 * r_cos - z1 * r_sin, z0 * r_sin + z1 * r_cos}, -1).to(compute_dtype);
             };
-            auto q_rot = rot_fn(q_norm).unsqueeze(3).reshape({B * kV2Entities, H_q, 1, T_hd});
+            auto q_rot_b = rot_fn(q_norm).unsqueeze(3); // [B, 39, H_q, 1, T_hd]
             auto k_rot = rot_fn(k_norm); // [B, 39, H_kv, T_hd]
 
             const size_t ul = static_cast<size_t>(l);
-            auto sub_k = ring_pool_k[ul].index_select(0, t_slots); // [B, 39, H_kv, W, T_hd]
-            auto sub_v = ring_pool_v[ul].index_select(0, t_slots);
-            sub_k.scatter_(3, w_idx, k_rot.unsqueeze(3));
-            sub_v.scatter_(3, w_idx, v_cur.unsqueeze(3));
+            auto pool_k_flat = ring_pool_k[ul].view({ring_pool_max_slots * W, kV2Entities, H_kv, T_hd});
+            auto pool_v_flat = ring_pool_v[ul].view({ring_pool_max_slots * W, kV2Entities, H_kv, T_hd});
             if (commit) {
-                ring_pool_k[ul].index_copy_(0, t_slots, sub_k);
-                ring_pool_v[ul].index_copy_(0, t_slots, sub_v);
+                pool_k_flat.index_copy_(0, write_1d, k_rot);
+                pool_v_flat.index_copy_(0, write_1d, v_cur);
             }
 
-            auto k_hist = sub_k.gather(3, gather_idx).reshape({B * kV2Entities, H_kv, max_len, T_hd});
-            auto v_hist = sub_v.gather(3, gather_idx).reshape({B * kV2Entities, H_kv, max_len, T_hd});
-
-            auto t_attn = at::scaled_dot_product_attention(
-                q_rot, k_hist, v_hist,
-                attn_mask_opt,
-                0.0,
-                /*is_causal=*/false,
-                /*scale=*/t_sc,
-                /*enable_gqa=*/true
-            ).view({B, kV2Entities, T_q});
+            torch::Tensor t_attn;
+            if (chunks.size() > 1) {
+                t_attn = torch::empty({B, kV2Entities, T_q}, q_rot_b.options());
+            }
+            const int64_t gqa_rep = H_q / H_kv;
+            for (const auto& ck : chunks) {
+                auto kh_buf = pool_k_flat.index_select(0, ck.ring_1d);
+                auto vh_buf = pool_v_flat.index_select(0, ck.ring_1d);
+                if (!commit) {
+                    kh_buf.index_copy_(0, ck.local_write_1d, k_rot.slice(0, ck.s, ck.e));
+                    vh_buf.index_copy_(0, ck.local_write_1d, v_cur.slice(0, ck.s, ck.e));
+                }
+                // CRITICAL: `.contiguous()` is mandatory after `.permute({0, 2, 3, 1, 4})` when `ck.max_len > 1`!
+                auto k_hist = kh_buf.view({ck.bc, ck.max_len, kV2Entities, H_kv, T_hd})
+                                  .permute({0, 2, 3, 1, 4})
+                                  .contiguous()
+                                  .view({ck.bc * kV2Entities, H_kv, ck.max_len, T_hd});
+                auto v_hist = vh_buf.view({ck.bc, ck.max_len, kV2Entities, H_kv, T_hd})
+                                  .permute({0, 2, 3, 1, 4})
+                                  .contiguous()
+                                  .view({ck.bc * kV2Entities, H_kv, ck.max_len, T_hd});
+                if (ck.expand_gqa) {
+                    k_hist = k_hist.repeat_interleave(gqa_rep, 1);
+                    v_hist = v_hist.repeat_interleave(gqa_rep, 1);
+                }
+                auto q_rot_sub = q_rot_b.slice(0, ck.s, ck.e).reshape({ck.bc * kV2Entities, H_q, 1, T_hd});
+                auto t_attn_sub = at::scaled_dot_product_attention(
+                    q_rot_sub, k_hist, v_hist,
+                    ck.attn_mask_opt,
+                    0.0,
+                    /*is_causal=*/false,
+                    /*scale=*/t_sc,
+                    /*enable_gqa=*/!ck.expand_gqa
+                ).view({ck.bc, kV2Entities, T_q});
+                if (chunks.size() == 1) {
+                    t_attn = std::move(t_attn_sub);
+                } else {
+                    t_attn.slice(0, ck.s, ck.e).copy_(t_attn_sub);
+                }
+            }
             auto t_out = F::linear(t_attn, pc(blk.temporal.out_w));
             x = x + ((t_out.scalar_type() == torch::kFloat32) ? t_out : t_out.to(torch::kFloat32));
 
@@ -972,13 +1057,19 @@ torch::Tensor TorchEngineImpl::ftt_forward_q_oracle_block_seq(
         auto v_4d  = v_cur.permute({0, 2, 3, 1, 4}).contiguous().view({B * kV2Entities, OH_kv, T, OHD});
 
         auto band_mask = ftt_make_seq_band_mask(T);
+        const bool expand_gqa = band_mask.has_value() && (OT_h != OH_kv);
+        if (expand_gqa) {
+            const int64_t gqa_rep = OT_h / OH_kv;
+            k_rot = k_rot.repeat_interleave(gqa_rep, 1);
+            v_4d = v_4d.repeat_interleave(gqa_rep, 1);
+        }
         auto t_attn = at::scaled_dot_product_attention(
             q_rot, k_rot, v_4d,
             /*attn_mask=*/band_mask,
             /*dropout_p=*/0.0,
             /*is_causal=*/!band_mask.has_value(),
             /*scale=*/ot_sc,
-            /*enable_gqa=*/true
+            /*enable_gqa=*/!expand_gqa
         ).view({B, kV2Entities, OT_h, T, OHD}).permute({0, 3, 1, 2, 4}).contiguous().view({B, T, kV2Entities, OT_q});
         auto t_out = F::linear(t_attn, pc(ob.temporal.out_w));
         z = z + ((t_out.scalar_type() == torch::kFloat32) ? t_out : t_out.to(torch::kFloat32));
@@ -1254,18 +1345,70 @@ TorchEngineImpl::FttOracleQTensors TorchEngineImpl::ftt_forward_q_oracle_ring(
         auto r_cos = ftt_ora_rope_cos.index_select(0, t_pos_rope).view({B, 1, 1, half_ohd});
         auto r_sin = ftt_ora_rope_sin.index_select(0, t_pos_rope).view({B, 1, 1, half_ohd});
 
-        auto j_grid = torch::arange(max_len, torch::TensorOptions().dtype(torch::kInt64).device(device)).unsqueeze(0);
-        auto ring_idx = (t_start.unsqueeze(1) + j_grid).remainder(W);
-        auto gather_idx = ring_idx.view({B, 1, 1, max_len, 1}).expand({B, kV2Entities, OH_kv, max_len, OHD});
-        auto w_idx = t_write.view({B, 1, 1, 1, 1}).expand({B, kV2Entities, OH_kv, 1, OHD});
-
-        std::optional<torch::Tensor> attn_mask_opt = std::nullopt;
-        if (!uniform_len) {
-            auto valid_bool = (j_grid < t_len.unsqueeze(1)).view({B, 1, 1, 1, max_len});
-            auto z_bias = torch::zeros({1}, torch::TensorOptions().dtype(compute_dtype).device(device));
-            auto neg_bias = torch::full({1}, static_cast<float>(-1e9f), torch::TensorOptions().dtype(compute_dtype).device(device));
-            attn_mask_opt = torch::where(valid_bool, z_bias, neg_bias).expand({B, kV2Entities, 1, 1, max_len}).reshape({B * kV2Entities, 1, 1, max_len});
+        auto i64_dev = torch::TensorOptions().dtype(torch::kInt64).device(device);
+        constexpr int64_t kRingTemporalChunk = 64;
+        struct RingTemporalChunkPlan {
+            int64_t s;
+            int64_t e;
+            int64_t bc;
+            int64_t max_len;
+            bool expand_gqa;
+            torch::Tensor ring_1d;
+            torch::Tensor local_write_1d;
+            std::optional<torch::Tensor> attn_mask_opt;
+        };
+        std::vector<RingTemporalChunkPlan> chunks;
+        chunks.reserve(static_cast<size_t>((B + kRingTemporalChunk - 1) / kRingTemporalChunk));
+        auto z_bias_opt = torch::Tensor();
+        auto neg_bias_opt = torch::Tensor();
+        for (int64_t s = 0; s < B; s += kRingTemporalChunk) {
+            const int64_t e = std::min<int64_t>(B, s + kRingTemporalChunk);
+            const int64_t bc = e - s;
+            int64_t sub_max_len = 1;
+            bool sub_uniform_len = true;
+            for (int64_t b = s; b < e; ++b) {
+                const int64_t ln = h_len[static_cast<size_t>(b)];
+                if (ln > sub_max_len) sub_max_len = ln;
+                if (b > s && ln != h_len[static_cast<size_t>(s)]) sub_uniform_len = false;
+            }
+            if (sub_uniform_len && h_len[static_cast<size_t>(s)] != sub_max_len) {
+                sub_uniform_len = false;
+            }
+            auto t_slots_sub = t_slots.slice(0, s, e);
+            auto t_start_sub = t_start.slice(0, s, e);
+            auto t_len_sub = t_len.slice(0, s, e);
+            auto j_grid = torch::arange(sub_max_len, i64_dev).unsqueeze(0);
+            auto ring_idx = (t_start_sub.unsqueeze(1) + j_grid).remainder(W);
+            auto ring_1d = (t_slots_sub.unsqueeze(1) * W + ring_idx).reshape({bc * sub_max_len});
+            torch::Tensor local_write_1d;
+            if (!commit) {
+                // CRITICAL: use (t_len_sub - 1), NEVER (sub_max_len - 1), so shorter slots write at their own valid tail!
+                local_write_1d = torch::arange(bc, i64_dev) * sub_max_len + (t_len_sub - 1);
+            }
+            std::optional<torch::Tensor> attn_mask_opt = std::nullopt;
+            if (!sub_uniform_len) {
+                if (!z_bias_opt.defined()) {
+                    z_bias_opt = torch::zeros({1}, torch::TensorOptions().dtype(compute_dtype).device(device));
+                    neg_bias_opt = torch::full({1}, static_cast<float>(-1e9f), torch::TensorOptions().dtype(compute_dtype).device(device));
+                }
+                auto valid_bool = (j_grid < t_len_sub.unsqueeze(1)).view({bc, 1, 1, 1, sub_max_len});
+                attn_mask_opt = torch::where(valid_bool, z_bias_opt, neg_bias_opt)
+                                    .expand({bc, kV2Entities, 1, 1, sub_max_len})
+                                    .reshape({bc * kV2Entities, 1, 1, sub_max_len});
+            }
+            const bool expand_gqa = attn_mask_opt.has_value() && (OT_h != OH_kv);
+            chunks.push_back(RingTemporalChunkPlan{
+                s,
+                e,
+                bc,
+                sub_max_len,
+                expand_gqa,
+                std::move(ring_1d),
+                std::move(local_write_1d),
+                std::move(attn_mask_opt)
+            });
         }
+        auto write_1d = t_slots * W + t_write;
 
         auto ora_ec = ftt_compute_ora_e_cond(cond6_fp32);
         auto z = ftt_embed_q_oracle_frames(cells_i16, cont_f32, alphas_f32, ora_sp_b72_34, ora_gl_b72);
@@ -1291,30 +1434,56 @@ TorchEngineImpl::FttOracleQTensors TorchEngineImpl::ftt_forward_q_oracle_ring(
                 auto z1 = z_in.slice(-1, half_ohd, OHD);
                 return torch::cat({z0 * r_cos - z1 * r_sin, z0 * r_sin + z1 * r_cos}, -1).to(compute_dtype);
             };
-            auto q_rot = rot_fn(q_norm).unsqueeze(3).reshape({B * kV2Entities, OT_h, 1, OHD});
+            auto q_rot_b = rot_fn(q_norm).unsqueeze(3); // [B, 39, OT_h, 1, OHD]
             auto k_rot = rot_fn(k_norm);
 
             const size_t uol = static_cast<size_t>(ol);
-            auto sub_k = ring_pool_ora_k[uol].index_select(0, t_slots);
-            auto sub_v = ring_pool_ora_v[uol].index_select(0, t_slots);
-            sub_k.scatter_(3, w_idx, k_rot.unsqueeze(3));
-            sub_v.scatter_(3, w_idx, v_cur.unsqueeze(3));
+            auto pool_ok_flat = ring_pool_ora_k[uol].view({ring_pool_ora_max_slots * W, kV2Entities, OH_kv, OHD});
+            auto pool_ov_flat = ring_pool_ora_v[uol].view({ring_pool_ora_max_slots * W, kV2Entities, OH_kv, OHD});
             if (commit) {
-                ring_pool_ora_k[uol].index_copy_(0, t_slots, sub_k);
-                ring_pool_ora_v[uol].index_copy_(0, t_slots, sub_v);
+                pool_ok_flat.index_copy_(0, write_1d, k_rot);
+                pool_ov_flat.index_copy_(0, write_1d, v_cur);
             }
 
-            auto k_hist = sub_k.gather(3, gather_idx).reshape({B * kV2Entities, OH_kv, max_len, OHD});
-            auto v_hist = sub_v.gather(3, gather_idx).reshape({B * kV2Entities, OH_kv, max_len, OHD});
-
-            auto t_attn = at::scaled_dot_product_attention(
-                q_rot, k_hist, v_hist,
-                attn_mask_opt,
-                0.0,
-                /*is_causal=*/false,
-                /*scale=*/ot_sc,
-                /*enable_gqa=*/true
-            ).view({B, kV2Entities, OT_q});
+            torch::Tensor t_attn;
+            if (chunks.size() > 1) {
+                t_attn = torch::empty({B, kV2Entities, OT_q}, q_rot_b.options());
+            }
+            const int64_t gqa_rep = OT_h / OH_kv;
+            for (const auto& ck : chunks) {
+                auto okh_buf = pool_ok_flat.index_select(0, ck.ring_1d);
+                auto ovh_buf = pool_ov_flat.index_select(0, ck.ring_1d);
+                if (!commit) {
+                    okh_buf.index_copy_(0, ck.local_write_1d, k_rot.slice(0, ck.s, ck.e));
+                    ovh_buf.index_copy_(0, ck.local_write_1d, v_cur.slice(0, ck.s, ck.e));
+                }
+                auto k_hist = okh_buf.view({ck.bc, ck.max_len, kV2Entities, OH_kv, OHD})
+                                  .permute({0, 2, 3, 1, 4})
+                                  .contiguous()
+                                  .view({ck.bc * kV2Entities, OH_kv, ck.max_len, OHD});
+                auto v_hist = ovh_buf.view({ck.bc, ck.max_len, kV2Entities, OH_kv, OHD})
+                                  .permute({0, 2, 3, 1, 4})
+                                  .contiguous()
+                                  .view({ck.bc * kV2Entities, OH_kv, ck.max_len, OHD});
+                if (ck.expand_gqa) {
+                    k_hist = k_hist.repeat_interleave(gqa_rep, 1);
+                    v_hist = v_hist.repeat_interleave(gqa_rep, 1);
+                }
+                auto q_rot_sub = q_rot_b.slice(0, ck.s, ck.e).reshape({ck.bc * kV2Entities, OT_h, 1, OHD});
+                auto t_attn_sub = at::scaled_dot_product_attention(
+                    q_rot_sub, k_hist, v_hist,
+                    ck.attn_mask_opt,
+                    0.0,
+                    /*is_causal=*/false,
+                    /*scale=*/ot_sc,
+                    /*enable_gqa=*/!ck.expand_gqa
+                ).view({ck.bc, kV2Entities, OT_q});
+                if (chunks.size() == 1) {
+                    t_attn = std::move(t_attn_sub);
+                } else {
+                    t_attn.slice(0, ck.s, ck.e).copy_(t_attn_sub);
+                }
+            }
             auto t_out = F::linear(t_attn, pc(ob.temporal.out_w));
             z = z + ((t_out.scalar_type() == torch::kFloat32) ? t_out : t_out.to(torch::kFloat32));
 

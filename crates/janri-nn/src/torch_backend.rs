@@ -274,6 +274,21 @@ unsafe extern "C" {
         out_ora_q13680_nullable: *mut f32,
     );
 
+    fn janri_torch_v2_pool_forward_policy_only_batch(
+        handle: *mut c_void,
+        b: i64,
+        slot_ids: *const i32,
+        commit: i32,
+        cells_i16: *const i16,
+        cont_f32: *const f32,
+        alphas_f32: *const f32,
+        cond6_f32: *const f32,
+        legal_masks_u64: *const u64,
+        out_logits684: *mut f32,
+        out_log_probs684: *mut f32,
+        out_probs684: *mut f32,
+    );
+
     fn janri_torch_v2_eval_sequences_no_grad(
         handle: *mut c_void,
         b: i64,
@@ -1446,6 +1461,42 @@ impl TorchEngine {
         check_ffi_error();
     }
 
+    pub fn v2_pool_export_slot(&self, slot_id: u32, include_ora: bool) -> V2RingHistory {
+        assert_eq!(self.skeleton.config.generation, ModelGeneration::V2);
+        let cfg = &self.skeleton.config;
+        let mut ring = V2RingHistory::new(cfg);
+        let export_ora = include_ora && cfg.has_oracle_critic;
+        if export_ora {
+            ring.ensure_ora_cache();
+        }
+        let raw_sid = user_slot_to_raw_i32(slot_id, Self::V2_POOL_USER_SLOT_OFFSET);
+        let guard = self.handle.lock();
+        let steps = unsafe {
+            janri_torch_v2_pool_export_slot(
+                guard.0,
+                raw_sid,
+                ring.k_cache.as_mut_ptr(),
+                ring.v_cache.as_mut_ptr(),
+                if export_ora {
+                    ring.ora_k_cache.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                if export_ora {
+                    ring.ora_v_cache.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+            )
+        };
+        check_ffi_error();
+        ring.total_steps = steps.max(0) as usize;
+        if export_ora {
+            ring.ora_total_steps = ring.total_steps;
+        }
+        ring
+    }
+
     #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
     fn v2_raw_slots_forward_locked(
         &self,
@@ -1662,6 +1713,96 @@ impl TorchEngine {
             legal_masks,
             conds,
         )
+    }
+
+    pub fn v2_pool_forward_policy_only_batch(
+        &self,
+        slot_ids: &[u32],
+        commit: bool,
+        frames: &[V2EntityObs],
+        legal_masks: &[V2LegalMask],
+        conds: &[V2RewardCond],
+    ) -> Vec<V2InferenceOutput> {
+        let b = slot_ids.len();
+        assert_eq!(b, frames.len());
+        assert_eq!(b, legal_masks.len());
+        assert_eq!(b, conds.len());
+        if b == 0 {
+            return Vec::new();
+        }
+        assert_eq!(self.skeleton.config.generation, ModelGeneration::V2);
+        let p_cnt = self.skeleton.config.active_players() as u8;
+        let raw_slots: Vec<i32> = slot_ids
+            .iter()
+            .map(|&s| user_slot_to_raw_i32(s, Self::V2_POOL_USER_SLOT_OFFSET))
+            .collect();
+
+        let mut cells_i16 = Vec::with_capacity(b * V2_NUM_ENTITIES * V2_MAX_SLOTS);
+        let mut cont_f32 = Vec::with_capacity(b * V2_NUM_ENTITIES * V2_CONT_DIM);
+        let mut alphas_f32 = Vec::with_capacity(b);
+        let mut cond6_f32 = Vec::with_capacity(b * 6);
+        let mut masks_u64 = Vec::with_capacity(b * 11);
+
+        for i in 0..b {
+            for ent in 0..V2_NUM_ENTITIES {
+                cells_i16.extend_from_slice(&frames[i].cells[ent]);
+                cont_f32.extend_from_slice(&frames[i].cont[ent]);
+            }
+            alphas_f32.push(frames[i].alpha);
+            cond6_f32.extend_from_slice(&conds[i].cond_in6(p_cnt));
+            masks_u64.extend_from_slice(&legal_masks[i].0);
+        }
+
+        let mut out_logits = vec![0.0f32; b * NUM_V2_ACTIONS];
+        let mut out_lp = vec![0.0f32; b * NUM_V2_ACTIONS];
+        let mut out_probs = vec![0.0f32; b * NUM_V2_ACTIONS];
+
+        let guard = self.handle.lock();
+        unsafe {
+            janri_torch_v2_pool_forward_policy_only_batch(
+                guard.0,
+                b as i64,
+                raw_slots.as_ptr(),
+                i32::from(commit),
+                cells_i16.as_ptr(),
+                cont_f32.as_ptr(),
+                alphas_f32.as_ptr(),
+                cond6_f32.as_ptr(),
+                masks_u64.as_ptr(),
+                out_logits.as_mut_ptr(),
+                out_lp.as_mut_ptr(),
+                out_probs.as_mut_ptr(),
+            );
+        }
+        check_ffi_error();
+        drop(guard);
+
+        let mut results = Vec::with_capacity(b);
+        for i in 0..b {
+            let mut policy_logits = [0.0f32; NUM_V2_ACTIONS];
+            let mut masked_log_probs = [f32::NEG_INFINITY; NUM_V2_ACTIONS];
+            let mut probs = [0.0f32; NUM_V2_ACTIONS];
+            policy_logits
+                .copy_from_slice(&out_logits[i * NUM_V2_ACTIONS..(i + 1) * NUM_V2_ACTIONS]);
+            for act in legal_masks[i].iter() {
+                let a = act.index();
+                masked_log_probs[a] = out_lp[i * NUM_V2_ACTIONS + a];
+                probs[a] = out_probs[i * NUM_V2_ACTIONS + a];
+            }
+            results.push(V2InferenceOutput {
+                policy_logits,
+                masked_log_probs,
+                probs,
+                v_dp: [0.0; 5],
+                expected_utility: 0.0,
+                opp_wait_probs: [[0.0; NUM_TILE_TOKENS]; 3],
+                opp_owns_probs: [[0.0; NUM_TILE_TOKENS]; 3],
+                opp_danger_probs: [[0.0; NUM_TILE_TOKENS]; 3],
+                ending_probs: [0.0; V2_ENDING_CLASSES],
+                oracle_q: None,
+            });
+        }
+        results
     }
 
     pub fn v2_forward_with_ring(

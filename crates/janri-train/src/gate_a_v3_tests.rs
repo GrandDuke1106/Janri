@@ -1774,3 +1774,178 @@ fn gate_a_8_four_ruleset_settlement_identity_and_rms_total_std_calibration() {
         );
     }
 }
+
+#[cfg(feature = "libtorch")]
+#[test]
+fn gate_r4_materialize_cache_and_double_buffer_zero_ulp_bit_identity_lock() {
+    use crate::checkpoint::try_load_rl_checkpoint;
+    use crate::shard::save_safetensors_atomic;
+    use crate::v2_vrpo::{V2VrpoConfig, run_v2_vrpo};
+    use janri_nn::SafetensorsDtype;
+
+    let mut cfg = ModelConfig::v2_default();
+    cfg.num_layers = 6;
+    cfg.d_model = 64;
+    cfg.cond_dim = 64;
+    cfg.num_heads = 4;
+    cfg.ftt_temporal_heads = 4;
+    cfg.ftt_temporal_kv_heads = 2;
+    cfg.ffn_dim = 128;
+    cfg.oracle_layers = 6;
+    cfg.oracle_dim = 64;
+    cfg.oracle_heads = 4;
+    cfg.oracle_temporal_heads = 4;
+    cfg.oracle_temporal_kv_heads = 2;
+    cfg.oracle_ffn_dim = 128;
+    cfg.has_oracle_critic = true;
+
+    let mut init_w = JanriWeights::init(cfg.clone(), 20261225);
+    seed_nonzero_v5_readouts(&mut init_w, 20261226);
+    assert_eq!(
+        init_w.tensors.len(),
+        311,
+        "Gate R4 miniature 6+6 v3 model must have exactly 311 tensors"
+    );
+
+    let tmp_root = PathBuf::from(format!(
+        "/tmp/janri_gate_r4_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let init_path = tmp_root.join("init_311.safetensors");
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    save_safetensors_atomic(&init_w, &init_path, SafetensorsDtype::F32, false).unwrap();
+
+    let run_pair = |tag: &str, cache_max_games: usize| {
+        let dir = tmp_root.join(tag);
+        let save_dir = dir.join("ckpt");
+        let out_path = dir.join("final.safetensors");
+        let mut vrpo = V2VrpoConfig {
+            init_weights_path: Some(init_path.clone()),
+            warmup_critic_epochs: 1,
+            epochs: 2,
+            games_per_epoch: 2,
+            max_concurrent_tables: 2,
+            actor_macro_steps: 4,
+            critic_macro_steps: 8,
+            critic_passes: 2,
+            critic_replay_games: 64,
+            microbatch_kyokus: 2,
+            model_config: cfg.clone(),
+            use_cuda: false,
+            use_bf16: false,
+            allow_pure_cpu_smoke: false,
+            seed: 20261225,
+            eval_interval: 0,
+            checkpoint_interval: 1,
+            resume: false,
+            save_dir: Some(save_dir.clone()),
+            output_dtype: SafetensorsDtype::F32,
+            strip_oracle_critic_on_output: false,
+            output_path: out_path.clone(),
+            verify_epoch_state_locks: true,
+            materialize_cache_max_games: cache_max_games,
+            max_uncheckpointed_bt: 480,
+            ..V2VrpoConfig::default()
+        };
+        let rep2 = run_v2_vrpo(&vrpo).expect("Gate R4 epochs 1..=2");
+        vrpo.resume = true;
+        vrpo.epochs = 3;
+        let rep3 = run_v2_vrpo(&vrpo).expect("Gate R4 resumed epoch 3");
+        let ckpt = try_load_rl_checkpoint(&save_dir)
+            .expect("load ckpt")
+            .expect("ckpt exists");
+        let final_w = JanriWeights::load_safetensors(&out_path).expect("load final weights");
+        (rep2, rep3, ckpt, final_w)
+    };
+
+    let (rep2_a, rep3_a, ckpt_a, final_a) = run_pair("stream_0", 0);
+    let (rep2_b, rep3_b, ckpt_b, final_b) = run_pair("cache_256", 256);
+
+    let assert_metrics_eq = |tag: &str, a: &janri_nn::V2TrainMetrics, b: &janri_nn::V2TrainMetrics| {
+        let pairs = [
+            ("policy_loss", a.policy_loss, b.policy_loss),
+            ("q_oracle_loss", a.q_oracle_loss, b.q_oracle_loss),
+            ("pub_value_loss", a.pub_value_loss, b.pub_value_loss),
+            ("table_value_loss", a.table_value_loss, b.table_value_loss),
+            ("aux_loss", a.aux_loss, b.aux_loss),
+            ("policy_entropy", a.policy_entropy, b.policy_entropy),
+            ("clip_fraction", a.clip_fraction, b.clip_fraction),
+            ("top1_acc", a.top1_acc, b.top1_acc),
+            ("grad_norm", a.grad_norm, b.grad_norm),
+            ("critic_grad_norm", a.critic_grad_norm, b.critic_grad_norm),
+        ];
+        for (name, va, vb) in pairs {
+            assert_eq!(
+                va.to_bits(),
+                vb.to_bits(),
+                "[Gate R4] {tag} metric {name} mismatch: {va:.9e} vs {vb:.9e}"
+            );
+        }
+    };
+
+    let assert_reports_eq = |tag: &str, a: &crate::v2_vrpo::V2VrpoReport, b: &crate::v2_vrpo::V2VrpoReport| {
+        assert_metrics_eq(&format!("{tag}.initial"), &a.initial_metrics, &b.initial_metrics);
+        assert_metrics_eq(&format!("{tag}.final"), &a.final_metrics, &b.final_metrics);
+        assert_eq!(a.last_adv_std_raw.to_bits(), b.last_adv_std_raw.to_bits());
+        assert_eq!(a.last_adv_std_norm.to_bits(), b.last_adv_std_norm.to_bits());
+        assert_eq!(
+            a.last_macro_step1_clip_frac.to_bits(),
+            b.last_macro_step1_clip_frac.to_bits()
+        );
+        assert_eq!(
+            a.last_macro_steps_2_to_m_clip_frac.to_bits(),
+            b.last_macro_steps_2_to_m_clip_frac.to_bits()
+        );
+        assert_eq!(a.low_alpha_entropy.to_bits(), b.low_alpha_entropy.to_bits());
+        assert_eq!(
+            a.high_alpha_entropy.to_bits(),
+            b.high_alpha_entropy.to_bits()
+        );
+        assert_eq!(
+            a.last_pre_step1_q_oracle_hash,
+            b.last_pre_step1_q_oracle_hash
+        );
+        assert_eq!(
+            a.last_post_step1_q_oracle_hash,
+            b.last_post_step1_q_oracle_hash
+        );
+    };
+
+    assert_reports_eq("ep2", &rep2_a, &rep2_b);
+    assert_reports_eq("ep3_resume", &rep3_a, &rep3_b);
+
+    let max_weights_diff = |label: &str, a: &JanriWeights, b: &JanriWeights| -> f32 {
+        assert_eq!(a.tensors.len(), 311, "{label}: expected 311 tensors (a)");
+        assert_eq!(b.tensors.len(), 311, "{label}: expected 311 tensors (b)");
+        let mut mx = 0.0f32;
+        for (ta, tb) in a.tensors.iter().zip(b.tensors.iter()) {
+            assert_eq!(ta.name, tb.name);
+            assert_eq!(ta.shape, tb.shape);
+            for (i, (&va, &vb)) in ta.data.iter().zip(tb.data.iter()).enumerate() {
+                let d = (va - vb).abs();
+                if d != 0.0 || va.to_bits() != vb.to_bits() {
+                    panic!(
+                        "[Gate R4] {label} tensor {}[{i}] bit mismatch: {va:.9e} vs {vb:.9e} (diff={d:.3e})",
+                        ta.name
+                    );
+                }
+                mx = mx.max(d);
+            }
+        }
+        mx
+    };
+
+    let d_master = max_weights_diff("master_weights", &ckpt_a.master_weights, &ckpt_b.master_weights);
+    let d_ema = max_weights_diff("ema_weights", &ckpt_a.ema_weights, &ckpt_b.ema_weights);
+    let d_final = max_weights_diff("output_safetensors", &final_a, &final_b);
+    let _ = std::fs::remove_dir_all(&tmp_root);
+
+    eprintln!(
+        "[Gate R4] 311 tensors (ep2 + resumed ep3): master_max_diff={d_master:.3e}, ema_max_diff={d_ema:.3e}, output_max_diff={d_final:.3e}, metrics_bit_exact=true"
+    );
+}

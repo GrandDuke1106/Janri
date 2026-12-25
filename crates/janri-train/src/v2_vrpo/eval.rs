@@ -226,10 +226,61 @@ pub(super) enum EvaluatedPassTargets {
     },
 }
 
+pub(super) type MaterializedKyokuSlot = (Vec<V2TableTickRecord>, [Option<V2KyokuRecord>; 4]);
+pub(super) type MaterializedHanchanCache = Vec<Vec<MaterializedKyokuSlot>>;
+
+/// Materialize all learner V2 seats across `hanchans` in a single Rayon pass so Step 1 / Step 2
+/// eval and backward share the exact same observations, oracle views, and table ticks.
+pub(super) fn materialize_hanchans_for_learner_seats(
+    hanchans: &[Arc<V2CompactHanchanReplay>],
+    include_oracle: bool,
+    include_aux: bool,
+) -> MaterializedHanchanCache {
+    let mut jobs: Vec<(usize, usize)> = Vec::with_capacity(hanchans.len() * 12);
+    for (h_idx, hc) in hanchans.iter().enumerate() {
+        for m in 0..hc.kyokus.len() {
+            jobs.push((h_idx, m));
+        }
+    }
+    let flat: Vec<(usize, usize, MaterializedKyokuSlot)> = jobs
+        .into_par_iter()
+        .map(|(h_idx, m)| {
+            let hc = &hanchans[h_idx];
+            let p_h = hc.rules.active_players();
+            let mut learner_mask = 0u8;
+            for s in 0..p_h {
+                if hc.is_learner[s] && hc.is_v2_seat[s] {
+                    learner_mask |= 1u8 << s;
+                }
+            }
+            let (ticks_opt, seat_kyokus) = hc.materialize_selected_seats_kyoku(
+                m,
+                learner_mask,
+                true,
+                include_oracle,
+                include_aux,
+            );
+            (h_idx, m, (ticks_opt.unwrap_or_default(), seat_kyokus))
+        })
+        .collect();
+
+    let mut tmp: Vec<Vec<Option<MaterializedKyokuSlot>>> = hanchans
+        .iter()
+        .map(|hc| (0..hc.kyokus.len()).map(|_| None).collect())
+        .collect();
+    for (h_idx, m, slot) in flat {
+        tmp[h_idx][m] = Some(slot);
+    }
+    tmp.into_iter()
+        .map(|v| v.into_iter().map(|s| s.expect("materialized kyoku")).collect())
+        .collect()
+}
+
 /// Stream-evaluate `hanchans` in bounded `16`-Hanchan chunks using `materialize_selected_seats_kyoku`
-/// on `learner_mask` (P0-2: zero wasted DP/eval or OOB indexing on historical league seats!).
+/// on `learner_mask` (or borrowing `opt_cache` inside the exact same 16-game chunk order for `0.0` ULP invariance).
 pub(super) fn evaluate_hanchans_vrpo_streaming(
     hanchans: &[Arc<V2CompactHanchanReplay>],
+    opt_cache: Option<&MaterializedHanchanCache>,
     table_value_eng: &InferenceEngine,
     trainer: &TrainEngine,
     replicas: &[TrainEngine],
@@ -304,49 +355,62 @@ pub(super) fn evaluate_hanchans_vrpo_streaming(
     let mut hi_ent_cnt = 0usize;
 
     // 2. Process Hanchans in bounded 16-game chunks so expanded materialized kyokus are freed immediately!
+    // When `opt_cache` is `Some`, keep the exact same 16-game chunking and length-sorting order for `0.0` ULP parity.
     const HANCHAN_EVAL_CHUNK: usize = 16;
     for chunk_start in (0..n_games).step_by(HANCHAN_EVAL_CHUNK) {
         let chunk_end = (chunk_start + HANCHAN_EVAL_CHUNK).min(n_games);
         let chunk_slice = &hanchans[chunk_start..chunk_end];
 
-        let mut jobs: Vec<(usize, usize)> = Vec::with_capacity(chunk_slice.len() * 12);
-        for (local_h, hc) in chunk_slice.iter().enumerate() {
-            for m in 0..hc.kyokus.len() {
-                jobs.push((local_h, m));
-            }
-        }
-        let materialized_flat: Vec<(usize, usize, Vec<V2TableTickRecord>, [Option<V2KyokuRecord>; 4])> = jobs
-            .into_par_iter()
-            .map(|(lh, m)| {
-                let hc = &chunk_slice[lh];
-                let p_h = hc.rules.active_players();
-                let mut learner_mask = 0u8;
-                for s in 0..p_h {
-                    if hc.is_learner[s] && hc.is_v2_seat[s] {
-                        learner_mask |= 1u8 << s;
-                    }
+        let owned_chunk_mats: Vec<Vec<Option<MaterializedKyokuSlot>>> = if opt_cache.is_none() {
+            let mut jobs: Vec<(usize, usize)> = Vec::with_capacity(chunk_slice.len() * 12);
+            for (local_h, hc) in chunk_slice.iter().enumerate() {
+                for m in 0..hc.kyokus.len() {
+                    jobs.push((local_h, m));
                 }
-                let (ticks_opt, seat_kyokus) =
-                    hc.materialize_selected_seats_kyoku(m, learner_mask, true, true, false);
-                (lh, m, ticks_opt.unwrap_or_default(), seat_kyokus)
-            })
-            .collect();
+            }
+            let materialized_flat: Vec<(usize, usize, MaterializedKyokuSlot)> = jobs
+                .into_par_iter()
+                .map(|(lh, m)| {
+                    let hc = &chunk_slice[lh];
+                    let p_h = hc.rules.active_players();
+                    let mut learner_mask = 0u8;
+                    for s in 0..p_h {
+                        if hc.is_learner[s] && hc.is_v2_seat[s] {
+                            learner_mask |= 1u8 << s;
+                        }
+                    }
+                    let (ticks_opt, seat_kyokus) =
+                        hc.materialize_selected_seats_kyoku(m, learner_mask, true, true, false);
+                    (lh, m, (ticks_opt.unwrap_or_default(), seat_kyokus))
+                })
+                .collect();
 
-        let mut chunk_mats: Vec<Vec<Option<(Vec<V2TableTickRecord>, [Option<V2KyokuRecord>; 4])>>> =
-            chunk_slice
+            let mut mats: Vec<Vec<Option<MaterializedKyokuSlot>>> = chunk_slice
                 .iter()
                 .map(|hc| (0..hc.kyokus.len()).map(|_| None).collect())
                 .collect();
-        for (lh, m, ticks, sk) in materialized_flat {
-            chunk_mats[lh][m] = Some((ticks, sk));
-        }
+            for (lh, m, slot) in materialized_flat {
+                mats[lh][m] = Some(slot);
+            }
+            mats
+        } else {
+            Vec::new()
+        };
+
+        let get_slot = |lh: usize, m: usize| -> &MaterializedKyokuSlot {
+            if let Some(cache) = opt_cache {
+                &cache[chunk_start + lh][m]
+            } else {
+                owned_chunk_mats[lh][m].as_ref().unwrap()
+            }
+        };
 
         // Collect all non-empty learner V2 seat sequences `(lh, m, s)` sorted by frame length for tight GPU eval
         let mut seq_keys: Vec<(usize, usize, usize, usize)> = Vec::new();
         for (lh, hc) in chunk_slice.iter().enumerate() {
             let p_h = hc.rules.active_players();
             for m in 0..hc.kyokus.len() {
-                let (_, sk) = chunk_mats[lh][m].as_ref().unwrap();
+                let (_, sk) = get_slot(lh, m);
                 for s in 0..p_h {
                     if hc.is_learner[s]
                         && hc.is_v2_seat[s]
@@ -366,52 +430,8 @@ pub(super) fn evaluate_hanchans_vrpo_streaming(
             .into_iter()
             .map(|(a, b)| &seq_keys[a..b])
             .collect();
-        let eval_mbs: Vec<V2SeqEvalMicroBatch> = key_chunks
-            .par_iter()
-            .map(|kc| {
-                let refs: Vec<&V2KyokuRecord> = kc
-                    .iter()
-                    .map(|&(lh, m, s, _)| {
-                        chunk_mats[lh][m].as_ref().unwrap().1[s]
-                            .as_ref()
-                            .unwrap()
-                    })
-                    .collect();
-                pack_v2_seq_eval_microbatch(&refs, !for_critic_pass, num_players)
-            })
-            .collect();
-
-        let eval_outs: Vec<_> = if num_gpus == 1 || eval_mbs.len() <= 1 {
-            eval_mbs
-                .iter()
-                .map(|mb| trainer.v2_eval_sequences_no_grad(mb))
-                .collect()
-        } else {
-            let per_gpu: Vec<Vec<(usize, _)>> = std::thread::scope(|sc| {
-                let mut handles = Vec::with_capacity(num_gpus);
-                for (g_idx, &eng) in all_train_engines.iter().enumerate() {
-                    let mbs_ref = &eval_mbs;
-                    handles.push(sc.spawn(move || {
-                        let mut local = Vec::new();
-                        for (mb_i, mb) in mbs_ref.iter().enumerate() {
-                            if mb_i % num_gpus == g_idx {
-                                local.push((mb_i, eng.v2_eval_sequences_no_grad(mb)));
-                            }
-                        }
-                        local
-                    }));
-                }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            let mut ordered: Vec<Option<_>> = (0..eval_mbs.len()).map(|_| None).collect();
-            for glist in per_gpu {
-                for (mb_i, out) in glist {
-                    ordered[mb_i] = Some(out);
-                }
-            }
-            ordered.into_iter().map(|x| x.unwrap()).collect()
-        };
-
+        // Pack, evaluate, and unpack at most 8 eval microbatches at a time (`~80 MB` live peak),
+        // keeping the exact same 16-game chunk order and length-sorting for `0.0` ULP parity.
         struct UnpackedSeatEval {
             v_base_rel: Vec<[[f32; 5]; 4]>,
             q_exec_rel: Vec<[[f32; 5]; 4]>,
@@ -431,87 +451,131 @@ pub(super) fn evaluate_hanchans_vrpo_streaming(
             })
             .collect();
 
-        for ((kc, mb), out) in key_chunks.iter().zip(eval_mbs.iter()).zip(eval_outs.iter()) {
-            let t_max = mb.max_seq_len;
-            for (bi, &(lh, m, s, flen)) in kc.iter().enumerate() {
-                let ky_rec = chunk_mats[lh][m].as_ref().unwrap().1[s].as_ref().unwrap();
-                let mut v_base_rel = Vec::with_capacity(flen);
-                let mut q_exec_rel = Vec::with_capacity(flen);
-                let mut eval_log_probs = Vec::with_capacity(flen);
-                let mut beh_log_probs = Vec::with_capacity(flen);
-                let mut legal_old_probs = if !for_critic_pass {
-                    Vec::with_capacity(flen * 12)
-                } else {
-                    Vec::new()
-                };
-                let mut legal_q_adv = if !for_critic_pass {
-                    Vec::with_capacity(flen * 12)
-                } else {
-                    Vec::new()
-                };
-                let mut exec_q_adv = if !for_critic_pass {
-                    Vec::with_capacity(flen)
-                } else {
-                    Vec::new()
-                };
-                let mut frame_legal_offsets = if !for_critic_pass {
-                    Vec::with_capacity(flen + 1)
-                } else {
-                    Vec::new()
-                };
-                if !for_critic_pass {
-                    frame_legal_offsets.push(0);
-                }
+        for kc_sub in key_chunks.chunks(8) {
+            let eval_mbs: Vec<V2SeqEvalMicroBatch> = kc_sub
+                .par_iter()
+                .map(|kc| {
+                    let refs: Vec<&V2KyokuRecord> = kc
+                        .iter()
+                        .map(|&(lh, m, s, _)| get_slot(lh, m).1[s].as_ref().unwrap())
+                        .collect();
+                    pack_v2_seq_eval_microbatch(&refs, !for_critic_pass, num_players)
+                })
+                .collect();
 
-                for (ti, fr) in ky_rec.frames.iter().enumerate() {
-                    let flat_i = bi * t_max + ti;
-                    let mut vb = [[0.0f32; 5]; 4];
-                    let mut qe = [[0.0f32; 5]; 4];
-                    let vb_src = &out.v_base[flat_i * 20..(flat_i + 1) * 20];
-                    let qe_src = &out.q_exec[flat_i * 20..(flat_i + 1) * 20];
-                    for rel in 0..4 {
-                        vb[rel].copy_from_slice(&vb_src[rel * 5..(rel + 1) * 5]);
-                        qe[rel].copy_from_slice(&qe_src[rel * 5..(rel + 1) * 5]);
+            let eval_outs: Vec<_> = if num_gpus == 1 || eval_mbs.len() <= 1 {
+                eval_mbs
+                    .iter()
+                    .map(|mb| trainer.v2_eval_sequences_no_grad(mb))
+                    .collect()
+            } else {
+                let per_gpu: Vec<Vec<(usize, _)>> = std::thread::scope(|sc| {
+                    let mut handles = Vec::with_capacity(num_gpus);
+                    for (g_idx, &eng) in all_train_engines.iter().enumerate() {
+                        let mbs_ref = &eval_mbs;
+                        handles.push(sc.spawn(move || {
+                            let mut local = Vec::new();
+                            for (mb_i, mb) in mbs_ref.iter().enumerate() {
+                                if mb_i % num_gpus == g_idx {
+                                    local.push((mb_i, eng.v2_eval_sequences_no_grad(mb)));
+                                }
+                            }
+                            local
+                        }));
                     }
-                    v_base_rel.push(vb);
-                    q_exec_rel.push(qe);
-                    eval_log_probs.push(out.exec_log_probs[flat_i]);
-                    beh_log_probs.push(fr.worker_old_log_prob);
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                let mut ordered: Vec<Option<_>> = (0..eval_mbs.len()).map(|_| None).collect();
+                for glist in per_gpu {
+                    for (mb_i, out) in glist {
+                        ordered[mb_i] = Some(out);
+                    }
+                }
+                ordered.into_iter().map(|x| x.unwrap()).collect()
+            };
 
+            for ((kc, mb), out) in kc_sub.iter().zip(eval_mbs.iter()).zip(eval_outs.iter()) {
+                let t_max = mb.max_seq_len;
+                for (bi, &(lh, m, s, flen)) in kc.iter().enumerate() {
+                    let ky_rec = get_slot(lh, m).1[s].as_ref().unwrap();
+                    let mut v_base_rel = Vec::with_capacity(flen);
+                    let mut q_exec_rel = Vec::with_capacity(flen);
+                    let mut eval_log_probs = Vec::with_capacity(flen);
+                    let mut beh_log_probs = Vec::with_capacity(flen);
+                    let mut legal_old_probs = if !for_critic_pass {
+                        Vec::with_capacity(flen * 12)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut legal_q_adv = if !for_critic_pass {
+                        Vec::with_capacity(flen * 12)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut exec_q_adv = if !for_critic_pass {
+                        Vec::with_capacity(flen)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut frame_legal_offsets = if !for_critic_pass {
+                        Vec::with_capacity(flen + 1)
+                    } else {
+                        Vec::new()
+                    };
                     if !for_critic_pass {
-                        let pi_slice =
-                            &out.old_probs[flat_i * NUM_V2_ACTIONS..(flat_i + 1) * NUM_V2_ACTIONS];
-                        let qa_slice = &out.hero_q_adv684
-                            [flat_i * NUM_V2_ACTIONS..(flat_i + 1) * NUM_V2_ACTIONS];
-                        for a in fr.legal_mask.iter() {
-                            legal_old_probs.push(pi_slice[a.index()]);
-                            legal_q_adv.push(qa_slice[a.index()]);
+                        frame_legal_offsets.push(0);
+                    }
+
+                    for (ti, fr) in ky_rec.frames.iter().enumerate() {
+                        let flat_i = bi * t_max + ti;
+                        let mut vb = [[0.0f32; 5]; 4];
+                        let mut qe = [[0.0f32; 5]; 4];
+                        let vb_src = &out.v_base[flat_i * 20..(flat_i + 1) * 20];
+                        let qe_src = &out.q_exec[flat_i * 20..(flat_i + 1) * 20];
+                        for rel in 0..4 {
+                            vb[rel].copy_from_slice(&vb_src[rel * 5..(rel + 1) * 5]);
+                            qe[rel].copy_from_slice(&qe_src[rel * 5..(rel + 1) * 5]);
                         }
-                        frame_legal_offsets.push(legal_old_probs.len() as u32);
-                        exec_q_adv.push(qa_slice[fr.executed_action.index()]);
-                        if !fr.is_actor_inactive() {
-                            let ent = out.entropies[flat_i];
-                            if ky_rec.alpha < alpha_split {
-                                lo_ent_sum += ent as f64;
-                                lo_ent_cnt += 1;
-                            } else {
-                                hi_ent_sum += ent as f64;
-                                hi_ent_cnt += 1;
+                        v_base_rel.push(vb);
+                        q_exec_rel.push(qe);
+                        eval_log_probs.push(out.exec_log_probs[flat_i]);
+                        beh_log_probs.push(fr.worker_old_log_prob);
+
+                        if !for_critic_pass {
+                            let pi_slice =
+                                &out.old_probs[flat_i * NUM_V2_ACTIONS..(flat_i + 1) * NUM_V2_ACTIONS];
+                            let qa_slice = &out.hero_q_adv684
+                                [flat_i * NUM_V2_ACTIONS..(flat_i + 1) * NUM_V2_ACTIONS];
+                            for a in fr.legal_mask.iter() {
+                                legal_old_probs.push(pi_slice[a.index()]);
+                                legal_q_adv.push(qa_slice[a.index()]);
+                            }
+                            frame_legal_offsets.push(legal_old_probs.len() as u32);
+                            exec_q_adv.push(qa_slice[fr.executed_action.index()]);
+                            if !fr.is_actor_inactive() {
+                                let ent = out.entropies[flat_i];
+                                if ky_rec.alpha < alpha_split {
+                                    lo_ent_sum += ent as f64;
+                                    lo_ent_cnt += 1;
+                                } else {
+                                    hi_ent_sum += ent as f64;
+                                    hi_ent_cnt += 1;
+                                }
                             }
                         }
                     }
-                }
 
-                unpacked[lh][m][s] = Some(UnpackedSeatEval {
-                    v_base_rel,
-                    q_exec_rel,
-                    eval_log_probs,
-                    beh_log_probs,
-                    legal_old_probs,
-                    legal_q_adv,
-                    exec_q_adv,
-                    frame_legal_offsets,
-                });
+                    unpacked[lh][m][s] = Some(UnpackedSeatEval {
+                        v_base_rel,
+                        q_exec_rel,
+                        eval_log_probs,
+                        beh_log_probs,
+                        legal_old_probs,
+                        legal_q_adv,
+                        exec_q_adv,
+                        frame_legal_offsets,
+                    });
+                }
             }
         }
 
@@ -533,7 +597,7 @@ pub(super) fn evaluate_hanchans_vrpo_streaming(
                 } else {
                     None
                 };
-                let ticks = chunk_mats[lh][m].as_ref().unwrap().0.as_slice();
+                let ticks = get_slot(lh, m).0.as_slice();
                 let seat_evals: [V2SeatKyokuEval<'_>; 4] = std::array::from_fn(|s| {
                     if let Some(ref u) = unpacked[lh][m][s] {
                         V2SeatKyokuEval {
@@ -573,7 +637,7 @@ pub(super) fn evaluate_hanchans_vrpo_streaming(
             );
 
             for (m, kt) in ky_targets.into_iter().enumerate() {
-                let (_, sk) = chunk_mats[lh][m].as_ref().unwrap();
+                let (_, sk) = get_slot(lh, m);
                 let mut tg_arr = kt.seat_target_g20;
                 if for_critic_pass {
                     for s in 0..p_cnt {

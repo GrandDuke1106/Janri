@@ -770,6 +770,12 @@ pub(crate) fn run_train_v2_vrpo(args: TrainV2VrpoArgs) -> Result<()> {
                 strip_oracle_critic_on_output: !args.keep_oracle_critic,
                 output_path: args.output,
                 verify_epoch_state_locks: false,
+                materialize_cache_max_games: args.materialize_cache_max_games,
+                max_uncheckpointed_bt: if args.force_grad_checkpoint {
+                    0
+                } else {
+                    args.max_uncheckpointed_bt
+                },
             };
             let report = run_v2_vrpo(&cfg)?;
             println!("{}", serde_json::to_string_pretty(&report)?);

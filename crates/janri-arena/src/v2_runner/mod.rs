@@ -565,7 +565,7 @@ pub(crate) fn step_active_v2_rollout_slots(
             masks.push(r.legal_mask);
             conds.push(r.cond);
         }
-        let outs = eng.v2_pool_forward_batch(&rslots, true, &frames, None, &masks, &conds);
+        let outs = eng.v2_pool_forward_policy_only_batch(&rslots, true, &frames, &masks, &conds);
         for (r, out) in reqs.into_iter().zip(outs) {
             resolved_v2[r.table_idx][r.seat as usize] = Some((r.legal_mask, out));
         }

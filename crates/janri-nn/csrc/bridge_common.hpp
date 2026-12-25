@@ -105,9 +105,9 @@ void ensure_cuda_backend_loaded() {
 void init_torch_threads_once() {
     std::call_once(g_torch_threads_once, []() {
 #ifndef _WIN32
-        // Enable CUDA Driver Virtual-Memory expandable segments by default so variable sequence
-        // lengths (`T` in `8..180`) across VRPO microbatches never fragment `CUDACachingAllocator`.
-        setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True", 0);
+        // Bound allocator splitting and trigger proactive GC before WSL2/WDDM silently spills
+        // variable-length (`T` in `8..180`) cached segments into PCIe-mapped shared system RAM.
+        setenv("PYTORCH_ALLOC_CONF", "garbage_collection_threshold:0.58,max_split_size_mb:128", 0);
 #endif
         const char* omp = std::getenv("OMP_NUM_THREADS");
         const char* th = std::getenv("TORCH_NUM_THREADS");
@@ -929,6 +929,60 @@ torch::Tensor v2_masks_u64_to_bool(const uint64_t* masks11, int64_t N, torch::De
     return dev.is_cpu() ? cpu_bool : cpu_bool.to(dev);
 }
 
+void configure_cuda_memory_fraction_once(torch::Device dev) {
+    if (!dev.is_cuda()) {
+        return;
+    }
+#if defined(JANRI_HAS_CUDA_ALLOCATOR) || defined(JANRI_HAS_CUDA_GRAPH)
+    static std::mutex s_frac_mu;
+    static std::array<bool, 64> s_configured{};
+    const int dev_idx = (dev.index() >= 0) ? static_cast<int>(dev.index()) : 0;
+    if (dev_idx < 0 || dev_idx >= 64) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(s_frac_mu);
+    if (s_configured[static_cast<size_t>(dev_idx)]) {
+        return;
+    }
+    s_configured[static_cast<size_t>(dev_idx)] = true;
+    try {
+        double frac = 0.0;
+        if (const char* env_f = std::getenv("JANRI_CUDA_MEM_FRACTION")) {
+            char* endp = nullptr;
+            const double parsed = std::strtod(env_f, &endp);
+            if (endp != env_f && parsed >= 0.10 && parsed <= 1.0) {
+                frac = parsed;
+            }
+        }
+        if (frac <= 0.0) {
+#ifdef JANRI_HAS_CUDA_GRAPH
+            c10::cuda::CUDAGuard guard(dev);
+            size_t free_bytes = 0;
+            size_t total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && total_bytes > 0) {
+                const double total_d = static_cast<double>(total_bytes);
+                const double free_ratio = static_cast<double>(free_bytes) / total_d;
+                constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+                if (total_d >= 20.0 * kGiB && total_d <= 27.0 * kGiB) {
+                    frac = std::min(0.88 * free_ratio, (14.8 * kGiB) / total_d);
+                } else {
+                    frac = std::min(0.88, 0.90 * free_ratio);
+                }
+            }
+#endif
+            if (frac < 0.25 || frac > 0.95) {
+                frac = 0.82;
+            }
+        }
+        c10::cuda::CUDACachingAllocator::setMemoryFraction(
+            frac,
+            static_cast<c10::DeviceIndex>(dev_idx)
+        );
+    } catch (...) {
+    }
+#endif
+}
+
 std::unique_ptr<TorchEngineImpl> create_single_device_impl(
     torch::Device target_device,
     bool use_bf16_compute,
@@ -1034,6 +1088,7 @@ std::unique_ptr<TorchEngineImpl> create_single_device_impl(
         static_cast<float>(eng->wait_pos_weight),
         torch::TensorOptions().dtype(torch::kFloat32).device(eng->device)
     );
+    configure_cuda_memory_fraction_once(eng->device);
 
     eng->master_params.reserve(num_params);
     if (eng->is_train && alloc_optim_ema) {

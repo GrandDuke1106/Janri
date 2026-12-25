@@ -1,5 +1,8 @@
 use super::config::V2VrpoConfig;
-use super::eval::{FlatActorSeatTargets, FlatCriticSeatTargets, SeatKyokuRef, TableScoreboardSample};
+use super::eval::{
+    FlatActorSeatTargets, FlatCriticSeatTargets, MaterializedHanchanCache, SeatKyokuRef,
+    TableScoreboardSample,
+};
 use janri_arena::{V2CompactHanchanReplay, V2KyokuRecord};
 use janri_core::{NUM_V2_ACTIONS, V2Action, V2RewardCond};
 use janri_nn::{
@@ -10,7 +13,6 @@ use janri_obs::{
     NUM_TILE_TOKENS, TABLE_OBS_DIM, V2_ABSENT_CELL, V2_CONT_DIM, V2_MAX_SLOTS,
     V2_NUM_ENTITIES, V2_ORACLE_GLOBAL_DIM, V2_ORACLE_SPATIAL_FLOATS,
 };
-use crate::v2_sl::compute_v2_microbatches_global_denoms;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
@@ -296,6 +298,16 @@ fn pack_v2_critic_microbatch(
     }
 }
 
+#[inline]
+fn effective_uncheckpointed_bt_cap(mode: V2TrainMode, max_uncheckpointed_bt: usize) -> usize {
+    match mode {
+        V2TrainMode::CriticWithPubAux | V2TrainMode::CriticOnlyNoAux => {
+            max_uncheckpointed_bt.saturating_mul(2)
+        }
+        V2TrainMode::JointSl | V2TrainMode::ActorOnly => max_uncheckpointed_bt,
+    }
+}
+
 /// Run one pre-packed macro-step (`Vec<V2SeqTrainMicroBatch>`) across `all_train_engines`,
 /// dividing by the exact macro-step `V2GlobalDenoms` and executing one `v2_step_muon_adamw`.
 fn execute_v2_macro_step(
@@ -306,6 +318,7 @@ fn execute_v2_macro_step(
     q_loss_coef: f32,
     aux_loss_coef: f32,
     opt_cfg: &V2MuonAdamwConfig,
+    max_uncheckpointed_bt: usize,
     trainer: &TrainEngine,
     replicas: &[TrainEngine],
     all_train_engines: &[&TrainEngine],
@@ -326,16 +339,19 @@ fn execute_v2_macro_step(
         }
     }
 
+    let bt_cap = effective_uncheckpointed_bt_cap(mode, max_uncheckpointed_bt);
     let mb_metrics: Vec<V2TrainMetrics> = if !use_multi_gpu {
         mbs.iter()
             .map(|mb| {
-                trainer.v2_accum_seq_microbatch(
+                let use_ckpt = mb.batch_seqs.saturating_mul(mb.max_seq_len) > bt_cap;
+                trainer.v2_accum_seq_microbatch_with_ckpt(
                     mb,
                     mode,
                     denoms,
                     reg_alpha_eff,
                     q_loss_coef,
                     aux_loss_coef,
+                    use_ckpt,
                 )
             })
             .collect()
@@ -352,13 +368,15 @@ fn execute_v2_macro_step(
                             num_gpus - 1 - (mb_i % num_gpus)
                         };
                         if owner == g_idx {
-                            local.push(eng.v2_accum_seq_microbatch(
+                            let use_ckpt = mb.batch_seqs.saturating_mul(mb.max_seq_len) > bt_cap;
+                            local.push(eng.v2_accum_seq_microbatch_with_ckpt(
                                 mb,
                                 mode,
                                 denoms,
                                 reg_alpha_eff,
                                 q_loss_coef,
                                 aux_loss_coef,
+                                use_ckpt,
                             ));
                         }
                     }
@@ -398,6 +416,54 @@ fn execute_v2_macro_step(
     sum_m
 }
 
+/// Stream microbatches one-by-one from a bounded channel (`~27 MB` host peak) into a single GPU
+/// trainer, dropping each packed microbatch immediately after gradient accumulation.
+#[allow(clippy::too_many_arguments)]
+fn execute_v2_macro_step_channel(
+    rx: std::sync::mpsc::Receiver<V2SeqTrainMicroBatch>,
+    mode: V2TrainMode,
+    denoms: V2GlobalDenoms,
+    reg_alpha_eff: f32,
+    q_loss_coef: f32,
+    aux_loss_coef: f32,
+    opt_cfg: &V2MuonAdamwConfig,
+    max_uncheckpointed_bt: usize,
+    trainer: &TrainEngine,
+) -> V2TrainMetrics {
+    trainer.v2_zero_grad();
+    let bt_cap = effective_uncheckpointed_bt_cap(mode, max_uncheckpointed_bt);
+    let mut sum_m = V2TrainMetrics::default();
+    let mut count = 0usize;
+    for mb in rx {
+        count += 1;
+        let use_ckpt = mb.batch_seqs.saturating_mul(mb.max_seq_len) > bt_cap;
+        let m = trainer.v2_accum_seq_microbatch_with_ckpt(
+            &mb,
+            mode,
+            denoms,
+            reg_alpha_eff,
+            q_loss_coef,
+            aux_loss_coef,
+            use_ckpt,
+        );
+        sum_m.policy_loss += m.policy_loss;
+        sum_m.q_oracle_loss += m.q_oracle_loss;
+        sum_m.pub_value_loss += m.pub_value_loss;
+        sum_m.table_value_loss += m.table_value_loss;
+        sum_m.aux_loss += m.aux_loss;
+        sum_m.policy_entropy += m.policy_entropy;
+        sum_m.clip_fraction += m.clip_fraction;
+        sum_m.top1_acc += m.top1_acc;
+    }
+    if count == 0 {
+        return V2TrainMetrics::default();
+    }
+    let gnorms = trainer.v2_step_muon_adamw(opt_cfg);
+    sum_m.grad_norm = gnorms.actor_grad_norm;
+    sum_m.critic_grad_norm = gnorms.critic_grad_norm;
+    sum_m
+}
+
 /// Partition `n` items evenly into `m` non-empty macro-step ranges `(start, end)`.
 fn even_macro_step_ranges(n: usize, requested_m: usize) -> Vec<(usize, usize)> {
     if n == 0 {
@@ -417,9 +483,11 @@ fn even_macro_step_ranges(n: usize, requested_m: usize) -> Vec<(usize, usize)> {
 }
 
 /// Run Step 1 (`ActorOnly`, globally shuffled across all Hanchans into `cfg.actor_macro_steps` macro-steps).
+/// Shuffles all passes on the main thread before spawning CPU/GPU double-buffered packing threads.
 /// Returns `(mean_actor_metrics, steps_run, step1_clip_frac, steps_2_to_m_clip_frac)`.
 pub(super) fn run_step1_actor_macro_steps(
     hanchans: &[Arc<V2CompactHanchanReplay>],
+    opt_cache: Option<&MaterializedHanchanCache>,
     actor_targets: &[Vec<[Option<FlatActorSeatTargets>; 4]>],
     reg_alpha_eff: f32,
     actor_opt_cfg: &V2MuonAdamwConfig,
@@ -462,6 +530,8 @@ pub(super) fn run_step1_actor_macro_steps(
     let mut later_clip_sum = 0.0f64;
     let mut later_clip_cnt = 0usize;
 
+    let use_single_gpu_stream = all_train_engines.len() <= 1;
+
     for pass_i in 0..passes {
         seq_refs.shuffle(rng);
         let ranges = even_macro_step_ranges(seq_refs.len(), actor_m_steps);
@@ -486,32 +556,46 @@ pub(super) fn run_step1_actor_macro_steps(
                 b_table_samples: 1.0,
             };
 
-            let materialized: Vec<V2KyokuRecord> = ms_seqs
-                .par_iter()
-                .map(|sr| {
-                    hanchans[sr.h_idx]
-                        .materialize_single_seat_kyoku(sr.k_idx, sr.seat, false, false)
-                })
-                .collect();
+            let owned_mats: Vec<V2KyokuRecord> = if opt_cache.is_none() {
+                ms_seqs
+                    .par_iter()
+                    .map(|sr| {
+                        hanchans[sr.h_idx]
+                            .materialize_single_seat_kyoku(sr.k_idx, sr.seat, false, false)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
-            let paired: Vec<(&V2KyokuRecord, &FlatActorSeatTargets)> = materialized
-                .iter()
-                .zip(ms_seqs.iter())
-                .map(|(rec, sr)| {
-                    let tgt = actor_targets[sr.h_idx][sr.k_idx][sr.seat as usize]
-                        .as_ref()
-                        .unwrap();
-                    (rec, tgt)
-                })
-                .collect();
+            let paired: Vec<(&V2KyokuRecord, &FlatActorSeatTargets)> =
+                if let Some(cache) = opt_cache {
+                    ms_seqs
+                        .iter()
+                        .map(|sr| {
+                            let rec = cache[sr.h_idx][sr.k_idx].1[sr.seat as usize]
+                                .as_ref()
+                                .unwrap();
+                            let tgt = actor_targets[sr.h_idx][sr.k_idx][sr.seat as usize]
+                                .as_ref()
+                                .unwrap();
+                            (rec, tgt)
+                        })
+                        .collect()
+                } else {
+                    owned_mats
+                        .iter()
+                        .zip(ms_seqs.iter())
+                        .map(|(rec, sr)| {
+                            let tgt = actor_targets[sr.h_idx][sr.k_idx][sr.seat as usize]
+                                .as_ref()
+                                .unwrap();
+                            (rec, tgt)
+                        })
+                        .collect()
+                };
             let mb_ranges =
                 bounded_seq_microbatch_ranges(paired.len(), |i| paired[i].0.frames.len(), mb_size);
-            let mb_slices: Vec<&[(&V2KyokuRecord, &FlatActorSeatTargets)]> =
-                mb_ranges.into_iter().map(|(a, b)| &paired[a..b]).collect();
-            let packed_mbs: Vec<V2SeqTrainMicroBatch> = mb_slices
-                .par_iter()
-                .map(|c| pack_v2_actor_only_microbatch(c, num_players))
-                .collect();
 
             // Stage C 12-epoch (48-macro-step) linear Actor LR soft-start: 0.1 -> 1.0
             let soft_mult = (0.1 + 0.9 * (*stage_c_actor_steps_done as f32 / soft_start_denom))
@@ -520,18 +604,56 @@ pub(super) fn run_step1_actor_macro_steps(
             step_opt_cfg.muon_lr *= soft_mult;
             step_opt_cfg.adamw_actor_lr *= soft_mult;
 
-            let m = execute_v2_macro_step(
-                &packed_mbs,
-                V2TrainMode::ActorOnly,
-                denoms,
-                reg_alpha_eff,
-                cfg.q_loss_coef,
-                cfg.aux_loss_coef,
-                &step_opt_cfg,
-                trainer,
-                replicas,
-                all_train_engines,
-            );
+            let m = if use_single_gpu_stream {
+                std::thread::scope(|sc| {
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<V2SeqTrainMicroBatch>(2);
+                    let paired_ref = paired.as_slice();
+                    let ranges_ref = mb_ranges.as_slice();
+                    let prod = sc.spawn(move || {
+                        for &(a, b) in ranges_ref {
+                            if tx
+                                .send(pack_v2_actor_only_microbatch(&paired_ref[a..b], num_players))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                    let m = execute_v2_macro_step_channel(
+                        rx,
+                        V2TrainMode::ActorOnly,
+                        denoms,
+                        reg_alpha_eff,
+                        cfg.q_loss_coef,
+                        cfg.aux_loss_coef,
+                        &step_opt_cfg,
+                        cfg.max_uncheckpointed_bt,
+                        trainer,
+                    );
+                    prod.join().unwrap();
+                    m
+                })
+            } else {
+                let mb_slices: Vec<&[(&V2KyokuRecord, &FlatActorSeatTargets)]> =
+                    mb_ranges.into_iter().map(|(a, b)| &paired[a..b]).collect();
+                let packed_mbs: Vec<V2SeqTrainMicroBatch> = mb_slices
+                    .par_iter()
+                    .map(|c| pack_v2_actor_only_microbatch(c, num_players))
+                    .collect();
+                execute_v2_macro_step(
+                    &packed_mbs,
+                    V2TrainMode::ActorOnly,
+                    denoms,
+                    reg_alpha_eff,
+                    cfg.q_loss_coef,
+                    cfg.aux_loss_coef,
+                    &step_opt_cfg,
+                    cfg.max_uncheckpointed_bt,
+                    trainer,
+                    replicas,
+                    all_train_engines,
+                )
+            };
             *stage_c_actor_steps_done = stage_c_actor_steps_done.saturating_add(1);
             if pass_i == 0 && ms_idx == 0 {
                 first_step_clip = m.clip_fraction;
@@ -565,9 +687,11 @@ pub(super) fn run_step1_actor_macro_steps(
 }
 
 /// Run one Step 2 Critic pass (`CriticWithPubAux` on Pass 0, `CriticOnlyNoAux` on Pass 1),
-/// globally shuffling sequences AND $P$-seat scoreboard samples into `cfg.critic_macro_steps` macro-steps!
+/// globally shuffling sequences AND $P$-seat scoreboard samples upfront on the main thread
+/// before double-buffered CPU packing / GPU backward overlap!
 pub(super) fn run_step2_critic_macro_steps(
     hanchans: &[Arc<V2CompactHanchanReplay>],
+    opt_cache: Option<&MaterializedHanchanCache>,
     critic_targets: &[Vec<[Option<FlatCriticSeatTargets>; 4]>],
     mode: V2TrainMode,
     critic_opt_cfg: &V2MuonAdamwConfig,
@@ -622,6 +746,7 @@ pub(super) fn run_step2_critic_macro_steps(
     let seq_ranges = even_macro_step_ranges(seq_refs.len(), steps_per_pass);
     let tbl_ranges = even_macro_step_ranges(tbl_samples.len(), seq_ranges.len());
     let mb_size = cfg.microbatch_kyokus.max(1);
+    let use_single_gpu_stream = all_train_engines.len() <= 1;
 
     let mut agg = V2TrainMetrics::default();
     let mut steps_executed = 0usize;
@@ -634,63 +759,136 @@ pub(super) fn run_step2_critic_macro_steps(
             .map(|&(t_st, t_en)| &tbl_samples[t_st..t_en])
             .unwrap_or(&[]);
 
-        let materialized: Vec<V2KyokuRecord> = ms_seqs
-            .par_iter()
-            .map(|sr| {
-                hanchans[sr.h_idx].materialize_single_seat_kyoku(
-                    sr.k_idx,
-                    sr.seat,
-                    true,
-                    include_aux,
-                )
-            })
-            .collect();
+        let owned_mats: Vec<V2KyokuRecord> = if opt_cache.is_none() {
+            ms_seqs
+                .par_iter()
+                .map(|sr| {
+                    hanchans[sr.h_idx].materialize_single_seat_kyoku(
+                        sr.k_idx,
+                        sr.seat,
+                        true,
+                        include_aux,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        let paired: Vec<(&V2KyokuRecord, &FlatCriticSeatTargets)> = materialized
-            .iter()
-            .zip(ms_seqs.iter())
-            .map(|(rec, sr)| {
-                let tgt = critic_targets[sr.h_idx][sr.k_idx][sr.seat as usize]
-                    .as_ref()
-                    .unwrap();
-                (rec, tgt)
-            })
-            .collect();
+        let paired: Vec<(&V2KyokuRecord, &FlatCriticSeatTargets)> = if let Some(cache) = opt_cache {
+            ms_seqs
+                .iter()
+                .map(|sr| {
+                    let rec = cache[sr.h_idx][sr.k_idx].1[sr.seat as usize]
+                        .as_ref()
+                        .unwrap();
+                    let tgt = critic_targets[sr.h_idx][sr.k_idx][sr.seat as usize]
+                        .as_ref()
+                        .unwrap();
+                    (rec, tgt)
+                })
+                .collect()
+        } else {
+            owned_mats
+                .iter()
+                .zip(ms_seqs.iter())
+                .map(|(rec, sr)| {
+                    let tgt = critic_targets[sr.h_idx][sr.k_idx][sr.seat as usize]
+                        .as_ref()
+                        .unwrap();
+                    (rec, tgt)
+                })
+                .collect()
+        };
         let mb_ranges =
             bounded_seq_microbatch_ranges(paired.len(), |i| paired[i].0.frames.len(), mb_size);
-        let mb_slices: Vec<&[(&V2KyokuRecord, &FlatCriticSeatTargets)]> =
-            mb_ranges.into_iter().map(|(a, b)| &paired[a..b]).collect();
-        let n_mbs = mb_slices.len().max(1);
+        let n_mbs = mb_ranges.len().max(1);
         let tbl_sub_ranges = even_macro_step_ranges(ms_tbl.len(), n_mbs);
 
-        let packed_mbs: Vec<V2SeqTrainMicroBatch> = mb_slices
-            .par_iter()
-            .enumerate()
-            .map(|(mb_i, c)| {
-                let t_sub = tbl_sub_ranges
-                    .get(mb_i)
-                    .map(|&(a, b)| &ms_tbl[a..b])
-                    .unwrap_or(&[]);
-                pack_v2_critic_microbatch(c, t_sub, include_aux, num_players)
-            })
-            .collect();
-
-        let mut denoms = compute_v2_microbatches_global_denoms(&packed_mbs);
-        if !include_aux {
-            denoms.n_valid_pub_aux = 0.0;
+        let mut w_act_sum = 0.0f64;
+        let mut n_val_sum = 0.0f64;
+        for &(ky, _) in &paired {
+            n_val_sum += ky.frames.len() as f64;
+            w_act_sum += ky.frames.iter().filter(|fr| !fr.is_actor_inactive()).count() as f64;
         }
-        let m = execute_v2_macro_step(
-            &packed_mbs,
-            mode,
-            denoms,
-            0.003,
-            cfg.q_loss_coef,
-            cfg.aux_loss_coef,
-            critic_opt_cfg,
-            trainer,
-            replicas,
-            all_train_engines,
-        );
+        let denoms = V2GlobalDenoms {
+            w_active: (w_act_sum as f32).max(1e-6),
+            n_valid_critic: (n_val_sum as f32).max(1.0),
+            n_valid_pub_aux: if include_aux {
+                (n_val_sum as f32).max(1.0)
+            } else {
+                0.0
+            },
+            b_table_samples: (ms_tbl.len().max(1)) as f32,
+        };
+
+        let m = if use_single_gpu_stream {
+            std::thread::scope(|sc| {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<V2SeqTrainMicroBatch>(2);
+                let paired_ref = paired.as_slice();
+                let ranges_ref = mb_ranges.as_slice();
+                let tbl_sub_ref = tbl_sub_ranges.as_slice();
+                let prod = sc.spawn(move || {
+                    for (mb_i, &(a, b)) in ranges_ref.iter().enumerate() {
+                        let t_sub = tbl_sub_ref
+                            .get(mb_i)
+                            .map(|&(ta, tb)| &ms_tbl[ta..tb])
+                            .unwrap_or(&[]);
+                        if tx
+                            .send(pack_v2_critic_microbatch(
+                                &paired_ref[a..b],
+                                t_sub,
+                                include_aux,
+                                num_players,
+                            ))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                let m = execute_v2_macro_step_channel(
+                    rx,
+                    mode,
+                    denoms,
+                    0.003,
+                    cfg.q_loss_coef,
+                    cfg.aux_loss_coef,
+                    critic_opt_cfg,
+                    cfg.max_uncheckpointed_bt,
+                    trainer,
+                );
+                prod.join().unwrap();
+                m
+            })
+        } else {
+            let mb_slices: Vec<&[(&V2KyokuRecord, &FlatCriticSeatTargets)]> =
+                mb_ranges.into_iter().map(|(a, b)| &paired[a..b]).collect();
+            let packed_mbs: Vec<V2SeqTrainMicroBatch> = mb_slices
+                .par_iter()
+                .enumerate()
+                .map(|(mb_i, c)| {
+                    let t_sub = tbl_sub_ranges
+                        .get(mb_i)
+                        .map(|&(a, b)| &ms_tbl[a..b])
+                        .unwrap_or(&[]);
+                    pack_v2_critic_microbatch(c, t_sub, include_aux, num_players)
+                })
+                .collect();
+            execute_v2_macro_step(
+                &packed_mbs,
+                mode,
+                denoms,
+                0.003,
+                cfg.q_loss_coef,
+                cfg.aux_loss_coef,
+                critic_opt_cfg,
+                cfg.max_uncheckpointed_bt,
+                trainer,
+                replicas,
+                all_train_engines,
+            )
+        };
 
         agg.q_oracle_loss += m.q_oracle_loss;
         agg.pub_value_loss += m.pub_value_loss;

@@ -1036,6 +1036,15 @@ pub struct TrainV2VrpoArgs {
     pub resume_dir: Option<PathBuf>,
     #[arg(long)]
     pub save_dir: Option<PathBuf>,
+    /// Max Hanchans per pass cached in RAM as materialized learner-seat kyokus (`0` = streaming).
+    #[arg(long, default_value_t = 256)]
+    pub materialize_cache_max_games: usize,
+    /// Skip gradient checkpointing when `B * T <= max_uncheckpointed_bt` (`0` = always checkpoint).
+    #[arg(long, default_value_t = 480)]
+    pub max_uncheckpointed_bt: usize,
+    /// Force gradient checkpointing on every V2 microbatch (sets `max_uncheckpointed_bt = 0`).
+    #[arg(long)]
+    pub force_grad_checkpoint: bool,
     #[arg(long, default_value_t = 2027)]
     pub seed: u64,
     #[arg(long)]

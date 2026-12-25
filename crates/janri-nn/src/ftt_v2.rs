@@ -2228,6 +2228,18 @@ impl PureCpuEngine {
         self.v2_ring_pool[sid] = ring.clone();
     }
 
+    pub fn v2_pool_export_slot(&mut self, slot_id: u32, include_ora: bool) -> V2RingHistory {
+        let sid = slot_id as usize;
+        self.v2_ensure_pool_len(sid + 1);
+        let mut ring = self.v2_ring_pool[sid].clone();
+        if !include_ora {
+            ring.ora_k_cache.clear();
+            ring.ora_v_cache.clear();
+            ring.ora_total_steps = 0;
+        }
+        ring
+    }
+
     pub fn v2_pool_forward_batch(
         &mut self,
         slot_ids: &[u32],
@@ -2337,6 +2349,27 @@ impl PureCpuEngine {
         for (i, (ring, out)) in pairs.into_iter().enumerate() {
             self.v2_ring_pool[slot_ids[i] as usize] = ring;
             outs.push(out);
+        }
+        outs
+    }
+
+    pub fn v2_pool_forward_policy_only_batch(
+        &mut self,
+        slot_ids: &[u32],
+        commit: bool,
+        frames: &[V2EntityObs],
+        legal_masks: &[V2LegalMask],
+        conds: &[V2RewardCond],
+    ) -> Vec<V2InferenceOutput> {
+        let mut outs = self.v2_pool_forward_batch(slot_ids, commit, frames, None, legal_masks, conds);
+        for o in &mut outs {
+            o.v_dp = [0.0; 5];
+            o.expected_utility = 0.0;
+            o.opp_wait_probs = [[0.0; NUM_TILE_TOKENS]; 3];
+            o.opp_owns_probs = [[0.0; NUM_TILE_TOKENS]; 3];
+            o.opp_danger_probs = [[0.0; NUM_TILE_TOKENS]; 3];
+            o.ending_probs = [0.0; V2_ENDING_CLASSES];
+            o.oracle_q = None;
         }
         outs
     }

@@ -139,17 +139,30 @@ void janri_torch_v2_pool_import_slot(
     auto* eng = static_cast<TorchEngineImpl*>(handle);
     c10::OptionalDeviceGuard dev_guard(eng->device);
     eng->ftt_ensure_ring_pool(slot_id + 1);
-    eng->ring_pool_steps[static_cast<size_t>(slot_id)] = total_steps;
+    const int32_t safe_steps = std::max<int32_t>(0, total_steps);
+    eng->ring_pool_steps[static_cast<size_t>(slot_id)] = safe_steps;
     const bool has_in_ora = eng->has_oracle_critic
         && in_ora_k_f32_nullable != nullptr
         && in_ora_v_f32_nullable != nullptr;
     if (has_in_ora) {
         eng->ftt_ensure_ora_ring_pool(slot_id + 1);
-        eng->ring_pool_ora_steps[static_cast<size_t>(slot_id)] = total_steps;
+        eng->ring_pool_ora_steps[static_cast<size_t>(slot_id)] = safe_steps;
     } else if (static_cast<size_t>(slot_id) < eng->ring_pool_ora_steps.size()) {
         eng->ring_pool_ora_steps[static_cast<size_t>(slot_id)] = 0;
     }
-    if (total_steps <= 0) {
+    if (safe_steps == 0) {
+        for (int l = 0; l < eng->num_layers; ++l) {
+            const size_t ul = static_cast<size_t>(l);
+            eng->ring_pool_k[ul].select(0, slot_id).zero_();
+            eng->ring_pool_v[ul].select(0, slot_id).zero_();
+        }
+        if (slot_id < eng->ring_pool_ora_max_slots) {
+            for (int ol = 0; ol < eng->oracle_layers; ++ol) {
+                const size_t uol = static_cast<size_t>(ol);
+                eng->ring_pool_ora_k[uol].select(0, slot_id).zero_();
+                eng->ring_pool_ora_v[uol].select(0, slot_id).zero_();
+            }
+        }
         return;
     }
     const int64_t h_kv = eng->ftt_temporal_kv_heads;
@@ -160,8 +173,8 @@ void janri_torch_v2_pool_import_slot(
         const size_t ul = static_cast<size_t>(l);
         auto k_cpu = torch::from_blob(const_cast<float*>(in_k_f32 + l * layer_numel), {kV2Entities, h_kv, w_cap, t_hd}, torch::kFloat32);
         auto v_cpu = torch::from_blob(const_cast<float*>(in_v_f32 + l * layer_numel), {kV2Entities, h_kv, w_cap, t_hd}, torch::kFloat32);
-        eng->ring_pool_k[ul].select(0, slot_id).copy_(k_cpu.to(eng->device, eng->compute_dtype));
-        eng->ring_pool_v[ul].select(0, slot_id).copy_(v_cpu.to(eng->device, eng->compute_dtype));
+        eng->ring_pool_k[ul].select(0, slot_id).copy_(k_cpu.permute({2, 0, 1, 3}).contiguous().to(eng->device, eng->compute_dtype));
+        eng->ring_pool_v[ul].select(0, slot_id).copy_(v_cpu.permute({2, 0, 1, 3}).contiguous().to(eng->device, eng->compute_dtype));
     }
     if (has_in_ora) {
         const int64_t oh_kv = eng->oracle_temporal_kv_heads;
@@ -171,8 +184,8 @@ void janri_torch_v2_pool_import_slot(
             const size_t uol = static_cast<size_t>(ol);
             auto ok_cpu = torch::from_blob(const_cast<float*>(in_ora_k_f32_nullable + ol * ora_layer_numel), {kV2Entities, oh_kv, w_cap, ohd}, torch::kFloat32);
             auto ov_cpu = torch::from_blob(const_cast<float*>(in_ora_v_f32_nullable + ol * ora_layer_numel), {kV2Entities, oh_kv, w_cap, ohd}, torch::kFloat32);
-            eng->ring_pool_ora_k[uol].select(0, slot_id).copy_(ok_cpu.to(eng->device, eng->compute_dtype));
-            eng->ring_pool_ora_v[uol].select(0, slot_id).copy_(ov_cpu.to(eng->device, eng->compute_dtype));
+            eng->ring_pool_ora_k[uol].select(0, slot_id).copy_(ok_cpu.permute({2, 0, 1, 3}).contiguous().to(eng->device, eng->compute_dtype));
+            eng->ring_pool_ora_v[uol].select(0, slot_id).copy_(ov_cpu.permute({2, 0, 1, 3}).contiguous().to(eng->device, eng->compute_dtype));
         }
     }
     JANRI_FFI_CATCH_VOID("janri_torch_v2_pool_import_slot")
@@ -198,8 +211,8 @@ int32_t janri_torch_v2_pool_export_slot(
     const int64_t layer_numel = kV2Entities * h_kv * w_cap * t_hd;
     for (int l = 0; l < eng->num_layers; ++l) {
         const size_t ul = static_cast<size_t>(l);
-        auto k_cpu = eng->ring_pool_k[ul].select(0, slot_id).to(torch::kCPU, torch::kFloat32).contiguous();
-        auto v_cpu = eng->ring_pool_v[ul].select(0, slot_id).to(torch::kCPU, torch::kFloat32).contiguous();
+        auto k_cpu = eng->ring_pool_k[ul].select(0, slot_id).permute({1, 2, 0, 3}).to(torch::kCPU, torch::kFloat32).contiguous();
+        auto v_cpu = eng->ring_pool_v[ul].select(0, slot_id).permute({1, 2, 0, 3}).to(torch::kCPU, torch::kFloat32).contiguous();
         std::memcpy(out_k_f32 + l * layer_numel, k_cpu.data_ptr<float>(), static_cast<size_t>(layer_numel) * sizeof(float));
         std::memcpy(out_v_f32 + l * layer_numel, v_cpu.data_ptr<float>(), static_cast<size_t>(layer_numel) * sizeof(float));
     }
@@ -210,8 +223,8 @@ int32_t janri_torch_v2_pool_export_slot(
         const int64_t ora_layer_numel = kV2Entities * oh_kv * w_cap * ohd;
         for (int ol = 0; ol < eng->oracle_layers; ++ol) {
             const size_t uol = static_cast<size_t>(ol);
-            auto ok_cpu = eng->ring_pool_ora_k[uol].select(0, slot_id).to(torch::kCPU, torch::kFloat32).contiguous();
-            auto ov_cpu = eng->ring_pool_ora_v[uol].select(0, slot_id).to(torch::kCPU, torch::kFloat32).contiguous();
+            auto ok_cpu = eng->ring_pool_ora_k[uol].select(0, slot_id).permute({1, 2, 0, 3}).to(torch::kCPU, torch::kFloat32).contiguous();
+            auto ov_cpu = eng->ring_pool_ora_v[uol].select(0, slot_id).permute({1, 2, 0, 3}).to(torch::kCPU, torch::kFloat32).contiguous();
             std::memcpy(out_ora_k_f32_nullable + ol * ora_layer_numel, ok_cpu.data_ptr<float>(), static_cast<size_t>(ora_layer_numel) * sizeof(float));
             std::memcpy(out_ora_v_f32_nullable + ol * ora_layer_numel, ov_cpu.data_ptr<float>(), static_cast<size_t>(ora_layer_numel) * sizeof(float));
         }
@@ -340,6 +353,76 @@ void janri_torch_v2_pool_forward_batch(
         }
     }
     JANRI_FFI_CATCH_VOID("janri_torch_v2_pool_forward_batch")
+}
+
+void janri_torch_v2_pool_forward_policy_only_batch(
+    void* handle,
+    int64_t B,
+    const int32_t* slot_ids,
+    int32_t commit,
+    const int16_t* cells_i16,
+    const float* cont_f32,
+    const float* alphas_f32,
+    const float* cond6_f32,
+    const uint64_t* legal_masks_u64,
+    float* out_logits684,
+    float* out_log_probs684,
+    float* out_probs684
+) {
+    JANRI_FFI_TRY
+    if (B <= 0) return;
+    torch::NoGradGuard no_grad;
+    auto* eng = static_cast<TorchEngineImpl*>(handle);
+    c10::OptionalDeviceGuard dev_guard(eng->device);
+    ScopedExactFp32Guard fp32_guard(eng->compute_dtype == torch::kFloat32 && eng->device.is_cuda());
+    auto dev = eng->device;
+
+    int32_t max_sid = 0;
+    for (int64_t b = 0; b < B; ++b) {
+        const int32_t sid = slot_ids[b];
+        TORCH_CHECK(sid >= 0, "v2_pool_forward_policy_only_batch negative slot_id: ", sid);
+        if (sid > max_sid) max_sid = sid;
+    }
+    if (commit != 0 && B > 1) {
+        std::vector<uint8_t> seen(static_cast<size_t>(max_sid) + 1, 0);
+        for (int64_t b = 0; b < B; ++b) {
+            const size_t usid = static_cast<size_t>(slot_ids[b]);
+            TORCH_CHECK(!seen[usid], "v2_pool_forward_policy_only_batch(commit=true) received duplicate slot_id=", slot_ids[b]);
+            seen[usid] = 1;
+        }
+    }
+    eng->ftt_ensure_ring_pool(max_sid + 1);
+
+    auto t_cells = torch::from_blob(const_cast<int16_t*>(cells_i16), {B, kV2Entities, kV2MaxSlots}, torch::kInt16).to(dev);
+    auto t_cont  = torch::from_blob(const_cast<float*>(cont_f32), {B, kV2Entities, kV2ContDim}, torch::kFloat32).to(dev);
+    auto t_alpha = torch::from_blob(const_cast<float*>(alphas_f32), {B}, torch::kFloat32).to(dev);
+    auto t_c6    = torch::from_blob(const_cast<float*>(cond6_f32), {B, kV2CondInDim}, torch::kFloat32).to(dev);
+    auto t_mask  = v2_masks_u64_to_bool(legal_masks_u64, B, dev);
+
+    auto e_cond = eng->ftt_compute_e_cond(t_c6);
+    auto x0 = eng->ftt_embed_frames(t_cells, t_cont, t_alpha);
+    auto x_top = eng->ftt_forward_ring_blocks(x0, e_cond, slot_ids, B, commit != 0);
+    auto ro = eng->ftt_forward_readouts(x_top, e_cond, torch::Tensor(), t_mask, /*include_pub_aux=*/false);
+
+    if (commit != 0) {
+        for (int64_t b = 0; b < B; ++b) {
+            const size_t usid = static_cast<size_t>(slot_ids[b]);
+            eng->ring_pool_steps[usid] += 1;
+        }
+    }
+
+    auto cpu_pack = torch::cat({ro.logits32, ro.log_probs32, ro.probs32}, /*dim=*/1)
+                        .to(torch::kCPU, torch::kFloat32)
+                        .contiguous();
+    const float* base = cpu_pack.data_ptr<float>();
+    const int64_t stride = 684 * 3; // 2052
+    for (int64_t i = 0; i < B; ++i) {
+        const float* r = base + i * stride;
+        std::memcpy(out_logits684 + i * 684, r + 0, 684 * sizeof(float));
+        std::memcpy(out_log_probs684 + i * 684, r + 684, 684 * sizeof(float));
+        std::memcpy(out_probs684 + i * 684, r + 1368, 684 * sizeof(float));
+    }
+    JANRI_FFI_CATCH_VOID("janri_torch_v2_pool_forward_policy_only_batch")
 }
 
 void janri_torch_v2_eval_sequences_no_grad(

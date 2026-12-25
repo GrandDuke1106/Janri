@@ -52,6 +52,12 @@ const fn default_tail_ema_decay() -> f32 {
 const fn default_tail_save_interval() -> usize {
     20
 }
+const fn default_materialize_cache_max_games() -> usize {
+    256
+}
+const fn default_max_uncheckpointed_bt() -> usize {
+    480
+}
 
 /// Full configuration for `Janri v2` Stage 2 Whole-Table Pure Self-Play `VRPO` (`train-v2-vrpo`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -152,6 +158,12 @@ pub struct V2VrpoConfig {
     /// Optional Gate 4 state-lock verification toggle recording `Q_oracle` SHA-256 hashes before/after Step 1.
     #[serde(default)]
     pub verify_epoch_state_locks: bool,
+    /// Max Hanchans per pass eligible for in-RAM learner-seat materialization cache (`0` = always stream).
+    #[serde(default = "default_materialize_cache_max_games")]
+    pub materialize_cache_max_games: usize,
+    /// Skip gradient checkpointing for microbatches with `B * T <= max_uncheckpointed_bt` (`0` = always checkpoint).
+    #[serde(default = "default_max_uncheckpointed_bt")]
+    pub max_uncheckpointed_bt: usize,
 }
 
 impl V2VrpoConfig {
@@ -260,6 +272,8 @@ impl Default for V2VrpoConfig {
             strip_oracle_critic_on_output: true,
             output_path: PathBuf::from("models/janri_v2_ftt.safetensors"),
             verify_epoch_state_locks: false,
+            materialize_cache_max_games: default_materialize_cache_max_games(),
+            max_uncheckpointed_bt: default_max_uncheckpointed_bt(),
         }
     }
 }

@@ -280,6 +280,15 @@ impl InferenceEngine {
         }
     }
 
+    /// Export user pool slot `slot_id` back into a host-resident [`V2RingHistory`].
+    pub fn v2_pool_export_slot(&self, slot_id: u32, include_ora: bool) -> V2RingHistory {
+        match self {
+            Self::PureCpu(e) => e.write().v2_pool_export_slot(slot_id, include_ora),
+            #[cfg(feature = "libtorch")]
+            Self::Torch(e) => e.v2_pool_export_slot(slot_id, include_ora),
+        }
+    }
+
     /// Acquire a contiguous block of `count` ephemeral `RingPool` user slots (`base_slot .. base_slot + count`)
     /// guaranteed not to collide with any active `v2_pool_init` table slots or concurrent search threads.
     pub fn v2_acquire_ephemeral_slots(&self, count: u32) -> V2EphemeralSlotLease<'_> {
@@ -337,6 +346,31 @@ impl InferenceEngine {
                 legal_masks,
                 conds,
             ),
+        }
+    }
+
+    /// Batched `T = 1` policy-only RingPool forward pass (skips `pub_value`, `aux9`, and `ending`
+    /// readouts and `critic_e_cond` projection; used by Step 0 self-play rollouts).
+    pub fn v2_pool_forward_policy_only_batch(
+        &self,
+        slot_ids: &[u32],
+        commit: bool,
+        frames: &[V2EntityObs],
+        legal_masks: &[V2LegalMask],
+        conds: &[V2RewardCond],
+    ) -> Vec<V2InferenceOutput> {
+        match self {
+            Self::PureCpu(e) => e.write().v2_pool_forward_policy_only_batch(
+                slot_ids,
+                commit,
+                frames,
+                legal_masks,
+                conds,
+            ),
+            #[cfg(feature = "libtorch")]
+            Self::Torch(e) => {
+                e.v2_pool_forward_policy_only_batch(slot_ids, commit, frames, legal_masks, conds)
+            }
         }
     }
 
