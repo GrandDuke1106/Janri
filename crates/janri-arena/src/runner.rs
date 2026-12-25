@@ -8,6 +8,7 @@ use anyhow::{Result, bail};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use janri_core::{
     Action, DecisionPhase, GameState, LegalActionMask, NUM_ACTIONS, RankWeights, RulesetConfig,
+    V2RewardCond,
 };
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, InferenceOutput, compute_masked_log_softmax,
@@ -43,15 +44,16 @@ impl RulesetMixConfig {
         if self.is_sanma { 3 } else { 4 }
     }
 
-    /// `Janri v2` 4-player multi-ruleset curriculum (`30%` Tenhou, `25%` OpenSkill, `25%` Mahjong Soul, `10%` M-League, `10%` Dirichlet zero-sum).
+    /// `Janri v2-Apex` 4-player multi-ruleset curriculum (`30%` Tenhou, `25%` Mahjong Soul `κ=0.12`,
+    /// `20%` official M-League `κ=0.50`, `15%` OpenSkill, `10%` symmetric Dirichlet with `κ ~ U(0.05, 0.60)`).
     pub const fn v2_multi_ruleset() -> Self {
         Self {
             is_sanma: false,
             tenhou_prob: 0.30,
             tonpu_prob: 0.0,
-            openskill_prob: 0.25,
+            openskill_prob: 0.15,
             majsoul_prob: 0.25,
-            m_league_prob: 0.10,
+            m_league_prob: 0.20,
             dirichlet_prob: 0.10,
         }
     }
@@ -245,6 +247,7 @@ impl RulesetMixConfig {
         } else {
             let mut cfg = RulesetConfig::tenhou_hanchan();
             cfg.rank_weights = Self::sample_dirichlet_rank_weights(rng);
+            cfg.point_bonus_per_10k = rng.random_range(0.05_f32..=0.60_f32);
             cfg
         }
     }
@@ -544,16 +547,16 @@ pub(crate) fn eval_centered_table_values_4seat(
     }
     let total_flat = n_quads * 4;
     let mut flat_obs = Vec::with_capacity(total_flat);
-    let mut flat_rws = Vec::with_capacity(total_flat);
+    let mut flat_conds = Vec::with_capacity(total_flat);
     for (q_obs, &rw) in quad_obs.iter().zip(quad_rws.iter()) {
         flat_obs.extend_from_slice(q_obs);
-        flat_rws.extend([rw; 4]);
+        flat_conds.extend([V2RewardCond::new(rw, 0.0); 4]);
     }
     let mut flat_outs = Vec::with_capacity(total_flat);
     let mut start = 0usize;
     while start < total_flat {
         let end = (start + MAX_FORWARD_SUBBATCH).min(total_flat);
-        let mut part = engine.forward_table_values(&flat_obs[start..end], &flat_rws[start..end]);
+        let mut part = engine.forward_table_values(&flat_obs[start..end], &flat_conds[start..end]);
         flat_outs.append(&mut part);
         start = end;
     }
@@ -562,14 +565,14 @@ pub(crate) fn eval_centered_table_values_4seat(
     for quad_raw in flat_outs.as_chunks::<4>().0 {
         let mut col_mean = [0.0f32; 4];
         for row in quad_raw {
-            for (cm, &val) in col_mean.iter_mut().zip(row.iter()) {
-                *cm += 0.25 * val;
+            for r in 0..4 {
+                col_mean[r] += 0.25 * row[r];
             }
         }
         let mut centered = [[0.0f32; 4]; 4];
         for (dst_row, src_row) in centered.iter_mut().zip(quad_raw.iter()) {
-            for ((dst, &src), &cm) in dst_row.iter_mut().zip(src_row.iter()).zip(col_mean.iter()) {
-                *dst = src - cm;
+            for r in 0..4 {
+                dst_row[r] = src_row[r] - col_mean[r];
             }
             let row_mean = 0.25 * (dst_row[0] + dst_row[1] + dst_row[2] + dst_row[3]);
             for dst in dst_row.iter_mut() {

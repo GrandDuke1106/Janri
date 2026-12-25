@@ -110,6 +110,57 @@ pub fn compute_terminal_v_dp(
     out
 }
 
+/// Compute pure 5-column terminal outcome `terminal_v5[abs_seat][0..5]` (zero double-counting!):
+/// - Columns `0..4`: pure zero-sum rank probability offsets from [`compute_terminal_v_dp`]
+///   (`rank 3 == 0.0` in 3P Sanma).
+/// - Column `4`: exact zero-sum post-kyotaku score delta `(S_exact[s] - S_bar) / 10_000.0`
+///   (`sum_{s < P} col4 == 0.0`; dummy `abs_seat = 3` strictly `[0.0; 5]` in 3P Sanma).
+pub fn compute_terminal_v5(
+    rules: &RulesetConfig,
+    raw_scores: [i32; 4],
+    leftover_kyotaku: u8,
+) -> [[f32; 5]; 4] {
+    let v4 = compute_terminal_v_dp(rules, raw_scores, leftover_kyotaku);
+    let p_cnt = rules.active_players();
+    let mut exact_scores = [
+        raw_scores[0] as f64,
+        raw_scores[1] as f64,
+        raw_scores[2] as f64,
+        raw_scores[3] as f64,
+    ];
+    if leftover_kyotaku > 0 {
+        let kyotaku_pts = (leftover_kyotaku as f64) * 1000.0;
+        let mut order: [usize; 4] = [0, 1, 2, 3];
+        order[..p_cnt].sort_by(|&a, &b| raw_scores[b].cmp(&raw_scores[a]).then_with(|| a.cmp(&b)));
+        match rules.tie_break {
+            TieBreakPolicy::InitialSeatOrder => {
+                exact_scores[order[0]] += kyotaku_pts;
+            }
+            TieBreakPolicy::SplitRankWeights => {
+                let top_score = raw_scores[order[0]];
+                let tied_cnt = order[..p_cnt]
+                    .iter()
+                    .filter(|&&s| raw_scores[s] == top_score)
+                    .count()
+                    .max(1);
+                let share = kyotaku_pts / (tied_cnt as f64);
+                for &s in &order[..p_cnt] {
+                    if raw_scores[s] == top_score {
+                        exact_scores[s] += share;
+                    }
+                }
+            }
+        }
+    }
+    let mean_score: f64 = exact_scores[..p_cnt].iter().sum::<f64>() / (p_cnt as f64);
+    let mut out = [[0.0_f32; 5]; 4];
+    for s in 0..p_cnt {
+        out[s][0..4].copy_from_slice(&v4[s]);
+        out[s][4] = ((exact_scores[s] - mean_score) / 10_000.0) as f32;
+    }
+    out
+}
+
 /// Compute the zero-sum terminal 4-rank offset `terminal_v_dp[seat][0..4]` folded with an optional
 /// continuous zero-sum raw-score reward delta $\Delta u_s = \kappa \frac{S_s - \bar{S}}{10\,000}$
 /// (`\kappa = rules.point_bonus_per_10k + raw_score_bonus_per_10k`) projected along the centered

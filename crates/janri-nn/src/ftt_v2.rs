@@ -12,7 +12,7 @@ use crate::pure_cpu::{
     PureCpuEngine, dot_f32, linear_into, linear_seq_into, rmsnorm_into, sigmoid, silu,
     softmax_inplace,
 };
-use janri_core::{NUM_V2_ACTIONS, RankWeights, V2_TILE_ACTIONS, V2_TILE_FAMILIES, V2LegalMask};
+use janri_core::{NUM_V2_ACTIONS, V2_TILE_ACTIONS, V2_TILE_FAMILIES, V2LegalMask, V2RewardCond};
 use janri_obs::{
     NUM_TILE_TOKENS, TABLE_OBS_DIM, V2_CELL_VOCAB, V2_MAX_SLOTS, V2_NUM_ENTITIES,
     V2_ORACLE_SPATIAL_CHANNELS, V2EntityObs, V2OracleObs,
@@ -409,11 +409,21 @@ fn apply_alpha_rotation_inplace(vec_d: &mut [f32], alpha: f32) {
 #[inline]
 pub(crate) fn center_active_ranks_1d(raw4: [f32; 4], p_cnt: usize) -> [f32; 4] {
     if p_cnt == 3 {
-        let m = (raw4[0] + raw4[1] + raw4[2]) / 3.0;
-        [raw4[0] - m, raw4[1] - m, raw4[2] - m, 0.0]
+        let m = (raw4[0] as f64 + raw4[1] as f64 + raw4[2] as f64) / 3.0;
+        [
+            (raw4[0] as f64 - m) as f32,
+            (raw4[1] as f64 - m) as f32,
+            (raw4[2] as f64 - m) as f32,
+            0.0,
+        ]
     } else {
-        let m = 0.25 * (raw4[0] + raw4[1] + raw4[2] + raw4[3]);
-        [raw4[0] - m, raw4[1] - m, raw4[2] - m, raw4[3] - m]
+        let m = 0.25 * (raw4[0] as f64 + raw4[1] as f64 + raw4[2] as f64 + raw4[3] as f64);
+        [
+            (raw4[0] as f64 - m) as f32,
+            (raw4[1] as f64 - m) as f32,
+            (raw4[2] as f64 - m) as f32,
+            (raw4[3] as f64 - m) as f32,
+        ]
     }
 }
 
@@ -560,15 +570,46 @@ pub fn muon_newton_schulz_orthogonalize_f32(mat: &[f32], rows: usize, cols: usiz
     }
 }
 
+#[inline]
+#[allow(clippy::needless_range_loop)]
+pub(crate) fn center_rel_v5(mat: &mut [[f32; 5]; 4], p_cnt: usize) {
+    let p = p_cnt.clamp(3, 4);
+    let inv_p = 1.0 / (p as f32);
+    let mut ranks4 = [[0.0f32; 4]; 4];
+    let mut s4 = [0.0f32; 4];
+    for rel in 0..4 {
+        for r in 0..4 {
+            ranks4[rel][r] = mat[rel][r];
+        }
+        s4[rel] = mat[rel][4];
+    }
+    center_active_pp_2d(&mut ranks4, p);
+    let s_centered = center_active_ranks_1d(s4, p);
+    for rel in 0..4 {
+        for r in 0..4 {
+            mat[rel][r] = ranks4[rel][r];
+        }
+        mat[rel][4] = if rel < p { s_centered[rel] } else { 0.0 };
+    }
+    let _ = inv_p;
+}
+
+/// Extra internal readout tensors exposed for `PureCpuSmokeTrainer` exact loss parity with `libtorch`.
+#[derive(Clone, Debug)]
+pub(crate) struct V2CpuReadoutExtras {
+    pub pub_s_centered4: [f32; 4],
+    pub wait_logits: [[f32; NUM_TILE_TOKENS]; 3],
+    pub own_logits: [[f32; NUM_TILE_TOKENS]; 3],
+    pub danger_logits: [[f32; NUM_TILE_TOKENS]; 3],
+    pub ending_logits: [f32; V2_ENDING_CLASSES],
+}
+
 impl PureCpuEngine {
     #[inline]
-    pub(crate) fn v2_compute_e_cond(&self, rank_weights: RankWeights) -> Vec<f32> {
+    pub(crate) fn v2_compute_e_cond_6(&self, cond6: &[f32; 6]) -> Vec<f32> {
         let cd = self.weights.config.cond_dim;
         let mut e_cond = vec![0.0f32; cd];
-        let dw = rank_weights.delta_from_tenhou();
-        let l1 = dw[0].abs() + dw[1].abs() + dw[2].abs() + dw[3].abs();
-        let in5 = [dw[0], dw[1], dw[2], dw[3], l1];
-        linear_into(self.p("ftt.cond.fc1.weight"), None, &in5, &mut e_cond);
+        linear_into(self.p("ftt.cond.fc1.weight"), None, cond6, &mut e_cond);
         for v in &mut e_cond {
             *v = silu(*v);
         }
@@ -576,16 +617,13 @@ impl PureCpuEngine {
     }
 
     #[inline]
-    pub(crate) fn v2_compute_ora_e_cond(&self, rank_weights: RankWeights) -> Vec<f32> {
+    pub(crate) fn v2_compute_critic_e_cond_6(&self, cond6: &[f32; 6]) -> Vec<f32> {
         let cd = self.weights.config.cond_dim;
         let mut e_cond = vec![0.0f32; cd];
-        let dw = rank_weights.delta_from_tenhou();
-        let l1 = dw[0].abs() + dw[1].abs() + dw[2].abs() + dw[3].abs();
-        let in5 = [dw[0], dw[1], dw[2], dw[3], l1];
         linear_into(
-            self.p("ftt.q_oracle.cond.fc1.weight"),
+            self.p("ftt.critic_cond.fc1.weight"),
             None,
-            &in5,
+            cond6,
             &mut e_cond,
         );
         for v in &mut e_cond {
@@ -594,14 +632,51 @@ impl PureCpuEngine {
         e_cond
     }
 
-    /// Scoreboard-only batch evaluation of `ftt.table_value.*` (`V_table(table_obs[48], Δw)` -> `table_v_dp[4]`).
-    pub fn v2_forward_table_values(
+    #[inline]
+    pub(crate) fn v2_compute_ora_e_cond_6(&self, cond6: &[f32; 6]) -> Vec<f32> {
+        let cd = self.weights.config.cond_dim;
+        let mut e_cond = vec![0.0f32; cd];
+        linear_into(
+            self.p("ftt.q_oracle.cond.fc1.weight"),
+            None,
+            cond6,
+            &mut e_cond,
+        );
+        for v in &mut e_cond {
+            *v = silu(*v);
+        }
+        e_cond
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn v2_compute_e_cond(&self, cond: V2RewardCond) -> Vec<f32> {
+        let c6 = cond.cond_in6(self.weights.config.active_players() as u8);
+        self.v2_compute_e_cond_6(&c6)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn v2_compute_critic_e_cond(&self, cond: V2RewardCond) -> Vec<f32> {
+        let c6 = cond.cond_in6(self.weights.config.active_players() as u8);
+        self.v2_compute_critic_e_cond_6(&c6)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn v2_compute_ora_e_cond(&self, cond: V2RewardCond) -> Vec<f32> {
+        let c6 = cond.cond_in6(self.weights.config.active_players() as u8);
+        self.v2_compute_ora_e_cond_6(&c6)
+    }
+
+    /// Scoreboard-only batch evaluation taking raw `cond6: [f32; 6]` directly.
+    pub(crate) fn v2_forward_table_values_cond6(
         &self,
         table_obs_batch: &[[f32; TABLE_OBS_DIM]],
-        rank_weights: &[RankWeights],
-    ) -> Vec<[f32; 4]> {
+        cond6_batch: &[[f32; 6]],
+    ) -> Vec<[f32; 5]> {
         assert_eq!(self.weights.config.generation, ModelGeneration::V2);
-        assert_eq!(table_obs_batch.len(), rank_weights.len());
+        assert_eq!(table_obs_batch.len(), cond6_batch.len());
         let cfg = &self.weights.config;
         let cd = cfg.cond_dim;
         let mid_d = (cfg.d_model / 2).max(32);
@@ -609,12 +684,12 @@ impl PureCpuEngine {
 
         table_obs_batch
             .iter()
-            .zip(rank_weights.iter())
-            .map(|(tbl, &rw)| {
-                let e_cond = self.v2_compute_e_cond(rw);
+            .zip(cond6_batch.iter())
+            .map(|(tbl, c6)| {
+                let critic_ec = self.v2_compute_critic_e_cond_6(c6);
                 let mut tbl_in = vec![0.0f32; TABLE_OBS_DIM + cd];
                 tbl_in[0..TABLE_OBS_DIM].copy_from_slice(tbl);
-                tbl_in[TABLE_OBS_DIM..TABLE_OBS_DIM + cd].copy_from_slice(&e_cond);
+                tbl_in[TABLE_OBS_DIM..TABLE_OBS_DIM + cd].copy_from_slice(&critic_ec);
 
                 let mut h1_raw = vec![0.0f32; mid_d];
                 let mut h1 = vec![0.0f32; mid_d];
@@ -645,16 +720,28 @@ impl PureCpuEngine {
                 for v in &mut h2 {
                     *v = silu(*v);
                 }
-                let mut raw4 = [0.0f32; 4];
+                let mut raw5 = [0.0f32; 5];
                 linear_into(
                     self.p("ftt.table_value.fc3.weight"),
                     Some(self.p("ftt.table_value.fc3.bias")),
                     &h2,
-                    &mut raw4,
+                    &mut raw5,
                 );
-                center_active_ranks_1d(raw4, p_cnt)
+                let ranks4 = center_active_ranks_1d([raw5[0], raw5[1], raw5[2], raw5[3]], p_cnt);
+                [ranks4[0], ranks4[1], ranks4[2], ranks4[3], raw5[4]]
             })
             .collect()
+    }
+
+    /// Scoreboard-only batch evaluation of `ftt.table_value.*` (`V_table(table_obs[48], cond6)` -> `table_v5[5]`).
+    pub fn v2_forward_table_values(
+        &self,
+        table_obs_batch: &[[f32; TABLE_OBS_DIM]],
+        conds: &[V2RewardCond],
+    ) -> Vec<[f32; 5]> {
+        let p_cnt = self.weights.config.active_players() as u8;
+        let c6s: Vec<[f32; 6]> = conds.iter().map(|c| c.cond_in6(p_cnt)).collect();
+        self.v2_forward_table_values_cond6(table_obs_batch, &c6s)
     }
 
     #[allow(clippy::needless_range_loop)]
@@ -932,13 +1019,14 @@ impl PureCpuEngine {
         &self,
         obs: &V2EntityObs,
         x_seq: &[f32],
-        e_cond: &[f32],
+        actor_e_cond: &[f32],
+        critic_e_cond: &[f32],
+        cond6: &[f32; 6],
+        cond_opt: Option<V2RewardCond>,
         ora_obs: Option<&V2OracleObs>,
         ora_ctx: Option<OracleTemporalCtx<'_, '_>>,
         legal_mask: V2LegalMask,
-        old_probs_override: Option<&[f32; NUM_V2_ACTIONS]>,
-        rank_weights: RankWeights,
-    ) -> V2InferenceOutput {
+    ) -> (V2InferenceOutput, V2CpuReadoutExtras) {
         let cfg = &self.weights.config;
         let d = cfg.d_model;
         let eps = cfg.rms_eps;
@@ -949,7 +1037,7 @@ impl PureCpuEngine {
         linear_into(
             self.p("ftt.output_cond_gb.weight"),
             None,
-            e_cond,
+            actor_e_cond,
             &mut out_gb,
         );
         let out_nw = self.p("ftt.output_norm.weight");
@@ -985,35 +1073,36 @@ impl PureCpuEngine {
 
         let (masked_log_probs, probs) = compute_v2_masked_log_softmax(&policy_logits, legal_mask);
 
-        // 2. Detached public zero-sum `pub_value` (`v_dp[4]`)
+        // 2. 4-seat shared `pub_value`: hero ranks [0..4] 1D-centered ONLY; score col [4] double-masked across 0..P!
         let cd = cfg.cond_dim;
+        let pv_w1 = self.p("ftt.pub_value.fc1.weight");
+        let pv_b1 = self.p("ftt.pub_value.fc1.bias");
+        let pv_w2 = self.p("ftt.pub_value.fc2.weight");
+        let pv_b2 = self.p("ftt.pub_value.fc2.bias");
         let mut pv_in = vec![0.0f32; 2 * d + cd];
-        pv_in[0..d].copy_from_slice(&h_final[34 * d..35 * d]);
         pv_in[d..2 * d].copy_from_slice(&h_final[38 * d..39 * d]);
-        pv_in[2 * d..2 * d + cd].copy_from_slice(e_cond);
-
+        pv_in[2 * d..2 * d + cd].copy_from_slice(critic_e_cond);
         let mut pv_h = vec![0.0f32; mid_d];
-        linear_into(
-            self.p("ftt.pub_value.fc1.weight"),
-            Some(self.p("ftt.pub_value.fc1.bias")),
-            &pv_in,
-            &mut pv_h,
-        );
-        for v in &mut pv_h {
-            *v = silu(*v);
+        let mut pv_raw4 = [[0.0f32; 5]; 4];
+        for rel in 0..4usize {
+            pv_in[0..d].copy_from_slice(&h_final[(34 + rel) * d..(35 + rel) * d]);
+            linear_into(pv_w1, Some(pv_b1), &pv_in, &mut pv_h);
+            for v in &mut pv_h {
+                *v = silu(*v);
+            }
+            linear_into(pv_w2, Some(pv_b2), &pv_h, &mut pv_raw4[rel]);
         }
-        let mut pv_raw = [0.0f32; 4];
-        linear_into(
-            self.p("ftt.pub_value.fc2.weight"),
-            Some(self.p("ftt.pub_value.fc2.bias")),
-            &pv_h,
-            &mut pv_raw,
+        let rank0 = center_active_ranks_1d(
+            [pv_raw4[0][0], pv_raw4[0][1], pv_raw4[0][2], pv_raw4[0][3]],
+            p_cnt,
         );
-        let v_dp = center_active_ranks_1d(pv_raw, p_cnt);
-        let expected_utility = rank_weights.0[0] * v_dp[0]
-            + rank_weights.0[1] * v_dp[1]
-            + rank_weights.0[2] * v_dp[2]
-            + rank_weights.0[3] * v_dp[3];
+        let s_raw = [pv_raw4[0][4], pv_raw4[1][4], pv_raw4[2][4], pv_raw4[3][4]];
+        let pub_s_centered4 = center_active_ranks_1d(s_raw, p_cnt);
+        let v_dp = [rank0[0], rank0[1], rank0[2], rank0[3], pub_s_centered4[0]];
+        let expected_utility = match cond_opt {
+            Some(c) => c.utility_of_v5(&v_dp, p_cnt as u8),
+            None => 0.0,
+        };
 
         // 3. Detached `AuxHidden` (`wait[3,34], own[3,34], danger[3,34], ending[8]`)
         let ln_wait_pw = if cfg.wait_pos_weight > 1e-6 {
@@ -1032,6 +1121,9 @@ impl PureCpuEngine {
         let mut opp_wait_probs = [[0.0f32; NUM_TILE_TOKENS]; 3];
         let mut opp_owns_probs = [[0.0f32; NUM_TILE_TOKENS]; 3];
         let mut opp_danger_probs = [[0.0f32; NUM_TILE_TOKENS]; 3];
+        let mut wait_logits = [[0.0f32; NUM_TILE_TOKENS]; 3];
+        let mut own_logits = [[0.0f32; NUM_TILE_TOKENS]; 3];
+        let mut danger_logits = [[0.0f32; NUM_TILE_TOKENS]; 3];
 
         for t in 0..34usize {
             pair_2d[0..d].copy_from_slice(&h_final[t * d..(t + 1) * d]);
@@ -1042,6 +1134,9 @@ impl PureCpuEngine {
             }
             linear_into(aux_tw2, Some(aux_tb2), &aux_h, &mut out9);
             for opp in 0..3 {
+                wait_logits[opp][t] = out9[opp];
+                own_logits[opp][t] = out9[3 + opp];
+                danger_logits[opp][t] = out9[6 + opp];
                 opp_wait_probs[opp][t] = sigmoid(out9[opp] - ln_wait_pw);
                 opp_owns_probs[opp][t] = sigmoid(out9[3 + opp]);
                 opp_danger_probs[opp][t] = sigmoid(out9[6 + opp] - ln_wait_pw);
@@ -1059,58 +1154,63 @@ impl PureCpuEngine {
         for v in &mut aux_h {
             *v = silu(*v);
         }
-        let mut ending_probs = [0.0f32; V2_ENDING_CLASSES];
+        let mut ending_logits = [0.0f32; V2_ENDING_CLASSES];
         linear_into(
             self.p("ftt.aux.ending_fc2.weight"),
             Some(self.p("ftt.aux.ending_fc2.bias")),
             &aux_h,
-            &mut ending_probs,
+            &mut ending_logits,
         );
+        let mut ending_probs = ending_logits;
         softmax_inplace(&mut ending_probs);
 
-        // 4. Optional Independent 6-Layer $S_3$-Equivariant Whole-Table Dueling `Q_oracle`
+        // 4. Optional Independent 6-Layer $S_3$-Equivariant Whole-Table Uniform-Legal-Mean Dueling `Q_oracle`
         let oracle_q = if cfg.has_oracle_critic {
             match (ora_obs, ora_ctx) {
-                (Some(ora), Some(ctx)) => {
-                    let pi_eval = old_probs_override.unwrap_or(&probs);
-                    Some(Box::new(self.v2_forward_q_oracle(
-                        obs,
-                        rank_weights,
-                        ora,
-                        ctx,
-                        legal_mask,
-                        pi_eval,
-                    )))
-                }
+                (Some(ora), Some(ctx)) => Some(Box::new(self.v2_forward_q_oracle(
+                    obs,
+                    cond6,
+                    ora,
+                    ctx,
+                    legal_mask,
+                ))),
                 _ => None,
             }
         } else {
             None
         };
 
-        V2InferenceOutput {
-            policy_logits,
-            masked_log_probs,
-            probs,
-            v_dp,
-            expected_utility,
-            opp_wait_probs,
-            opp_owns_probs,
-            opp_danger_probs,
-            ending_probs,
-            oracle_q,
-        }
+        (
+            V2InferenceOutput {
+                policy_logits,
+                masked_log_probs,
+                probs,
+                v_dp,
+                expected_utility,
+                opp_wait_probs,
+                opp_owns_probs,
+                opp_danger_probs,
+                ending_probs,
+                oracle_q,
+            },
+            V2CpuReadoutExtras {
+                pub_s_centered4,
+                wait_logits,
+                own_logits,
+                danger_logits,
+                ending_logits,
+            },
+        )
     }
 
     #[allow(clippy::needless_range_loop)]
     fn v2_forward_q_oracle(
         &self,
         obs: &V2EntityObs,
-        rank_weights: RankWeights,
+        cond6: &[f32; 6],
         ora: &V2OracleObs,
         mut ora_ctx: OracleTemporalCtx<'_, '_>,
         legal_mask: V2LegalMask,
-        pi_eval: &[f32; NUM_V2_ACTIONS],
     ) -> V2OracleQOutput {
         let cfg = &self.weights.config;
         let cd = cfg.cond_dim;
@@ -1159,7 +1259,7 @@ impl PureCpuEngine {
             }
         }
 
-        let ora_e_cond = self.v2_compute_ora_e_cond(rank_weights);
+        let ora_e_cond = self.v2_compute_ora_e_cond_6(cond6);
         let mut z = vec![0.0f32; V2_NUM_ENTITIES * od];
         self.v2_embed_q_oracle_single_frame(obs, ora, &mut z);
 
@@ -1423,7 +1523,7 @@ impl PureCpuEngine {
             );
         }
 
-        // 4-seat state value `v_base [4_rel][4_rank]`
+        // 4-seat state value `v_base [4_rel][5]`
         let vw1 = self.p("ftt.q_oracle.v_fc1.weight");
         let vb1 = self.p("ftt.q_oracle.v_fc1.bias");
         let vw2 = self.p("ftt.q_oracle.v_fc2.weight");
@@ -1432,7 +1532,7 @@ impl PureCpuEngine {
         v_in[od..2 * od].copy_from_slice(&z_out[38 * od..39 * od]);
         v_in[2 * od..2 * od + cd].copy_from_slice(&ora_e_cond);
         let mut v_h = vec![0.0f32; od];
-        let mut v_base = [[0.0f32; 4]; 4];
+        let mut v_base = [[0.0f32; 5]; 4];
         for rel in 0..4usize {
             v_in[0..od].copy_from_slice(&z_out[(34 + rel) * od..(35 + rel) * od]);
             linear_into(vw1, Some(vb1), &v_in, &mut v_h);
@@ -1441,51 +1541,59 @@ impl PureCpuEngine {
             }
             linear_into(vw2, Some(vb2), &v_h, &mut v_base[rel]);
         }
-        center_active_pp_2d(&mut v_base, p_cnt);
+        center_rel_v5(&mut v_base, p_cnt);
 
-        // 4-seat action advantages `a_raw [684][4_rel][4_rank]`
-        let mut a_flat = vec![0.0f32; NUM_V2_ACTIONS * 16];
+        // 4-seat action advantages `a_raw [684][4_rel][5]`
+        let mut a_flat = vec![0.0f32; NUM_V2_ACTIONS * 20];
         linear_seq_into(
             self.p("ftt.q_oracle.a_tile.weight"),
             Some(self.p("ftt.q_oracle.a_tile.bias")),
             &z_out[0..34 * od],
             34,
             od,
-            V2_TILE_FAMILIES * 16,
-            &mut a_flat[0..V2_TILE_ACTIONS * 16],
+            V2_TILE_FAMILIES * 20,
+            &mut a_flat[0..V2_TILE_ACTIONS * 20],
         );
         linear_into(
             self.p("ftt.q_oracle.a_global.weight"),
             Some(self.p("ftt.q_oracle.a_global.bias")),
             &z_out[38 * od..39 * od],
-            &mut a_flat[V2_TILE_ACTIONS * 16..NUM_V2_ACTIONS * 16],
+            &mut a_flat[V2_TILE_ACTIONS * 20..NUM_V2_ACTIONS * 20],
         );
 
-        let mut q_actions = [[[0.0f32; 4]; 4]; NUM_V2_ACTIONS];
+        let mut a_raw = [[[0.0f32; 5]; 4]; NUM_V2_ACTIONS];
         for a in 0..NUM_V2_ACTIONS {
-            let base = a * 16;
+            let base = a * 20;
             for rel in 0..4 {
-                q_actions[a][rel].copy_from_slice(&a_flat[base + rel * 4..base + (rel + 1) * 4]);
+                a_raw[a][rel].copy_from_slice(&a_flat[base + rel * 5..base + (rel + 1) * 5]);
             }
-            center_active_pp_2d(&mut q_actions[a], p_cnt);
+            center_rel_v5(&mut a_raw[a], p_cnt);
         }
 
-        // Exact policy-weighted zero-mean Dueling centering over legal actions!
-        let mut pi_mean = [[0.0f32; 4]; 4];
+        // Policy-independent Uniform-Legal-Mean Dueling (matches `libtorch_bridge.cpp`)!
+        let mut a_mean = [[0.0f32; 5]; 4];
+        let mut legal_cnt = 0usize;
         for act in legal_mask.iter() {
             let a = act.index();
-            let p = pi_eval[a];
-            for rel in 0..p_cnt {
-                for r in 0..p_cnt {
-                    pi_mean[rel][r] += p * q_actions[a][rel][r];
+            legal_cnt += 1;
+            for rel in 0..4 {
+                for c in 0..5 {
+                    a_mean[rel][c] += a_raw[a][rel][c];
                 }
             }
         }
-        for a in 0..NUM_V2_ACTIONS {
-            for rel in 0..p_cnt {
-                for r in 0..p_cnt {
-                    q_actions[a][rel][r] =
-                        v_base[rel][r] + (q_actions[a][rel][r] - pi_mean[rel][r]);
+        let inv_cnt = 1.0 / (legal_cnt.max(1) as f32);
+        for rel in 0..4 {
+            for c in 0..5 {
+                a_mean[rel][c] *= inv_cnt;
+            }
+        }
+        let mut q_actions = [v_base; NUM_V2_ACTIONS];
+        for act in legal_mask.iter() {
+            let a = act.index();
+            for rel in 0..4 {
+                for c in 0..5 {
+                    q_actions[a][rel][c] = v_base[rel][c] + (a_raw[a][rel][c] - a_mean[rel][c]);
                 }
             }
         }
@@ -1502,9 +1610,48 @@ impl PureCpuEngine {
         obs: &V2EntityObs,
         ora_obs: Option<&V2OracleObs>,
         legal_mask: V2LegalMask,
-        rank_weights: RankWeights,
+        cond: V2RewardCond,
         commit: bool,
     ) -> V2InferenceOutput {
+        let c6 = cond.cond_in6(self.weights.config.active_players() as u8);
+        self.v2_forward_with_ring_cond6_ext(ring, obs, ora_obs, legal_mask, &c6, Some(cond), commit)
+            .0
+    }
+
+    #[doc(hidden)]
+    pub fn v2_forward_with_ring_and_pub_s4(
+        &self,
+        ring: &mut V2RingHistory,
+        obs: &V2EntityObs,
+        ora_obs: Option<&V2OracleObs>,
+        legal_mask: V2LegalMask,
+        cond: V2RewardCond,
+        commit: bool,
+    ) -> (V2InferenceOutput, [f32; 4]) {
+        let c6 = cond.cond_in6(self.weights.config.active_players() as u8);
+        let (out, ext) = self.v2_forward_with_ring_cond6_ext(
+            ring,
+            obs,
+            ora_obs,
+            legal_mask,
+            &c6,
+            Some(cond),
+            commit,
+        );
+        (out, ext.pub_s_centered4)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+    pub(crate) fn v2_forward_with_ring_cond6_ext(
+        &self,
+        ring: &mut V2RingHistory,
+        obs: &V2EntityObs,
+        ora_obs: Option<&V2OracleObs>,
+        legal_mask: V2LegalMask,
+        cond6: &[f32; 6],
+        cond_opt: Option<V2RewardCond>,
+        commit: bool,
+    ) -> (V2InferenceOutput, V2CpuReadoutExtras) {
         let cfg = &self.weights.config;
         assert_eq!(cfg.generation, ModelGeneration::V2);
         let d = cfg.d_model;
@@ -1523,7 +1670,8 @@ impl PureCpuEngine {
         let hist_len = pos + 1 - start_pos;
         let write_slot = pos % ring.window;
 
-        let e_cond = self.v2_compute_e_cond(rank_weights);
+        let e_cond = self.v2_compute_e_cond_6(cond6);
+        let critic_e_cond = self.v2_compute_critic_e_cond_6(cond6);
         let mut seq = vec![0.0f32; V2_NUM_ENTITIES * d];
         self.v2_embed_single_frame(obs, &mut seq);
 
@@ -1711,11 +1859,12 @@ impl PureCpuEngine {
             obs,
             &seq,
             &e_cond,
+            &critic_e_cond,
+            cond6,
+            cond_opt,
             ora_obs,
             Some(OracleTemporalCtx::Ring { ring, pos, commit }),
             legal_mask,
-            None,
-            rank_weights,
         );
         if commit {
             ring.total_steps += 1;
@@ -1735,7 +1884,7 @@ impl PureCpuEngine {
         obs: &V2EntityObs,
         ora_obs: Option<&V2OracleObs>,
         legal_mask: V2LegalMask,
-        rank_weights: RankWeights,
+        cond: V2RewardCond,
     ) -> V2InferenceOutput {
         let cfg = &self.weights.config;
         assert_eq!(cfg.generation, ModelGeneration::V2);
@@ -1762,7 +1911,9 @@ impl PureCpuEngine {
         probe.overlay_k.resize((cur_delta + 1) * f_stride, 0.0);
         probe.overlay_v.resize((cur_delta + 1) * f_stride, 0.0);
 
-        let e_cond = self.v2_compute_e_cond(rank_weights);
+        let cond6 = cond.cond_in6(cfg.active_players() as u8);
+        let e_cond = self.v2_compute_e_cond_6(&cond6);
+        let critic_e_cond = self.v2_compute_critic_e_cond_6(&cond6);
         let mut seq = vec![0.0f32; V2_NUM_ENTITIES * d];
         self.v2_embed_single_frame(obs, &mut seq);
 
@@ -1939,10 +2090,13 @@ impl PureCpuEngine {
         }
 
         let eval_ora = cfg.has_oracle_critic && ora_obs.is_some();
-        let out = self.v2_readout_heads(
+        let (out, _) = self.v2_readout_heads(
             obs,
             &seq,
             &e_cond,
+            &critic_e_cond,
+            &cond6,
+            Some(cond),
             ora_obs,
             Some(OracleTemporalCtx::Probe {
                 probe,
@@ -1950,8 +2104,6 @@ impl PureCpuEngine {
                 cur_delta,
             }),
             legal_mask,
-            None,
-            rank_weights,
         );
         probe.delta_steps += 1;
         if eval_ora {
@@ -1967,48 +2119,23 @@ impl PureCpuEngine {
         frames: &[V2EntityObs],
         ora_seq: Option<&[V2OracleObs]>,
         legal_masks: &[V2LegalMask],
-        old_probs_override: Option<&[[f32; NUM_V2_ACTIONS]]>,
-        rank_weights: RankWeights,
+        cond: V2RewardCond,
     ) -> Vec<V2InferenceOutput> {
         assert_eq!(frames.len(), legal_masks.len());
         if let Some(os) = ora_seq {
             assert_eq!(os.len(), frames.len());
         }
-        if let Some(op) = old_probs_override {
-            assert_eq!(op.len(), frames.len());
-        }
-        let p_cnt = self.weights.config.active_players();
         let mut ring = V2RingHistory::new(&self.weights.config);
         let mut outs = Vec::with_capacity(frames.len());
         for t in 0..frames.len() {
-            let mut out = self.v2_forward_with_ring(
+            let out = self.v2_forward_with_ring(
                 &mut ring,
                 &frames[t],
                 ora_seq.map(|s| &s[t]),
                 legal_masks[t],
-                rank_weights,
+                cond,
                 true,
             );
-            if let (Some(op_seq), Some(oq)) = (old_probs_override, out.oracle_q.as_mut()) {
-                let pi_eval = &op_seq[t];
-                let mut shift = [[0.0f32; 4]; 4];
-                for act in legal_masks[t].iter() {
-                    let a = act.index();
-                    let p = pi_eval[a];
-                    for rel in 0..p_cnt {
-                        for r in 0..p_cnt {
-                            shift[rel][r] += p * (oq.q_actions[a][rel][r] - oq.v_base[rel][r]);
-                        }
-                    }
-                }
-                for q_act in &mut oq.q_actions {
-                    for rel in 0..p_cnt {
-                        for r in 0..p_cnt {
-                            q_act[rel][r] -= shift[rel][r];
-                        }
-                    }
-                }
-            }
             outs.push(out);
         }
         outs
@@ -2108,12 +2235,12 @@ impl PureCpuEngine {
         frames: &[V2EntityObs],
         ora_obs: Option<&[V2OracleObs]>,
         legal_masks: &[V2LegalMask],
-        rank_weights: &[RankWeights],
+        conds: &[V2RewardCond],
     ) -> Vec<V2InferenceOutput> {
         let b = slot_ids.len();
         assert_eq!(b, frames.len());
         assert_eq!(b, legal_masks.len());
-        assert_eq!(b, rank_weights.len());
+        assert_eq!(b, conds.len());
         if b == 0 {
             return Vec::new();
         }
@@ -2124,7 +2251,6 @@ impl PureCpuEngine {
         self.v2_ensure_pool_len(max_sid + 1);
 
         if !commit || b <= 2 {
-            // Sequential fallback (also safely supports duplicate `slot_ids` when `commit == false`!)
             let mut outs = Vec::with_capacity(b);
             for i in 0..b {
                 let sid = slot_ids[i] as usize;
@@ -2141,7 +2267,7 @@ impl PureCpuEngine {
                     &frames[i],
                     ora_obs.map(|s| &s[i]),
                     legal_masks[i],
-                    rank_weights[i],
+                    conds[i],
                     commit,
                 );
                 if commit {
@@ -2152,7 +2278,6 @@ impl PureCpuEngine {
             return outs;
         }
 
-        // Fast Rayon parallel execution when all `slot_ids` are distinct (`commit == true`)!
         let mut extracted: Vec<Option<V2RingHistory>> = Vec::with_capacity(b);
         let mut all_distinct = true;
         for &sid_u32 in slot_ids {
@@ -2181,7 +2306,7 @@ impl PureCpuEngine {
                     &frames[i],
                     ora_obs.map(|s| &s[i]),
                     legal_masks[i],
-                    rank_weights[i],
+                    conds[i],
                     true,
                 );
                 self.v2_ring_pool[sid] = ring_tmp;
@@ -2201,7 +2326,7 @@ impl PureCpuEngine {
                     &frames[i],
                     ora_obs.map(|s| &s[i]),
                     legal_masks[i],
-                    rank_weights[i],
+                    conds[i],
                     true,
                 );
                 (ring, out)

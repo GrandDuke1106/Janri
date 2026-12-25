@@ -7,6 +7,7 @@ pub mod buffer;
 pub mod distributed;
 pub mod duplicate;
 pub mod league;
+pub mod mjai_external;
 pub mod runner;
 pub mod v2_runner;
 
@@ -16,7 +17,7 @@ pub use batcher::{
 };
 pub use buffer::{
     PlayerEpisode, StepRecord, TrajectoryRingBuffer, compute_terminal_v_dp,
-    compute_terminal_v_dp_with_score_bonus,
+    compute_terminal_v_dp_with_score_bonus, compute_terminal_v5,
 };
 pub use distributed::{
     ActiveJobSpec, DISTRIBUTED_PROTOCOL_VERSION, WEIGHT_CHUNK_BYTES, WorkerClientConfig,
@@ -28,6 +29,7 @@ pub use distributed::{
 };
 pub use duplicate::{DuplicateConfig, DuplicateReport, TacticalStats, evaluate_duplicate_4seat};
 pub use league::{LeagueEntry, LeagueSamplingSpec, OpponentLeague, SeatAssignmentConfig};
+pub use mjai_external::{DuplicateParticipant, ExternalMjaiPool, evaluate_duplicate_mixed};
 pub use runner::{
     CompactLearnerStep, CompactSelfPlayGame, RulesetMixConfig, SelfPlayConfig, SelfPlayStats,
     replay_compact_self_play_episodes, run_self_play_games, run_self_play_games_updating_league,
@@ -40,8 +42,8 @@ pub use v2_runner::{
     V2TickSeatFrameRef, aggregate_v2_compact_hanchans_stats, apply_stepper_tick_actions,
     classify_v2_kyoku_ending, extract_v2_aux_targets, generate_v1_teacher_distill_episodes,
     map_v1_teacher_probs_to_v2_684, permute_aux_tile3_s3, permute_oracle_obs_s3,
-    permute_v2_entity_obs_s3, read_v2_critic_replay_stream, rotate_abs_g16_to_rel,
-    rotate_rel_g16_to_abs, run_v2_self_play_compact_hanchans_updating_league,
+    permute_v2_entity_obs_s3, read_v2_critic_replay_stream, rotate_abs_g20_to_rel,
+    rotate_rel_g20_to_abs, run_v2_self_play_compact_hanchans_updating_league,
     run_v2_self_play_compact_kyokus_updating_league, run_v2_self_play_games_updating_league,
     sample_v2_policy_action, write_v2_critic_replay_stream,
 };
@@ -1850,6 +1852,7 @@ mod tests {
             ruleset_mix: RulesetMixConfig::v2_multi_ruleset(),
             base_seed: 555_000,
             raw_score_bonus_per_10k: 0.0,
+            max_concurrent_tables: 64,
         };
 
         let (mut dist_eps, dist_stats) = run_v2_self_play_games_distributed(
@@ -1905,7 +1908,7 @@ mod tests {
             }
         }
 
-        assert_eq!(DISTRIBUTED_PROTOCOL_VERSION, 2);
+        assert_eq!(DISTRIBUTED_PROTOCOL_VERSION, 3);
         // Verify legacy protocol_version = 1 Worker handshake is deterministically rejected!
         {
             let (mut legacy_ws, _) = tungstenite::connect(&ws_url).expect("connect legacy ws");
@@ -1918,7 +1921,7 @@ mod tests {
             let reply = legacy_ws.read().expect("read reject reply");
             let txt = reply.into_text().expect("text reject reply");
             assert!(
-                txt.contains("protocol version mismatch") && txt.contains("coordinator=2"),
+                txt.contains("protocol version mismatch") && txt.contains("coordinator=3"),
                 "expected protocol version mismatch rejection, got: {txt}"
             );
         }
@@ -1932,6 +1935,7 @@ mod tests {
             game_idx: 0,
             wall_seed: 42,
             rank_weights: [2.0, 1.0, 0.0, -3.0],
+            point_bonus_per_10k: 0.0,
             learner_mask: 0x0F,
             table_alpha: 0.003,
             non_forced_actions: vec![123u16; 900],
@@ -2092,6 +2096,7 @@ mod tests {
             ruleset_mix: RulesetMixConfig::v2_sanma_multi_ruleset(),
             base_seed: 20261221,
             raw_score_bonus_per_10k: 0.0,
+            max_concurrent_tables: 64,
         };
         let (eps, stats) =
             run_v2_self_play_games_updating_league(&eng_a, Some(&mut league), &sp_cfg)
@@ -2109,7 +2114,7 @@ mod tests {
             );
             assert!(ep.final_rank < 3);
             for ky in &ep.kyokus {
-                assert_eq!(ky.terminal_v_dp[3], 0.0);
+                assert_eq!(ky.terminal_v5[3], 0.0);
                 // Verify S2 Pin<->Sou permutation `[0, 2, 1]` preserves action legality & dummy opp slot 2 stays all 0.0!
                 let ky_s2 = ky.permute_s3(&[0, 2, 1]);
                 for (f, fs2) in ky.frames.iter().zip(ky_s2.frames.iter()) {
@@ -2468,6 +2473,7 @@ mod tests {
             ruleset_mix: RulesetMixConfig::v1_tenhou_only(),
             base_seed: 777_100,
             raw_score_bonus_per_10k: 0.0,
+            max_concurrent_tables: 64,
         };
 
         let (hanchans, stats) = run_v2_self_play_compact_hanchans_distributed(

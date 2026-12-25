@@ -20,9 +20,10 @@ use crate::riichi_dev::{RiichiDevConfig, run_riichi_dev_daemon};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use janri_arena::{
-    BatchClient, BatchInferenceQueue, DuplicateConfig, RulesetMixConfig, SeatAssignmentConfig,
-    WorkerClientConfig, WorkerCoordinator, WorkerCoordinatorConfig,
-    evaluate_duplicate_4seat_distributed, run_worker,
+    BatchClient, BatchInferenceQueue, DuplicateConfig, DuplicateParticipant, ExternalMjaiPool,
+    RulesetMixConfig, SeatAssignmentConfig, WorkerClientConfig, WorkerCoordinator,
+    WorkerCoordinatorConfig, evaluate_duplicate_4seat_distributed, evaluate_duplicate_mixed,
+    run_worker,
 };
 use janri_core::{
     DecisionPhase, GameState, GameVerifyStatus, RulesetConfig, open_mjai_reader,
@@ -341,12 +342,21 @@ pub struct VerifyLogsArgs {
 
 #[derive(Clone, Debug, Args)]
 pub struct EvalDuplicateArgs {
-    /// Challenger `.safetensors` checkpoint path.
+    /// Challenger `.safetensors` checkpoint path (required unless `--challenger-mjai-cmd` is set).
     #[arg(long, visible_alias = "candidate")]
-    pub challenger: PathBuf,
-    /// Baseline anchor `.safetensors` checkpoint path.
+    pub challenger: Option<PathBuf>,
+    /// External `mjai` (`stdio` JSONL) command template for Challenger (supports `{seat}` placeholder, e.g. `"./bot --seat {seat}"`).
+    #[arg(long)]
+    pub challenger_mjai_cmd: Option<String>,
+    /// Baseline anchor `.safetensors` checkpoint path (required unless `--anchor-mjai-cmd` is set).
     #[arg(long, visible_alias = "baseline")]
-    pub anchor: PathBuf,
+    pub anchor: Option<PathBuf>,
+    /// External `mjai` (`stdio` JSONL) command template for Anchor (supports `{seat}` placeholder).
+    #[arg(long)]
+    pub anchor_mjai_cmd: Option<String>,
+    /// Optional `.safetensors` checkpoint used solely for 13-tile `AIVAT` variance reduction when both sides use `*-mjai-cmd`.
+    #[arg(long)]
+    pub aivat_weights: Option<PathBuf>,
     /// Evaluation ruleset (auto-detects `tenhou-sanma-hanchan` vs `tenhou-hanchan` from Challenger checkpoint when omitted).
     #[arg(long)]
     pub ruleset: Option<String>,
@@ -928,40 +938,49 @@ pub struct TrainV2VrpoArgs {
     /// Number of Stage B frozen-Actor Critic warmup epochs (`12` default; `0` when `--tiny-smoke`).
     #[arg(long)]
     pub warmup_critic_epochs: Option<usize>,
-    /// `FTT` Eq. (C.3) plateau epochs `T_stable` (`500` default).
-    #[arg(long, default_value_t = 500)]
+    /// `FTT` Eq. (C.3) plateau epochs `T_stable` (`600` default).
+    #[arg(long, default_value_t = 600)]
     pub t_stable: usize,
     /// Total training epochs (`1000` default).
     #[arg(long, default_value_t = 1_000)]
     pub epochs: usize,
-    /// Self-play Hanchan games generated per epoch (`224` default).
-    #[arg(long, visible_alias = "num-envs", default_value_t = 224)]
+    /// Self-play Hanchan games generated per epoch (`128` default).
+    #[arg(long, visible_alias = "num-envs", default_value_t = 128)]
     pub games_per_epoch: usize,
-    /// Number of globally shuffled macro-steps per Actor/Critic pass (`16` default).
+    /// Max concurrent self-play tables per GPU worker (`128` default).
+    #[arg(long, default_value_t = 128)]
+    pub max_concurrent_tables: usize,
+    /// Number of globally shuffled macro-steps (legacy fallback / Critic default, `16` default).
     #[arg(long, default_value_t = 16)]
     pub macro_steps: usize,
-    /// Number of whole-kyoku sequences packed per GPU micro-batch (`8` default on 3090 Ti; `14` on Dual 5090).
-    #[arg(long, default_value_t = 8)]
+    /// Number of globally shuffled Actor macro-steps per epoch (`4` default in v3).
+    #[arg(long)]
+    pub actor_macro_steps: Option<usize>,
+    /// Number of globally shuffled Critic macro-steps per pass (`16` default in v3).
+    #[arg(long)]
+    pub critic_macro_steps: Option<usize>,
+    /// Number of whole-kyoku sequences packed per GPU micro-batch (`16` default on 3090 Ti).
+    #[arg(long, default_value_t = 16)]
     pub microbatch_kyokus: usize,
     /// Actor optimization passes over Step 1 on-policy advantages (`1` default per `FTT` Appendix C).
     #[arg(long, default_value_t = 1)]
     pub ppo_epochs: usize,
-    /// Minimum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.0024` default).
-    #[arg(long, default_value_t = 0.0024)]
+    /// Minimum observation QRE temperature `\alpha` (`0.003` default).
+    #[arg(long, default_value_t = 0.003)]
     pub alpha_min: f32,
-    /// Maximum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.0038` default).
-    #[arg(long, default_value_t = 0.0038)]
+    /// Maximum observation QRE temperature `\alpha` (`0.003` default).
+    #[arg(long, default_value_t = 0.003)]
     pub alpha_max: f32,
-    /// Fixed cross-kyoku scoreboard bootstrap parameter `\lambda_{kyoku}` (`0.25` default).
-    #[arg(long, default_value_t = 0.25)]
+    /// Fixed cross-kyoku scoreboard bootstrap parameter `\lambda_{kyoku}` (`1.0` default).
+    #[arg(long, default_value_t = 1.0)]
     pub lambda_kyoku: f32,
     #[arg(long, default_value_t = 1.0)]
     pub gamma: f32,
-    #[arg(long, default_value_t = 0.95)]
+    #[arg(long, default_value_t = 0.99)]
     pub gae_lambda: f32,
     #[arg(long, default_value_t = 0.10)]
     pub clip_eps: f32,
-    /// Reverse-KL penalty `\kappa` inside `c_t = detach(tilde_A_t - \kappa * ln \rho_t)` (`0.02` default).
+    /// Reverse-KL penalty `\kappa` (`0.02` legacy field).
     #[arg(long, default_value_t = 0.02)]
     pub reverse_kl_kappa: f32,
     /// Simultaneous-claim counterfactual importance ratio cap `\bar{\rho}` (`4.0` default).
@@ -971,8 +990,8 @@ pub struct TrainV2VrpoArgs {
     pub q_loss_coef: f32,
     #[arg(long, default_value_t = 0.25)]
     pub aux_loss_coef: f32,
-    /// Host-RAM Cross-Epoch Critic Replay Buffer capacity in whole Hanchans (`8192` default, `< 100 MB` RAM).
-    #[arg(long, default_value_t = 8_192)]
+    /// Host-RAM Cross-Epoch Critic Replay Buffer capacity in whole Hanchans (`1024` default).
+    #[arg(long, default_value_t = 1_024)]
     pub critic_replay_games: usize,
     /// Step 2 Critic optimization passes per epoch (`2` default: Pass 1 fresh + Pass 2 replay).
     #[arg(long, visible_alias = "critic-epochs")]
@@ -996,14 +1015,14 @@ pub struct TrainV2VrpoArgs {
     pub muon_wd: f32,
     #[arg(long, default_value_t = 1.0)]
     pub max_grad_norm: f32,
-    /// Base per-epoch fixed `EMA` decay (`0.990` default).
-    #[arg(long, default_value_t = 0.990)]
+    /// Base per-epoch fixed `EMA` decay (`0.996` default).
+    #[arg(long, default_value_t = 0.996)]
     pub ema_decay: f32,
-    /// Tail per-epoch fixed `EMA` decay when `i > t_stable` (`0.997` default).
-    #[arg(long, default_value_t = 0.997)]
+    /// Tail per-epoch fixed `EMA` decay when `i > t_stable` (`0.9985` default).
+    #[arg(long, default_value_t = 0.9985)]
     pub tail_ema_decay: f32,
-    /// Epoch interval for saving `tail_epoch_*.safetensors` when `i > t_stable` (`10` default).
-    #[arg(long, default_value_t = 10)]
+    /// Epoch interval for saving `tail_epoch_*.safetensors` when `i > t_stable` (`20` default).
+    #[arg(long, default_value_t = 20)]
     pub tail_save_interval: usize,
     /// Comma-separated curriculum rulesets (`tenhou-hanchan,riichi-dev-openskill,mahjong-soul,m-league,dirichlet`).
     #[arg(long)]
@@ -1031,7 +1050,7 @@ pub struct TrainV2VrpoArgs {
     pub active_league_cohort: usize,
     #[arg(long, default_value_t = 10)]
     pub league_snapshot_interval: usize,
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = 8)]
     pub max_league_snapshots: usize,
     /// Optional Rayon worker thread count.
     #[arg(long)]
@@ -1787,20 +1806,37 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                     args.mode
                 );
             }
+            if args.challenger.is_some() == args.challenger_mjai_cmd.is_some() {
+                bail!(
+                    "specify exactly one of `--challenger <PATH>` or `--challenger-mjai-cmd <CMD>`"
+                );
+            }
+            if args.anchor.is_some() == args.anchor_mjai_cmd.is_some() {
+                bail!("specify exactly one of `--anchor <PATH>` or `--anchor-mjai-cmd <CMD>`");
+            }
+            let has_external_mjai =
+                args.challenger_mjai_cmd.is_some() || args.anchor_mjai_cmd.is_some();
+            if has_external_mjai && args.worker_listen.is_some() {
+                bail!(
+                    "`--worker-listen` distributed GPU workers cannot be combined with local external `*-mjai-cmd` subprocesses"
+                );
+            }
+
             let use_cuda = effective_use_cuda(args.cuda);
-            let coordinator = match &args.worker_listen {
-                Some(addr) => Some(WorkerCoordinator::bind(WorkerCoordinatorConfig {
-                    listen_addr: addr.clone(),
-                    auth_token: args.worker_token.clone(),
-                    wire_bf16: args.bf16,
-                    ..WorkerCoordinatorConfig::default()
-                })?),
+            let mut cand_w_opt = match &args.challenger {
+                Some(p) => Some(JanriWeights::load_safetensors(p)?.strip_oracle_critic()),
                 None => None,
             };
-            let mut cand_w =
-                JanriWeights::load_safetensors(&args.challenger)?.strip_oracle_critic();
+            let mut base_w_opt = match &args.anchor {
+                Some(p) if args.challenger.as_ref() != Some(p) => {
+                    Some(JanriWeights::load_safetensors(p)?.strip_oracle_critic())
+                }
+                _ => None,
+            };
+
             let auto_sanma = args.sanma
-                || cand_w.config.is_sanma()
+                || cand_w_opt.as_ref().is_some_and(|w| w.config.is_sanma())
+                || base_w_opt.as_ref().is_some_and(|w| w.config.is_sanma())
                 || matches!(args.mode.as_str(), "1v2" | "3seat");
             let (ruleset_label, ruleset) = match args.ruleset.as_deref() {
                 Some(rs) => (rs.to_string(), parse_ruleset_name(rs)?),
@@ -1813,29 +1849,24 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                     RulesetConfig::tenhou_hanchan(),
                 ),
             };
-            if ruleset.is_sanma() {
-                if cand_w.config.generation != ModelGeneration::V2 {
-                    bail!("3-player Sanma eval-duplicate Challenger must be ModelGeneration::V2");
+
+            if let Some(ref mut cand_w) = cand_w_opt {
+                if ruleset.is_sanma() {
+                    if cand_w.config.generation != ModelGeneration::V2 {
+                        bail!(
+                            "3-player Sanma eval-duplicate Challenger must be ModelGeneration::V2"
+                        );
+                    }
+                    cand_w.adapt_4p_to_3p_sanma()?;
+                } else if cand_w.config.is_sanma() {
+                    bail!(
+                        "Challenger '{}' is a 3-player Sanma model (num_players=3), cannot evaluate on 4-player ruleset '{}'",
+                        args.challenger.as_ref().unwrap().display(),
+                        ruleset_label
+                    );
                 }
-                cand_w.adapt_4p_to_3p_sanma()?;
-            } else if cand_w.config.is_sanma() {
-                bail!(
-                    "Challenger '{}' is a 3-player Sanma model (num_players=3), cannot evaluate on 4-player ruleset '{}'",
-                    args.challenger.display(),
-                    ruleset_label
-                );
             }
-            let cand_eng = Arc::new(InferenceEngine::from_weights_on_device(
-                cand_w,
-                use_cuda,
-                args.cuda_device,
-                args.bf16,
-            )?);
-            let base_eng = if args.challenger == args.anchor {
-                Arc::clone(&cand_eng)
-            } else {
-                let mut base_w =
-                    JanriWeights::load_safetensors(&args.anchor)?.strip_oracle_critic();
+            if let Some(ref mut base_w) = base_w_opt {
                 if ruleset.is_sanma() {
                     if base_w.config.generation != ModelGeneration::V2 {
                         bail!("3-player Sanma eval-duplicate Anchor must be ModelGeneration::V2");
@@ -1844,51 +1875,60 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 } else if base_w.config.is_sanma() {
                     bail!(
                         "Anchor '{}' is a 3-player Sanma model (num_players=3), cannot evaluate on 4-player ruleset '{}'",
-                        args.anchor.display(),
+                        args.anchor.as_ref().unwrap().display(),
                         ruleset_label
                     );
                 }
-                Arc::new(InferenceEngine::from_weights_on_device(
-                    base_w,
+            }
+
+            let cand_eng_opt: Option<Arc<InferenceEngine>> = match cand_w_opt {
+                Some(w) => Some(Arc::new(InferenceEngine::from_weights_on_device(
+                    w,
                     use_cuda,
                     args.cuda_device,
                     args.bf16,
-                )?)
+                )?)),
+                None => None,
             };
+            let base_eng_opt: Option<Arc<InferenceEngine>> =
+                if args.challenger.is_some() && args.challenger == args.anchor {
+                    cand_eng_opt.clone()
+                } else {
+                    match base_w_opt {
+                        Some(w) => Some(Arc::new(InferenceEngine::from_weights_on_device(
+                            w,
+                            use_cuda,
+                            args.cuda_device,
+                            args.bf16,
+                        )?)),
+                        None => None,
+                    }
+                };
+            let explicit_aivat_eng: Option<Arc<InferenceEngine>> = match &args.aivat_weights {
+                Some(p) => {
+                    let mut aw = JanriWeights::load_safetensors(p)?.strip_oracle_critic();
+                    if ruleset.is_sanma() {
+                        if aw.config.generation != ModelGeneration::V2 {
+                            bail!("3-player Sanma --aivat-weights must be ModelGeneration::V2");
+                        }
+                        aw.adapt_4p_to_3p_sanma()?;
+                    }
+                    Some(Arc::new(InferenceEngine::from_weights_on_device(
+                        aw,
+                        use_cuda,
+                        args.cuda_device,
+                        args.bf16,
+                    )?))
+                }
+                None => None,
+            };
+
             let challenger_search = build_optional_search_config_with_tuning(
                 args.challenger_search_worlds,
                 args.challenger_search_depth,
                 args.challenger_search_budget_ms,
                 args.search_tuning,
             );
-            let _cand_queue;
-            let _base_queue;
-            let (cand_client, base_client): (BatchClient, BatchClient) =
-                if challenger_search.is_some() {
-                    let active_games = args
-                        .duplicate_seeds
-                        .max(1)
-                        .saturating_mul(ruleset.active_players());
-                    let worker_threads = rayon::current_num_threads().max(1);
-                    let max_in_flight = args
-                        .num_envs
-                        .min(active_games)
-                        .min(worker_threads)
-                        .clamp(1, 512);
-                    let cand_cap = (max_in_flight / 2).max(1);
-                    let cq = BatchInferenceQueue::new(cand_eng, cand_cap, 120);
-                    let bq = BatchInferenceQueue::new(base_eng, max_in_flight, 120);
-                    let cc = cq.client();
-                    let bc = bq.client();
-                    _cand_queue = Some(cq);
-                    _base_queue = Some(bq);
-                    (cc, bc)
-                } else {
-                    _cand_queue = None;
-                    _base_queue = None;
-                    (BatchClient::direct(cand_eng), BatchClient::direct(base_eng))
-                };
-
             let cfg = DuplicateConfig {
                 num_wall_sets: args.duplicate_seeds,
                 ruleset,
@@ -1904,13 +1944,82 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 challenger_search,
                 anchor_zero_cond: args.anchor_zero_cond,
             };
+
             let t0 = Instant::now();
-            let report = evaluate_duplicate_4seat_distributed(
-                &cand_client,
-                &base_client,
-                &cfg,
-                coordinator.as_ref(),
-            );
+            let report = if has_external_mjai {
+                let cand_part = match (&cand_eng_opt, &args.challenger_mjai_cmd) {
+                    (Some(eng), _) => DuplicateParticipant::Native(Arc::clone(eng)),
+                    (None, Some(cmd)) => {
+                        DuplicateParticipant::ExternalMjai(Arc::new(ExternalMjaiPool::new(cmd)?))
+                    }
+                    _ => unreachable!(),
+                };
+                let base_part = if args.challenger_mjai_cmd.is_some()
+                    && args.challenger_mjai_cmd == args.anchor_mjai_cmd
+                {
+                    cand_part.clone()
+                } else {
+                    match (&base_eng_opt, &args.anchor_mjai_cmd) {
+                        (Some(eng), _) => DuplicateParticipant::Native(Arc::clone(eng)),
+                        (None, Some(cmd)) => DuplicateParticipant::ExternalMjai(Arc::new(
+                            ExternalMjaiPool::new(cmd)?,
+                        )),
+                        _ => unreachable!(),
+                    }
+                };
+                evaluate_duplicate_mixed(
+                    &cand_part,
+                    &base_part,
+                    &cfg,
+                    args.num_envs,
+                    explicit_aivat_eng.as_ref(),
+                )?
+            } else {
+                let coordinator = match &args.worker_listen {
+                    Some(addr) => Some(WorkerCoordinator::bind(WorkerCoordinatorConfig {
+                        listen_addr: addr.clone(),
+                        auth_token: args.worker_token.clone(),
+                        wire_bf16: args.bf16,
+                        ..WorkerCoordinatorConfig::default()
+                    })?),
+                    None => None,
+                };
+                let cand_eng = cand_eng_opt.expect("native Challenger loaded");
+                let base_eng = base_eng_opt.expect("native Anchor loaded");
+                let _cand_queue;
+                let _base_queue;
+                let (cand_client, base_client): (BatchClient, BatchClient) =
+                    if challenger_search.is_some() {
+                        let active_games = args
+                            .duplicate_seeds
+                            .max(1)
+                            .saturating_mul(ruleset.active_players());
+                        let worker_threads = rayon::current_num_threads().max(1);
+                        let max_in_flight = args
+                            .num_envs
+                            .min(active_games)
+                            .min(worker_threads)
+                            .clamp(1, 512);
+                        let cand_cap = (max_in_flight / 2).max(1);
+                        let cq = BatchInferenceQueue::new(cand_eng, cand_cap, 120);
+                        let bq = BatchInferenceQueue::new(base_eng, max_in_flight, 120);
+                        let cc = cq.client();
+                        let bc = bq.client();
+                        _cand_queue = Some(cq);
+                        _base_queue = Some(bq);
+                        (cc, bc)
+                    } else {
+                        _cand_queue = None;
+                        _base_queue = None;
+                        (BatchClient::direct(cand_eng), BatchClient::direct(base_eng))
+                    };
+                evaluate_duplicate_4seat_distributed(
+                    &cand_client,
+                    &base_client,
+                    &cfg,
+                    coordinator.as_ref(),
+                )
+            };
             let elapsed = t0.elapsed().as_secs_f64();
 
             let json_out = serde_json::to_string_pretty(&report)?;
@@ -1958,24 +2067,24 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 }
                 let default_cand_lbl = args
                     .challenger
-                    .file_stem()
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
                     .and_then(|s| s.to_str())
-                    .unwrap_or("challenger")
-                    .to_string();
+                    .map(str::to_string)
+                    .or_else(|| args.challenger_mjai_cmd.clone())
+                    .unwrap_or_else(|| "challenger".to_string());
+                let raw_base_lbl = args
+                    .anchor
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+                    .or_else(|| args.anchor_mjai_cmd.clone())
+                    .unwrap_or_else(|| "anchor".to_string());
                 let default_base_lbl = if args.anchor_zero_cond {
-                    format!(
-                        "{} (Δw=0)",
-                        args.anchor
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("anchor")
-                    )
+                    format!("{raw_base_lbl} (Δw=0)")
                 } else {
-                    args.anchor
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("anchor")
-                        .to_string()
+                    raw_base_lbl
                 };
                 let cand_lbl = args.challenger_label.unwrap_or(default_cand_lbl);
                 let base_lbl = args.anchor_label.unwrap_or(default_base_lbl);
@@ -2292,7 +2401,7 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
             let warmup_critic_epochs = match args.warmup_critic_epochs {
                 Some(n) => n,
                 None if args.tiny_smoke => 0,
-                None => 12,
+                None => 48,
             };
             let mut eval_rulesets = Vec::new();
             if let Some(ref rs_list) = args.eval_rulesets {
@@ -2370,7 +2479,10 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 t_stable: args.t_stable.max(1),
                 epochs: args.epochs,
                 games_per_epoch: args.games_per_epoch.max(1),
+                max_concurrent_tables: args.max_concurrent_tables.max(1),
                 macro_steps: args.macro_steps.max(1),
+                actor_macro_steps: args.actor_macro_steps.unwrap_or(4).max(1),
+                critic_macro_steps: args.critic_macro_steps.unwrap_or(args.macro_steps).max(1),
                 microbatch_kyokus: args.microbatch_kyokus.max(1),
                 ppo_epochs_per_rollout: args.ppo_epochs.max(1),
                 critic_passes,
@@ -2634,10 +2746,11 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
             let sample_gs = GameState::new(rules, 777);
             let t_nn = Instant::now();
             if engine.generation() == ModelGeneration::V2 {
+                let cond = janri_core::V2RewardCond::from_rules(&rules);
                 let v2_obs = V2EntityObs::encode(
                     &sample_gs.kyoku,
                     sample_gs.kyoku.oya,
-                    rules.rank_weights,
+                    cond,
                     V2_DEFAULT_EVAL_ALPHA,
                     false,
                 );
@@ -2653,7 +2766,7 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                             &v2_obs,
                             None,
                             v2_mask,
-                            rules.rank_weights,
+                            cond,
                             true,
                         );
                         std::hint::black_box(out.expected_utility);
@@ -2664,7 +2777,7 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                     engine.v2_pool_reset_slots(&slot_ids);
                     let obs_batch = vec![v2_obs; bsz];
                     let mask_batch = vec![v2_mask; bsz];
-                    let rw_batch = vec![rules.rank_weights; bsz];
+                    let cond_batch = vec![cond; bsz];
                     for step in 0..args.infer_steps {
                         if step > 0 && step.is_multiple_of(64) {
                             engine.v2_pool_reset_slots(&slot_ids);
@@ -2675,7 +2788,7 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                             &obs_batch,
                             None,
                             &mask_batch,
-                            &rw_batch,
+                            &cond_batch,
                         );
                         std::hint::black_box(outs[0].expected_utility);
                     }
@@ -5780,7 +5893,7 @@ mod tests {
             policy_logits: [-10.0; janri_core::NUM_V2_ACTIONS],
             masked_log_probs: [f32::NEG_INFINITY; janri_core::NUM_V2_ACTIONS],
             probs: [0.0; janri_core::NUM_V2_ACTIONS],
-            v_dp: [0.0; 4],
+            v_dp: [0.0; 5],
             expected_utility: 0.0,
             opp_wait_probs: [[0.0; 34]; 3],
             opp_owns_probs: [[0.0; 34]; 3],
@@ -5891,7 +6004,7 @@ mod tests {
         let ref_obs = janri_obs::V2EntityObs::encode(
             &ref_ks,
             0,
-            janri_core::RankWeights::TENHOU,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
             janri_nn::V2_DEFAULT_EVAL_ALPHA,
             false,
         );

@@ -48,7 +48,7 @@ impl RankWeights {
     /// while 4th is `-255 ~ -300 pt`), and rewards 1st/2nd (`+1.80 / +0.95`). Exact sum `== 0.0`.
     pub const MAHJONG_SOUL: Self = Self([1.80, 0.95, 0.15, -2.90]);
     pub const OPENSKILL: Self = Self([1.5, 0.5, -0.5, -1.5]);
-    pub const M_LEAGUE: Self = Self([2.5, 0.5, -0.5, -2.5]);
+    pub const M_LEAGUE: Self = Self([2.25, 0.25, -0.75, -1.75]);
     /// Tenhou 3-player Sanma 7-dan / Phoenix 3rd-place-avoidant (`ラス回避`) zero-sum placement weights (`sum == 0.0`, 4th slot `0.0`).
     pub const TENHOU_SANMA: Self = Self([1.80, 0.45, -2.25, 0.0]);
     /// Mahjong Soul 3-player Sanma Jade / Throne Room zero-sum placement weights (`sum == 0.0`, 4th slot `0.0`).
@@ -64,6 +64,17 @@ impl RankWeights {
             self.0[1] - Self::TENHOU.0[1],
             self.0[2] - Self::TENHOU.0[2],
             self.0[3] - Self::TENHOU.0[3],
+        ]
+    }
+
+    /// Returns conditioning offset `Δw = w - w_tenhou_sanma` for 3-player Sanma rulesets.
+    #[inline]
+    pub fn delta_from_tenhou_sanma(self) -> [f32; 4] {
+        [
+            self.0[0] - Self::TENHOU_SANMA.0[0],
+            self.0[1] - Self::TENHOU_SANMA.0[1],
+            self.0[2] - Self::TENHOU_SANMA.0[2],
+            self.0[3] - Self::TENHOU_SANMA.0[3],
         ]
     }
 
@@ -96,6 +107,96 @@ impl RankWeights {
 impl Default for RankWeights {
     fn default() -> Self {
         Self::TENHOU
+    }
+}
+
+/// Complete continuous reward conditioning pair `(rank_weights, point_bonus_per_10k)` for `Janri v2-Apex` (`v2_arch_version = 3`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct V2RewardCond {
+    pub rank_weights: RankWeights,
+    pub point_bonus_per_10k: f32,
+}
+
+impl Default for V2RewardCond {
+    fn default() -> Self {
+        Self::TENHOU_ORIGIN
+    }
+}
+
+impl V2RewardCond {
+    pub const TENHOU_ORIGIN: Self = Self {
+        rank_weights: RankWeights::TENHOU,
+        point_bonus_per_10k: 0.0,
+    };
+    pub const TENHOU_SANMA_ORIGIN: Self = Self {
+        rank_weights: RankWeights::TENHOU_SANMA,
+        point_bonus_per_10k: 0.0,
+    };
+
+    #[inline]
+    pub const fn new(rank_weights: RankWeights, point_bonus_per_10k: f32) -> Self {
+        Self {
+            rank_weights,
+            point_bonus_per_10k,
+        }
+    }
+
+    #[inline]
+    pub const fn from_rules(rules: &RulesetConfig) -> Self {
+        Self {
+            rank_weights: rules.rank_weights,
+            point_bonus_per_10k: rules.point_bonus_per_10k,
+        }
+    }
+
+    #[inline]
+    pub fn rms_rank(&self, num_players: u8) -> f32 {
+        self.rank_weights.rms_for_players(num_players).max(0.5)
+    }
+
+    #[inline]
+    pub const fn sigma_score(num_players: u8) -> f32 {
+        if num_players == 3 { 1.65 } else { 1.20 }
+    }
+
+    /// Covariance-aware total utility scale `rms_total(w, κ, P)` with `ρ_P = 0.90`.
+    #[inline]
+    pub fn rms_total(&self, num_players: u8) -> f32 {
+        let rw = self.rms_rank(num_players);
+        let sig = Self::sigma_score(num_players);
+        let kp = self.point_bonus_per_10k.max(0.0);
+        let rho = 0.90_f32;
+        (rw * rw + 2.0 * rho * sig * rw * kp + (sig * kp) * (sig * kp))
+            .sqrt()
+            .max(0.5)
+    }
+
+    /// Normalized score-bonus share `tilde_kappa ∈ [0, 1)`.
+    #[inline]
+    pub fn tilde_kappa(&self, num_players: u8) -> f32 {
+        let sig = Self::sigma_score(num_players);
+        let kp = self.point_bonus_per_10k.max(0.0);
+        (sig * kp) / self.rms_total(num_players)
+    }
+
+    /// 6-dimensional conditioning vector `[dw0, dw1, dw2, dw3, |dw|_1, tilde_kappa]`.
+    /// Tenhou 4P maps exactly to `[0.0; 6]`.
+    #[inline]
+    pub fn cond_in6(&self, num_players: u8) -> [f32; 6] {
+        let dw = self.rank_weights.delta_from_tenhou();
+        let l1 = dw[0].abs() + dw[1].abs() + dw[2].abs() + dw[3].abs();
+        [dw[0], dw[1], dw[2], dw[3], l1, self.tilde_kappa(num_players)]
+    }
+
+    /// Exact physical utility `U_{w,κ}(v5) = sum_{r<P} w_r * v5[r] + κ * v5[4]`.
+    #[inline]
+    pub fn utility_of_v5(&self, v5: &[f32; 5], num_players: u8) -> f32 {
+        let p_cnt = if num_players == 3 { 3 } else { 4 };
+        let mut u = 0.0f32;
+        for r in 0..p_cnt {
+            u += self.rank_weights.0[r] * v5[r];
+        }
+        u + self.point_bonus_per_10k * v5[4]
     }
 }
 
@@ -133,6 +234,9 @@ pub struct RulesetConfig {
     /// If `false`, every winner receives `honba_points*honba` from the discarder (Mahjong Soul).
     pub double_ron_honba_atamahane: bool,
     pub allow_kokushi_ankan_chankan: bool,
+    /// When `true` (official M-League), players may declare Riichi even with `< 1,000` points (including `< 0` box-under).
+    #[serde(default)]
+    pub allow_riichi_below_1000: bool,
     /// When `true` (Mahjong Soul / M-League), Riichi Ankan also forbids altering any alternative mentsu decomposition.
     /// When `false` (Tenhou), Riichi Ankan requires non-Okurikan + exact wait-set invariance.
     pub strict_riichi_ankan_mentsu: bool,
@@ -209,6 +313,7 @@ impl RulesetConfig {
             multi_ron: MultiRonPolicy::DoubleRonTripleAbort,
             double_ron_honba_atamahane: true,
             allow_kokushi_ankan_chankan: true,
+            allow_riichi_below_1000: false,
             strict_riichi_ankan_mentsu: false,
             daiminkan_rinshan_pao: false,
             suukantsu_pao: true,
@@ -248,12 +353,13 @@ impl RulesetConfig {
             multi_ron: MultiRonPolicy::AllowTripleRon,
             double_ron_honba_atamahane: false,
             allow_kokushi_ankan_chankan: true,
+            allow_riichi_below_1000: false,
             strict_riichi_ankan_mentsu: true,
             daiminkan_rinshan_pao: false,
             suukantsu_pao: false,
             tie_break: TieBreakPolicy::InitialSeatOrder,
             rank_weights: RankWeights::MAHJONG_SOUL,
-            point_bonus_per_10k: 0.0,
+            point_bonus_per_10k: 0.12,
             scoring: ScoringRules::mahjong_soul(),
         }
     }
@@ -262,6 +368,7 @@ impl RulesetConfig {
     pub const fn mahjong_soul_tournament() -> Self {
         let mut cfg = Self::mahjong_soul_hanchan();
         cfg.rank_weights = RankWeights::OPENSKILL;
+        cfg.point_bonus_per_10k = 1.0;
         cfg
     }
 
@@ -291,13 +398,14 @@ impl RulesetConfig {
             nagashi_mangan: false,
             multi_ron: MultiRonPolicy::Atamahane,
             double_ron_honba_atamahane: true,
-            allow_kokushi_ankan_chankan: true,
+            allow_kokushi_ankan_chankan: false,
+            allow_riichi_below_1000: true,
             strict_riichi_ankan_mentsu: true,
             daiminkan_rinshan_pao: false,
             suukantsu_pao: true,
             tie_break: TieBreakPolicy::SplitRankWeights,
             rank_weights: RankWeights::M_LEAGUE,
-            point_bonus_per_10k: 0.0,
+            point_bonus_per_10k: 0.50,
             scoring: ScoringRules::m_league(),
         }
     }
@@ -323,6 +431,7 @@ impl RulesetConfig {
             multi_ron: MultiRonPolicy::AllowTripleRon,
             double_ron_honba_atamahane: true,
             allow_kokushi_ankan_chankan: true,
+            allow_riichi_below_1000: false,
             strict_riichi_ankan_mentsu: false,
             daiminkan_rinshan_pao: false,
             suukantsu_pao: true,
@@ -360,6 +469,7 @@ impl RulesetConfig {
             multi_ron: MultiRonPolicy::AllowTripleRon,
             double_ron_honba_atamahane: false,
             allow_kokushi_ankan_chankan: true,
+            allow_riichi_below_1000: false,
             strict_riichi_ankan_mentsu: true,
             daiminkan_rinshan_pao: false,
             suukantsu_pao: false,

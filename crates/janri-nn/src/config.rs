@@ -190,15 +190,15 @@ impl ModelConfig {
         }
     }
 
-    /// Production `Janri v2` FTT specification (`v2_arch_version = 2`):
+    /// Production `Janri v2-Apex` FTT specification (`v2_arch_version = 3`):
     /// `L = 6` symmetric 6-sublayer FTT Actor blocks (`D = 512, FFN = 1536 ReLU²`),
     /// Spatial MHA `8 × 64`, Temporal GQA `Q = 6 × 64, KV = 2 × 64`, `W = 128` full-kyoku window,
-    /// `684` `$S_3$`-equivariant actions + `TableValueHead` + independent 6-layer `OD = 512` 3-sublayer whole-table `Q_oracle`.
+    /// `684` `$S_3$`-equivariant actions + decoupled `ftt.critic_cond` + `[4_rel, 5]` rank+score value heads.
     pub const fn v2_default() -> Self {
         Self {
             generation: ModelGeneration::V2,
             is_ftt_v2: true,
-            v2_arch_version: 2,
+            v2_arch_version: 3,
             num_players: 4,
             d_model: 512,
             num_layers: 6,
@@ -286,7 +286,7 @@ impl ModelConfig {
             ModelGeneration::V2 => Self {
                 generation: ModelGeneration::V2,
                 is_ftt_v2: true,
-                v2_arch_version: 2,
+                v2_arch_version: 3,
                 num_players: 4,
                 d_model: 64,
                 num_layers: 2,
@@ -485,7 +485,7 @@ impl InferenceOutput {
         }
         let mut p = [0.0f32; 4];
         let mut sum = 0.0f32;
-        for (dst, &dv) in p.iter_mut().zip(self.v_dp.iter()) {
+        for (dst, &dv) in p.iter_mut().zip(self.v_dp[..4].iter()) {
             *dst = (0.25 + dv).clamp(0.0, 1.0);
             sum += *dst;
         }
@@ -509,9 +509,10 @@ pub struct V2InferenceOutput {
     pub masked_log_probs: [f32; NUM_V2_ACTIONS],
     /// Masked 684-action probabilities (`0.0` on illegal actions, sums to `1.0`).
     pub probs: [f32; NUM_V2_ACTIONS],
-    /// Detached public zero-sum 4-rank offset `v_dp[4]` (`sum == 0.0`, used for AIVAT, search cutoffs, and review).
-    pub v_dp: [f32; 4],
-    /// Expected game rank utility `sum_r w_r * v_dp[r]` under active ruleset weights `w`.
+    /// Detached public zero-sum 4-rank offset + hero raw-score delta `v_dp[5]`
+    /// (`cols 0..4` sum to `0.0`; `col 4` is seat-centered `(S_hero - S_bar)/10_000`).
+    pub v_dp: [f32; 5],
+    /// Expected game utility `U_{w,κ}(v_dp)` under active ruleset conditioning `(w, κ)`.
     pub expected_utility: f32,
     /// Detached `AuxHidden` debiased opponent active tenpai wait probabilities `[Shimocha, Toimen, Kamicha] x 34`.
     pub opp_wait_probs: [[f32; NUM_TILE_TOKENS]; 3],
@@ -521,14 +522,14 @@ pub struct V2InferenceOutput {
     pub opp_danger_probs: [[f32; NUM_TILE_TOKENS]; 3],
     /// Detached `AuxHidden` 8-class kyoku ending probability distribution.
     pub ending_probs: [f32; V2_ENDING_CLASSES],
-    /// Training-only whole-table non-spoiler `V_base(s_t)` (`[4_rel][4_rank]`) and $\pi$-centered Dueling `Q_oracle(s_t, a)` (`[684][4_rel][4_rank]`).
+    /// Training-only whole-table non-spoiler `V_base(s_t)` (`[4_rel][5]`) and uniform-legal Dueling `Q_oracle(s_t, a)` (`[684][4_rel][5]`).
     pub oracle_q: Option<Box<V2OracleQOutput>>,
 }
 
 #[derive(Clone, Debug)]
 pub struct V2OracleQOutput {
-    pub v_base: [[f32; 4]; 4],
-    pub q_actions: [[[f32; 4]; 4]; NUM_V2_ACTIONS],
+    pub v_base: [[f32; 5]; 4],
+    pub q_actions: [[[f32; 5]; 4]; NUM_V2_ACTIONS],
 }
 
 impl V2InferenceOutput {
@@ -586,7 +587,7 @@ impl V2InferenceOutput {
         }
         let mut p = [0.0f32; 4];
         let mut sum = 0.0f32;
-        for (dst, &dv) in p.iter_mut().zip(self.v_dp.iter()) {
+        for (dst, &dv) in p.iter_mut().zip(self.v_dp[..4].iter()) {
             *dst = (0.25 + dv).clamp(0.0, 1.0);
             sum += *dst;
         }

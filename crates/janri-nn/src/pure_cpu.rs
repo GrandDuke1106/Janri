@@ -7,7 +7,7 @@ use crate::config::{InferenceGatingConfig, InferenceOutput, ModelConfig, ModelGe
 use crate::ftt_v2::V2RingHistory;
 use crate::graph_bias::{GRAPH_REL_MATRIX, NUM_GRAPH_RELATIONS, tile_role_index};
 use crate::params::JanriWeights;
-use janri_core::{Action, LegalActionMask, NUM_ACTIONS, RankWeights};
+use janri_core::{Action, LegalActionMask, NUM_ACTIONS, RankWeights, V2RewardCond};
 use janri_obs::{HandsOnlyOracleObs, NUM_SEQ_TOKENS, NUM_TILE_TOKENS, PublicObs, TABLE_OBS_DIM};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -180,18 +180,18 @@ impl PureCpuEngine {
         &self.weights.config
     }
 
-    /// Fast scoreboard-only batch evaluation of `TableValueHead` (`V_table(table_obs, Δw)` -> `table_v_dp[4]`),
-    /// avoiding any backbone pass at kyoku boundaries (`[0.0; 4]` on `v1`).
+    /// Fast scoreboard-only batch evaluation of `TableValueHead` (`V_table(table_obs[48], cond6)` -> `table_v5[5]`),
+    /// avoiding any backbone pass at kyoku boundaries (`[0.0; 5]` on `v1`).
     pub fn forward_table_values(
         &self,
         table_obs_batch: &[[f32; TABLE_OBS_DIM]],
-        rank_weights: &[RankWeights],
-    ) -> Vec<[f32; 4]> {
-        debug_assert_eq!(table_obs_batch.len(), rank_weights.len());
+        conds: &[V2RewardCond],
+    ) -> Vec<[f32; 5]> {
+        debug_assert_eq!(table_obs_batch.len(), conds.len());
         if self.weights.config.generation == ModelGeneration::V2 {
-            return self.v2_forward_table_values(table_obs_batch, rank_weights);
+            return self.v2_forward_table_values(table_obs_batch, conds);
         }
-        vec![[0.0f32; 4]; table_obs_batch.len()]
+        vec![[0.0f32; 5]; table_obs_batch.len()]
     }
 
     /// Parallel batch inference over `batch` `Janri v1` observations using Rayon worker pool.

@@ -136,3 +136,112 @@ pub fn compute_kabe_barriers(visible_counts: &[u8; 34]) -> ([f32; 34], [f32; 34]
 
     (no_chance, one_chance)
 }
+
+/// Compute capacity-weighted **Matagi-suji (跨筋) + Ura-suji (里筋)** compound danger in `[0.0, 1.0]`
+/// against `target_seat` from pre-riichi (including riichi declaration) `tedashi` discards.
+/// Honors (`27..34`) and `genbutsu_mask` tiles strictly return `0.0`. Strictly `$S_3$` suit-equivariant.
+pub fn compute_matagi_ura_suji_danger(
+    kyoku: &KyokuState,
+    target_seat: u8,
+    genbutsu_mask: u64,
+    visible_counts: &[u8; 34],
+) -> [f32; 34] {
+    let mut out = [0.0f32; 34];
+    let p_cnt = kyoku.rules.active_players();
+    if (target_seat as usize) >= p_cnt {
+        return out;
+    }
+    let tp = &kyoku.players[target_seat as usize];
+    let riichi_turn = tp
+        .discards
+        .iter()
+        .find(|d| d.is_riichi_declare)
+        .map(|d| d.turn_idx);
+
+    let mut tedashi_pre = [false; 27];
+    for d in &tp.discards {
+        if !d.tsumogiri && riichi_turn.is_none_or(|rt| d.turn_idx <= rt) {
+            let tt = d.tile.index();
+            if tt < 27 {
+                tedashi_pre[tt] = true;
+            }
+        }
+    }
+
+    for suit in 0..3usize {
+        let base = suit * 9;
+        let unseen = |r: usize| -> f32 { 4u8.saturating_sub(visible_counts[base + r]) as f32 };
+        let is_gen = |r: usize| -> bool { (genbutsu_mask & (1u64 << (base + r))) != 0 };
+        for a in 1..=6usize {
+            let w1 = a - 1;
+            let w2 = a + 2;
+            if is_gen(w1) || is_gen(w2) {
+                continue;
+            }
+            let cap = (unseen(a) * unseen(a + 1)) * (1.0 / 16.0);
+            if cap <= 0.0 {
+                continue;
+            }
+            let has_matagi = tedashi_pre[base + a] || tedashi_pre[base + a + 1];
+            let has_ura = (a >= 2 && tedashi_pre[base + a - 2])
+                || (a + 3 < 9 && tedashi_pre[base + a + 3]);
+            let danger = (if has_matagi { 1.0f32 } else { 0.0 }
+                + if has_ura { 0.7f32 } else { 0.0 })
+                * cap;
+            if danger > 0.0 {
+                out[base + w1] += danger;
+                out[base + w2] += danger;
+            }
+        }
+        for r in 0..9usize {
+            if is_gen(r) {
+                out[base + r] = 0.0;
+            } else {
+                out[base + r] = out[base + r].clamp(0.0, 1.0);
+            }
+        }
+    }
+    out
+}
+
+/// Compute same-suit normalized rank proximity `max(0, 1 - |r - r_last| / 4)` relative to
+/// `target_seat`'s riichi declaration tile (or latest `tedashi` discard if not in riichi).
+/// Honors (`27..34`), other suits, and `genbutsu_mask` tiles strictly return `0.0`.
+pub fn compute_last_tedashi_proximity(
+    kyoku: &KyokuState,
+    target_seat: u8,
+    genbutsu_mask: u64,
+) -> [f32; 34] {
+    let mut out = [0.0f32; 34];
+    let p_cnt = kyoku.rules.active_players();
+    if (target_seat as usize) >= p_cnt {
+        return out;
+    }
+    let tp = &kyoku.players[target_seat as usize];
+    let anchor_opt = if tp.is_riichi || tp.reach_declared {
+        tp.discards
+            .iter()
+            .find(|d| d.is_riichi_declare)
+            .map(|d| d.tile.index())
+            .or_else(|| tp.discards.iter().rev().find(|d| !d.tsumogiri).map(|d| d.tile.index()))
+    } else {
+        tp.discards
+            .iter()
+            .rev()
+            .find(|d| !d.tsumogiri)
+            .map(|d| d.tile.index())
+    };
+    if let Some(ta) = anchor_opt
+        && ta < 27
+    {
+        let base = (ta / 9) * 9;
+        let r_last = (ta % 9) as i32;
+        for rk in 0..9usize {
+            let t = base + rk;
+            if ((genbutsu_mask >> t) & 1) == 0 {
+                out[t] = (1.0 - ((rk as i32 - r_last).abs() as f32) * 0.25).max(0.0);
+            }
+        }
+    }
+    out
+}

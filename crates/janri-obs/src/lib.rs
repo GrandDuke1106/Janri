@@ -16,8 +16,8 @@ pub use public_obs::{
     encode_v2_extensions_into,
 };
 pub use spec::{
-    HL_GAUSS_BINS, MAX_PUBLIC_EVENTS, NUM_PUBLIC_EVENT_KINDS, NUM_SEQ_TOKENS, NUM_TILE_TOKENS,
-    OBS_SPEC_VERSION, ORACLE_GLOBAL_DIM, ORACLE_SPATIAL_CHANNELS, ORACLE_SPATIAL_FLOATS,
+    HL_GAUSS_BINS, LEGACY_OBS_SPEC_V1_V2, MAX_PUBLIC_EVENTS, NUM_PUBLIC_EVENT_KINDS,
+    NUM_SEQ_TOKENS, NUM_TILE_TOKENS, OBS_SPEC_VERSION, ORACLE_GLOBAL_DIM, ORACLE_SPATIAL_CHANNELS, ORACLE_SPATIAL_FLOATS,
     PUBLIC_GLOBAL_DIM, PUBLIC_SPATIAL_CHANNELS, PUBLIC_SPATIAL_FLOATS, TABLE_OBS_DIM,
     V2_DEFAULT_ALPHA_OBS, V2_EXTRA_GLOBAL_DIM, V2_EXTRA_SPATIAL_CHANNELS, V2_EXTRA_SPATIAL_FLOATS,
     V2_ORACLE_GLOBAL_DIM, V2_ORACLE_SPATIAL_CHANNELS, V2_ORACLE_SPATIAL_FLOATS,
@@ -207,7 +207,7 @@ mod tests {
         // 1. Strict tensor-shape isomorphism assertions (zero vocab/slot/cont expansion!)
         assert_eq!(V2_NUM_ENTITIES, 39);
         assert_eq!(V2_MAX_SLOTS, 76);
-        assert_eq!(V2_CONT_DIM, 16);
+        assert_eq!(V2_CONT_DIM, 24);
         assert_eq!(TABLE_OBS_DIM, 48);
         assert_eq!(S2_SANMA_PERMUTATIONS, [[0, 1, 2], [0, 2, 1]]);
         assert_eq!(suit_permutations_for_players(3).len(), 2);
@@ -311,8 +311,9 @@ mod tests {
 
         // Verify `V2EntityObs` from all 3 active perspectives (`viewer = 0, 1, 2`) under `$S_2$` (`perm = [0, 2, 1]`):
         for viewer in 0..3u8 {
-            let obs_a = V2EntityObs::encode(&ks_a, viewer, RankWeights::TENHOU_SANMA, 0.01, false);
-            let obs_b = V2EntityObs::encode(&ks_b, viewer, RankWeights::TENHOU_SANMA, 0.01, false);
+            let cond_s = janri_core::V2RewardCond::new(RankWeights::TENHOU_SANMA, 0.0);
+            let obs_a = V2EntityObs::encode(&ks_a, viewer, cond_s, 0.01, false);
+            let obs_b = V2EntityObs::encode(&ks_b, viewer, cond_s, 0.01, false);
             let perm_a = permute_v2_entity_obs(&obs_a, [0, 2, 1]);
             assert_eq!(
                 perm_a.cells, obs_b.cells,
@@ -384,14 +385,14 @@ mod tests {
         let obs_maru = V2EntityObs::encode(
             &ks_marudori,
             0,
-            RankWeights::MAHJONG_SOUL_SANMA,
+            janri_core::V2RewardCond::new(RankWeights::MAHJONG_SOUL_SANMA, 0.0),
             0.01,
             false,
         );
         assert_eq!(obs_maru.cont[V2_REG_ENTITY][15], 0.0);
 
         let g4 = GameState::new(RulesetConfig::tenhou_hanchan(), 42);
-        let obs_4p = V2EntityObs::encode(&g4.kyoku, 0, RankWeights::TENHOU, 0.01, false);
+        let obs_4p = V2EntityObs::encode(&g4.kyoku, 0, janri_core::V2RewardCond::TENHOU_ORIGIN, 0.01, false);
         assert_eq!(obs_4p.cont[V2_REG_ENTITY][15], 1.0);
 
         // Check 0-aka Sanma (`with_red_fives(0)`): an Ankan on `5p` (`aka_count = 0`) adds 0 phantom red dora!
@@ -419,7 +420,7 @@ mod tests {
             Tile34(0), // 1m indicator -> 9m dora (so 5p is NOT dora)
             p_0aka,
         );
-        let obs_0aka = V2EntityObs::encode(&ks_0aka, 0, RankWeights::TENHOU_SANMA, 0.01, false);
+        let obs_0aka = V2EntityObs::encode(&ks_0aka, 0, janri_core::V2RewardCond::new(RankWeights::TENHOU_SANMA, 0.0), 0.01, false);
         // Seat 0 (`entity 34`), slot 16 (`seat_m_dora`) must be strictly `0` (not `1`!)
         assert_eq!(obs_0aka.cells[34][16], janri_obs_seat_offset_16());
         // Tile `5p` (`entity 13`), slot 60 (`not_public`) must be `0` (`V2_TILE_OFFSETS[60] + 0`)
@@ -432,7 +433,7 @@ mod tests {
 
     #[test]
     fn test_audit_exhausted_wait_discard_furiten_dama_post_discard_furiten_and_4p_zero_aka() {
-        use janri_core::{DiscardRecord, RankWeights};
+        use janri_core::DiscardRecord;
 
         // 1. `[HIGH-01]` Exhausted 4th-copy wait in own river MUST still trigger discard furiten!
         //    Viewer (Seat 0) holds `11123m 456p 789s 11z` (structural waits `1m` & `4m`), and previously
@@ -477,7 +478,7 @@ mod tests {
             is_ankan: false,
             is_kita: false,
         };
-        let obs_claim = V2EntityObs::encode(&ks, 0, RankWeights::TENHOU, 0.003, false);
+        let obs_claim = V2EntityObs::encode(&ks, 0, janri_core::V2RewardCond::TENHOU_ORIGIN, 0.003, false);
         let fur_slot = V2_SEAT_SLOTS - 1;
         let fur_kind = obs_claim.cells[34][fur_slot] - V2_SEAT_OFFSETS[fur_slot];
         assert_eq!(
@@ -495,7 +496,7 @@ mod tests {
         ks.players[0].hand.add(Tile34(17), false); // 9p
         ks.players[0].last_drawn = Some((Tile34(17), false));
         ks.phase = DecisionPhase::SelfTurn { actor: 0 };
-        let obs_turn = V2EntityObs::encode(&ks, 0, RankWeights::TENHOU, 0.003, false);
+        let obs_turn = V2EntityObs::encode(&ks, 0, janri_core::V2RewardCond::TENHOU_ORIGIN, 0.003, false);
         let vf_after_9p = obs_turn.cells[17][18] - V2_TILE_OFFSETS[18];
         assert_eq!(
             vf_after_9p, 3,
@@ -528,14 +529,14 @@ mod tests {
             ],
         );
         ks_dama.phase = DecisionPhase::SelfTurn { actor: 0 };
-        let obs_dama = V2EntityObs::encode(&ks_dama, 0, RankWeights::TENHOU, 0.003, false);
+        let obs_dama = V2EntityObs::encode(&ks_dama, 0, janri_core::V2RewardCond::TENHOU_ORIGIN, 0.003, false);
         assert_eq!(
             obs_dama.cells[17][18] - V2_TILE_OFFSETS[18],
             2,
             "Own discard in non-riichi dama clears temp_furiten -> post-discard viewer_furiten[9p] must be 2"
         );
         ks_dama.players[0].is_riichi = true;
-        let obs_riichi = V2EntityObs::encode(&ks_dama, 0, RankWeights::TENHOU, 0.003, false);
+        let obs_riichi = V2EntityObs::encode(&ks_dama, 0, janri_core::V2RewardCond::TENHOU_ORIGIN, 0.003, false);
         assert_eq!(
             obs_riichi.cells[17][18] - V2_TILE_OFFSETS[18],
             3,
@@ -556,7 +557,7 @@ mod tests {
             Default::default(),
         );
         let obs_4p_no_aka =
-            V2EntityObs::encode(&ks_4p_no_aka, 0, RankWeights::TENHOU, 0.003, false);
+            V2EntityObs::encode(&ks_4p_no_aka, 0, janri_core::V2RewardCond::TENHOU_ORIGIN, 0.003, false);
         assert_eq!(
             obs_4p_no_aka.cells[13][60] - V2_TILE_OFFSETS[60],
             4,

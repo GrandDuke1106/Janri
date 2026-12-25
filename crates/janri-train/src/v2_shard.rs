@@ -13,7 +13,7 @@ use flate2::read::DeflateDecoder;
 use flate2::write::GzEncoder;
 use janri_arena::{
     V2FrameRecord, V2KyokuRecord, apply_stepper_tick_actions, classify_v2_kyoku_ending,
-    extract_v2_aux_targets, permute_aux_tile3_s3, permute_v2_entity_obs_s3, rotate_abs_g16_to_rel,
+    extract_v2_aux_targets, permute_aux_tile3_s3, permute_v2_entity_obs_s3,
 };
 use janri_core::mjai::{parse_bakaze, parse_known_tile};
 use janri_core::{
@@ -1956,10 +1956,11 @@ pub fn replay_v2_compact_kyoku_for_seat(
                     ks.round_wind,
                 );
                 let mut obs = V2EntityObs::default();
+                let cond = janri_core::V2RewardCond::from_rules(&rules);
                 encode_v2_entity_obs_with_dp_into(
                     &ks,
                     hero_seat,
-                    rules.rank_weights,
+                    cond,
                     alpha,
                     is_dm_noop,
                     Some(&hero_dp),
@@ -2025,7 +2026,7 @@ pub fn replay_v2_compact_kyoku_for_seat(
                 }
                 frames.push(V2FrameRecord {
                     obs,
-                    ora_obs: Some(ora),
+                    ora_obs: Some(Box::new(ora)),
                     legal_mask: f_mask,
                     executed_action: f_act,
                     is_forced,
@@ -2064,9 +2065,11 @@ pub fn replay_v2_compact_kyoku_for_seat(
     }
     let outcome = ks.outcome.as_ref()?;
     let ending_class = classify_v2_kyoku_ending(outcome, hero_seat);
-    let term_v_all =
-        janri_arena::compute_terminal_v_dp(&rules, game.final_scores, game.final_kyotaku);
-    let rel_g16 = rotate_abs_g16_to_rel(&term_v_all, hero_seat, rules.active_players());
+    let cond = janri_core::V2RewardCond::from_rules(&rules);
+    let term_v5_all =
+        janri_arena::compute_terminal_v5(&rules, game.final_scores, game.final_kyotaku);
+    let rel_g20 =
+        janri_arena::rotate_abs_g20_to_rel(&term_v5_all, hero_seat, rules.active_players());
 
     Some((
         V2KyokuRecord {
@@ -2075,10 +2078,11 @@ pub fn replay_v2_compact_kyoku_for_seat(
             kyoku_seq: kyoku_i as u16,
             alpha,
             rank_weights: rules.rank_weights,
+            cond,
             start_table_obs,
             post_kyoku_table_obs_4seat: None,
-            terminal_v_dp: rel_g16[0],
-            terminal_g16_rel: rel_g16,
+            terminal_v5: rel_g20[0],
+            terminal_g20_rel: rel_g20,
             ending_class,
             frames,
         },

@@ -3061,7 +3061,7 @@ pub fn evaluate_game_review_with_oracle(
             hand_str,
             dora_indicators: doras,
             scores: ks.scores,
-            v_dp: out.v_dp,
+            v_dp: [out.v_dp[0], out.v_dp[1], out.v_dp[2], out.v_dp[3]],
             rank_probs: out.rank_probabilities_for_players(rules.num_players),
             expected_utility: out.expected_utility,
             player_action_id: u16::from(cap.player_action.0),
@@ -3492,11 +3492,13 @@ fn evaluate_game_review_v2(
             && legal.count() >= 2
             && player_action_opt.is_some_and(|pa| legal.contains(pa));
 
+        let cond = janri_core::V2RewardCond::from_rules(&rules);
+        let p_u8 = rules.active_players() as u8;
         if !is_reviewable {
             let obs = V2EntityObs::encode(
                 ks,
                 seat,
-                rules.rank_weights,
+                cond,
                 V2_DEFAULT_EVAL_ALPHA,
                 awaiting_dmk,
             );
@@ -3505,7 +3507,7 @@ fn evaluate_game_review_v2(
                 &obs,
                 ora_opt.as_ref(),
                 legal,
-                rules.rank_weights,
+                cond,
                 true,
             );
             return;
@@ -3525,7 +3527,7 @@ fn evaluate_game_review_v2(
                 seat,
                 legal,
                 false,
-                rules.rank_weights,
+                cond,
                 V2_DEFAULT_EVAL_ALPHA,
                 gating,
                 scfg,
@@ -3537,42 +3539,49 @@ fn evaluate_game_review_v2(
             }
             *s_res.base_output
         } else {
-            let obs =
-                V2EntityObs::encode(ks, seat, rules.rank_weights, V2_DEFAULT_EVAL_ALPHA, false);
+            let obs = V2EntityObs::encode(ks, seat, cond, V2_DEFAULT_EVAL_ALPHA, false);
             engine.v2_forward_with_ring(
                 &mut rings[seat as usize],
                 &obs,
                 ora_opt.as_ref(),
                 legal,
-                rules.rank_weights,
+                cond,
                 true,
             )
         };
 
         let mut legal_acts: Vec<V2Action> = legal.iter().collect();
-        let w = rules.rank_weights.0;
         let mut advs = vec![0.0f32; NUM_V2_ACTIONS];
         if let Some(ref oq) = out.oracle_q {
-            let vb = oq.v_base[0];
-            let v_u = w[0] * vb[0] + w[1] * vb[1] + w[2] * vb[2] + w[3] * vb[3];
+            // Center uniform-mean Dueling Q_u(a) around policy expectation sum_{a'} pi(a'|s) Q_u(a')
+            let mut q_u = vec![0.0f32; NUM_V2_ACTIONS];
+            let mut v_pi = 0.0f32;
             for &a in &legal_acts {
-                let qa = oq.q_actions[a.index()][0];
-                let q_u = w[0] * qa[0] + w[1] * qa[1] + w[2] * qa[2] + w[3] * qa[3];
-                advs[a.index()] = q_u - v_u;
+                let u = cond.utility_of_v5(&oq.q_actions[a.index()][0], p_u8);
+                q_u[a.index()] = u;
+                v_pi += out.probs[a.index()] * u;
+            }
+            for &a in &legal_acts {
+                advs[a.index()] = q_u[a.index()] - v_pi;
             }
         } else {
-            // Calibrated QRE policy-implied Empirical-Bayes-shrunk utility advantages
+            // Exact unshrunk QRE policy-implied utility advantage (no 0.02 floor or p/(p+4e-4) distortion)
             let mean_lp: f32 = legal_acts
                 .iter()
                 .map(|&a| out.probs[a.index()] * out.masked_log_probs[a.index()].max(-16.0))
                 .sum();
-            let temp_scale = (V2_DEFAULT_EVAL_ALPHA * rules.rank_weights.rms()).max(0.02);
+            let s14 = 14.0_f32.sqrt();
+            let mikiri_scale = if p_u8 == 3 {
+                12.0 * s14 / 19.0
+            } else {
+                9.0 * s14 / 16.0
+            };
+            let temp_scale = cond.rms_total(p_u8) * V2_DEFAULT_EVAL_ALPHA / mikiri_scale;
             let mut center = 0.0f32;
             for &a in &legal_acts {
                 let p = out.probs[a.index()];
                 let lp = out.masked_log_probs[a.index()].max(-16.0);
-                let shrink = p / (p + 4e-4);
-                let imp = ((lp - mean_lp) * temp_scale) * shrink;
+                let imp = (lp - mean_lp) * temp_scale;
                 advs[a.index()] = imp;
                 center += p * imp;
             }
@@ -3713,7 +3722,7 @@ fn evaluate_game_review_v2(
             hand_str,
             dora_indicators: doras,
             scores: ks.scores,
-            v_dp: out.v_dp,
+            v_dp: [out.v_dp[0], out.v_dp[1], out.v_dp[2], out.v_dp[3]],
             rank_probs: out.rank_probabilities_for_players(rules.num_players),
             expected_utility: out.expected_utility,
             player_action_id: player_act.0,

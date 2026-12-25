@@ -5,7 +5,7 @@ use crate::config::{ModelConfig, ModelGeneration};
 use crate::params::JanriWeights;
 use anyhow::{Context, Result, bail};
 use half::bf16;
-use janri_obs::OBS_SPEC_VERSION;
+use janri_obs::{LEGACY_OBS_SPEC_V1_V2, OBS_SPEC_VERSION};
 use safetensors::tensor::{Dtype, SafeTensors, TensorView};
 use std::collections::HashMap;
 use std::path::Path;
@@ -39,6 +39,7 @@ pub fn keep_tensor_fp32_in_bf16_safetensors(name: &str, shape: &[usize]) -> bool
     }
     name.starts_with("ftt.embed.")
         || name.starts_with("ftt.cond.")
+        || name.starts_with("ftt.critic_cond.")
         || name.starts_with("ftt.readout.")
         || name.ends_with("cond_gb.weight")
         || name.ends_with(".rel_bias")
@@ -135,14 +136,25 @@ impl JanriWeights {
         Ok(())
     }
 
-    /// Load `JanriWeights` (`Janri v1` or `Janri v2`) natively from a `.safetensors` file.
+    /// Load `JanriWeights` (`Janri v1` or `Janri v2`, auto-upgrading `v2_arch_version == 2` to `3`).
     pub fn load_safetensors(path: &Path) -> Result<Self> {
         let bytes =
             std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
         Self::load_safetensors_from_bytes(&bytes)
     }
 
+    /// Load raw `.safetensors` weights WITHOUT invoking `upgrade_v2_arch_v2_to_v3()` (used by Gate A tests).
+    pub fn load_safetensors_raw_no_upgrade(path: &Path) -> Result<Self> {
+        let bytes =
+            std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+        Self::load_safetensors_from_bytes_inner(&bytes, false)
+    }
+
     pub fn load_safetensors_from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::load_safetensors_from_bytes_inner(bytes, true)
+    }
+
+    fn load_safetensors_from_bytes_inner(bytes: &[u8], auto_upgrade_v2: bool) -> Result<Self> {
         let (_, header_meta) = SafeTensors::read_metadata(bytes)
             .context("failed to parse safetensors metadata header")?;
         let meta_map = header_meta
@@ -150,24 +162,37 @@ impl JanriWeights {
             .as_ref()
             .context("missing __metadata__ in Janri .safetensors file")?;
 
-        if let Some(spec) = meta_map.get("obs_spec")
-            && spec != OBS_SPEC_VERSION
-        {
-            bail!(
-                "observation spec mismatch: checkpoint has '{spec}', runtime expects '{OBS_SPEC_VERSION}'"
-            );
-        }
-
         let cfg_str = meta_map
             .get("model_config")
             .context("missing 'model_config' in .safetensors metadata")?;
         let config: ModelConfig =
             serde_json::from_str(cfg_str).context("invalid 'model_config' JSON in .safetensors")?;
+
+        if let Some(spec) = meta_map.get("obs_spec") {
+            let valid = match config.generation {
+                ModelGeneration::V1 => spec == OBS_SPEC_VERSION || spec == LEGACY_OBS_SPEC_V1_V2,
+                ModelGeneration::V2 => {
+                    if config.v2_arch_version == 2 {
+                        spec == LEGACY_OBS_SPEC_V1_V2 || spec == OBS_SPEC_VERSION
+                    } else {
+                        spec == OBS_SPEC_VERSION
+                    }
+                }
+            };
+            if !valid {
+                bail!(
+                    "observation spec mismatch: checkpoint has '{spec}' (gen={:?}, arch={}), runtime expects '{OBS_SPEC_VERSION}'",
+                    config.generation,
+                    config.v2_arch_version
+                );
+            }
+        }
+
         if config.generation == ModelGeneration::V2
-            && (!config.is_ftt_v2 || config.v2_arch_version != 2)
+            && (!config.is_ftt_v2 || (config.v2_arch_version != 2 && config.v2_arch_version != 3))
         {
             bail!(
-                "legacy Janri v2 checkpoint rejected (is_ftt_v2={}, v2_arch_version={}; expected v2_arch_version == 2); load `janri_v1_ppo.safetensors` (`v1`) or a refactored `Janri v2` (`v2_arch_version == 2`) checkpoint",
+                "legacy Janri v2 checkpoint rejected (is_ftt_v2={}, v2_arch_version={}; expected 2 or 3); load `janri_v1_ppo.safetensors` (`v1`) or a refactored `Janri v2` (`v2_arch_version == 2` or `3`) checkpoint",
                 config.is_ftt_v2,
                 config.v2_arch_version
             );
@@ -175,8 +200,12 @@ impl JanriWeights {
 
         let st = SafeTensors::deserialize(bytes).context("invalid safetensors payload")?;
 
-        // Build canonical skeleton to guarantee exact deterministic parameter ordering!
-        let mut skeleton = Self::init(config, 0);
+        // Build canonical skeleton matching the checkpoint's on-disk arch version!
+        let mut skeleton = if config.generation == ModelGeneration::V2 && config.v2_arch_version == 2 {
+            Self::init_v2_arch2_skeleton(config)
+        } else {
+            Self::init(config, 0)
+        };
         for pt in &mut skeleton.tensors {
             let view = st
                 .tensor(&pt.name)
@@ -210,6 +239,12 @@ impl JanriWeights {
                 }
                 other => bail!("unsupported tensor dtype {other:?} for '{}'", pt.name),
             }
+        }
+        if auto_upgrade_v2
+            && skeleton.config.generation == ModelGeneration::V2
+            && skeleton.config.v2_arch_version == 2
+        {
+            skeleton.upgrade_v2_arch_v2_to_v3()?;
         }
         Ok(skeleton)
     }

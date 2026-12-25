@@ -27,7 +27,10 @@ pub use graph_bias::{
     V2_KEY_ROLE_INDEX, V2_SPATIAL_REL_MATRIX, compute_hl_gauss_target, hl_gauss_bin_center,
     tile_role_index, v2_spatial_rel_id,
 };
-pub use params::{JanriWeights, MuonParamKind, ParamGroupKind, ParamTensor};
+pub use params::{
+    JanriWeights, MuonParamKind, ParamGroupKind, ParamTensor, V2_LEGACY_CONT_DIM,
+    V3_CELL_CLONE_PAIRS, V3_CELL_ZERO_IDS,
+};
 pub use pure_cpu::{
     PureCpuEngine, apply_deal_in_risk_gating, apply_minogashi_gate, compute_masked_log_softmax,
 };
@@ -44,7 +47,7 @@ pub use train_types::{
 use anyhow::Result;
 #[cfg(not(feature = "libtorch"))]
 use anyhow::bail;
-use janri_core::{LegalActionMask, RankWeights, V2LegalMask};
+use janri_core::{LegalActionMask, RankWeights, V2LegalMask, V2RewardCond};
 use janri_obs::{HandsOnlyOracleObs, PublicObs, TABLE_OBS_DIM, V2EntityObs, V2OracleObs};
 use parking_lot::RwLock;
 
@@ -215,16 +218,16 @@ impl InferenceEngine {
         }
     }
 
-    /// Fast scoreboard-only evaluation of `TableValueHead` (`V_table(table_obs[48], Δw)` -> `table_v_dp[4]`).
+    /// Fast scoreboard-only evaluation of `TableValueHead` (`V_table(table_obs[48], cond6)` -> `table_v5[5]`).
     pub fn forward_table_values(
         &self,
         table_obs_batch: &[[f32; TABLE_OBS_DIM]],
-        rank_weights: &[RankWeights],
-    ) -> Vec<[f32; 4]> {
+        conds: &[V2RewardCond],
+    ) -> Vec<[f32; 5]> {
         match self {
-            Self::PureCpu(e) => e.read().forward_table_values(table_obs_batch, rank_weights),
+            Self::PureCpu(e) => e.read().forward_table_values(table_obs_batch, conds),
             #[cfg(feature = "libtorch")]
-            Self::Torch(e) => e.forward_table_values(table_obs_batch, rank_weights),
+            Self::Torch(e) => e.forward_table_values(table_obs_batch, conds),
         }
     }
 
@@ -314,7 +317,7 @@ impl InferenceEngine {
         frames: &[V2EntityObs],
         ora_obs: Option<&[V2OracleObs]>,
         legal_masks: &[V2LegalMask],
-        rank_weights: &[RankWeights],
+        conds: &[V2RewardCond],
     ) -> Vec<V2InferenceOutput> {
         match self {
             Self::PureCpu(e) => e.write().v2_pool_forward_batch(
@@ -323,7 +326,7 @@ impl InferenceEngine {
                 frames,
                 ora_obs,
                 legal_masks,
-                rank_weights,
+                conds,
             ),
             #[cfg(feature = "libtorch")]
             Self::Torch(e) => e.v2_pool_forward_batch(
@@ -332,7 +335,7 @@ impl InferenceEngine {
                 frames,
                 ora_obs,
                 legal_masks,
-                rank_weights,
+                conds,
             ),
         }
     }
@@ -350,17 +353,17 @@ impl InferenceEngine {
         obs: &V2EntityObs,
         ora_obs: Option<&V2OracleObs>,
         legal_mask: V2LegalMask,
-        rank_weights: RankWeights,
+        cond: V2RewardCond,
         commit: bool,
     ) -> V2InferenceOutput {
         match self {
             Self::PureCpu(e) => {
                 e.read()
-                    .v2_forward_with_ring(ring, obs, ora_obs, legal_mask, rank_weights, commit)
+                    .v2_forward_with_ring(ring, obs, ora_obs, legal_mask, cond, commit)
             }
             #[cfg(feature = "libtorch")]
             Self::Torch(e) => {
-                e.v2_forward_with_ring(ring, obs, ora_obs, legal_mask, rank_weights, commit)
+                e.v2_forward_with_ring(ring, obs, ora_obs, legal_mask, cond, commit)
             }
         }
     }
@@ -372,15 +375,15 @@ impl InferenceEngine {
         obs: &V2EntityObs,
         ora_obs: Option<&V2OracleObs>,
         legal_mask: V2LegalMask,
-        rank_weights: RankWeights,
+        cond: V2RewardCond,
     ) -> V2InferenceOutput {
         match self {
             Self::PureCpu(e) => {
                 e.read()
-                    .v2_probe_with_ring(probe, obs, ora_obs, legal_mask, rank_weights)
+                    .v2_probe_with_ring(probe, obs, ora_obs, legal_mask, cond)
             }
             #[cfg(feature = "libtorch")]
-            Self::Torch(e) => e.v2_probe_with_ring(probe, obs, ora_obs, legal_mask, rank_weights),
+            Self::Torch(e) => e.v2_probe_with_ring(probe, obs, ora_obs, legal_mask, cond),
         }
     }
 }
@@ -604,14 +607,14 @@ impl TrainEngine {
     pub fn forward_table_values(
         &self,
         table_obs_batch: &[[f32; TABLE_OBS_DIM]],
-        rank_weights: &[RankWeights],
-    ) -> Vec<[f32; 4]> {
+        conds: &[V2RewardCond],
+    ) -> Vec<[f32; 5]> {
         match self {
             #[cfg(feature = "libtorch")]
-            Self::Torch(e) => e.forward_table_values(table_obs_batch, rank_weights),
+            Self::Torch(e) => e.forward_table_values(table_obs_batch, conds),
             Self::PureCpuSmoke(e) => {
                 let cpu = PureCpuEngine::new(e.export_weights());
-                cpu.forward_table_values(table_obs_batch, rank_weights)
+                cpu.forward_table_values(table_obs_batch, conds)
             }
         }
     }
@@ -725,9 +728,7 @@ impl TrainEngine {
         batch: &V2SeqTrainMicroBatch,
         mode: V2TrainMode,
         denoms: V2GlobalDenoms,
-        clip_eps: f32,
-        sigma_epoch: f32,
-        reverse_kl_kappa: f32,
+        reg_alpha: f32,
         q_loss_coef: f32,
         aux_loss_coef: f32,
     ) -> V2TrainMetrics {
@@ -735,9 +736,7 @@ impl TrainEngine {
             batch,
             mode,
             denoms,
-            clip_eps,
-            sigma_epoch,
-            reverse_kl_kappa,
+            reg_alpha,
             q_loss_coef,
             aux_loss_coef,
             true,
@@ -750,9 +749,7 @@ impl TrainEngine {
         batch: &V2SeqTrainMicroBatch,
         mode: V2TrainMode,
         denoms: V2GlobalDenoms,
-        clip_eps: f32,
-        sigma_epoch: f32,
-        reverse_kl_kappa: f32,
+        reg_alpha: f32,
         q_loss_coef: f32,
         aux_loss_coef: f32,
         use_checkpointing: bool,
@@ -763,9 +760,7 @@ impl TrainEngine {
                 batch,
                 mode,
                 denoms,
-                clip_eps,
-                sigma_epoch,
-                reverse_kl_kappa,
+                reg_alpha,
                 q_loss_coef,
                 aux_loss_coef,
                 use_checkpointing,
@@ -776,9 +771,7 @@ impl TrainEngine {
                     batch,
                     mode,
                     denoms,
-                    clip_eps,
-                    sigma_epoch,
-                    reverse_kl_kappa,
+                    reg_alpha,
                     q_loss_coef,
                     aux_loss_coef,
                 )
@@ -1517,23 +1510,21 @@ mod tests {
     #[test]
     fn test_v2_ftt_param_count_muon_partition_and_safetensors_strip() {
         let full_v2 = JanriWeights::init(ModelConfig::v2_default(), 2026);
-        assert_eq!(full_v2.config.v2_arch_version, 2);
+        assert_eq!(full_v2.config.v2_arch_version, 3);
         let total_p = full_v2.total_parameters();
-        assert!(
-            (69_000_000..72_000_000).contains(&total_p),
-            "unexpected production V2 FTT + 6-layer OD=512 Q_oracle param count: {total_p}"
+        assert_eq!(
+            total_p, 69_914_616,
+            "unexpected production V3 FTT + 6-layer OD=512 Q_oracle param count: {total_p}"
         );
 
         // Verify strict `Muon` vs `AdamW` parameter partition!
-        // Actor: `L = 6` blocks × `12` internal 2D matrices/block = `72` Actor Muon tensors (`18` QkvChunks).
-        // Critic: `oracle_layers = 6` blocks × `6` internal 2D matrices/block = `36` Critic Muon tensors (`12` QkvChunks).
-        // Stripped deployment checkpoint retains exact `197` tensors and `48,154,545` (`48.15M`) parameters!
+        // Stripped deployment checkpoint retains exact `198` tensors and `48,167,795` parameters!
         let stripped_v2 = full_v2.strip_oracle_critic();
-        assert_eq!(stripped_v2.tensors.len(), 197);
+        assert_eq!(stripped_v2.tensors.len(), 198);
         assert_eq!(
             stripped_v2.total_parameters(),
-            48_154_545,
-            "deployment-stripped V2 FTT param count must remain 100% compatible (48.15M)"
+            48_167_795,
+            "deployment-stripped V3 FTT param count must match spec (48,167,795)"
         );
         let mut actor_muon_count = 0usize;
         let mut critic_muon_count = 0usize;
@@ -1592,7 +1583,7 @@ mod tests {
 
         // Verify `.safetensors` F32 & BF16 save/load + `strip_oracle_critic` (`ftt.q_oracle.*` stripped!)
         let tiny_v2 = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 777);
-        assert_eq!(tiny_v2.config.v2_arch_version, 2);
+        assert_eq!(tiny_v2.config.v2_arch_version, 3);
         assert!(tiny_v2.config.has_oracle_critic);
         assert!(tiny_v2.get("ftt.q_oracle.a_tile.weight").is_some());
 
@@ -1618,7 +1609,7 @@ mod tests {
         assert!(reloaded_deploy.config.has_oracle_critic);
         assert_eq!(reloaded_deploy.tensors.len(), tiny_v2.tensors.len());
 
-        // Gate 1: Hard-reject legacy V2 `.safetensors` (`v2_arch_version != 2`), INCLUDING 197-tensor
+        // Gate 1: Hard-reject legacy V2 `.safetensors` (`v2_arch_version == 0`), INCLUDING 198-tensor
         // stripped deployment weights that share identical Actor tensor shapes!
         {
             let mut legacy_full = tiny_v2.clone();
@@ -1632,18 +1623,18 @@ mod tests {
             );
 
             let mut legacy_stripped = full_v2.strip_oracle_critic();
-            assert_eq!(legacy_stripped.tensors.len(), 197);
+            assert_eq!(legacy_stripped.tensors.len(), 198);
             legacy_stripped.config.v2_arch_version = 0;
             let legacy_stripped_bytes = legacy_stripped
                 .to_safetensors_bytes(SafetensorsDtype::BF16, false)
                 .unwrap();
             assert!(
                 JanriWeights::load_safetensors_from_bytes(&legacy_stripped_bytes).is_err(),
-                "legacy v2_arch_version=0 197-tensor stripped checkpoint must be hard-rejected"
+                "legacy v2_arch_version=0 198-tensor stripped checkpoint must be hard-rejected"
             );
             assert!(
                 legacy_stripped.ensure_oracle_critic(123).is_err(),
-                "ensure_oracle_critic must hard-reject v2_arch_version != 2"
+                "ensure_oracle_critic must hard-reject v2_arch_version != 3"
             );
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1714,6 +1705,7 @@ mod tests {
                 riichi_rounds: (3 - s as u16),
                 win_rounds: (s as u16) % 3,
                 deal_in_rounds: 1,
+                ..Default::default()
             };
         }
 
@@ -1783,7 +1775,7 @@ mod tests {
 
         // Evaluate reference (identity permutation `[0, 1, 2]`)
         let alpha = 0.015f32;
-        let rw = RankWeights::OPENSKILL;
+        let rw = V2RewardCond::new(RankWeights::OPENSKILL, 0.0);
         let mut ring_ref = V2RingHistory::new(engine.config());
         let mut ref_outs = Vec::new();
         let mut ref_oras = Vec::new();
@@ -1794,36 +1786,38 @@ mod tests {
             let out = engine.v2_forward_with_ring(&mut ring_ref, &obs, Some(&ora), mask, rw, true);
 
             // Gate 2 invariant check on every step:
-            // 1) `sum(v_dp) == 0` & `[4_rel, 4_rank]` doubly-zero-sum on `v_base` and `Q(s, a)`!
-            assert!(out.v_dp.iter().sum::<f32>().abs() < 1e-5);
+            // 1) `sum(v_dp[0..4]) == 0` & `[4_rel, 4_rank]` doubly-zero-sum + `col 4` seat-mean zero-sum!
+            assert!(out.v_dp[0..4].iter().sum::<f32>().abs() < 1e-5);
             let oq = out.oracle_q.as_ref().unwrap();
             for rel in 0..4 {
-                assert!(oq.v_base[rel].iter().sum::<f32>().abs() < 1e-5);
+                assert!(oq.v_base[rel][0..4].iter().sum::<f32>().abs() < 1e-5);
             }
-            for r in 0..4 {
+            for r in 0..5 {
                 let col_sum: f32 = (0..4).map(|rel| oq.v_base[rel][r]).sum();
                 assert!(col_sum.abs() < 1e-5);
             }
             for a in mask.iter() {
                 let qa = &oq.q_actions[a.index()];
                 for rel in 0..4 {
-                    assert!(qa[rel].iter().sum::<f32>().abs() < 1e-5);
+                    assert!(qa[rel][0..4].iter().sum::<f32>().abs() < 1e-5);
                 }
-                for r in 0..4 {
+                for r in 0..5 {
                     let col_sum: f32 = (0..4).map(|rel| qa[rel][r]).sum();
                     assert!(col_sum.abs() < 1e-5);
                 }
             }
-            // 2) Exact `\pi`-weighted Dueling centering: `\sum_a \pi(a) Q(s, a)[rel][r] == V_base(s)[rel][r]`!
+            // 2) Exact uniform-legal-mean Dueling centering: `mean_{a in legal} Q(s, a)[rel][c] == V_base(s)[rel][c]`!
+            let legal_cnt = mask.count().max(1) as f32;
             for rel in 0..4 {
-                for r in 0..4 {
+                for r in 0..5 {
                     let expected_q: f32 = mask
                         .iter()
-                        .map(|a| out.probs[a.index()] * oq.q_actions[a.index()][rel][r])
-                        .sum();
+                        .map(|a| oq.q_actions[a.index()][rel][r])
+                        .sum::<f32>()
+                        / legal_cnt;
                     assert!(
                         (expected_q - oq.v_base[rel][r]).abs() < 1e-5,
-                        "Dueling Q_oracle policy-weighted expectation drift on [rel={rel}][r={r}]: {expected_q} vs {}",
+                        "Dueling Q_oracle uniform-mean expectation drift on [rel={rel}][c={r}]: {expected_q} vs {}",
                         oq.v_base[rel][r]
                     );
                 }
@@ -2041,14 +2035,33 @@ mod tests {
                     assert_eq!(t3.data[3], t4.data[3]);
                 }
                 "ftt.q_oracle.a_global.weight" => {
-                    assert_eq!(&t3.data[0..32 * od], &t4.data[0..32 * od]);
-                    assert!(t3.data[32 * od..48 * od].iter().all(|&v| v == 0.0));
-                    assert_eq!(&t3.data[48 * od..64 * od], &t4.data[48 * od..64 * od]);
+                    assert_eq!(&t3.data[0..40 * od], &t4.data[0..40 * od]);
+                    assert!(t3.data[40 * od..60 * od].iter().all(|&v| v == 0.0));
+                    assert_eq!(&t3.data[60 * od..80 * od], &t4.data[60 * od..80 * od]);
                 }
                 "ftt.q_oracle.a_global.bias" => {
-                    assert_eq!(&t3.data[0..32], &t4.data[0..32]);
-                    assert_eq!(&t3.data[32..48], &[0.0; 16]);
-                    assert_eq!(&t3.data[48..64], &t4.data[48..64]);
+                    assert_eq!(&t3.data[0..40], &t4.data[0..40]);
+                    assert_eq!(&t3.data[40..60], &[0.0; 20]);
+                    assert_eq!(&t3.data[60..80], &t4.data[60..80]);
+                }
+                "ftt.embed.cont_reg.weight" | "ftt.q_oracle.embed.cont_reg.weight" => {
+                    let cols = t3.shape[1];
+                    for r in 0..t3.shape[0] {
+                        assert_eq!(t3.data[r * cols + 15], 0.0);
+                        for c in 0..cols {
+                            if c != 15 {
+                                assert_eq!(t3.data[r * cols + c], t4.data[r * cols + c]);
+                            }
+                        }
+                    }
+                }
+                "ftt.embed.cont_reg.bias" | "ftt.q_oracle.embed.cont_reg.bias" => {
+                    let w_name = t3.name.replace(".bias", ".weight");
+                    let w4 = w_4p.get(&w_name).unwrap();
+                    let cols = w4.shape[1];
+                    for r in 0..t3.data.len() {
+                        assert!((t3.data[r] - (t4.data[r] + w4.data[r * cols + 15])).abs() < 1e-6);
+                    }
                 }
                 name if name.contains(".cond_gb.")
                     || name.contains(".output_cond_gb.")
@@ -2150,7 +2163,7 @@ mod tests {
         ks2.players[0].last_drawn = Some((Tile34(9 + 7), false));
         ks2.phase = DecisionPhase::SelfTurn { actor: 0 };
 
-        let rw = RankWeights::TENHOU_SANMA;
+        let rw = V2RewardCond::TENHOU_SANMA_ORIGIN;
         let alpha = 0.01f32;
         let mut ring_ref = V2RingHistory::new(engine.config());
         let mut ref_outs = Vec::new();
@@ -2160,7 +2173,7 @@ mod tests {
             let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, 0));
             let out = engine.v2_forward_with_ring(&mut ring_ref, &obs, Some(&ora), mask, rw, true);
 
-            // Gate 2 Sanma active-[0..3] zero-sum and `rank = 3` / `rel = 3` strict 0.0 assertions!
+            // Gate 2 Sanma active-[0..3] zero-sum and `rank = 3` / `rel = 3` strict 0.0 assertions (col 4 active!)
             assert_eq!(
                 out.v_dp[3], 0.0,
                 "Sanma pub_value rank=3 must be strictly 0.0"
@@ -2172,15 +2185,15 @@ mod tests {
                 assert!(oq.v_base[rel][0..3].iter().sum::<f32>().abs() < 1e-5);
             }
             assert_eq!(
-                oq.v_base[3], [0.0; 4],
+                oq.v_base[3], [0.0; 5],
                 "Sanma dummy seat rel=3 must be strictly 0.0"
             );
-            for r in 0..3 {
+            for r in [0usize, 1, 2, 4] {
                 let col_sum: f32 = (0..3).map(|rel| oq.v_base[rel][r]).sum();
                 assert!(col_sum.abs() < 1e-5);
             }
             for a in 0..NUM_V2_ACTIONS {
-                assert_eq!(oq.q_actions[a][3], [0.0; 4]);
+                assert_eq!(oq.q_actions[a][3], [0.0; 5]);
                 for rel in 0..3 {
                     assert_eq!(oq.q_actions[a][rel][3], 0.0);
                 }
@@ -2351,7 +2364,7 @@ mod tests {
             frames_a.push(V2EntityObs::encode(
                 &ksa,
                 ksa.oya,
-                RankWeights::TENHOU,
+                V2RewardCond::TENHOU_ORIGIN,
                 0.003 * (step as f32 + 1.0),
                 false,
             ));
@@ -2368,7 +2381,7 @@ mod tests {
             frames_b.push(V2EntityObs::encode(
                 &ksb,
                 ksb.oya,
-                RankWeights::OPENSKILL,
+                V2RewardCond::new(RankWeights::OPENSKILL, 0.0),
                 0.012 * (step as f32 + 1.0),
                 false,
             ));
@@ -2381,7 +2394,10 @@ mod tests {
         // Reference Pure-CPU RingPool outputs across 3 steps + clone + probe
         cpu_eng.v2_pool_init(4);
         cpu_eng.v2_pool_reset_slots(&[0, 1, 2, 3]);
-        let rws = [RankWeights::TENHOU, RankWeights::OPENSKILL];
+        let rws = [
+            V2RewardCond::TENHOU_ORIGIN,
+            V2RewardCond::new(RankWeights::OPENSKILL, 0.0),
+        ];
         let mut ref_pool_outs = Vec::new();
         for step in 0..3 {
             let f_batch = [frames_a[step], frames_b[step]];
@@ -2404,7 +2420,7 @@ mod tests {
             &frames_a[0],
             Some(&oras_a[0]),
             masks_a[0],
-            RankWeights::TENHOU,
+            V2RewardCond::TENHOU_ORIGIN,
             true,
         );
         let mut ref_probe = ref_ring.probe();
@@ -2413,14 +2429,14 @@ mod tests {
             &frames_a[1],
             Some(&oras_a[1]),
             masks_a[1],
-            RankWeights::TENHOU,
+            V2RewardCond::TENHOU_ORIGIN,
         );
         let ref_p2 = cpu_eng.v2_probe_with_ring(
             &mut ref_probe,
             &frames_a[2],
             Some(&oras_a[2]),
             masks_a[2],
-            RankWeights::TENHOU,
+            V2RewardCond::TENHOU_ORIGIN,
         );
 
         let tbl_batch = [
@@ -2507,7 +2523,7 @@ mod tests {
                 &frames_a[0],
                 Some(&oras_a[0]),
                 masks_a[0],
-                RankWeights::TENHOU,
+                V2RewardCond::TENHOU_ORIGIN,
                 true,
             );
             let mut tr_probe = tr_ring.probe();
@@ -2516,14 +2532,14 @@ mod tests {
                 &frames_a[1],
                 Some(&oras_a[1]),
                 masks_a[1],
-                RankWeights::TENHOU,
+                V2RewardCond::TENHOU_ORIGIN,
             );
             let tp2 = t_eng.v2_probe_with_ring(
                 &mut tr_probe,
                 &frames_a[2],
                 Some(&oras_a[2]),
                 masks_a[2],
-                RankWeights::TENHOU,
+                V2RewardCond::TENHOU_ORIGIN,
             );
             for a in 0..NUM_V2_ACTIONS {
                 assert!((ref_p1.policy_logits[a] - tp1.policy_logits[a]).abs() < 1e-4);
@@ -2532,7 +2548,7 @@ mod tests {
 
             let t_tbl = t_eng.forward_table_values(&tbl_batch, &rws);
             for bi in 0..2 {
-                for r in 0..4 {
+                for r in 0..5 {
                     assert!((ref_tbl[bi][r] - t_tbl[bi][r]).abs() < 1e-5);
                 }
             }
@@ -2560,9 +2576,7 @@ mod tests {
         };
         for bi in 0..b_seq {
             let rw = rws[bi];
-            eval_mb
-                .delta_w_f32
-                .extend_from_slice(&rw.delta_from_tenhou());
+            eval_mb.cond6_f32.extend_from_slice(&rw.cond_in6(4));
             let (frs, ors, mks) = if bi == 0 {
                 (&frames_a, &oras_a, &masks_a)
             } else {
@@ -2596,18 +2610,12 @@ mod tests {
                             < 1e-4
                     );
                 }
-                for r in 0..4 {
-                    assert!((seq_eval.pub_v_dp[idx * 4 + r] - ref_o.v_dp[r]).abs() < 1e-5);
+                for r in 0..5 {
+                    assert!((seq_eval.pub_v_dp[idx * 5 + r] - ref_o.v_dp[r]).abs() < 1e-5);
                     for rel in 0..4 {
-                        let flat_16 = idx * 16 + rel * 4 + r;
+                        let flat_20 = idx * 20 + rel * 5 + r;
                         assert!(
-                            (seq_eval.v_base[flat_16]
-                                - ref_o.oracle_q.as_ref().unwrap().v_base[rel][r])
-                                .abs()
-                                < 1e-5
-                        );
-                        assert!(
-                            (seq_eval.q_exec[flat_16]
+                            (seq_eval.q_exec[flat_20]
                                 - ref_o.oracle_q.as_ref().unwrap().q_actions[act][rel][r])
                                 .abs()
                                 < 1e-5
@@ -2632,15 +2640,16 @@ mod tests {
 
             let mut sw_ring = V2RingHistory::new(&sw_w.config);
             let t_long = 40usize;
+            let ml_cond = V2RewardCond::new(RankWeights::M_LEAGUE, 0.50);
             let mut sw_eval_mb = V2SeqEvalMicroBatch {
                 batch_seqs: 1,
                 max_seq_len: t_long,
                 seq_lens: vec![t_long as i32],
-                delta_w_f32: RankWeights::M_LEAGUE.delta_from_tenhou().to_vec(),
+                cond6_f32: ml_cond.cond_in6(4).to_vec(),
                 ..Default::default()
             };
             let mut ring_lps = Vec::with_capacity(t_long);
-            let mut ring_q16 = Vec::with_capacity(t_long);
+            let mut ring_q20 = Vec::with_capacity(t_long);
             let mut ksw = gs_b.kyoku.clone();
             for ti in 0..t_long {
                 if ti >= 1 {
@@ -2654,18 +2663,18 @@ mod tests {
                 let m = ksw.legal_v2_actions(ksw.oya);
                 let act = m.first_action().unwrap().index();
                 let a_cur = 0.0024 + (ti as f32 * 0.00003);
-                let fr = V2EntityObs::encode(&ksw, ksw.oya, RankWeights::M_LEAGUE, a_cur, false);
+                let fr = V2EntityObs::encode(&ksw, ksw.oya, ml_cond, a_cur, false);
                 let or_obs = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ksw, ksw.oya));
                 let ro_ring = sw_cpu.v2_forward_with_ring(
                     &mut sw_ring,
                     &fr,
                     Some(&or_obs),
                     m,
-                    RankWeights::M_LEAGUE,
+                    ml_cond,
                     true,
                 );
                 ring_lps.push(ro_ring.masked_log_probs[act]);
-                ring_q16.push(ro_ring.oracle_q.unwrap().q_actions[act]);
+                ring_q20.push(ro_ring.oracle_q.unwrap().q_actions[act]);
 
                 for ent in 0..V2_NUM_ENTITIES {
                     sw_eval_mb.cells_i16.extend_from_slice(&fr.cells[ent]);
@@ -2685,9 +2694,9 @@ mod tests {
                     "T > ftt_window Actor parity failed at t={ti}: diff={dlp}"
                 );
                 for rel in 0..4 {
-                    for r in 0..4 {
+                    for r in 0..5 {
                         let dq =
-                            (sw_seq.q_exec[ti * 16 + rel * 4 + r] - ring_q16[ti][rel][r]).abs();
+                            (sw_seq.q_exec[ti * 20 + rel * 5 + r] - ring_q20[ti][rel][r]).abs();
                         assert!(
                             dq < 1e-5,
                             "T > ftt_window Q_oracle parity failed at t={ti} [{rel}][{r}]: diff={dq}"
@@ -2706,7 +2715,7 @@ mod tests {
             cells_i16: eval_mb.cells_i16.clone(),
             cont_f32: eval_mb.cont_f32.clone(),
             alphas_f32: eval_mb.alphas_f32.clone(),
-            delta_w_f32: eval_mb.delta_w_f32.clone(),
+            cond6_f32: eval_mb.cond6_f32.clone(),
             table_batch_size: 2,
             table_obs_f32: {
                 let mut v = Vec::new();
@@ -2714,15 +2723,15 @@ mod tests {
                 v.extend_from_slice(&tbl_batch[1]);
                 v
             },
-            table_delta_w_f32: eval_mb.delta_w_f32.clone(),
-            terminal_v_dp: vec![0.45, 0.05, -0.15, -0.35, -0.30, -0.10, 0.15, 0.25],
+            table_cond6_f32: eval_mb.cond6_f32.clone(),
+            terminal_v5: vec![0.45, 0.05, -0.15, -0.35, 0.5, -0.30, -0.10, 0.15, 0.25, -0.5],
             legal_masks_u64: eval_mb.legal_masks_u64.clone(),
             executed_actions: eval_mb.executed_actions.clone(),
             valid_frame_mask: vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.0],
             actor_active_mask: vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.0],
-            target_g16: [
-                0.40f32, 0.10, -0.20, -0.30, -0.15, 0.25, 0.05, -0.15, -0.10, -0.20, 0.25, 0.05,
-                -0.15, -0.15, -0.10, 0.40,
+            target_g20: [
+                0.40f32, 0.10, -0.20, -0.30, 0.3, -0.15, 0.25, 0.05, -0.15, -0.1, -0.10, -0.20,
+                0.25, 0.05, -0.1, -0.15, -0.15, -0.10, 0.40, -0.1,
             ]
             .repeat(bt),
             ora_sp: eval_mb.ora_sp.clone(),
@@ -2734,7 +2743,9 @@ mod tests {
             target_policy_probs: None,
             old_probs: seq_eval.old_probs.clone(),
             old_log_probs: seq_eval.exec_log_probs.clone(),
-            tilde_advantages: vec![1.2, -0.8, 0.9, 1.1, -0.7, 0.0],
+            tilde_q_adv684: vec![0.0; bt * NUM_V2_ACTIONS],
+            tilde_residuals: vec![1.2, -0.8, 0.9, 1.1, -0.7, 0.0],
+            beh_corrs: vec![1.0; bt],
         };
         let denoms = V2GlobalDenoms::from_single_microbatch(&train_mb);
 
@@ -2747,9 +2758,7 @@ mod tests {
             &train_mb,
             V2TrainMode::CriticWithPubAux,
             denoms,
-            0.10,
-            1.0,
-            0.02,
+            0.003,
             1.0,
             0.2,
         );
@@ -2824,9 +2833,7 @@ mod tests {
                 &train_mb,
                 V2TrainMode::JointSl,
                 denoms,
-                0.10,
-                1.0,
-                0.02,
+                0.003,
                 1.0,
                 0.2,
                 true,
@@ -2836,9 +2843,7 @@ mod tests {
                 &train_mb,
                 V2TrainMode::JointSl,
                 denoms,
-                0.10,
-                1.0,
-                0.02,
+                0.003,
                 1.0,
                 0.2,
                 false,
@@ -2962,9 +2967,7 @@ mod tests {
                     &train_mb,
                     V2TrainMode::JointSl,
                     denoms,
-                    0.10,
-                    1.0,
-                    0.02,
+                    0.003,
                     1.0,
                     0.2,
                 );
@@ -2975,9 +2978,7 @@ mod tests {
                     &train_mb,
                     V2TrainMode::JointSl,
                     denoms,
-                    0.10,
-                    1.0,
-                    0.02,
+                    0.003,
                     100.0,
                     0.2,
                 );
@@ -3009,9 +3010,7 @@ mod tests {
                 &dist_mb,
                 V2TrainMode::JointSl,
                 denoms,
-                0.10,
-                1.0,
-                0.02,
+                0.003,
                 1.0,
                 0.2,
             );
@@ -3031,9 +3030,7 @@ mod tests {
                     &dist_mb,
                     V2TrainMode::JointSl,
                     denoms,
-                    0.10,
-                    1.0,
-                    0.02,
+                    0.003,
                     1.0,
                     0.2,
                 );
@@ -3070,9 +3067,7 @@ mod tests {
                 &dist_mb,
                 V2TrainMode::JointSl,
                 denoms,
-                0.10,
-                1.0,
-                0.02,
+                0.003,
                 1.0,
                 0.2,
             );
@@ -3084,9 +3079,7 @@ mod tests {
                 &dist_mb,
                 V2TrainMode::JointSl,
                 denoms,
-                0.10,
-                1.0,
-                0.02,
+                0.003,
                 1.0,
                 0.2,
             );
@@ -3170,26 +3163,26 @@ mod tests {
         let mut executed_actions = vec![0i64; bt];
         let valid_frame_mask = vec![1.0f32; bt];
         let mut actor_active_mask = vec![0.0f32; bt];
-        let mut target_g16 = vec![0.0f32; bt * 16];
+        let mut target_g20 = vec![0.0f32; bt * 20];
 
-        let set_zero_sum_g16 = |dst: &mut [f32], val: f32| {
+        let set_zero_sum_g20 = |dst: &mut [f32], val: f32| {
             dst[0] = val;
             dst[1] = -val;
-            dst[4] = -val;
-            dst[5] = val;
+            dst[5] = -val;
+            dst[6] = val;
         };
 
         for bi in 0..b {
             let f0 = bi * t_max;
             legal_masks_u64[f0 * 11] = 0b11;
-            old_probs[f0 * NUM_V2_ACTIONS] = 1.0; // `pi_eval(a_0) = 1.0, pi_eval(a_1) = 0.0`
+            old_probs[f0 * NUM_V2_ACTIONS] = 1.0;
             actor_active_mask[f0] = 1.0;
             if bi == 0 {
                 executed_actions[f0] = 0;
-                set_zero_sum_g16(&mut target_g16[f0 * 16..(f0 + 1) * 16], 0.30);
+                set_zero_sum_g20(&mut target_g20[f0 * 20..(f0 + 1) * 20], 0.30);
             } else {
                 executed_actions[f0] = 1;
-                set_zero_sum_g16(&mut target_g16[f0 * 16..(f0 + 1) * 16], -0.30);
+                set_zero_sum_g20(&mut target_g20[f0 * 20..(f0 + 1) * 20], -0.30);
             }
 
             let f1 = bi * t_max + 1;
@@ -3198,7 +3191,7 @@ mod tests {
             old_probs[f1 * NUM_V2_ACTIONS + noop] = 1.0;
             executed_actions[f1] = noop as i64;
             actor_active_mask[f1] = 0.0;
-            set_zero_sum_g16(&mut target_g16[f1 * 16..(f1 + 1) * 16], 0.15);
+            set_zero_sum_g20(&mut target_g20[f1 * 20..(f1 + 1) * 20], 0.15);
         }
 
         let mb = V2SeqTrainMicroBatch {
@@ -3208,12 +3201,12 @@ mod tests {
             cells_i16,
             cont_f32,
             alphas_f32: vec![V2_DEFAULT_EVAL_ALPHA; bt],
-            delta_w_f32: vec![0.0f32; b * 4],
+            cond6_f32: vec![0.0f32; b * 6],
             legal_masks_u64,
             executed_actions,
             valid_frame_mask,
             actor_active_mask,
-            target_g16,
+            target_g20,
             ora_sp: ora_sp.clone(),
             ora_gl: ora_gl.clone(),
             aux_wait_targets: vec![0.0f32; bt * 3 * 34],
@@ -3223,11 +3216,13 @@ mod tests {
             target_policy_probs: None,
             old_probs,
             old_log_probs: vec![0.0f32; bt],
-            tilde_advantages: vec![0.0f32; bt],
+            tilde_q_adv684: Vec::new(),
+            tilde_residuals: Vec::new(),
+            beh_corrs: Vec::new(),
             table_batch_size: 1,
             table_obs_f32: vec![0.0f32; TABLE_OBS_DIM],
-            table_delta_w_f32: vec![0.0f32; 4],
-            terminal_v_dp: vec![0.0f32; 4],
+            table_cond6_f32: vec![0.0f32; 6],
+            terminal_v5: vec![0.0f32; 5],
         };
         let denoms = V2GlobalDenoms::from_single_microbatch(&mb);
         let mut critic_cfg = V2MuonAdamwConfig::vrpo_critic_only(4e-3);
@@ -3239,16 +3234,13 @@ mod tests {
                 &mb,
                 V2TrainMode::CriticOnlyNoAux,
                 denoms,
-                0.10,
-                1.0,
-                0.02,
+                0.003,
                 1.0,
                 0.0,
             );
             let _ = eng.v2_step_muon_adamw(&critic_cfg);
         }
 
-        // Force Actor readout logits to `pi_eval = [1.0, 0.0]` and inspect `V_base` & `Q_exec`!
         let mut trained_w = eng.export_weights();
         for pt in &mut trained_w.tensors {
             if pt.name == "ftt.readout.tile.weight" || pt.name == "ftt.readout.global.weight" {
@@ -3273,7 +3265,8 @@ mod tests {
             cells_i16: mb.cells_i16.clone(),
             cont_f32: mb.cont_f32.clone(),
             alphas_f32: mb.alphas_f32.clone(),
-            delta_w_f32: mb.delta_w_f32.clone(),
+            cond6_f32: mb.cond6_f32.clone(),
+            reward_proj5_f32: Vec::new(),
             legal_masks_u64: mb.legal_masks_u64.clone(),
             executed_actions: mb.executed_actions.clone(),
             ora_sp,
@@ -3282,12 +3275,12 @@ mod tests {
         let ev = check_eng.v2_eval_sequences_no_grad(&eval_mb);
         let v_base_active = ev.v_base[0];
         let q_opt_a0 = ev.q_exec[0];
-        let q_blunder_a1 = ev.q_exec[2 * 16];
-        let v_base_passive = ev.v_base[16];
+        let q_blunder_a1 = ev.q_exec[2 * 20];
+        let v_base_passive = ev.v_base[20];
 
         assert!(
             (q_opt_a0 - 0.30).abs() < 0.015 && (v_base_active - 0.30).abs() < 0.015,
-            "Active off-policy Dueling Q_oracle biased! Expected V_base=Q(s,a*)=+0.30 (unbiased; old code pulled to +0.24), got V_base={v_base_active:.4}, Q(s,a0)={q_opt_a0:.4}"
+            "v3 policy-expected out_v_base / Q(s,a0) mismatch! Expected +0.30 under pi=[1,0], got V_base={v_base_active:.4}, Q(s,a0)={q_opt_a0:.4}"
         );
         assert!(
             (q_blunder_a1 - (-0.30)).abs() < 0.015,
@@ -3352,7 +3345,7 @@ mod tests {
                     let obs = V2EntityObs::encode(
                         &gs.kyoku,
                         0,
-                        RankWeights::TENHOU,
+                        V2RewardCond::TENHOU_ORIGIN,
                         V2_DEFAULT_EVAL_ALPHA,
                         dmk,
                     );
@@ -3367,14 +3360,14 @@ mod tests {
                             &[obs, obs],
                             Some(&[ora.clone(), ora.clone()]),
                             &[mask, mask],
-                            &[RankWeights::TENHOU, RankWeights::TENHOU],
+                            &[V2RewardCond::TENHOU_ORIGIN, V2RewardCond::TENHOU_ORIGIN],
                         );
                         let out_b = eng_bf16.v2_forward_with_ring(
                             &mut ring_bf16,
                             &obs,
                             Some(&ora),
                             mask,
-                            RankWeights::TENHOU,
+                            V2RewardCond::TENHOU_ORIGIN,
                             true,
                         );
                         let out_f = eng_fp32.v2_forward_with_ring(
@@ -3382,7 +3375,7 @@ mod tests {
                             &obs,
                             Some(&ora),
                             mask,
-                            RankWeights::TENHOU,
+                            V2RewardCond::TENHOU_ORIGIN,
                             true,
                         );
                         for act in mask.iter() {
@@ -3409,7 +3402,7 @@ mod tests {
                             &obs,
                             Some(&ora),
                             mask,
-                            RankWeights::TENHOU,
+                            V2RewardCond::TENHOU_ORIGIN,
                             true,
                         );
                         let out_b = eng_bf16.v2_forward_with_ring(
@@ -3417,7 +3410,7 @@ mod tests {
                             &obs,
                             Some(&ora),
                             mask,
-                            RankWeights::TENHOU,
+                            V2RewardCond::TENHOU_ORIGIN,
                             true,
                         );
                         for act in mask.iter() {
@@ -3479,12 +3472,12 @@ mod tests {
             cells_i16: vec![0i16; bt * janri_obs::V2_NUM_ENTITIES * janri_obs::V2_MAX_SLOTS],
             cont_f32: vec![0.25f32; bt * janri_obs::V2_NUM_ENTITIES * janri_obs::V2_CONT_DIM],
             alphas_f32: vec![V2_DEFAULT_EVAL_ALPHA; bt],
-            delta_w_f32: vec![0.0f32; b * 4],
+            cond6_f32: vec![0.0f32; b * 6],
             legal_masks_u64,
             executed_actions: vec![0i64; bt],
             valid_frame_mask: vec![1.0f32; bt],
             actor_active_mask: vec![1.0f32; bt],
-            target_g16: vec![0.0f32; bt * 16],
+            target_g20: vec![0.0f32; bt * 20],
             ora_sp: vec![0.15f32; bt * V2_ORACLE_SPATIAL_CHANNELS * 34],
             ora_gl: vec![0.1f32; bt * V2_ORACLE_GLOBAL_DIM],
             aux_wait_targets: vec![0.0f32; bt * 3 * 34],
@@ -3494,11 +3487,13 @@ mod tests {
             target_policy_probs: Some(target_policy_probs),
             old_probs,
             old_log_probs: vec![-0.916_290_7f32; bt],
-            tilde_advantages: vec![0.75f32; bt],
+            tilde_q_adv684: vec![0.0f32; bt * NUM_V2_ACTIONS],
+            tilde_residuals: vec![0.75f32; bt],
+            beh_corrs: vec![1.0f32; bt],
             table_batch_size: b,
             table_obs_f32: vec![0.05f32; b * TABLE_OBS_DIM],
-            table_delta_w_f32: vec![0.0f32; b * 4],
-            terminal_v_dp: vec![0.0f32; b * 4],
+            table_cond6_f32: vec![0.0f32; b * 6],
+            terminal_v5: vec![0.0f32; b * 5],
         };
         let denoms = V2GlobalDenoms::from_single_microbatch(&mb);
 
@@ -3509,9 +3504,8 @@ mod tests {
         ] {
             tr_fp32.v2_zero_grad();
             tr_bf16.v2_zero_grad();
-            let mf = tr_fp32.v2_accum_seq_microbatch(&mb, mode, denoms, 0.10, 1.0, 0.02, 1.0, 0.05);
-            let mb16 =
-                tr_bf16.v2_accum_seq_microbatch(&mb, mode, denoms, 0.10, 1.0, 0.02, 1.0, 0.05);
+            let mf = tr_fp32.v2_accum_seq_microbatch(&mb, mode, denoms, 0.003, 1.0, 0.05);
+            let mb16 = tr_bf16.v2_accum_seq_microbatch(&mb, mode, denoms, 0.003, 1.0, 0.05);
             assert!(
                 (mf.policy_loss - mb16.policy_loss).abs() < 1e-2
                     && (mf.q_oracle_loss - mb16.q_oracle_loss).abs() < 1e-2,
@@ -3554,7 +3548,7 @@ mod tests {
         let clean_obs = V2EntityObs::encode(
             &gs.kyoku,
             0,
-            RankWeights::TENHOU_SANMA,
+            V2RewardCond::TENHOU_SANMA_ORIGIN,
             V2_DEFAULT_EVAL_ALPHA,
             false,
         );
@@ -3563,7 +3557,7 @@ mod tests {
         // Poison ALL 8 dead ghost entities in 3P Sanma: `1..=7` (`2m..8m`) AND `37` (dummy 4th seat)!
         let mut poisoned_obs = clean_obs;
         for dead_ent in [1usize, 2, 3, 4, 5, 6, 7, 37] {
-            poisoned_obs.cont[dead_ent] = [999.0f32; 16];
+            poisoned_obs.cont[dead_ent] = [999.0f32; 24];
             poisoned_obs.cells[dead_ent][0] = 0;
         }
         let mut poisoned_ora = clean_ora.clone();
@@ -3582,7 +3576,7 @@ mod tests {
             &clean_obs,
             Some(&clean_ora),
             mask,
-            RankWeights::TENHOU_SANMA,
+            V2RewardCond::TENHOU_SANMA_ORIGIN,
             true,
         );
         let out_poison = cpu_eng.v2_forward_with_ring(
@@ -3590,7 +3584,7 @@ mod tests {
             &poisoned_obs,
             Some(&poisoned_ora),
             mask,
-            RankWeights::TENHOU_SANMA,
+            V2RewardCond::TENHOU_SANMA_ORIGIN,
             true,
         );
         for act in mask.iter() {
@@ -3648,7 +3642,7 @@ mod tests {
             &perm_obs,
             Some(&perm_ora),
             perm_mask,
-            RankWeights::TENHOU_SANMA,
+            V2RewardCond::TENHOU_SANMA_ORIGIN,
             true,
         );
         for act in mask.iter() {
@@ -3685,7 +3679,7 @@ mod tests {
                 &clean_obs,
                 Some(&clean_ora),
                 mask,
-                RankWeights::TENHOU_SANMA,
+                V2RewardCond::TENHOU_SANMA_ORIGIN,
                 true,
             );
             let to_p = torch_infer.v2_forward_with_ring(
@@ -3693,7 +3687,7 @@ mod tests {
                 &poisoned_obs,
                 Some(&poisoned_ora),
                 mask,
-                RankWeights::TENHOU_SANMA,
+                V2RewardCond::TENHOU_SANMA_ORIGIN,
                 true,
             );
             for act in mask.iter() {
@@ -3715,7 +3709,7 @@ mod tests {
             .unwrap();
             let pack_1 = |o: &V2EntityObs, ora: &V2OracleObs| -> V2SeqEvalMicroBatch {
                 let mut cells_i16 = Vec::with_capacity(39 * 80);
-                let mut cont_f32 = Vec::with_capacity(39 * 16);
+                let mut cont_f32 = Vec::with_capacity(39 * 24);
                 for ent in 0..39 {
                     cells_i16.extend_from_slice(&o.cells[ent]);
                     cont_f32.extend_from_slice(&o.cont[ent]);
@@ -3727,7 +3721,8 @@ mod tests {
                     cells_i16,
                     cont_f32,
                     alphas_f32: vec![V2_DEFAULT_EVAL_ALPHA],
-                    delta_w_f32: vec![0.0; 4],
+                    cond6_f32: vec![0.0; 6],
+                    reward_proj5_f32: Vec::new(),
                     legal_masks_u64: mask.0.to_vec(),
                     executed_actions: vec![mask.first_action().unwrap().index() as i64],
                     ora_sp: ora.spatial.to_vec(),
@@ -3754,8 +3749,8 @@ mod tests {
         // 1. `[HIGH-07]` Lock exact production `ModelConfig::v2_default()` parameter counts to `hyperparameters.md`:
         let w_full = JanriWeights::init(ModelConfig::v2_default(), 42);
         let w_stripped = w_full.strip_oracle_critic();
-        assert_eq!(w_full.total_parameters(), 69_839_253);
-        assert_eq!(w_stripped.total_parameters(), 48_154_545);
+        assert_eq!(w_full.total_parameters(), 69_914_616);
+        assert_eq!(w_stripped.total_parameters(), 48_167_795);
 
         // 2. `[MED-08]` `adapt_4p_to_3p_sanma` MUST zero all trained `AdaRMSNorm(Δw)` gates
         //    (`*.cond_gb.*`, `*.output_cond_gb.*`, `*.out_cond_gb.*`) to prevent 2x OOD extrapolation:
@@ -3843,7 +3838,7 @@ mod tests {
             let obs = V2EntityObs::encode(
                 &gs.kyoku,
                 0,
-                RankWeights::TENHOU,
+                V2RewardCond::TENHOU_ORIGIN,
                 V2_DEFAULT_EVAL_ALPHA,
                 false,
             );
@@ -3853,8 +3848,14 @@ mod tests {
 
             let cpu_e = InferenceEngine::new_pure_cpu(w_ora.clone());
             let mut cpu_r = cpu_e.v2_new_ring();
-            let _ =
-                cpu_e.v2_forward_with_ring(&mut cpu_r, &obs, None, m, RankWeights::TENHOU, true);
+            let _ = cpu_e.v2_forward_with_ring(
+                &mut cpu_r,
+                &obs,
+                None,
+                m,
+                V2RewardCond::TENHOU_ORIGIN,
+                true,
+            );
             assert_eq!(cpu_r.total_steps(), 1);
             assert_eq!(cpu_r.ora_total_steps(), 0);
             let cpu_desync = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3864,7 +3865,7 @@ mod tests {
                     &obs,
                     Some(&ora),
                     m,
-                    RankWeights::TENHOU,
+                    V2RewardCond::TENHOU_ORIGIN,
                     true,
                 );
             }));
@@ -3878,8 +3879,14 @@ mod tests {
                 let use_cuda = TorchEngine::cuda_is_available();
                 let th_e = InferenceEngine::from_weights(w_ora, use_cuda, false).unwrap();
                 let mut th_r = th_e.v2_new_ring();
-                let _ =
-                    th_e.v2_forward_with_ring(&mut th_r, &obs, None, m, RankWeights::TENHOU, true);
+                let _ = th_e.v2_forward_with_ring(
+                    &mut th_r,
+                    &obs,
+                    None,
+                    m,
+                    V2RewardCond::TENHOU_ORIGIN,
+                    true,
+                );
                 assert_eq!(th_r.total_steps(), 1);
                 assert_eq!(th_r.ora_total_steps(), 0);
                 let th_desync = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3889,7 +3896,7 @@ mod tests {
                         &obs,
                         Some(&ora),
                         m,
-                        RankWeights::TENHOU,
+                        V2RewardCond::TENHOU_ORIGIN,
                         true,
                     );
                 }));
@@ -3910,7 +3917,7 @@ mod tests {
             let obs = V2EntityObs::encode(
                 &game.kyoku,
                 0,
-                RankWeights::TENHOU,
+                V2RewardCond::TENHOU_ORIGIN,
                 V2_DEFAULT_EVAL_ALPHA,
                 false,
             );
@@ -3933,10 +3940,22 @@ mod tests {
             let eng_b = InferenceEngine::from_weights(w_pert.clone(), use_cuda, true).unwrap();
             let mut ra = eng_a.v2_new_ring();
             let mut rb = eng_b.v2_new_ring();
-            let oa =
-                eng_a.v2_forward_with_ring(&mut ra, &obs, None, mask, RankWeights::TENHOU, true);
-            let ob =
-                eng_b.v2_forward_with_ring(&mut rb, &obs, None, mask, RankWeights::TENHOU, true);
+            let oa = eng_a.v2_forward_with_ring(
+                &mut ra,
+                &obs,
+                None,
+                mask,
+                V2RewardCond::TENHOU_ORIGIN,
+                true,
+            );
+            let ob = eng_b.v2_forward_with_ring(
+                &mut rb,
+                &obs,
+                None,
+                mask,
+                V2RewardCond::TENHOU_ORIGIN,
+                true,
+            );
             let max_diff = (oa.policy_logits[0] - ob.policy_logits[0])
                 .abs()
                 .max((oa.policy_logits[20] - ob.policy_logits[20]).abs());
@@ -3963,7 +3982,7 @@ mod tests {
                 std::slice::from_ref(&obs),
                 None,
                 &[mask],
-                &[RankWeights::TENHOU],
+                &[V2RewardCond::TENHOU_ORIGIN],
             );
             dst_te.v2_sync_weights_from(&src_te);
             let after_sync = dst_te.v2_pool_forward_batch(
@@ -3972,7 +3991,7 @@ mod tests {
                 std::slice::from_ref(&obs),
                 None,
                 &[mask],
-                &[RankWeights::TENHOU],
+                &[V2RewardCond::TENHOU_ORIGIN],
             );
             assert!(
                 (before_sync[0].policy_logits[0] - after_sync[0].policy_logits[0]).abs() > 1e-4,
@@ -3988,7 +4007,7 @@ mod tests {
                     &[obs, obs],
                     None,
                     &[mask, mask],
-                    &[RankWeights::TENHOU, RankWeights::TENHOU],
+                    &[V2RewardCond::TENHOU_ORIGIN, V2RewardCond::TENHOU_ORIGIN],
                 );
             }));
             let err_payload =
@@ -4023,7 +4042,7 @@ mod tests {
             let obs_3p = V2EntityObs::encode(
                 &g_3p.kyoku,
                 0,
-                RankWeights::TENHOU_SANMA,
+                V2RewardCond::TENHOU_SANMA_ORIGIN,
                 V2_DEFAULT_EVAL_ALPHA,
                 false,
             );
@@ -4034,7 +4053,7 @@ mod tests {
             let _ = &mut g_3p;
 
             let mut cells_i16 = Vec::with_capacity(39 * 80);
-            let mut cont_f32 = Vec::with_capacity(39 * 16);
+            let mut cont_f32 = Vec::with_capacity(39 * 24);
             for ent in 0..39 {
                 cells_i16.extend_from_slice(&obs_3p.cells[ent]);
                 cont_f32.extend_from_slice(&obs_3p.cont[ent]);
@@ -4056,6 +4075,7 @@ mod tests {
                         }
                     }
                 }
+                let c6_3p = V2RewardCond::TENHOU_SANMA_ORIGIN.cond_in6(3).to_vec();
                 V2SeqTrainMicroBatch {
                     batch_seqs: 1,
                     max_seq_len: 1,
@@ -4063,18 +4083,18 @@ mod tests {
                     cells_i16: cells_i16.clone(),
                     cont_f32: cont_f32.clone(),
                     alphas_f32: vec![V2_DEFAULT_EVAL_ALPHA],
-                    delta_w_f32: RankWeights::TENHOU_SANMA.delta_from_tenhou().to_vec(),
+                    cond6_f32: c6_3p.clone(),
                     table_batch_size: 1,
                     table_obs_f32: vec![0.0; 48],
-                    table_delta_w_f32: RankWeights::TENHOU_SANMA.delta_from_tenhou().to_vec(),
-                    terminal_v_dp: vec![0.5, 0.0, -0.5, 0.0],
+                    table_cond6_f32: c6_3p,
+                    terminal_v5: vec![0.5, 0.0, -0.5, 0.0, 0.25],
                     legal_masks_u64: mask_3p.0.to_vec(),
                     executed_actions: vec![act_3p.index() as i64],
                     valid_frame_mask: vec![1.0],
                     actor_active_mask: vec![1.0],
-                    target_g16: vec![
-                        0.5, 0.0, -0.5, 0.0, -0.25, 0.25, 0.0, 0.0, -0.25, -0.25, 0.5, 0.0, 0.0,
-                        0.0, 0.0, 0.0,
+                    target_g20: vec![
+                        0.5, 0.0, -0.5, 0.0, 0.25, -0.25, 0.25, 0.0, 0.0, -0.1, -0.25, -0.25, 0.5,
+                        0.0, -0.15, 0.0, 0.0, 0.0, 0.0, 0.0,
                     ],
                     ora_sp: ora_3p.spatial.to_vec(),
                     ora_gl: ora_3p.global.to_vec(),
@@ -4085,13 +4105,16 @@ mod tests {
                     target_policy_probs: None,
                     old_probs: Vec::new(),
                     old_log_probs: vec![0.0],
-                    tilde_advantages: vec![0.0],
+                    tilde_q_adv684: Vec::new(),
+                    tilde_residuals: Vec::new(),
+                    beh_corrs: Vec::new(),
                 }
             };
 
             let den = V2GlobalDenoms {
                 w_active: 1.0,
-                n_valid: 1.0,
+                n_valid_critic: 1.0,
+                n_valid_pub_aux: 1.0,
                 b_table_samples: 1.0,
             };
             let mb_clean = make_mb(false);
@@ -4112,9 +4135,7 @@ mod tests {
                 &mb_clean,
                 V2TrainMode::JointSl,
                 den,
-                0.2,
-                0.02,
-                1.0,
+                0.003,
                 1.0,
                 1.0,
             );
@@ -4122,9 +4143,7 @@ mod tests {
                 &mb_poison,
                 V2TrainMode::JointSl,
                 den,
-                0.2,
-                0.02,
-                1.0,
+                0.003,
                 1.0,
                 1.0,
             );

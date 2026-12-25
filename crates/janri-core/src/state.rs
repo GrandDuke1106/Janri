@@ -118,6 +118,22 @@ pub struct SeatGameHistory {
     pub riichi_rounds: u16,
     pub win_rounds: u16,
     pub deal_in_rounds: u16,
+    #[serde(default)]
+    pub early_riichi_rounds: u16,
+    #[serde(default)]
+    pub v3_rounds: u16,
+    #[serde(default)]
+    pub vs_riichi_push_discards: u32,
+    #[serde(default)]
+    pub vs_riichi_total_discards: u32,
+    #[serde(default)]
+    pub tsumogiri_discards: u32,
+    #[serde(default)]
+    pub total_discards: u32,
+    #[serde(default)]
+    pub win_points_div100_sum: u32,
+    #[serde(default)]
+    pub v3_win_rounds: u16,
 }
 
 /// Single discard record in a player's river (`kawa`).
@@ -272,6 +288,7 @@ pub struct KyokuState {
     pub table_history: [SeatGameHistory; 4],
     pub(crate) stream_won_mask: u8,
     pub(crate) stream_dealt_in_mask: u8,
+    pub(crate) stream_win_points_div100: [u32; 4],
     pub(crate) history_recorded: bool,
     /// Private physical wall (present in self-play/search; `None` when driven by external `mjai` stream).
     wall: Option<Wall>,
@@ -357,6 +374,7 @@ impl KyokuState {
             table_history: [SeatGameHistory::default(); 4],
             stream_won_mask: 0,
             stream_dealt_in_mask: 0,
+            stream_win_points_div100: [0; 4],
             history_recorded: false,
             wall: Some(wall),
         }
@@ -409,6 +427,7 @@ impl KyokuState {
             table_history: [SeatGameHistory::default(); 4],
             stream_won_mask: 0,
             stream_dealt_in_mask: 0,
+            stream_win_points_div100: [0; 4],
             history_recorded: false,
             wall: None,
         }
@@ -498,12 +517,17 @@ impl KyokuState {
         }
         self.history_recorded = true;
 
+        let p_cnt = self.rules.active_players();
         let mut won_mask = self.stream_won_mask;
         let mut dealt_in_mask = self.stream_dealt_in_mask;
+        let mut win_pts_div100 = self.stream_win_points_div100;
         if let Some(KyokuOutcome::Hora { ref wins, .. }) = self.outcome {
-            for &(w, t, _, _) in wins {
+            win_pts_div100 = [0; 4];
+            for &(w, t, ref agari, _) in wins {
                 if w < 4 {
                     won_mask |= 1u8 << w;
+                    win_pts_div100[w as usize] = win_pts_div100[w as usize]
+                        .saturating_add((agari.hand_points.max(0) / 100) as u32);
                 }
                 if w != t && t < 4 {
                     dealt_in_mask |= 1u8 << t;
@@ -511,23 +535,105 @@ impl KyokuState {
             }
         }
 
-        for (s, h) in history
-            .iter_mut()
-            .enumerate()
-            .take(self.rules.active_players())
-        {
+        // Collect per-seat riichi declaration turn_idx for exact chronological vs-riichi push accounting.
+        let mut riichi_turn = [None::<u8>; 4];
+        for s in 0..p_cnt {
+            riichi_turn[s] = self.players[s]
+                .discards
+                .iter()
+                .find(|d| d.is_riichi_declare)
+                .map(|d| d.turn_idx);
+        }
+
+        for (s, h) in history.iter_mut().enumerate().take(p_cnt) {
             h.rounds_played = h.rounds_played.saturating_add(1);
+            h.v3_rounds = h.v3_rounds.saturating_add(1);
             if self.players[s].melds.iter().any(|m| m.kind.is_open()) {
                 h.call_rounds = h.call_rounds.saturating_add(1);
             }
             if self.players[s].is_riichi {
                 h.riichi_rounds = h.riichi_rounds.saturating_add(1);
             }
+            if (self.players[s].is_riichi || self.players[s].reach_declared)
+                && let Some(pos) = self.players[s]
+                    .discards
+                    .iter()
+                    .position(|d| d.is_riichi_declare)
+                && pos + 1 <= 6
+            {
+                h.early_riichi_rounds = h.early_riichi_rounds.saturating_add(1);
+            }
             if (won_mask & (1u8 << s)) != 0 {
                 h.win_rounds = h.win_rounds.saturating_add(1);
+                h.v3_win_rounds = h.v3_win_rounds.saturating_add(1);
+                h.win_points_div100_sum =
+                    h.win_points_div100_sum.saturating_add(win_pts_div100[s]);
             }
             if (dealt_in_mask & (1u8 << s)) != 0 {
                 h.deal_in_rounds = h.deal_in_rounds.saturating_add(1);
+            }
+
+            // Reconstruct tsumogiri & vs-riichi non-genbutsu push rates across this seat's discards.
+            for d in &self.players[s].discards {
+                h.total_discards = h.total_discards.saturating_add(1);
+                if d.tsumogiri {
+                    h.tsumogiri_discards = h.tsumogiri_discards.saturating_add(1);
+                }
+                // Only count while seat `s` has NOT yet declared riichi before `d.turn_idx`.
+                let self_already_riichi = riichi_turn[s].is_some_and(|rt| rt < d.turn_idx);
+                if !self_already_riichi && !d.is_riichi_declare {
+                    let mut any_opp_riichi = false;
+                    let mut pushed_any = false;
+                    for o in 0..p_cnt {
+                        if o == s {
+                            continue;
+                        }
+                        let Some(ort) = riichi_turn[o] else {
+                            continue;
+                        };
+                        if ort >= d.turn_idx {
+                            continue;
+                        }
+                        any_opp_riichi = true;
+                        let dt = d.tile;
+                        // Check if `dt` was already Genbutsu against opponent `o` strictly before `d.turn_idx`.
+                        let mut is_gen = self.players[o]
+                            .discards
+                            .iter()
+                            .any(|od| od.turn_idx < d.turn_idx && od.tile == dt);
+                        if !is_gen {
+                            for p in 0..p_cnt {
+                                if p == o {
+                                    continue;
+                                }
+                                if self.players[p].discards.iter().any(|pd| {
+                                    pd.turn_idx > ort && pd.turn_idx < d.turn_idx && pd.tile == dt
+                                }) {
+                                    is_gen = true;
+                                    break;
+                                }
+                                if dt.0 == 30
+                                    && self.players[p]
+                                        .kita_turns
+                                        .iter()
+                                        .any(|&kt| kt > ort && kt < d.turn_idx)
+                                {
+                                    is_gen = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !is_gen {
+                            pushed_any = true;
+                        }
+                    }
+                    if any_opp_riichi {
+                        h.vs_riichi_total_discards = h.vs_riichi_total_discards.saturating_add(1);
+                        if pushed_any {
+                            h.vs_riichi_push_discards = h.vs_riichi_push_discards.saturating_add(1);
+                        }
+                    }
+                }
             }
         }
     }
@@ -704,7 +810,8 @@ impl KyokuState {
                     // Reach declaration check
                     if p.is_menzen()
                         && self.live_remaining >= p_u8
-                        && self.scores[seat as usize] >= 1000
+                        && (self.rules.allow_riichi_below_1000
+                            || self.scores[seat as usize] >= 1000)
                     {
                         let mut c_copy = p.hand.counts;
                         if tenpai_discards_mask_for_players(

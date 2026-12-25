@@ -19,7 +19,7 @@ pub use replay::{
     collect_phoenix_hanchan_files_for_players, open_mjai_reader, parse_tenhou_filename,
     verify_mjai_stream, verify_tenhou_directory, verify_tenhou_directory_with_rules,
 };
-pub use ruleset::{MultiRonPolicy, RankWeights, RulesetConfig, TieBreakPolicy};
+pub use ruleset::{MultiRonPolicy, RankWeights, RulesetConfig, TieBreakPolicy, V2RewardCond};
 pub use state::{
     DiscardRecord, DrawReason, GameState, KyokuOutcome, KyokuState, MAX_PUBLIC_EVENTS,
     NUM_PUBLIC_EVENT_KINDS, PlayerState, PublicAtomicEvent, PublicEventKind, SeatGameHistory,

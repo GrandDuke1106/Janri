@@ -684,10 +684,31 @@ impl KyokuState {
             } => {
                 // If an opponent Ron'd a Riichi declaration tile, `ReachAccepted` never fired so no 1000 stick was paid!
                 self.pending_reach_actor = Option::None;
+                let prev_won_mask = self.stream_won_mask;
+                let prev_scores = self.scores;
                 if *actor < p_u8 {
                     self.stream_won_mask |= 1u8 << *actor;
                     if *actor != *target && *target < p_u8 {
                         self.stream_dealt_in_mask |= 1u8 << *target;
+                    }
+                    // Extract pure Hora hand points (excluding kyotaku and honba) BEFORE clearing `self.kyotaku = 0`.
+                    let raw_delta = if let Some(d) = deltas {
+                        Some(d[*actor as usize])
+                    } else {
+                        scores.map(|sc| sc[*actor as usize] - prev_scores[*actor as usize])
+                    };
+                    if let Some(dv) = raw_delta {
+                        let kyotaku_pts = (self.kyotaku as i32) * 1000;
+                        let is_first_win = prev_won_mask == 0;
+                        let honba_pts = if is_first_win || !self.rules.double_ron_honba_atamahane {
+                            (self.honba as i32) * self.rules.honba_points
+                        } else {
+                            0
+                        };
+                        let pure_pts = (dv - kyotaku_pts - honba_pts).max(0);
+                        self.stream_win_points_div100[*actor as usize] =
+                            self.stream_win_points_div100[*actor as usize]
+                                .saturating_add((pure_pts / 100) as u32);
                     }
                 }
                 if let Some(sc) = scores {

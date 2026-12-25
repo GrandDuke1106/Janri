@@ -7,9 +7,15 @@
 //! - Zero suit indices (`0/1/2`) are ever encoded in the 4 seat entities (`34..38`) or global register (`38`).
 //! - Each seat's flush / suit-meld tendency is projected onto the `0..27` tile entity rows (`slots 72..76`).
 
-use crate::defense::{compute_genbutsu_mask, compute_kabe_barriers, compute_suji_scores};
+use crate::defense::{
+    compute_genbutsu_mask, compute_kabe_barriers, compute_last_tedashi_proximity,
+    compute_matagi_ura_suji_danger, compute_suji_scores,
+};
 use crate::symmetry::permute_tile34;
-use janri_core::{DecisionPhase, KyokuState, RankWeights, RulesetConfig, TieBreakPolicy};
+use janri_core::{
+    DecisionPhase, KyokuState, MultiRonPolicy, RulesetConfig, TieBreakPolicy,
+    V2RewardCond,
+};
 use janri_shanten::{
     MeldKind, NUM_DISTANCE_FAMILIES, PrivateDistanceResult, Tile34,
     compute_private_distances_public_capped,
@@ -24,7 +30,7 @@ pub const V2_TILE_SLOTS: usize = 76;
 pub const V2_SEAT_SLOTS: usize = 45;
 pub const V2_REG_SLOTS: usize = 18;
 pub const V2_MAX_SLOTS: usize = 76;
-pub const V2_CONT_DIM: usize = 16;
+pub const V2_CONT_DIM: usize = 24;
 
 pub const V2_ABSENT_CELL: i16 = -1;
 
@@ -290,14 +296,14 @@ impl V2EntityObs {
     pub fn encode(
         kyoku: &KyokuState,
         viewer_seat: u8,
-        rank_weights: RankWeights,
+        cond: V2RewardCond,
         alpha: f32,
         awaiting_daiminkan_noop: bool,
     ) -> Self {
         Self::encode_with_dp(
             kyoku,
             viewer_seat,
-            rank_weights,
+            cond,
             alpha,
             awaiting_daiminkan_noop,
             None,
@@ -308,7 +314,7 @@ impl V2EntityObs {
     pub fn encode_with_dp(
         kyoku: &KyokuState,
         viewer_seat: u8,
-        rank_weights: RankWeights,
+        cond: V2RewardCond,
         alpha: f32,
         awaiting_daiminkan_noop: bool,
         precomputed_dist: Option<&PrivateDistanceResult>,
@@ -317,7 +323,7 @@ impl V2EntityObs {
         encode_v2_entity_obs_with_dp_into(
             kyoku,
             viewer_seat,
-            rank_weights,
+            cond,
             alpha,
             awaiting_daiminkan_noop,
             precomputed_dist,
@@ -412,7 +418,7 @@ pub fn compute_public_dead_counts(kyoku: &KyokuState) -> [u8; 34] {
 pub fn encode_v2_entity_obs_into(
     kyoku: &KyokuState,
     viewer_u8: u8,
-    rank_weights: RankWeights,
+    cond: V2RewardCond,
     alpha: f32,
     awaiting_daiminkan_noop: bool,
     out: &mut V2EntityObs,
@@ -420,7 +426,7 @@ pub fn encode_v2_entity_obs_into(
     encode_v2_entity_obs_with_dp_into(
         kyoku,
         viewer_u8,
-        rank_weights,
+        cond,
         alpha,
         awaiting_daiminkan_noop,
         None,
@@ -434,12 +440,13 @@ pub fn encode_v2_entity_obs_into(
 pub fn encode_v2_entity_obs_with_dp_into(
     kyoku: &KyokuState,
     viewer_u8: u8,
-    rank_weights: RankWeights,
+    cond: V2RewardCond,
     alpha: f32,
     awaiting_daiminkan_noop: bool,
     precomputed_dist: Option<&PrivateDistanceResult>,
     out: &mut V2EntityObs,
 ) {
+    let rank_weights = cond.rank_weights;
     out.cells = [[V2_ABSENT_CELL; V2_MAX_SLOTS]; V2_NUM_ENTITIES];
     out.cont = [[0.0f32; V2_CONT_DIM]; V2_NUM_ENTITIES];
     let safe_alpha = alpha.clamp(1e-5, 1.0);
@@ -774,8 +781,9 @@ pub fn encode_v2_entity_obs_with_dp_into(
 
     for s in 0..p_cnt {
         let pl = &kyoku.players[s];
-        seat_nagashi_possible[s] =
-            !pl.any_discard_called && pl.discards.iter().all(|d| d.tile.is_terminal_or_honor());
+        seat_nagashi_possible[s] = kyoku.rules.nagashi_mangan
+            && !pl.any_discard_called
+            && pl.discards.iter().all(|d| d.tile.is_terminal_or_honor());
 
         let mut m_counts = [0i32; 34];
         let mut m_red = 0i32;
@@ -885,13 +893,143 @@ pub fn encode_v2_entity_obs_with_dp_into(
 
     let mut opp_genbutsu = [0u64; 3];
     let mut opp_suji = [[0.0f32; 34]; 3];
+    let mut opp_matagi_ura = [[0.0f32; 34]; 3];
+    let mut opp_prox = [[0.0f32; 34]; 3];
     for r in 1..p_cnt {
         let s = rel_seat(r);
         let gm = compute_genbutsu_mask(kyoku, s as u8);
         opp_genbutsu[r - 1] = gm;
         opp_suji[r - 1] = compute_suji_scores(gm);
+        opp_matagi_ura[r - 1] =
+            compute_matagi_ura_suji_danger(kyoku, s as u8, gm, &visible_all);
+        opp_prox[r - 1] = compute_last_tedashi_proximity(kyoku, s as u8, gm);
     }
     let (kabe_nc, kabe_oc) = compute_kabe_barriers(&visible_all);
+
+    // Precompute places, tie-split weights, and reversal table BEFORE tile continuous features (`tc[22..24]`).
+    let mut places = [0i32; 4];
+    let mut tie_mean_w = [0.0f32; 4];
+    match kyoku.rules.tie_break {
+        TieBreakPolicy::InitialSeatOrder => {
+            for s in 0..p_cnt {
+                let mut p = 0i32;
+                for o in 0..p_cnt {
+                    if kyoku.scores[o] > kyoku.scores[s]
+                        || (kyoku.scores[o] == kyoku.scores[s] && init_wind(o) < init_wind(s))
+                    {
+                        p += 1;
+                    }
+                }
+                places[s] = p;
+                tie_mean_w[s] = rank_weights.0[p as usize];
+            }
+        }
+        TieBreakPolicy::SplitRankWeights => {
+            for s in 0..p_cnt {
+                let mut higher = 0usize;
+                let mut equal = 0usize;
+                for o in 0..p_cnt {
+                    if kyoku.scores[o] > kyoku.scores[s] {
+                        higher += 1;
+                    } else if kyoku.scores[o] == kyoku.scores[s] {
+                        equal += 1;
+                    }
+                }
+                places[s] = higher as i32;
+                let sum_w: f32 = (higher..(higher + equal))
+                    .map(|r| rank_weights.0[r])
+                    .sum();
+                tie_mean_w[s] = sum_w / (equal.max(1) as f32);
+            }
+        }
+    }
+    let rev_cls = compute_reversal_classes_for_rules(
+        &kyoku.scores,
+        kyoku.oya,
+        kyoku.kyoku_idx,
+        kyoku.honba,
+        kyoku.kyotaku,
+        &kyoku.rules,
+    );
+
+    // Precompute viewer baseline dora/aka/kita and minimum required reversal tier for `tc[22..24]`.
+    let viewer_can_riichi = (kyoku.rules.allow_riichi_below_1000 || kyoku.scores[viewer] >= 1000)
+        && vs.is_menzen()
+        && !vs.is_riichi
+        && !vs.reach_declared
+        && kyoku.live_remaining >= p_u8;
+    let viewer_has_riichi = vs.is_riichi || vs.reach_declared;
+    let viewer_menzen = vs.is_menzen();
+    let mut viewer_total_dora = seat_m_dora[viewer];
+    for tt in 0..34 {
+        viewer_total_dora += (vs.hand.counts[tt] as i32) * dora_mult[tt];
+    }
+    for suit in 0..3 {
+        if vs.hand.aka[suit] {
+            viewer_total_dora += 1;
+        }
+    }
+
+    let is_split_tie = kyoku.rules.tie_break == TieBreakPolicy::SplitRankWeights;
+    let mut has_higher_or_tied_opp = false;
+    let mut min_req_tier = i32::MAX;
+    for o in 0..p_cnt {
+        if o == viewer {
+            continue;
+        }
+        let needs_pass = kyoku.scores[o] > kyoku.scores[viewer]
+            || (is_split_tie && kyoku.scores[o] == kyoku.scores[viewer]);
+        if needs_pass {
+            has_higher_or_tied_opp = true;
+            let rel_o = (o + p_cnt - viewer) % p_cnt;
+            let routes = rev_cls[viewer][rel_o - 1];
+            for &cls in &routes {
+                if cls > 0 {
+                    min_req_tier = min_req_tier.min(cls as i32);
+                } else if cls == 0 {
+                    min_req_tier = min_req_tier.min(1);
+                }
+            }
+        }
+    }
+
+    let base_points_for_han = |han: i32, fu: i32| -> i32 {
+        if han <= 0 {
+            return 0;
+        }
+        if han >= 13 && kyoku.rules.scoring.kazoe_yakuman {
+            8000
+        } else if han >= 11 {
+            6000
+        } else if han >= 8 {
+            4000
+        } else if han >= 6 {
+            3000
+        } else if han >= 5 {
+            2000
+        } else {
+            let bp = fu * (1 << (2 + han));
+            if bp >= 2000
+                || (kyoku.rules.scoring.kiriage_mangan
+                    && ((han == 4 && fu == 30) || (han == 3 && fu == 60)))
+            {
+                2000
+            } else {
+                bp
+            }
+        }
+    };
+    let tier_1based_from_bp = |bp: i32| -> i32 {
+        if bp <= 0 {
+            return 0;
+        }
+        for (idx, &tbp) in REVERSAL_BASE_POINTS.iter().enumerate() {
+            if bp <= tbp {
+                return (1 + idx) as i32;
+            }
+        }
+        15
+    };
 
     #[inline(always)]
     fn write_cell(
@@ -1074,7 +1212,7 @@ pub fn encode_v2_entity_obs_with_dp_into(
         }
         debug_assert_eq!(col, V2_TILE_SLOTS);
 
-        // Tile continuous features `[0..16]`:
+        // Tile continuous features `[0..24]`:
         let tc = &mut out.cont[t];
         for r in 0..3 {
             tc[r] = if ((opp_genbutsu[r] >> t) & 1) != 0 {
@@ -1090,29 +1228,108 @@ pub fn encode_v2_entity_obs_with_dp_into(
             tc[8 + rel] = short_rec[rel_seat(rel)][t];
             tc[12 + rel] = long_rec[rel_seat(rel)][t];
         }
+        for r in 0..3 {
+            tc[16 + r] = opp_matagi_ura[r][t];
+            tc[19 + r] = opp_prox[r][t];
+        }
+        if disc_ok {
+            let aka_lost =
+                i32::from(t < 27 && t % 9 == 4 && vs.hand.aka[t / 9] && vs.hand.counts[t] == 1);
+            let rem_dora = (viewer_total_dora - dora_mult[t] - aka_lost).max(0);
+            let mut best_dist = i32::MAX;
+            let mut best_bp = 0i32;
+            for f in 0..NUM_DISTANCE_FAMILIES {
+                let cat = dist.tile_struct[t][f];
+                if cat < 0 || cat >= 18 {
+                    continue;
+                }
+                let rem_draws = (cat % 9) as i32;
+                let (family_yaku_han, family_fu, is_yakuman) = match f {
+                    0 => {
+                        if viewer_has_riichi || viewer_can_riichi {
+                            (1, 30, false)
+                        } else {
+                            continue;
+                        }
+                    }
+                    1 => {
+                        if viewer_menzen {
+                            (2, 25, false)
+                        } else {
+                            continue;
+                        }
+                    }
+                    2 => {
+                        if viewer_menzen || kyoku.rules.scoring.allow_kuitan {
+                            (1, 30, false)
+                        } else {
+                            continue;
+                        }
+                    }
+                    3 => (1, 30, false),
+                    4 => {
+                        if viewer_menzen {
+                            (1, 20, false)
+                        } else {
+                            continue;
+                        }
+                    }
+                    5 => (if viewer_menzen { 3 } else { 2 }, 30, false),
+                    6 => (if viewer_menzen { 6 } else { 5 }, 30, false),
+                    7 => (2, 30, false),
+                    8 => (if viewer_menzen { 2 } else { 1 }, 30, false),
+                    9 => (if viewer_menzen { 2 } else { 1 }, 30, false),
+                    10 => (if viewer_menzen { 2 } else { 1 }, 30, false),
+                    11 => (2, 30, false),
+                    12 => {
+                        if viewer_menzen {
+                            (1, 30, false)
+                        } else {
+                            continue;
+                        }
+                    }
+                    13 => (2, 30, false),
+                    14 => (2, 30, false),
+                    15 => (13, 30, true),
+                    _ => continue,
+                };
+                let bp = if is_yakuman {
+                    8000
+                } else {
+                    let riichi_bonus = if f != 0 && (viewer_has_riichi || viewer_can_riichi) {
+                        1
+                    } else {
+                        0
+                    };
+                    base_points_for_han(family_yaku_han + riichi_bonus + rem_dora, family_fu)
+                };
+                if rem_draws < best_dist || (rem_draws == best_dist && bp > best_bp) {
+                    best_dist = rem_draws;
+                    best_bp = bp;
+                }
+            }
+            let tier_1based = tier_1based_from_bp(best_bp);
+            tc[22] = (tier_1based as f32) / 15.0;
+            tc[23] = if tier_1based == 0 {
+                0.0
+            } else if !has_higher_or_tied_opp {
+                1.0
+            } else if min_req_tier == i32::MAX {
+                0.0
+            } else if tier_1based >= min_req_tier {
+                1.0
+            } else if tier_1based + 1 == min_req_tier {
+                0.5
+            } else {
+                0.0
+            };
+        } else {
+            tc[22] = 0.0;
+            tc[23] = 0.0;
+        }
     }
 
-    // 7. Places, Reversal Table, and Seat Entities `34..38` (in 3P, `entity 37` remains all `-1` / `0.0`).
-    let mut places = [0i32; 4];
-    for s in 0..p_cnt {
-        let mut p = 0i32;
-        for o in 0..p_cnt {
-            if kyoku.scores[o] > kyoku.scores[s]
-                || (kyoku.scores[o] == kyoku.scores[s] && init_wind(o) < init_wind(s))
-            {
-                p += 1;
-            }
-        }
-        places[s] = p;
-    }
-    let rev_cls = compute_reversal_classes_for_rules(
-        &kyoku.scores,
-        kyoku.oya,
-        kyoku.kyoku_idx,
-        kyoku.honba,
-        kyoku.kyotaku,
-        &kyoku.rules,
-    );
+    // 7. Seat Entities `34..38` (in 3P, `entity 37` remains all `-1` / `0.0`).
 
     let fur_kind = if perm_fur {
         3
@@ -1141,9 +1358,8 @@ pub fn encode_v2_entity_obs_with_dp_into(
         }
     }
 
-    let rms_w = rank_weights
-        .rms_for_players(kyoku.rules.num_players)
-        .max(0.25);
+    let rms_w = cond.rms_rank(kyoku.rules.num_players);
+    let rms_total = cond.rms_total(kyoku.rules.num_players);
     let viewer_score = kyoku.scores[viewer] as f32;
     let ret_score = kyoku.rules.return_score as f32;
     let start_center = if is_sanma {
@@ -1179,7 +1395,7 @@ pub fn encode_v2_entity_obs_with_dp_into(
             0
         };
         w(r_state);
-        let r_elig = kyoku.scores[s] >= 1000
+        let r_elig = (kyoku.rules.allow_riichi_below_1000 || kyoku.scores[s] >= 1000)
             && pl.is_menzen()
             && !pl.is_riichi
             && !pl.reach_declared
@@ -1262,8 +1478,25 @@ pub fn encode_v2_entity_obs_with_dp_into(
         sc_out[11] = riichi_rate;
         sc_out[12] = win_rate;
         sc_out[13] = deal_in_rate;
-        sc_out[14] = rank_weights.0[places[s] as usize] / rms_w;
+        sc_out[14] = tie_mean_w[s] / rms_w;
         sc_out[15] = if pl.is_riichi { 1.0 } else { 0.0 };
+        sc_out[16] = tie_mean_w[s] / rms_total;
+        sc_out[17] = cond.point_bonus_per_10k * (sc - start_center) / (10_000.0 * rms_total);
+        sc_out[18] = ((hist.early_riichi_rounds as f32) + 4.0 * 0.09)
+            / ((hist.v3_rounds as f32) + 4.0)
+            - 0.09;
+        sc_out[19] = ((hist.vs_riichi_push_discards as f32) + 16.0 * 0.25)
+            / ((hist.vs_riichi_total_discards as f32) + 16.0)
+            - 0.25;
+        sc_out[20] = ((hist.tsumogiri_discards as f32) + 24.0 * 0.62)
+            / ((hist.total_discards as f32) + 24.0)
+            - 0.62;
+        sc_out[21] = (((hist.win_points_div100_sum as f32) + 2.0 * 62.0)
+            / ((hist.v3_win_rounds as f32) + 2.0)
+            - 62.0)
+            / 120.0;
+        sc_out[22] = if is_split_tie { 1.0 } else { 0.0 };
+        sc_out[23] = 0.0;
     }
 
     // 8. Global Register Entity `38` (`18` discrete slots + `16` continuous floats).
@@ -1321,10 +1554,13 @@ pub fn encode_v2_entity_obs_with_dp_into(
     let dw = rank_weights.delta_from_tenhou();
     let rc = &mut out.cont[V2_REG_ENTITY];
     for r in 0..4 {
-        rc[r] = rank_weights.0[r] / rms_w;
-        rc[4 + r] = dw[r];
+        rc[r] = rank_weights.0[r] / rms_total;
     }
-    rc[8] = rms_w;
+    rc[4] = dw[0];
+    rc[5] = dw[1];
+    rc[6] = dw[2];
+    rc[7] = cond.tilde_kappa(kyoku.rules.num_players);
+    rc[8] = rms_total - 3.5_f32.sqrt();
     rc[9] = (kyoku.live_remaining as f32) / if is_sanma { 55.0 } else { 70.0 };
     rc[10] = (kyoku.honba as f32) / 5.0;
     rc[11] = (kyoku.kyotaku as f32) / 4.0;
@@ -1336,6 +1572,14 @@ pub fn encode_v2_entity_obs_with_dp_into(
     } else {
         1.0
     };
+    rc[16] = f32::from(!kyoku.rules.west_extension);
+    rc[17] = f32::from(!kyoku.rules.agariyame);
+    rc[18] = f32::from(!kyoku.rules.tenpaiyame);
+    rc[19] = f32::from(!kyoku.rules.nagashi_mangan);
+    rc[20] = f32::from(!kyoku.rules.abortive_draws);
+    rc[21] = f32::from(kyoku.rules.multi_ron == MultiRonPolicy::Atamahane);
+    rc[22] = f32::from(kyoku.rules.scoring.kiriage_mangan);
+    rc[23] = f32::from(!kyoku.rules.scoring.kazoe_yakuman);
 }
 
 /// Permute a [`V2EntityObs`] under an `$S_3$` suit permutation `suit_perm` (`new_suit = suit_perm[old_suit]`).
@@ -1463,6 +1707,7 @@ mod tests {
                 riichi_rounds: 1,
                 win_rounds: 1,
                 deal_in_rounds: 2,
+                ..Default::default()
             },
             SeatGameHistory {
                 rounds_played: 6,
@@ -1470,6 +1715,7 @@ mod tests {
                 riichi_rounds: 0,
                 win_rounds: 3,
                 deal_in_rounds: 0,
+                ..Default::default()
             },
             SeatGameHistory {
                 rounds_played: 6,
@@ -1477,6 +1723,7 @@ mod tests {
                 riichi_rounds: 2,
                 win_rounds: 2,
                 deal_in_rounds: 1,
+                ..Default::default()
             },
             SeatGameHistory::default(),
         ];
@@ -1515,9 +1762,9 @@ mod tests {
         ks_b.table_history = hist;
         ks_b.phase = DecisionPhase::SelfTurn { actor: 0 };
 
-        let rw = RankWeights::M_LEAGUE;
-        let obs_a = V2EntityObs::encode(&ks_a, 0, rw, 0.012, false);
-        let obs_b = V2EntityObs::encode(&ks_b, 0, rw, 0.012, false);
+        let cond = V2RewardCond::from_rules(&ks_a.rules);
+        let obs_a = V2EntityObs::encode(&ks_a, 0, cond, 0.012, false);
+        let obs_b = V2EntityObs::encode(&ks_b, 0, cond, 0.012, false);
         let perm_a = permute_v2_entity_obs(&obs_a, perm);
 
         assert_eq!(
@@ -1526,7 +1773,7 @@ mod tests {
         );
         assert_eq!(
             perm_a.cont, obs_b.cont,
-            "All 39x16 continuous entity features must commute 100% with S_3!"
+            "All 39x24 continuous entity features must commute 100% with S_3!"
         );
 
         // Verify negative score `-4800` vs `-1200` is NOT clamped to 0:

@@ -34,9 +34,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Precompute exact global denominators `(W_active, N_valid, B_table_samples)` across a slice of
-/// [`V2SeqTrainMicroBatch`]es on CPU so micro-batch splitting of arbitrary lengths produces
-/// bit-equivalent gradients and un-skewed metrics (`Section 2.4.1`).
+/// Precompute exact global denominators `(W_active, N_valid_critic, N_valid_pub_aux, B_table_samples)`
+/// across a slice of [`V2SeqTrainMicroBatch`]es on CPU so micro-batch splitting of arbitrary lengths
+/// produces bit-equivalent gradients and un-skewed metrics (`Section 2.4.1`).
 pub fn compute_v2_microbatches_global_denoms(mbs: &[V2SeqTrainMicroBatch]) -> V2GlobalDenoms {
     let mut w_active = 0.0f64;
     let mut n_valid = 0.0f64;
@@ -52,14 +52,15 @@ pub fn compute_v2_microbatches_global_denoms(mbs: &[V2SeqTrainMicroBatch]) -> V2
     }
     V2GlobalDenoms {
         w_active: (w_active as f32).max(1e-6),
-        n_valid: (n_valid as f32).max(1.0),
+        n_valid_critic: (n_valid as f32).max(1.0),
+        n_valid_pub_aux: (n_valid as f32).max(1.0),
         b_table_samples: (b_table.max(1)) as f32,
     }
 }
 
 /// Pack a slice of [`SampledV2SlKyoku`] sequences into a zero-`[BT, 684]`-allocation Sparse Human
-/// Sequence SL [`V2SeqTrainMicroBatch`] (`actor_active_mask[i] = w_sl`, whole-table `[4_rel, 4_rank]`
-/// `target_g16` rotated via `% P`, and `72`-channel capacity-aware `V2OracleObs`).
+/// Sequence SL [`V2SeqTrainMicroBatch`] (`actor_active_mask[i] = w_sl`, whole-table `[4_rel, 5]`
+/// `target_g20` rotated via `% P`, and `72`-channel capacity-aware `V2OracleObs`).
 pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMicroBatch {
     let b = items.len();
     let t_max = items
@@ -77,9 +78,9 @@ pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMi
     let mut cells_i16 = vec![V2_ABSENT_CELL; bt * cells_stride];
     let mut cont_f32 = vec![0.0f32; bt * cont_stride];
     let mut alphas_f32 = vec![0.003f32; bt];
-    let mut delta_w_f32 = vec![0.0f32; b * 4];
+    let mut cond6_f32 = vec![0.0f32; b * 6];
     let mut table_obs_f32 = vec![0.0f32; b * TABLE_OBS_DIM];
-    let mut terminal_v_dp = vec![0.0f32; b * 4];
+    let mut terminal_v5 = vec![0.0f32; b * 5];
     let mut legal_masks_u64 = vec![0u64; bt * 11];
     for i in 0..bt {
         legal_masks_u64[i * 11 + 10] = 1u64 << (683 - 640); // NOOP fallback on padded frames
@@ -87,7 +88,7 @@ pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMi
     let mut executed_actions = vec![(NUM_V2_ACTIONS - 1) as i64; bt];
     let mut valid_frame_mask = vec![0.0f32; bt];
     let mut actor_active_mask = vec![0.0f32; bt];
-    let mut target_g16 = vec![0.0f32; bt * 16];
+    let mut target_g20 = vec![0.0f32; bt * 20];
     let mut ora_sp = vec![0.0f32; bt * V2_ORACLE_SPATIAL_FLOATS];
     let mut ora_gl = vec![0.0f32; bt * V2_ORACLE_GLOBAL_DIM];
     let mut aux_wait_targets = vec![0.0f32; bt * aux_stride];
@@ -99,16 +100,22 @@ pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMi
         let ky = &item.record;
         let w_sl = item.w_sl.max(0.0);
         let slen = ky.frames.len().min(t_max);
+        let p_u8 = if ky.frames.first().is_some_and(|fr| fr.obs.cont[37][1] == 0.0 && fr.obs.cont[37][0] == 0.0) && ky.rank_weights.0[3] == 0.0 && ky.terminal_g20_rel[3] == [0.0; 5] {
+            3u8
+        } else {
+            4u8
+        };
+        let c6 = ky.cond.cond_in6(p_u8);
         seq_lens[bi] = slen as i32;
-        delta_w_f32[bi * 4..(bi + 1) * 4].copy_from_slice(&ky.rank_weights.delta_from_tenhou());
+        cond6_f32[bi * 6..(bi + 1) * 6].copy_from_slice(&c6);
         table_obs_f32[bi * TABLE_OBS_DIM..(bi + 1) * TABLE_OBS_DIM]
             .copy_from_slice(&ky.start_table_obs);
-        terminal_v_dp[bi * 4..(bi + 1) * 4].copy_from_slice(&ky.terminal_v_dp);
+        terminal_v5[bi * 5..(bi + 1) * 5].copy_from_slice(&ky.terminal_v5);
         ending_targets[bi] = ky.ending_class as i64;
 
-        let mut flat_g16 = [0.0f32; 16];
+        let mut flat_g20 = [0.0f32; 20];
         for rel in 0..4 {
-            flat_g16[rel * 4..(rel + 1) * 4].copy_from_slice(&ky.terminal_g16_rel[rel]);
+            flat_g20[rel * 5..(rel + 1) * 5].copy_from_slice(&ky.terminal_g20_rel[rel]);
         }
 
         for ti in 0..slen {
@@ -125,7 +132,7 @@ pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMi
             executed_actions[idx] = fr.executed_action.index() as i64;
             valid_frame_mask[idx] = 1.0;
             actor_active_mask[idx] = if fr.is_actor_inactive() { 0.0 } else { w_sl };
-            target_g16[idx * 16..(idx + 1) * 16].copy_from_slice(&flat_g16);
+            target_g20[idx * 20..(idx + 1) * 20].copy_from_slice(&flat_g20);
 
             if let Some(ref ora) = fr.ora_obs {
                 ora_sp[idx * V2_ORACLE_SPATIAL_FLOATS..(idx + 1) * V2_ORACLE_SPATIAL_FLOATS]
@@ -145,7 +152,7 @@ pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMi
         }
     }
 
-    let table_delta_w_f32 = delta_w_f32.clone();
+    let table_cond6_f32 = cond6_f32.clone();
     V2SeqTrainMicroBatch {
         batch_seqs: b,
         max_seq_len: t_max,
@@ -153,16 +160,12 @@ pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMi
         cells_i16,
         cont_f32,
         alphas_f32,
-        delta_w_f32,
-        table_batch_size: b,
-        table_obs_f32,
-        table_delta_w_f32,
-        terminal_v_dp,
+        cond6_f32,
         legal_masks_u64,
         executed_actions,
         valid_frame_mask,
         actor_active_mask,
-        target_g16,
+        target_g20,
         ora_sp,
         ora_gl,
         aux_wait_targets,
@@ -172,7 +175,13 @@ pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMi
         target_policy_probs: None,
         old_probs: Vec::new(),
         old_log_probs: Vec::new(),
-        tilde_advantages: Vec::new(),
+        tilde_q_adv684: Vec::new(),
+        tilde_residuals: Vec::new(),
+        beh_corrs: Vec::new(),
+        table_batch_size: b,
+        table_obs_f32,
+        table_cond6_f32,
+        terminal_v5,
     }
 }
 
@@ -686,9 +695,7 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
                     mb,
                     V2TrainMode::JointSl,
                     step_denoms,
-                    0.10,
-                    1.0,
-                    0.02,
+                    0.003,
                     cfg.q_loss_coef,
                     cfg.aux_loss_coef,
                 ));
@@ -709,9 +716,7 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
                                     mb,
                                     V2TrainMode::JointSl,
                                     step_denoms,
-                                    0.10,
-                                    1.0,
-                                    0.02,
+                                    0.003,
                                     q_coef,
                                     a_coef,
                                 ));

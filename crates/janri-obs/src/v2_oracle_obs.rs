@@ -319,7 +319,7 @@ mod tests {
     use super::*;
     use crate::symmetry::{S2_SANMA_PERMUTATIONS, S3_SUIT_PERMUTATIONS, permute_tile34};
     use crate::v2_obs::V2EntityObs;
-    use janri_core::{DiscardRecord, GameState, PlayerState, RankWeights, RulesetConfig, meld};
+    use janri_core::{DiscardRecord, GameState, PlayerState, RulesetConfig, meld};
     use janri_shanten::{DISTANCE_ABSENT, MeldKind, Tile34};
 
     #[test]
@@ -398,11 +398,11 @@ mod tests {
             )
         });
         for s in 0..4u8 {
-            let e_standalone = V2EntityObs::encode(&ks, s, RankWeights::TENHOU, 0.003, false);
+            let e_standalone = V2EntityObs::encode(&ks, s, janri_core::V2RewardCond::TENHOU_ORIGIN, 0.003, false);
             let e_shared = V2EntityObs::encode_with_dp(
                 &ks,
                 s,
-                RankWeights::TENHOU,
+                janri_core::V2RewardCond::TENHOU_ORIGIN,
                 0.003,
                 false,
                 Some(&dists[s as usize]),

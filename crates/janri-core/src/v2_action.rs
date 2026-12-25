@@ -643,7 +643,7 @@ impl KyokuState {
                     && !p.is_riichi
                     && !p.reach_declared
                     && p.is_menzen()
-                    && self.scores[seat as usize] >= 1000
+                    && (self.rules.allow_riichi_below_1000 || self.scores[seat as usize] >= 1000)
                     && self.live_remaining >= p_u8;
 
                 // 3. Discards (Tedashi / Tsumogiri, Ordinary / Red) + Atomic Riichi Discards

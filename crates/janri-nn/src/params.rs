@@ -10,6 +10,69 @@ use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use std::collections::BTreeMap;
 
+/// Legacy `v2_arch_version = 2` continuous feature width (auto-upgraded to `V2_CONT_DIM = 24`).
+pub const V2_LEGACY_CONT_DIM: usize = 16;
+
+/// Static closed table of `87` `(dst, src)` cell-embedding clone pairs for `v2 -> v3` upgrade.
+/// Strictly disjoint from `V3_CELL_ZERO_IDS`, no `src` in `dst`, and strictly excludes 4P active
+/// `cat 0` kita tokens `595, 604, 613, 622`.
+pub const V3_CELL_CLONE_PAIRS: &[(usize, usize)] = &[
+    // 1. Rule & phase switches (5)
+    (1275, 1274), // REG slot 0: North round wind <- West
+    (1346, 1342), // REG slot 8: ReachDiscard <- Turn
+    (1357, 1356), // REG slot 12: east_only=1 <- east_only=0
+    (1358, 1359), // REG slot 13: bust_ends_game=0 <- bust_ends_game=1
+    (1361, 1360), // REG slot 14: is_split_tie=1 <- is_split_tie=0
+    // 2. Extreme count tails (25)
+    (1293, 1292), (1294, 1292), (1295, 1292),
+    (1305, 1304), (1306, 1304), (1307, 1304), (1308, 1304),
+    (1309, 1304), (1310, 1304), (1311, 1304),
+    (765, 764),
+    (774, 773),
+    (791, 790),
+    (805, 804), (806, 804), (807, 804), (808, 804), (809, 804), (810, 804),
+    (811, 804), (812, 804), (813, 804), (814, 804), (815, 804),
+    (659, 658),
+    // 3. Rare 4th-meld red-kan & tedashi[0] cat 8 (9)
+    (373, 368), (374, 369), (417, 412), (418, 413),
+    (461, 456), (462, 457), (505, 500), (506, 501),
+    (515, 514),
+    // 4. Rare called_away combinations in TILE slots 68..71 (16)
+    (680, 679), (681, 679), (684, 683), (685, 683),
+    (689, 688), (690, 688), (693, 692), (694, 692),
+    (698, 697), (699, 697), (702, 701), (703, 701),
+    (707, 706), (708, 706), (711, 710), (712, 710),
+    // 5. Sanma kita_count slots 53..56 (32; strictly excludes 4P active cat 0 IDs 595, 604, 613, 622!)
+    (596, 595), (597, 595), (598, 595), (599, 595), (600, 595), (601, 595), (602, 595), (603, 595),
+    (605, 604), (606, 604), (607, 604), (608, 604), (609, 604), (610, 604), (611, 604), (612, 604),
+    (614, 613), (615, 613), (616, 613), (617, 613), (618, 613), (619, 613), (620, 613), (621, 613),
+    (623, 622), (624, 622), (625, 622), (626, 622), (627, 622), (628, 622), (629, 622), (630, 622),
+];
+
+/// Static closed table of `69` structurally unreachable / post-game dead cell-embedding IDs zeroed in `v2 -> v3`.
+pub const V3_CELL_ZERO_IDS: &[usize] = &[
+    // TILE slots 2..17 cat 9: 11 + 19*f + 9 for f in 0..16 (16)
+    20, 39, 58, 77, 96, 115, 134, 153, 172, 191, 210, 229, 248, 267, 286, 305,
+    // TILE slot 2 cat 18 (1)
+    29,
+    // SEAT slots 28..43 cat 0: 964 + 19*f for f in 0..16 (16)
+    964, 983, 1002, 1021, 1040, 1059, 1078, 1097, 1116, 1135, 1154, 1173, 1192, 1211, 1230, 1249,
+    // SEAT slot 28 cat 18 (1)
+    982,
+    // TILE slots 21..36 cats 2 & 7: 331 + 11*s + {2, 7} for s in 0..16 (32)
+    333, 338, 344, 349, 355, 360, 366, 371, 377, 382, 388, 393, 399, 404, 410, 415,
+    331 + 11 * 8 + 2, 331 + 11 * 8 + 7,
+    331 + 11 * 9 + 2, 331 + 11 * 9 + 7,
+    331 + 11 * 10 + 2, 331 + 11 * 10 + 7,
+    331 + 11 * 11 + 2, 331 + 11 * 11 + 7,
+    331 + 11 * 12 + 2, 331 + 11 * 12 + 7,
+    331 + 11 * 13 + 2, 331 + 11 * 13 + 7,
+    331 + 11 * 14 + 2, 331 + 11 * 14 + 7,
+    331 + 11 * 15 + 2, 331 + 11 * 15 + 7,
+    // won_tile cats 1, 2 & Phase::Finished (3)
+    661, 662, 1337,
+];
+
 /// Named contiguous `FP32` parameter tensor (`shape` + row-major `data`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParamTensor {
@@ -424,13 +487,28 @@ impl JanriWeights {
         Self::from_tensors(config, tensors).expect("canonical init tensors are unique")
     }
 
-    /// Initialize full-blooded `Janri v2` (`v2_arch_version = 2`): `$S_3$`-equivariant `L`-layer 6-sublayer
-    /// Field-Time Transformer (`FTT`), `684` atomic action readout, detached `AuxHidden` & `pub_value`,
-    /// scoreboard `TableValueHead`, and optional strippable independent 6-layer whole-table Dueling `Q_oracle`.
-    fn init_ftt_v2(mut config: ModelConfig, seed: u64) -> Self {
+    /// Initialize raw legacy `v2_arch_version = 2` tensor skeleton strictly for loading
+    /// old `.safetensors` checkpoints prior to `upgrade_v2_arch_v2_to_v3()`.
+    pub(crate) fn init_v2_arch2_skeleton(config: ModelConfig) -> Self {
+        Self::init_ftt_v2_versioned(config, 0, 2)
+    }
+
+    /// Initialize full-blooded `Janri v2-Apex` (`v2_arch_version = 3`): `$S_3$`-equivariant `L`-layer 6-sublayer
+    /// Field-Time Transformer (`FTT`), `684` atomic action readout, decoupled `ftt.critic_cond`,
+    /// detached `[4_rel, 5]` rank+score `pub_value`, `AuxHidden`, scoreboard `TableValueHead`,
+    /// and optional strippable independent 6-layer whole-table Dueling `Q_oracle`.
+    fn init_ftt_v2(config: ModelConfig, seed: u64) -> Self {
+        Self::init_ftt_v2_versioned(config, seed, 3)
+    }
+
+    fn init_ftt_v2_versioned(mut config: ModelConfig, seed: u64, arch_ver: u32) -> Self {
         config.generation = ModelGeneration::V2;
         config.is_ftt_v2 = true;
-        config.v2_arch_version = 2;
+        config.v2_arch_version = arch_ver;
+        let is_v3 = arch_ver >= 3;
+        let cont_dim = if is_v3 { V2_CONT_DIM } else { V2_LEGACY_CONT_DIM };
+        let cond_in_dim = if is_v3 { 6 } else { 5 };
+        let val_dim = if is_v3 { 5 } else { 4 };
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let mut tensors = Vec::with_capacity(320);
 
@@ -445,7 +523,7 @@ impl JanriWeights {
         let cd = config.cond_dim;
         let mid_d = (d / 2).max(32);
 
-        // ---- 1. $S_3$-Equivariant Entity Stem & AdaRMSNorm(Δw) Conditioning ----
+        // ---- 1. $S_3$-Equivariant Entity Stem & AdaRMSNorm(cond_in) Conditioning ----
         tensors.push(ParamTensor::embed_uniform(
             "ftt.embed.cell",
             vec![V2_CELL_VOCAB, d],
@@ -458,30 +536,37 @@ impl JanriWeights {
         ));
         tensors.push(ParamTensor::xavier(
             "ftt.embed.cont_tile.weight",
-            vec![d, V2_CONT_DIM],
+            vec![d, cont_dim],
             &mut rng,
         ));
         tensors.push(ParamTensor::zeros("ftt.embed.cont_tile.bias", vec![d]));
         tensors.push(ParamTensor::xavier(
             "ftt.embed.cont_seat.weight",
-            vec![d, V2_CONT_DIM],
+            vec![d, cont_dim],
             &mut rng,
         ));
         tensors.push(ParamTensor::zeros("ftt.embed.cont_seat.bias", vec![d]));
         tensors.push(ParamTensor::xavier(
             "ftt.embed.cont_reg.weight",
-            vec![d, V2_CONT_DIM],
+            vec![d, cont_dim],
             &mut rng,
         ));
         tensors.push(ParamTensor::zeros("ftt.embed.cont_reg.bias", vec![d]));
         tensors.push(ParamTensor::ones("ftt.embed.in_norm.weight", vec![d]));
 
-        // Multi-ruleset Δw conditioning (`[Δw(4), ||Δw||_1(1)] = 5D -> cond_dim`)
+        // Multi-ruleset conditioning (`6D` in v3: `[Δw(4), ||Δw||_1, tilde_kappa]`)
         tensors.push(ParamTensor::xavier(
             "ftt.cond.fc1.weight",
-            vec![cd, 5],
+            vec![cd, cond_in_dim],
             &mut rng,
         ));
+        if is_v3 {
+            tensors.push(ParamTensor::xavier(
+                "ftt.critic_cond.fc1.weight",
+                vec![cd, cond_in_dim],
+                &mut rng,
+            ));
+        }
 
         // ---- 2. L Symmetric 6-Sublayer FTT Blocks ----
         for l in 0..config.num_layers {
@@ -655,9 +740,9 @@ impl JanriWeights {
         tensors.push(ParamTensor::zeros("ftt.pub_value.fc1.bias", vec![mid_d]));
         tensors.push(ParamTensor::zeros(
             "ftt.pub_value.fc2.weight",
-            vec![4, mid_d],
+            vec![val_dim, mid_d],
         ));
-        tensors.push(ParamTensor::zeros("ftt.pub_value.fc2.bias", vec![4]));
+        tensors.push(ParamTensor::zeros("ftt.pub_value.fc2.bias", vec![val_dim]));
 
         tensors.push(ParamTensor::xavier(
             "ftt.aux.tile_fc1.weight",
@@ -707,9 +792,12 @@ impl JanriWeights {
         tensors.push(ParamTensor::zeros("ftt.table_value.fc2.bias", vec![mid_d]));
         tensors.push(ParamTensor::zeros(
             "ftt.table_value.fc3.weight",
-            vec![4, mid_d],
+            vec![val_dim, mid_d],
         ));
-        tensors.push(ParamTensor::zeros("ftt.table_value.fc3.bias", vec![4]));
+        tensors.push(ParamTensor::zeros(
+            "ftt.table_value.fc3.bias",
+            vec![val_dim],
+        ));
 
         // ---- 6. Strippable Non-Spoiler 2-Layer $S_3$-Equivariant Dueling `Q_oracle` (AdamW group) ----
         if config.has_oracle_critic {
@@ -724,6 +812,11 @@ impl JanriWeights {
         tensors: &mut Vec<ParamTensor>,
         rng: &mut ChaCha8Rng,
     ) {
+        let is_v3 = config.v2_arch_version >= 3;
+        let cont_dim = if is_v3 { V2_CONT_DIM } else { V2_LEGACY_CONT_DIM };
+        let cond_in_dim = if is_v3 { 6 } else { 5 };
+        let val_dim = if is_v3 { 5 } else { 4 };
+        let per_action_q = 4 * val_dim; // 20 in v3, 16 in v2
         let cd = config.cond_dim;
         let od = config.oracle_dim;
         let oh = config.oracle_heads;
@@ -746,7 +839,7 @@ impl JanriWeights {
         ));
         tensors.push(ParamTensor::xavier(
             "ftt.q_oracle.embed.cont_tile.weight",
-            vec![od, V2_CONT_DIM],
+            vec![od, cont_dim],
             rng,
         ));
         tensors.push(ParamTensor::zeros(
@@ -755,7 +848,7 @@ impl JanriWeights {
         ));
         tensors.push(ParamTensor::xavier(
             "ftt.q_oracle.embed.cont_seat.weight",
-            vec![od, V2_CONT_DIM],
+            vec![od, cont_dim],
             rng,
         ));
         tensors.push(ParamTensor::zeros(
@@ -764,7 +857,7 @@ impl JanriWeights {
         ));
         tensors.push(ParamTensor::xavier(
             "ftt.q_oracle.embed.cont_reg.weight",
-            vec![od, V2_CONT_DIM],
+            vec![od, cont_dim],
             rng,
         ));
         tensors.push(ParamTensor::zeros(
@@ -791,10 +884,10 @@ impl JanriWeights {
             vec![od],
         ));
 
-        // 2. Multi-ruleset `AdaRMSNorm(Δw)` conditioning (`5 -> cd`, bias = false)
+        // 2. Multi-ruleset `AdaRMSNorm(cond_in)` conditioning (`6 -> cd` in v3, bias = false)
         tensors.push(ParamTensor::xavier(
             "ftt.q_oracle.cond.fc1.weight",
-            vec![cd, 5],
+            vec![cd, cond_in_dim],
             rng,
         ));
 
@@ -885,25 +978,31 @@ impl JanriWeights {
             rng,
         ));
         tensors.push(ParamTensor::zeros("ftt.q_oracle.v_fc1.bias", vec![od]));
-        tensors.push(ParamTensor::zeros("ftt.q_oracle.v_fc2.weight", vec![4, od]));
-        tensors.push(ParamTensor::zeros("ftt.q_oracle.v_fc2.bias", vec![4]));
+        tensors.push(ParamTensor::zeros(
+            "ftt.q_oracle.v_fc2.weight",
+            vec![val_dim, od],
+        ));
+        tensors.push(ParamTensor::zeros(
+            "ftt.q_oracle.v_fc2.bias",
+            vec![val_dim],
+        ));
 
         // Zero-init raw advantage readouts (`A_raw == 0` at step 0 => exact GAE equivalence!)
         tensors.push(ParamTensor::zeros(
             "ftt.q_oracle.a_tile.weight",
-            vec![V2_TILE_FAMILIES * 16, od],
+            vec![V2_TILE_FAMILIES * per_action_q, od],
         ));
         tensors.push(ParamTensor::zeros(
             "ftt.q_oracle.a_tile.bias",
-            vec![V2_TILE_FAMILIES * 16],
+            vec![V2_TILE_FAMILIES * per_action_q],
         ));
         tensors.push(ParamTensor::zeros(
             "ftt.q_oracle.a_global.weight",
-            vec![V2_GLOBAL_ACTIONS * 16, od],
+            vec![V2_GLOBAL_ACTIONS * per_action_q, od],
         ));
         tensors.push(ParamTensor::zeros(
             "ftt.q_oracle.a_global.bias",
-            vec![V2_GLOBAL_ACTIONS * 16],
+            vec![V2_GLOBAL_ACTIONS * per_action_q],
         ));
     }
 
@@ -935,16 +1034,312 @@ impl JanriWeights {
         Self::from_tensors(cfg, tensors).expect("filtered unique tensors")
     }
 
-    /// Re-initialize the independent 6-layer `ftt.q_oracle.*` Critic onto a `v2_arch_version == 2`
+    /// Deterministically and losslessly upgrade a `v2_arch_version == 2` checkpoint (full 310T or stripped 197T)
+    /// into `Janri v2-Apex` (`v2_arch_version == 3`, full 311T or stripped 198T).
+    pub fn upgrade_v2_arch_v2_to_v3(&mut self) -> Result<()> {
+        if self.config.generation != ModelGeneration::V2 || !self.config.is_ftt_v2 {
+            bail!("upgrade_v2_arch_v2_to_v3 requires a Janri v2 FTT checkpoint");
+        }
+        if self.config.v2_arch_version == 3 {
+            return Ok(());
+        }
+        if self.config.v2_arch_version != 2 {
+            bail!(
+                "upgrade_v2_arch_v2_to_v3 rejects v2_arch_version={}; expected 2",
+                self.config.v2_arch_version
+            );
+        }
+
+        let d = self.config.d_model;
+        let cd = self.config.cond_dim;
+        let mid_d = (d / 2).max(32);
+        let od = self.config.oracle_dim;
+        let s = 3.5_f32.sqrt();
+
+        // §4.1 cont_reg bias absorption + clear {0..=8, 14} + pad 8 zero cols -> [rows, 24]
+        for pfx in ["ftt.embed", "ftt.q_oracle.embed"] {
+            let wn = format!("{pfx}.cont_reg.weight");
+            let bn = format!("{pfx}.cont_reg.bias");
+            let Some(w_old) = self.get(&wn).cloned() else {
+                continue;
+            };
+            let rows = w_old.shape[0];
+            if w_old.shape != vec![rows, V2_LEGACY_CONT_DIM] {
+                bail!("unexpected shape {:?} on {}", w_old.shape, wn);
+            }
+            let mut b_data = self
+                .get(&bn)
+                .ok_or_else(|| anyhow::anyhow!("missing {bn}"))?
+                .data
+                .clone();
+            let mut new_w = vec![0.0f32; rows * V2_CONT_DIM];
+            for r in 0..rows {
+                let src = &w_old.data[r * V2_LEGACY_CONT_DIM..(r + 1) * V2_LEGACY_CONT_DIM];
+                b_data[r] +=
+                    src[0] * (2.0 / s) + src[1] * (1.0 / s) + src[3] * (-3.0 / s) + src[8] * s;
+                let dst = &mut new_w[r * V2_CONT_DIM..(r + 1) * V2_CONT_DIM];
+                for c in [9usize, 10, 11, 12, 13, 15] {
+                    dst[c] = src[c];
+                }
+            }
+            let w_mut = self.get_mut(&wn).unwrap();
+            w_mut.shape = vec![rows, V2_CONT_DIM];
+            w_mut.data = new_w;
+            self.get_mut(&bn).unwrap().data = b_data;
+
+            // cont_seat: zero col 3, pad 8 zero cols -> [rows, 24]
+            let sn = format!("{pfx}.cont_seat.weight");
+            if let Some(sw) = self.get_mut(&sn) {
+                if sw.shape != vec![rows, V2_LEGACY_CONT_DIM] {
+                    bail!("unexpected shape {:?} on {}", sw.shape, sn);
+                }
+                let mut new_s = vec![0.0f32; rows * V2_CONT_DIM];
+                for r in 0..rows {
+                    let src = &sw.data[r * V2_LEGACY_CONT_DIM..(r + 1) * V2_LEGACY_CONT_DIM];
+                    let dst = &mut new_s[r * V2_CONT_DIM..(r + 1) * V2_CONT_DIM];
+                    dst[..V2_LEGACY_CONT_DIM].copy_from_slice(src);
+                    dst[3] = 0.0;
+                }
+                sw.shape = vec![rows, V2_CONT_DIM];
+                sw.data = new_s;
+            }
+
+            // cont_tile: keep 0..16, pad 8 zero cols -> [rows, 24]
+            let tn = format!("{pfx}.cont_tile.weight");
+            if let Some(tw) = self.get_mut(&tn) {
+                if tw.shape != vec![rows, V2_LEGACY_CONT_DIM] {
+                    bail!("unexpected shape {:?} on {}", tw.shape, tn);
+                }
+                let mut new_t = vec![0.0f32; rows * V2_CONT_DIM];
+                for r in 0..rows {
+                    let src = &tw.data[r * V2_LEGACY_CONT_DIM..(r + 1) * V2_LEGACY_CONT_DIM];
+                    let dst = &mut new_t[r * V2_CONT_DIM..(r + 1) * V2_CONT_DIM];
+                    dst[..V2_LEGACY_CONT_DIM].copy_from_slice(src);
+                }
+                tw.shape = vec![rows, V2_CONT_DIM];
+                tw.data = new_t;
+            }
+        }
+
+        // table_value.fc1: absorb col 46 (bust_ends_game==1.0) into bias, clear cols {41, 45, 46}
+        {
+            let tv_cols = TABLE_OBS_DIM + cd;
+            let mut tv_b = self
+                .get("ftt.table_value.fc1.bias")
+                .ok_or_else(|| anyhow::anyhow!("missing ftt.table_value.fc1.bias"))?
+                .data
+                .clone();
+            let tv_w = self
+                .get_mut("ftt.table_value.fc1.weight")
+                .ok_or_else(|| anyhow::anyhow!("missing ftt.table_value.fc1.weight"))?;
+            if tv_w.shape != vec![mid_d, tv_cols] {
+                bail!("unexpected shape {:?} on ftt.table_value.fc1.weight", tv_w.shape);
+            }
+            for r in 0..mid_d {
+                let row = &mut tv_w.data[r * tv_cols..(r + 1) * tv_cols];
+                tv_b[r] += row[46];
+                row[41] = 0.0;
+                row[45] = 0.0;
+                row[46] = 0.0;
+            }
+            self.get_mut("ftt.table_value.fc1.bias").unwrap().data = tv_b;
+        }
+
+        // Expand value readout heads by appending zero 5th channel
+        let expand_rows_4_to_5 = |w: &mut JanriWeights, wn: &str, bn: &str, cols: usize| -> Result<()> {
+            let wt = w
+                .get_mut(wn)
+                .ok_or_else(|| anyhow::anyhow!("missing {wn}"))?;
+            if wt.shape != vec![4, cols] {
+                bail!("unexpected shape {:?} on {wn}", wt.shape);
+            }
+            let mut nw = vec![0.0f32; 5 * cols];
+            nw[..4 * cols].copy_from_slice(&wt.data);
+            wt.shape = vec![5, cols];
+            wt.data = nw;
+
+            let bt = w
+                .get_mut(bn)
+                .ok_or_else(|| anyhow::anyhow!("missing {bn}"))?;
+            if bt.shape != vec![4] {
+                bail!("unexpected shape {:?} on {bn}", bt.shape);
+            }
+            let mut nb = vec![0.0f32; 5];
+            nb[..4].copy_from_slice(&bt.data);
+            bt.shape = vec![5];
+            bt.data = nb;
+            Ok(())
+        };
+        expand_rows_4_to_5(self, "ftt.pub_value.fc2.weight", "ftt.pub_value.fc2.bias", mid_d)?;
+        expand_rows_4_to_5(self, "ftt.table_value.fc3.weight", "ftt.table_value.fc3.bias", mid_d)?;
+
+        if self.config.has_oracle_critic {
+            expand_rows_4_to_5(self, "ftt.q_oracle.v_fc2.weight", "ftt.q_oracle.v_fc2.bias", od)?;
+            let expand_interleaved_q =
+                |w: &mut JanriWeights, wn: &str, bn: &str, n_acts: usize| -> Result<()> {
+                    let wt = w
+                        .get_mut(wn)
+                        .ok_or_else(|| anyhow::anyhow!("missing {wn}"))?;
+                    if wt.shape != vec![n_acts * 16, od] {
+                        bail!("unexpected shape {:?} on {wn}", wt.shape);
+                    }
+                    let mut nw = vec![0.0f32; n_acts * 20 * od];
+                    for a in 0..n_acts {
+                        for rel in 0..4 {
+                            let src_off = (a * 16 + rel * 4) * od;
+                            let dst_off = (a * 20 + rel * 5) * od;
+                            nw[dst_off..dst_off + 4 * od]
+                                .copy_from_slice(&wt.data[src_off..src_off + 4 * od]);
+                        }
+                    }
+                    wt.shape = vec![n_acts * 20, od];
+                    wt.data = nw;
+
+                    let bt = w
+                        .get_mut(bn)
+                        .ok_or_else(|| anyhow::anyhow!("missing {bn}"))?;
+                    if bt.shape != vec![n_acts * 16] {
+                        bail!("unexpected shape {:?} on {bn}", bt.shape);
+                    }
+                    let mut nb = vec![0.0f32; n_acts * 20];
+                    for a in 0..n_acts {
+                        for rel in 0..4 {
+                            let src_off = a * 16 + rel * 4;
+                            let dst_off = a * 20 + rel * 5;
+                            nb[dst_off..dst_off + 4].copy_from_slice(&bt.data[src_off..src_off + 4]);
+                        }
+                    }
+                    bt.shape = vec![n_acts * 20];
+                    bt.data = nb;
+                    Ok(())
+                };
+            expand_interleaved_q(self, "ftt.q_oracle.a_tile.weight", "ftt.q_oracle.a_tile.bias", V2_TILE_FAMILIES)?;
+            expand_interleaved_q(self, "ftt.q_oracle.a_global.weight", "ftt.q_oracle.a_global.bias", V2_GLOBAL_ACTIONS)?;
+        }
+
+        // §4.2 Static closed cell-embedding clone & zero tables (both actor and q_oracle!)
+        for cell_name in ["ftt.embed.cell", "ftt.q_oracle.embed.cell"] {
+            let Some(cell_t) = self.get_mut(cell_name) else {
+                continue;
+            };
+            let cols = cell_t.shape[1];
+            if cell_t.shape != vec![V2_CELL_VOCAB, cols] {
+                bail!("unexpected shape {:?} on {cell_name}", cell_t.shape);
+            }
+            for &(dst, src) in V3_CELL_CLONE_PAIRS {
+                let (src_off, dst_off) = (src * cols, dst * cols);
+                let tmp = cell_t.data[src_off..src_off + cols].to_vec();
+                cell_t.data[dst_off..dst_off + cols].copy_from_slice(&tmp);
+            }
+            for &zid in V3_CELL_ZERO_IDS {
+                let off = zid * cols;
+                cell_t.data[off..off + cols].fill(0.0);
+            }
+        }
+
+        // §4.3 Deterministic fixed-seed re-init of conditioning layers & 192-col value slices
+        let mut rng = ChaCha8Rng::seed_from_u64(0x4A41_4E52_4956_3300);
+        let draw_xavier = |len: usize, fan_in: usize, fan_out: usize, scale: f32, r: &mut ChaCha8Rng| -> Vec<f32> {
+            use rand::Rng;
+            let bound = scale * (6.0f32 / ((fan_in + fan_out) as f32)).sqrt();
+            (0..len).map(|_| r.random_range(-bound..bound)).collect()
+        };
+
+        let actor_cond_data = draw_xavier(cd * 6, 6, cd, 1.0, &mut rng);
+        let critic_cond_data = draw_xavier(cd * 6, 6, cd, 1.0, &mut rng);
+        let ora_cond_data = draw_xavier(cd * 6, 6, cd, 1.0, &mut rng);
+        let pv_slice_data = draw_xavier(mid_d * cd, 2 * d + cd, mid_d, 0.01, &mut rng);
+        let tv_slice_data = draw_xavier(mid_d * cd, TABLE_OBS_DIM + cd, mid_d, 0.01, &mut rng);
+        let qo_slice_data = draw_xavier(od * cd, 2 * od + cd, od, 0.01, &mut rng);
+
+        {
+            let ac = self.get_mut("ftt.cond.fc1.weight").unwrap();
+            ac.shape = vec![cd, 6];
+            ac.data = actor_cond_data;
+        }
+        {
+            let pv_cols = 2 * d + cd;
+            let pv = self.get_mut("ftt.pub_value.fc1.weight").unwrap();
+            for r in 0..mid_d {
+                pv.data[r * pv_cols + 2 * d..r * pv_cols + pv_cols]
+                    .copy_from_slice(&pv_slice_data[r * cd..(r + 1) * cd]);
+            }
+        }
+        {
+            let tv_cols = TABLE_OBS_DIM + cd;
+            let tv = self.get_mut("ftt.table_value.fc1.weight").unwrap();
+            for r in 0..mid_d {
+                tv.data[r * tv_cols + TABLE_OBS_DIM..r * tv_cols + tv_cols]
+                    .copy_from_slice(&tv_slice_data[r * cd..(r + 1) * cd]);
+            }
+        }
+        if self.config.has_oracle_critic {
+            let oc = self.get_mut("ftt.q_oracle.cond.fc1.weight").unwrap();
+            oc.shape = vec![cd, 6];
+            oc.data = ora_cond_data;
+
+            let qo_cols = 2 * od + cd;
+            let qv = self.get_mut("ftt.q_oracle.v_fc1.weight").unwrap();
+            for r in 0..od {
+                qv.data[r * qo_cols + 2 * od..r * qo_cols + qo_cols]
+                    .copy_from_slice(&qo_slice_data[r * cd..(r + 1) * cd]);
+            }
+        }
+
+        // Insert `ftt.critic_cond.fc1.weight` immediately after `ftt.cond.fc1.weight`
+        let insert_pos = self
+            .name_to_idx
+            .get("ftt.cond.fc1.weight")
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("missing ftt.cond.fc1.weight"))?
+            + 1;
+        self.tensors.insert(
+            insert_pos,
+            ParamTensor {
+                name: "ftt.critic_cond.fc1.weight".to_string(),
+                shape: vec![cd, 6],
+                data: critic_cond_data,
+            },
+        );
+        self.name_to_idx.clear();
+        for (idx, pt) in self.tensors.iter().enumerate() {
+            self.name_to_idx.insert(pt.name.clone(), idx);
+        }
+        self.config.v2_arch_version = 3;
+
+        // Verify 1:1 ordering and shape identity against canonical v3 skeleton
+        let canon = Self::init(self.config.clone(), 0);
+        if self.tensors.len() != canon.tensors.len() {
+            bail!(
+                "upgraded v3 tensor count mismatch: got {}, expected {}",
+                self.tensors.len(),
+                canon.tensors.len()
+            );
+        }
+        for (a, b) in self.tensors.iter().zip(canon.tensors.iter()) {
+            if a.name != b.name || a.shape != b.shape {
+                bail!(
+                    "upgraded v3 mismatch: got ({}, {:?}), expected ({}, {:?})",
+                    a.name,
+                    a.shape,
+                    b.name,
+                    b.shape
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-initialize the independent 6-layer `ftt.q_oracle.*` Critic onto a `v2_arch_version == 3`
     /// deployment-stripped checkpoint (`has_oracle_critic == false`).
-    /// Rejects any legacy `Janri v2` checkpoint (`v2_arch_version != 2`) or corrupted partial Critic tensors.
+    /// Rejects any legacy `Janri v2` checkpoint (`v2_arch_version != 3`) or corrupted partial Critic tensors.
     pub fn ensure_oracle_critic(&mut self, seed: u64) -> Result<bool> {
         if self.config.generation != ModelGeneration::V2 {
             return Ok(false);
         }
-        if !self.config.is_ftt_v2 || self.config.v2_arch_version != 2 {
+        if !self.config.is_ftt_v2 || self.config.v2_arch_version != 3 {
             bail!(
-                "legacy Janri v2 weights rejected by ensure_oracle_critic (is_ftt_v2={}, v2_arch_version={}; expected v2_arch_version == 2)",
+                "legacy Janri v2 weights rejected by ensure_oracle_critic (is_ftt_v2={}, v2_arch_version={}; expected v2_arch_version == 3)",
                 self.config.is_ftt_v2,
                 self.config.v2_arch_version
             );
@@ -956,7 +1351,7 @@ impl JanriWeights {
                 .is_some_and(|t| t.shape == vec![od, V2_ORACLE_SPATIAL_CHANNELS])
                 && self
                     .get("ftt.q_oracle.a_global.weight")
-                    .is_some_and(|t| t.shape == vec![V2_GLOBAL_ACTIONS * 16, od])
+                    .is_some_and(|t| t.shape == vec![V2_GLOBAL_ACTIONS * 20, od])
                 && (0..self.config.oracle_layers).all(|ol| {
                     self.name_to_idx
                         .contains_key(&format!("ftt.q_oracle.blocks.{ol}.temporal.qkv.weight"))
@@ -989,21 +1384,15 @@ impl JanriWeights {
         Ok(true)
     }
 
-    /// Adapt an isomorphic 4-player `Janri v2` FTT checkpoint (`num_players == 4`, `v2_arch_version == 2`)
-    /// for 3-player Sanma warm-start training (`num_players -> 3`):
-    /// - Zeroes row `2` (`682: KITA`, previously unused `DUMMY`) of `ftt.readout.global.weight` (`[4, d_model]`);
-    /// - Sets `ftt.readout.global.bias[2] = +2.5` so `KITA` starts with an active positive logit;
-    /// - If `ftt.q_oracle.*` is present, strictly validates `ftt.q_oracle.a_global.weight` length == `64 * od`
-    ///   and zeroes the `16` `[4_rel, 4_rank]` channels (`rows 32..48`) for `682: KITA`.
-    ///
-    /// Returns `Ok(true)` if `4P -> 3P` adaptation was performed, or `Ok(false)` if `self` is already a 3P Sanma checkpoint.
+    /// Adapt an isomorphic 4-player `Janri v2-Apex` FTT checkpoint (`num_players == 4`, `v2_arch_version == 3`)
+    /// for 3-player Sanma warm-start training (`num_players -> 3`).
     pub fn adapt_4p_to_3p_sanma(&mut self) -> Result<bool> {
         if self.config.generation != ModelGeneration::V2 {
             bail!("3-player Sanma is only supported on Janri v2 (FTT) checkpoints");
         }
-        if !self.config.is_ftt_v2 || self.config.v2_arch_version != 2 {
+        if !self.config.is_ftt_v2 || self.config.v2_arch_version != 3 {
             bail!(
-                "legacy Janri v2 checkpoint (v2_arch_version={}) rejected by adapt_4p_to_3p_sanma; expected v2_arch_version == 2",
+                "legacy Janri v2 checkpoint (v2_arch_version={}) rejected by adapt_4p_to_3p_sanma; expected v2_arch_version == 3",
                 self.config.v2_arch_version
             );
         }
@@ -1042,25 +1431,46 @@ impl JanriWeights {
             let q_gw = self
                 .get_mut("ftt.q_oracle.a_global.weight")
                 .ok_or_else(|| anyhow::anyhow!("missing ftt.q_oracle.a_global.weight"))?;
-            if q_gw.data.len() != 64 * od {
+            if q_gw.data.len() != 80 * od {
                 bail!(
                     "unexpected ftt.q_oracle.a_global.weight length {} (expected {})",
                     q_gw.data.len(),
-                    64 * od
+                    80 * od
                 );
             }
-            q_gw.data[32 * od..48 * od].fill(0.0);
+            q_gw.data[40 * od..60 * od].fill(0.0);
 
             let q_gb = self
                 .get_mut("ftt.q_oracle.a_global.bias")
                 .ok_or_else(|| anyhow::anyhow!("missing ftt.q_oracle.a_global.bias"))?;
-            if q_gb.data.len() != 64 {
+            if q_gb.data.len() != 80 {
                 bail!(
-                    "unexpected ftt.q_oracle.a_global.bias length {} (expected 64)",
+                    "unexpected ftt.q_oracle.a_global.bias length {} (expected 80)",
                     q_gb.data.len()
                 );
             }
-            q_gb.data[32..48].fill(0.0);
+            q_gb.data[40..60].fill(0.0);
+        }
+
+        // Absorb 4P constant `cont_reg[:, 15] * 1.0` into bias and zero `col 15` before switching to 3P Sanma!
+        for pfx in ["ftt.embed", "ftt.q_oracle.embed"] {
+            let wn = format!("{pfx}.cont_reg.weight");
+            let bn = format!("{pfx}.cont_reg.bias");
+            let Some(w_old) = self.get_mut(&wn) else {
+                continue;
+            };
+            let rows = w_old.shape[0];
+            let mut col15 = vec![0.0f32; rows];
+            for r in 0..rows {
+                let idx = r * V2_CONT_DIM + 15;
+                col15[r] = w_old.data[idx];
+                w_old.data[idx] = 0.0;
+            }
+            if let Some(b) = self.get_mut(&bn) {
+                for (dst, &v) in b.data.iter_mut().zip(col15.iter()) {
+                    *dst += v;
+                }
+            }
         }
 
         // Zero `AdaRMSNorm(\Delta w)` conditioning projections across Actor & `Q_oracle` so
@@ -1154,6 +1564,7 @@ impl JanriWeights {
     #[inline]
     pub fn is_v2_actor_param(name: &str) -> bool {
         !name.starts_with("ftt.q_oracle.")
+            && !name.starts_with("ftt.critic_cond.")
             && !name.starts_with("ftt.table_value.")
             && !name.starts_with("ftt.pub_value.")
             && !name.starts_with("ftt.aux.")
@@ -1281,6 +1692,7 @@ impl JanriWeights {
         {
             ParamGroupKind::Pool
         } else if name.starts_with("ftt.pub_value.")
+            || name.starts_with("ftt.critic_cond.")
             || name.starts_with("ftt.aux.")
             || name.starts_with("ftt.table_value.")
             || name.starts_with("ftt.q_oracle.")

@@ -81,7 +81,18 @@ use tungstenite::http::{HeaderValue, StatusCode};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Error as WsError, Message, WebSocket};
 
-pub const DISTRIBUTED_PROTOCOL_VERSION: u32 = 2;
+pub const DISTRIBUTED_PROTOCOL_VERSION: u32 = 3;
+
+#[derive(Debug)]
+struct FatalWorkerAuthError(String);
+
+impl std::fmt::Display for FatalWorkerAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FatalWorkerAuthError {}
 /// `2 MiB` chunk size per WebSocket binary frame (safely below WebSocket reverse-proxy frame caps).
 pub const WEIGHT_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 const WORKER_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
@@ -4684,6 +4695,10 @@ pub fn run_worker(cfg: WorkerClientConfig) -> Result<()> {
                 if cfg.stop_flag.load(Ordering::Relaxed) {
                     break;
                 }
+                if err.downcast_ref::<FatalWorkerAuthError>().is_some() {
+                    fatal_err = Some(err);
+                    break;
+                }
                 if cfg.max_sessions.is_some_and(|m| sessions_run >= m) {
                     fatal_err = Some(err);
                     break;
@@ -4764,7 +4779,9 @@ fn run_single_worker_session(
     let (mut ws, _resp) = match tungstenite::connect(req) {
         Ok(pair) => pair,
         Err(WsError::Http(resp)) if resp.status() == StatusCode::UNAUTHORIZED => {
-            bail!("authentication rejected (HTTP 401 Unauthorized)");
+            return Err(anyhow::Error::new(FatalWorkerAuthError(
+                "authentication rejected (HTTP 401 Unauthorized)".to_string(),
+            )));
         }
         Err(e) => {
             return Err(e).with_context(|| format!("failed connecting to {}", cfg.connect_url));
@@ -4801,7 +4818,9 @@ fn run_single_worker_session(
                 );
             }
             CoordToWorkerMsg::Reject { reason } => {
-                bail!("coordinator rejected worker: {reason}");
+                return Err(anyhow::Error::new(FatalWorkerAuthError(format!(
+                    "coordinator rejected worker: {reason}"
+                ))));
             }
             other => bail!("unexpected handshake message from coordinator: {other:?}"),
         },
@@ -5172,7 +5191,12 @@ fn run_single_worker_session(
                             requested_models.remove(&model_key);
                             downloads.remove(&model_key);
                         }
-                        CoordToWorkerMsg::Welcome { .. } | CoordToWorkerMsg::Reject { .. } => {}
+                        CoordToWorkerMsg::Reject { reason } => {
+                            return Err(anyhow::Error::new(FatalWorkerAuthError(format!(
+                                "coordinator rejected worker: {reason}"
+                            ))));
+                        }
+                        CoordToWorkerMsg::Welcome { .. } => {}
                     }
                 }
                 Message::Binary(bin) => {

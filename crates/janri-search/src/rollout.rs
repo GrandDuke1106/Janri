@@ -13,7 +13,7 @@ use crate::trigger::{
 };
 use janri_core::{
     Action, DecisionPhase, FuritenState, GameState, KyokuState, LegalActionMask, NUM_V2_ACTIONS,
-    PlayerState, RankWeights, RulesetConfig, V2Action, V2DecodedAction, V2LegalMask,
+    PlayerState, RankWeights, RulesetConfig, V2Action, V2DecodedAction, V2LegalMask, V2RewardCond,
     V2TableStepper, V2TileFamily,
 };
 use janri_nn::{
@@ -657,8 +657,13 @@ impl PosteriorSearchEngine {
 
         if !table_leaf_obs.is_empty() {
             let p_cnt = sims.first().map_or(4, |s| s.rules.active_players());
-            let tbl_rws = vec![rank_weights; table_leaf_obs.len()];
-            let tbl_vs = engine.forward_table_values(&table_leaf_obs, &tbl_rws);
+            let cond = sims
+                .first()
+                .map_or(V2RewardCond::new(rank_weights, 0.0), |s| {
+                    V2RewardCond::new(rank_weights, s.rules.point_bonus_per_10k)
+                });
+            let tbl_conds = vec![cond; table_leaf_obs.len()];
+            let tbl_vs = engine.forward_table_values(&table_leaf_obs, &tbl_conds);
             let w = rank_weights.0;
             let obs_s = (observer_seat as usize) % p_cnt;
             if p_cnt == 3 {
@@ -676,6 +681,8 @@ impl PosteriorSearchEngine {
                     for r in 0..3 {
                         col_mean[r] = (rows[0][r] + rows[1][r] + rows[2][r]) / 3.0;
                     }
+                    let s_mean = (tri_tv[0][4] + tri_tv[1][4] + tri_tv[2][4]) / 3.0;
+                    let centered_s = tri_tv[obs_s][4] - s_mean;
                     let centered = [
                         rows[obs_s][0] - col_mean[0],
                         rows[obs_s][1] - col_mean[1],
@@ -683,15 +690,18 @@ impl PosteriorSearchEngine {
                         0.0,
                     ];
                     traj_utilities[idx] =
-                        w[0] * centered[0] + w[1] * centered[1] + w[2] * centered[2];
+                        w[0] * centered[0] + w[1] * centered[1] + w[2] * centered[2]
+                            + cond.point_bonus_per_10k * centered_s;
                 }
             } else {
                 for (&idx, quad_tv) in table_leaf_indices.iter().zip(tbl_vs.as_chunks::<4>().0) {
                     let mut col_mean = [0.0f32; 4];
+                    let mut s_mean = 0.0f32;
                     for row in quad_tv {
-                        for (cm, &val) in col_mean.iter_mut().zip(row.iter()) {
-                            *cm += 0.25 * val;
+                        for r in 0..4 {
+                            col_mean[r] += 0.25 * row[r];
                         }
+                        s_mean += 0.25 * row[4];
                     }
                     let mut centered = [
                         quad_tv[obs_s][0] - col_mean[0],
@@ -703,10 +713,12 @@ impl PosteriorSearchEngine {
                     for v in &mut centered {
                         *v -= row_mean;
                     }
+                    let centered_s = quad_tv[obs_s][4] - s_mean;
                     traj_utilities[idx] = w[0] * centered[0]
                         + w[1] * centered[1]
                         + w[2] * centered[2]
-                        + w[3] * centered[3];
+                        + w[3] * centered[3]
+                        + cond.point_bonus_per_10k * centered_s;
                 }
             }
         }
@@ -754,8 +766,13 @@ impl PosteriorSearchEngine {
             let mean_u = sum_u * inv_worlds;
             let a_i = act.index();
             let prior_prob = base_out.probs[a_i];
+            let prior_scale = {
+                let p_u8 = kyoku.rules.active_players() as u8;
+                let c = V2RewardCond::new(rank_weights, kyoku.rules.point_bonus_per_10k);
+                0.05 * (c.rms_total(p_u8) / 3.5_f32.sqrt())
+            };
             let prior_adv = if use_lp_fallback {
-                0.05 * (base_out.masked_log_probs[a_i] - mean_legal_lp).clamp(-2.0, 2.0)
+                prior_scale * (base_out.masked_log_probs[a_i] - mean_legal_lp).clamp(-2.0, 2.0)
             } else {
                 base_out.advantages[a_i]
             };
@@ -804,7 +821,7 @@ impl PosteriorSearchEngine {
         observer_seat: u8,
         legal_mask: V2LegalMask,
         awaiting_daiminkan_noop: bool,
-        rank_weights: RankWeights,
+        cond: V2RewardCond,
         alpha: f32,
         cfg: &SearchConfig,
     ) -> V2SearchResult {
@@ -815,7 +832,7 @@ impl PosteriorSearchEngine {
             observer_seat,
             legal_mask,
             awaiting_daiminkan_noop,
-            rank_weights,
+            cond,
             alpha,
             InferenceGatingConfig::default(),
             cfg,
@@ -835,7 +852,7 @@ impl PosteriorSearchEngine {
         observer_seat: u8,
         legal_mask: V2LegalMask,
         awaiting_daiminkan_noop: bool,
-        rank_weights: RankWeights,
+        cond: V2RewardCond,
         alpha: f32,
         gating: InferenceGatingConfig,
         cfg: &SearchConfig,
@@ -843,7 +860,7 @@ impl PosteriorSearchEngine {
         let root_obs = V2EntityObs::encode(
             kyoku,
             observer_seat,
-            rank_weights,
+            cond,
             alpha,
             awaiting_daiminkan_noop,
         );
@@ -852,7 +869,7 @@ impl PosteriorSearchEngine {
             &root_obs,
             None,
             legal_mask,
-            rank_weights,
+            cond,
             true,
         );
         Self::run_v2_search_from_root(
@@ -863,7 +880,7 @@ impl PosteriorSearchEngine {
             observer_seat,
             legal_mask,
             awaiting_daiminkan_noop,
-            rank_weights,
+            cond,
             alpha,
             gating,
             cfg,
@@ -882,7 +899,7 @@ impl PosteriorSearchEngine {
         observer_seat: u8,
         legal_mask: V2LegalMask,
         awaiting_daiminkan_noop: bool,
-        rank_weights: RankWeights,
+        cond: V2RewardCond,
         alpha: f32,
         gating: InferenceGatingConfig,
         cfg: &SearchConfig,
@@ -896,7 +913,7 @@ impl PosteriorSearchEngine {
             observer_seat,
             legal_mask,
             awaiting_daiminkan_noop,
-            rank_weights,
+            cond,
             alpha,
             gating,
             cfg,
@@ -912,7 +929,7 @@ impl PosteriorSearchEngine {
         observer_seat: u8,
         legal_mask: V2LegalMask,
         awaiting_daiminkan_noop: bool,
-        rank_weights: RankWeights,
+        cond: V2RewardCond,
         alpha: f32,
         gating: InferenceGatingConfig,
         cfg: &SearchConfig,
@@ -1075,7 +1092,7 @@ impl PosteriorSearchEngine {
         let mut batch_slots: Vec<u32> = Vec::with_capacity(total_trajs * 3);
         let mut batch_frames: Vec<V2EntityObs> = Vec::with_capacity(total_trajs * 3);
         let mut batch_masks: Vec<V2LegalMask> = Vec::with_capacity(total_trajs * 3);
-        let mut batch_rws: Vec<RankWeights> = Vec::with_capacity(total_trajs * 3);
+        let mut batch_conds: Vec<V2RewardCond> = Vec::with_capacity(total_trajs * 3);
         let mut batch_meta: Vec<(usize, u8)> = Vec::with_capacity(total_trajs * 3);
         let mut chosen_by_traj: Vec<[Option<V2Action>; 4]> = vec![[None; 4]; total_trajs];
         let mut active_trajs: Vec<usize> = Vec::with_capacity(total_trajs);
@@ -1087,7 +1104,7 @@ impl PosteriorSearchEngine {
             batch_slots.clear();
             batch_frames.clear();
             batch_masks.clear();
-            batch_rws.clear();
+            batch_conds.clear();
             batch_meta.clear();
             active_trajs.clear();
 
@@ -1123,12 +1140,12 @@ impl PosteriorSearchEngine {
                     batch_frames.push(V2EntityObs::encode(
                         sim,
                         seat,
-                        rank_weights,
+                        cond,
                         seat_alpha,
                         awaiting_dmk,
                     ));
                     batch_masks.push(mask);
-                    batch_rws.push(rank_weights);
+                    batch_conds.push(cond);
                     batch_meta.push((idx, seat));
                 }
             }
@@ -1143,7 +1160,7 @@ impl PosteriorSearchEngine {
                 &batch_frames,
                 None,
                 &batch_masks,
-                &batch_rws,
+                &batch_conds,
             );
 
             for (((idx, seat), mask), out) in batch_meta
@@ -1167,13 +1184,6 @@ impl PosteriorSearchEngine {
             }
         }
 
-        // 2b. Post-horizon Hero Leaf Synchronization:
-        //     When `horizon_decisions < P` (e.g. default `2` in 4-player Riichi on a quiet hand with no
-        //     claims), a trajectory can finish the horizon loop mid-way through an opponent's hidden
-        //     `SelfTurn` before `observer_seat` ever receives a single post-root frame. Complete ONLY
-        //     those unrefreshed opponent turns (`<= 8` sub-ticks) until `observer_seat` either reaches a
-        //     genuine pending frame (evaluated below via batched `commit = false` peek!) or the kyoku
-        //     terminates, preventing root candidates from collapsing onto identical pre-root `base_out`.
         const MAX_HERO_SYNC_TICKS: usize = 8;
         for sync_tick in 0..MAX_HERO_SYNC_TICKS {
             if sync_tick >= (p_u8 as usize)
@@ -1184,7 +1194,7 @@ impl PosteriorSearchEngine {
             batch_slots.clear();
             batch_frames.clear();
             batch_masks.clear();
-            batch_rws.clear();
+            batch_conds.clear();
             batch_meta.clear();
             active_trajs.clear();
 
@@ -1213,12 +1223,12 @@ impl PosteriorSearchEngine {
                     batch_frames.push(V2EntityObs::encode(
                         sim,
                         seat,
-                        rank_weights,
+                        cond,
                         V2_DEFAULT_EVAL_ALPHA,
                         awaiting_dmk,
                     ));
                     batch_masks.push(mask);
-                    batch_rws.push(rank_weights);
+                    batch_conds.push(cond);
                     batch_meta.push((idx, seat));
                 }
             }
@@ -1233,7 +1243,7 @@ impl PosteriorSearchEngine {
                 &batch_frames,
                 None,
                 &batch_masks,
-                &batch_rws,
+                &batch_conds,
             );
 
             for (((idx, seat), mask), out) in batch_meta
@@ -1281,7 +1291,8 @@ impl PosteriorSearchEngine {
                 ) {
                     None => {
                         let mut r_cfg = sim.rules;
-                        r_cfg.rank_weights = rank_weights;
+                        r_cfg.rank_weights = cond.rank_weights;
+                        r_cfg.point_bonus_per_10k = cond.point_bonus_per_10k;
                         let (_, final_utils) = r_cfg.settle_final_game(sim.scores, sim.kyotaku);
                         traj_utilities[idx] = final_utils[observer_seat as usize];
                     }
@@ -1310,7 +1321,7 @@ impl PosteriorSearchEngine {
                 peek_frames.push(V2EntityObs::encode(
                     sim,
                     observer_seat,
-                    rank_weights,
+                    cond,
                     alpha,
                     stepper.is_awaiting_daiminkan_noop(),
                 ));
@@ -1321,14 +1332,14 @@ impl PosteriorSearchEngine {
         }
 
         if !peek_slots.is_empty() {
-            let peek_rws = vec![rank_weights; peek_slots.len()];
+            let peek_conds = vec![cond; peek_slots.len()];
             let peek_outs = engine.v2_pool_forward_batch(
                 &peek_slots,
                 false,
                 &peek_frames,
                 None,
                 &peek_masks,
-                &peek_rws,
+                &peek_conds,
             );
             for (&idx, out) in peek_indices.iter().zip(peek_outs.iter()) {
                 traj_utilities[idx] = out.expected_utility;
@@ -1336,9 +1347,9 @@ impl PosteriorSearchEngine {
         }
 
         if !table_leaf_obs.is_empty() {
-            let tbl_rws = vec![rank_weights; table_leaf_obs.len()];
-            let tbl_vs = engine.forward_table_values(&table_leaf_obs, &tbl_rws);
-            let w = rank_weights.0;
+            let tbl_conds = vec![cond; table_leaf_obs.len()];
+            let tbl_vs = engine.forward_table_values(&table_leaf_obs, &tbl_conds);
+            let w = cond.rank_weights.0;
             let obs_s = (observer_seat as usize) % p_cnt;
             if p_cnt == 3 {
                 let (tri_chunks, _) = tbl_vs.as_chunks::<3>();
@@ -1355,6 +1366,8 @@ impl PosteriorSearchEngine {
                     for r in 0..3 {
                         col_mean[r] = (rows[0][r] + rows[1][r] + rows[2][r]) / 3.0;
                     }
+                    let s_mean = (tri_tv[0][4] + tri_tv[1][4] + tri_tv[2][4]) / 3.0;
+                    let centered_s = tri_tv[obs_s][4] - s_mean;
                     let centered = [
                         rows[obs_s][0] - col_mean[0],
                         rows[obs_s][1] - col_mean[1],
@@ -1362,15 +1375,18 @@ impl PosteriorSearchEngine {
                         0.0,
                     ];
                     traj_utilities[idx] =
-                        w[0] * centered[0] + w[1] * centered[1] + w[2] * centered[2];
+                        w[0] * centered[0] + w[1] * centered[1] + w[2] * centered[2]
+                            + cond.point_bonus_per_10k * centered_s;
                 }
             } else {
                 for (&idx, quad_tv) in table_leaf_indices.iter().zip(tbl_vs.as_chunks::<4>().0) {
                     let mut col_mean = [0.0f32; 4];
+                    let mut s_mean = 0.0f32;
                     for row in quad_tv {
-                        for (cm, &val) in col_mean.iter_mut().zip(row.iter()) {
-                            *cm += 0.25 * val;
+                        for r in 0..4 {
+                            col_mean[r] += 0.25 * row[r];
                         }
+                        s_mean += 0.25 * row[4];
                     }
                     let mut centered = [
                         quad_tv[obs_s][0] - col_mean[0],
@@ -1382,10 +1398,12 @@ impl PosteriorSearchEngine {
                     for v in &mut centered {
                         *v -= row_mean;
                     }
+                    let centered_s = quad_tv[obs_s][4] - s_mean;
                     traj_utilities[idx] = w[0] * centered[0]
                         + w[1] * centered[1]
                         + w[2] * centered[2]
-                        + w[3] * centered[3];
+                        + w[3] * centered[3]
+                        + cond.point_bonus_per_10k * centered_s;
                 }
             }
         }
@@ -1406,6 +1424,7 @@ impl PosteriorSearchEngine {
             0.0
         };
 
+        let prior_scale = 0.05 * (cond.rms_total(p_u8) / 3.5_f32.sqrt());
         let inv_worlds = 1.0f32 / (num_worlds as f32);
         let mut candidates: Vec<V2CandidateEval> = Vec::with_capacity(num_cands);
         for (c_idx, &act) in root_actions.iter().enumerate() {
@@ -1413,7 +1432,7 @@ impl PosteriorSearchEngine {
             let mean_u: f32 = slice.iter().copied().sum::<f32>() * inv_worlds;
             let a_i = act.index();
             let prior_prob = base_out.probs[a_i];
-            let prior_adv = 0.05 * (gated_lp[a_i] - mean_legal_lp).clamp(-2.0, 2.0);
+            let prior_adv = prior_scale * (gated_lp[a_i] - mean_legal_lp).clamp(-2.0, 2.0);
             let score = mean_u + cfg.prior_utility_blend * prior_adv;
             candidates.push(V2CandidateEval {
                 action: act,

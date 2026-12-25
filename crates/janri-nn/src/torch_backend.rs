@@ -21,6 +21,7 @@ use crate::train_types::{
 use anyhow::{Result, bail};
 use janri_core::{
     LegalActionMask, MAX_PUBLIC_EVENTS, NUM_ACTIONS, NUM_V2_ACTIONS, RankWeights, V2LegalMask,
+    V2RewardCond,
 };
 use janri_obs::{
     HandsOnlyOracleObs, NUM_TILE_TOKENS, ORACLE_GLOBAL_DIM, ORACLE_SPATIAL_FLOATS,
@@ -124,8 +125,8 @@ unsafe extern "C" {
         handle: *mut c_void,
         b: i64,
         table_obs: *const f32,
-        delta_w: *const f32,
-        out_table_v_dp: *mut f32,
+        cond6: *const f32,
+        out_table_v5: *mut f32,
     );
 
     fn janri_torch_forward_infer(
@@ -267,20 +268,20 @@ unsafe extern "C" {
         cells_i16: *const i16,
         cont_f32: *const f32,
         alphas_f32: *const f32,
-        delta_w_f32: *const f32,
+        cond6_f32: *const f32,
         legal_masks_u64: *const u64,
         ora_sp_nullable: *const f32,
         ora_gl_nullable: *const f32,
         out_logits684: *mut f32,
         out_log_probs684: *mut f32,
         out_probs684: *mut f32,
-        out_v_dp4: *mut f32,
+        out_v_dp5: *mut f32,
         out_wait102: *mut f32,
         out_own102: *mut f32,
         out_danger102: *mut f32,
         out_ending8: *mut f32,
-        out_ora_v_base16_nullable: *mut f32,
-        out_ora_q10944_nullable: *mut f32,
+        out_ora_v_base20_nullable: *mut f32,
+        out_ora_q13680_nullable: *mut f32,
     );
 
     fn janri_torch_v2_eval_sequences_no_grad(
@@ -290,7 +291,8 @@ unsafe extern "C" {
         cells_i16: *const i16,
         cont_f32: *const f32,
         alphas_f32: *const f32,
-        delta_w_f32: *const f32,
+        cond6_f32: *const f32,
+        reward_proj5_nullable: *const f32,
         legal_masks_u64: *const u64,
         executed_actions: *const i64,
         ora_sp_nullable: *const f32,
@@ -301,6 +303,7 @@ unsafe extern "C" {
         out_v_base: *mut f32,
         out_q_exec: *mut f32,
         out_pub_v_dp: *mut f32,
+        out_hero_q_adv684_nullable: *mut f32,
     );
 
     fn janri_torch_v2_zero_grad(handle: *mut c_void);
@@ -315,15 +318,15 @@ unsafe extern "C" {
         cells_i16_nullable: *const i16,
         cont_f32_nullable: *const f32,
         alphas_f32_nullable: *const f32,
-        delta_w_f32_nullable: *const f32,
+        cond6_f32_nullable: *const f32,
         table_obs_f32_nullable: *const f32,
-        table_delta_w_f32_nullable: *const f32,
-        terminal_v_dp_f32_nullable: *const f32,
+        table_cond6_f32_nullable: *const f32,
+        terminal_v5_f32_nullable: *const f32,
         legal_masks_u64_nullable: *const u64,
         executed_actions_nullable: *const i64,
         valid_frame_mask_nullable: *const f32,
         actor_active_mask_nullable: *const f32,
-        target_g16_nullable: *const f32,
+        target_g20_nullable: *const f32,
         ora_sp_nullable: *const f32,
         ora_gl_nullable: *const f32,
         aux_wait_targets_nullable: *const f32,
@@ -333,13 +336,14 @@ unsafe extern "C" {
         target_policy_probs_nullable: *const f32,
         old_probs_nullable: *const f32,
         old_log_probs_nullable: *const f32,
-        tilde_advantages_nullable: *const f32,
+        tilde_q_adv684_nullable: *const f32,
+        tilde_residuals_nullable: *const f32,
+        beh_corrs_nullable: *const f32,
         global_w_active: f32,
-        global_n_valid: f32,
+        global_n_valid_critic: f32,
+        global_n_valid_pub_aux: f32,
         global_b_table: f32,
-        clip_eps: f32,
-        sigma_epoch: f32,
-        reverse_kl_kappa: f32,
+        reg_alpha: f32,
         q_loss_coef: f32,
         aux_loss_coef: f32,
         out_metrics8: *mut f32,
@@ -380,15 +384,15 @@ unsafe extern "C" {
         cells_i16_nullable: *const i16,
         cont_f32_nullable: *const f32,
         alphas_f32_nullable: *const f32,
-        delta_w_f32_nullable: *const f32,
+        cond6_f32_nullable: *const f32,
         table_obs_f32_nullable: *const f32,
-        table_delta_w_f32_nullable: *const f32,
-        terminal_v_dp_f32_nullable: *const f32,
+        table_cond6_f32_nullable: *const f32,
+        terminal_v5_f32_nullable: *const f32,
         legal_masks_u64_nullable: *const u64,
         executed_actions_nullable: *const i64,
         valid_frame_mask_nullable: *const f32,
         actor_active_mask_nullable: *const f32,
-        target_g16_nullable: *const f32,
+        target_g20_nullable: *const f32,
         ora_sp_nullable: *const f32,
         ora_gl_nullable: *const f32,
         aux_wait_targets_nullable: *const f32,
@@ -872,29 +876,30 @@ impl TorchEngine {
         Ok(())
     }
 
-    /// Fast scoreboard-only batch evaluation of `TableValueHead` (`V_table(table_obs, Δw)` -> `table_v_dp[4]`),
-    /// avoiding any 12-layer backbone pass at kyoku boundaries (`[0.0; 4]` on `v1`).
+    /// Fast scoreboard-only batch evaluation of `TableValueHead` (`V_table(table_obs[48], cond6)` -> `table_v5[5]`),
+    /// avoiding any 12-layer backbone pass at kyoku boundaries (`[0.0; 5]` on `v1`).
     pub fn forward_table_values(
         &self,
         table_obs_batch: &[[f32; TABLE_OBS_DIM]],
-        rank_weights: &[RankWeights],
-    ) -> Vec<[f32; 4]> {
+        conds: &[V2RewardCond],
+    ) -> Vec<[f32; 5]> {
         let b = table_obs_batch.len();
         if b == 0 {
             return Vec::new();
         }
-        assert_eq!(b, rank_weights.len());
+        assert_eq!(b, conds.len());
         if self.skeleton.config.generation != ModelGeneration::V2 {
-            return vec![[0.0f32; 4]; b];
+            return vec![[0.0f32; 5]; b];
         }
+        let p_cnt = self.skeleton.config.active_players() as u8;
 
         let mut flat_tbl = Vec::with_capacity(b * TABLE_OBS_DIM);
-        let mut flat_dw = Vec::with_capacity(b * 4);
-        for (tbl, rw) in table_obs_batch.iter().zip(rank_weights.iter()) {
+        let mut flat_c6 = Vec::with_capacity(b * 6);
+        for (tbl, c) in table_obs_batch.iter().zip(conds.iter()) {
             flat_tbl.extend_from_slice(tbl);
-            flat_dw.extend_from_slice(&rw.delta_from_tenhou());
+            flat_c6.extend_from_slice(&c.cond_in6(p_cnt));
         }
-        let mut out_flat = vec![0.0f32; b * 4];
+        let mut out_flat = vec![0.0f32; b * 5];
         {
             let guard = self.handle.lock();
             unsafe {
@@ -902,7 +907,7 @@ impl TorchEngine {
                     guard.0,
                     b as i64,
                     flat_tbl.as_ptr(),
-                    flat_dw.as_ptr(),
+                    flat_c6.as_ptr(),
                     out_flat.as_mut_ptr(),
                 );
             }
@@ -910,8 +915,8 @@ impl TorchEngine {
         }
         let mut out = Vec::with_capacity(b);
         for i in 0..b {
-            let mut tv = [0.0f32; 4];
-            tv.copy_from_slice(&out_flat[i * 4..(i + 1) * 4]);
+            let mut tv = [0.0f32; 5];
+            tv.copy_from_slice(&out_flat[i * 5..(i + 1) * 5]);
             out.push(tv);
         }
         out
@@ -1563,21 +1568,22 @@ impl TorchEngine {
         frames: &[V2EntityObs],
         ora_obs: Option<&[V2OracleObs]>,
         legal_masks: &[V2LegalMask],
-        rank_weights: &[RankWeights],
+        conds: &[V2RewardCond],
     ) -> Vec<V2InferenceOutput> {
         let b = raw_slot_ids.len();
         assert_eq!(b, frames.len());
         assert_eq!(b, legal_masks.len());
-        assert_eq!(b, rank_weights.len());
+        assert_eq!(b, conds.len());
         if b == 0 {
             return Vec::new();
         }
         assert_eq!(self.skeleton.config.generation, ModelGeneration::V2);
+        let p_cnt = self.skeleton.config.active_players() as u8;
 
         let mut cells_i16 = Vec::with_capacity(b * V2_NUM_ENTITIES * V2_MAX_SLOTS);
         let mut cont_f32 = Vec::with_capacity(b * V2_NUM_ENTITIES * V2_CONT_DIM);
         let mut alphas_f32 = Vec::with_capacity(b);
-        let mut delta_w_f32 = Vec::with_capacity(b * 4);
+        let mut cond6_f32 = Vec::with_capacity(b * 6);
         let mut masks_u64 = Vec::with_capacity(b * 11);
 
         for i in 0..b {
@@ -1586,7 +1592,7 @@ impl TorchEngine {
                 cont_f32.extend_from_slice(&frames[i].cont[ent]);
             }
             alphas_f32.push(frames[i].alpha);
-            delta_w_f32.extend_from_slice(&rank_weights[i].delta_from_tenhou());
+            cond6_f32.extend_from_slice(&conds[i].cond_in6(p_cnt));
             masks_u64.extend_from_slice(&legal_masks[i].0);
         }
 
@@ -1605,18 +1611,18 @@ impl TorchEngine {
         let mut out_logits = vec![0.0f32; b * NUM_V2_ACTIONS];
         let mut out_lp = vec![0.0f32; b * NUM_V2_ACTIONS];
         let mut out_probs = vec![0.0f32; b * NUM_V2_ACTIONS];
-        let mut out_v_dp = vec![0.0f32; b * 4];
+        let mut out_v_dp = vec![0.0f32; b * 5];
         let mut out_wait = vec![0.0f32; b * 3 * NUM_TILE_TOKENS];
         let mut out_own = vec![0.0f32; b * 3 * NUM_TILE_TOKENS];
         let mut out_danger = vec![0.0f32; b * 3 * NUM_TILE_TOKENS];
         let mut out_ending = vec![0.0f32; b * V2_ENDING_CLASSES];
         let mut out_ora_v = if eval_ora {
-            vec![0.0f32; b * 16]
+            vec![0.0f32; b * 20]
         } else {
             Vec::new()
         };
         let mut out_ora_q = if eval_ora {
-            vec![0.0f32; b * NUM_V2_ACTIONS * 16]
+            vec![0.0f32; b * NUM_V2_ACTIONS * 20]
         } else {
             Vec::new()
         };
@@ -1630,7 +1636,7 @@ impl TorchEngine {
                 cells_i16.as_ptr(),
                 cont_f32.as_ptr(),
                 alphas_f32.as_ptr(),
-                delta_w_f32.as_ptr(),
+                cond6_f32.as_ptr(),
                 masks_u64.as_ptr(),
                 if eval_ora {
                     ora_sp.as_ptr()
@@ -1669,7 +1675,7 @@ impl TorchEngine {
             let mut policy_logits = [0.0f32; NUM_V2_ACTIONS];
             let mut masked_log_probs = [f32::NEG_INFINITY; NUM_V2_ACTIONS];
             let mut probs = [0.0f32; NUM_V2_ACTIONS];
-            let mut v_dp = [0.0f32; 4];
+            let mut v_dp = [0.0f32; 5];
             let mut opp_wait_probs = [[0.0f32; NUM_TILE_TOKENS]; 3];
             let mut opp_owns_probs = [[0.0f32; NUM_TILE_TOKENS]; 3];
             let mut opp_danger_probs = [[0.0f32; NUM_TILE_TOKENS]; 3];
@@ -1677,7 +1683,7 @@ impl TorchEngine {
 
             policy_logits
                 .copy_from_slice(&out_logits[i * NUM_V2_ACTIONS..(i + 1) * NUM_V2_ACTIONS]);
-            v_dp.copy_from_slice(&out_v_dp[i * 4..(i + 1) * 4]);
+            v_dp.copy_from_slice(&out_v_dp[i * 5..(i + 1) * 5]);
             ending_probs
                 .copy_from_slice(&out_ending[i * V2_ENDING_CLASSES..(i + 1) * V2_ENDING_CLASSES]);
             for act in legal_masks[i].iter() {
@@ -1692,21 +1698,19 @@ impl TorchEngine {
                 opp_danger_probs[opp].copy_from_slice(&out_danger[base..base + NUM_TILE_TOKENS]);
             }
 
-            let rw = rank_weights[i].0;
-            let expected_utility =
-                rw[0] * v_dp[0] + rw[1] * v_dp[1] + rw[2] * v_dp[2] + rw[3] * v_dp[3];
+            let expected_utility = conds[i].utility_of_v5(&v_dp, p_cnt);
             let oracle_q = eval_ora.then(|| {
-                let mut v_base = [[0.0f32; 4]; 4];
+                let mut v_base = [[0.0f32; 5]; 4];
                 for rel in 0..4 {
                     v_base[rel]
-                        .copy_from_slice(&out_ora_v[i * 16 + rel * 4..i * 16 + (rel + 1) * 4]);
+                        .copy_from_slice(&out_ora_v[i * 20 + rel * 5..i * 20 + (rel + 1) * 5]);
                 }
-                let mut q_actions = [[[0.0f32; 4]; 4]; NUM_V2_ACTIONS];
-                let q_src = &out_ora_q[i * NUM_V2_ACTIONS * 16..(i + 1) * NUM_V2_ACTIONS * 16];
+                let mut q_actions = [[[0.0f32; 5]; 4]; NUM_V2_ACTIONS];
+                let q_src = &out_ora_q[i * NUM_V2_ACTIONS * 20..(i + 1) * NUM_V2_ACTIONS * 20];
                 for a in 0..NUM_V2_ACTIONS {
                     for rel in 0..4 {
                         q_actions[a][rel]
-                            .copy_from_slice(&q_src[a * 16 + rel * 4..a * 16 + (rel + 1) * 4]);
+                            .copy_from_slice(&q_src[a * 20 + rel * 5..a * 20 + (rel + 1) * 5]);
                     }
                 }
                 Box::new(V2OracleQOutput { v_base, q_actions })
@@ -1736,7 +1740,7 @@ impl TorchEngine {
         frames: &[V2EntityObs],
         ora_obs: Option<&[V2OracleObs]>,
         legal_masks: &[V2LegalMask],
-        rank_weights: &[RankWeights],
+        conds: &[V2RewardCond],
     ) -> Vec<V2InferenceOutput> {
         let guard = self.handle.lock();
         self.v2_raw_slots_forward_locked(
@@ -1746,7 +1750,7 @@ impl TorchEngine {
             frames,
             ora_obs,
             legal_masks,
-            rank_weights,
+            conds,
         )
     }
 
@@ -1757,7 +1761,7 @@ impl TorchEngine {
         frames: &[V2EntityObs],
         ora_obs: Option<&[V2OracleObs]>,
         legal_masks: &[V2LegalMask],
-        rank_weights: &[RankWeights],
+        conds: &[V2RewardCond],
     ) -> Vec<V2InferenceOutput> {
         let raw_slots: Vec<i32> = slot_ids
             .iter()
@@ -1769,7 +1773,7 @@ impl TorchEngine {
             frames,
             ora_obs,
             legal_masks,
-            rank_weights,
+            conds,
         )
     }
 
@@ -1779,7 +1783,7 @@ impl TorchEngine {
         obs: &V2EntityObs,
         ora_obs: Option<&V2OracleObs>,
         legal_mask: V2LegalMask,
-        rank_weights: RankWeights,
+        cond: V2RewardCond,
         commit: bool,
     ) -> V2InferenceOutput {
         assert_eq!(self.skeleton.config.generation, ModelGeneration::V2);
@@ -1811,8 +1815,6 @@ impl TorchEngine {
         let sync_ora = cfg.has_oracle_critic
             && !ring.ora_k_cache.is_empty()
             && ring.ora_total_steps == ring.total_steps;
-        // Hold a single mutex guard across `import -> forward -> export` on scratch slot `0`
-        // so concurrent Rayon threads sharing `TorchEngine` never clobber each other's KV ring.
         let guard = self.handle.lock();
         unsafe {
             janri_torch_v2_pool_import_slot(
@@ -1841,7 +1843,7 @@ impl TorchEngine {
             std::slice::from_ref(obs),
             ora_obs.map(std::slice::from_ref),
             std::slice::from_ref(&legal_mask),
-            std::slice::from_ref(&rank_weights),
+            std::slice::from_ref(&cond),
         );
         if commit {
             let steps = unsafe {
@@ -1878,7 +1880,7 @@ impl TorchEngine {
         obs: &V2EntityObs,
         ora_obs: Option<&V2OracleObs>,
         legal_mask: V2LegalMask,
-        rank_weights: RankWeights,
+        cond: V2RewardCond,
     ) -> V2InferenceOutput {
         let mut materialized = probe.materialize_ring();
         let cfg = &self.skeleton.config;
@@ -1909,8 +1911,6 @@ impl TorchEngine {
         let sync_ora = cfg.has_oracle_critic
             && !materialized.ora_k_cache.is_empty()
             && materialized.ora_total_steps == materialized.total_steps;
-        // Hold a single mutex guard across `import -> forward -> export` on scratch slot `1`
-        // so concurrent Rayon threads sharing `TorchEngine` never clobber each other's probe KV ring.
         let guard = self.handle.lock();
         unsafe {
             janri_torch_v2_pool_import_slot(
@@ -1940,7 +1940,7 @@ impl TorchEngine {
             std::slice::from_ref(obs),
             ora_obs.map(std::slice::from_ref),
             std::slice::from_ref(&legal_mask),
-            std::slice::from_ref(&rank_weights),
+            std::slice::from_ref(&cond),
         );
         let steps = unsafe {
             janri_torch_v2_pool_export_slot(
@@ -1975,13 +1975,19 @@ impl TorchEngine {
         let b = batch.batch_seqs;
         let t = batch.max_seq_len;
         let bt = b * t;
+        let want_hero_q = b > 0 && batch.reward_proj5_f32.len() == b * 5;
         let mut out = V2SeqEvalOutput {
             old_probs: vec![0.0; bt * NUM_V2_ACTIONS],
             exec_log_probs: vec![0.0; bt],
             entropies: vec![0.0; bt],
-            v_base: vec![0.0; bt * 16],
-            q_exec: vec![0.0; bt * 16],
-            pub_v_dp: vec![0.0; bt * 4],
+            v_base: vec![0.0; bt * 20],
+            q_exec: vec![0.0; bt * 20],
+            pub_v_dp: vec![0.0; bt * 5],
+            hero_q_adv684: if want_hero_q {
+                vec![0.0; bt * NUM_V2_ACTIONS]
+            } else {
+                Vec::new()
+            },
         };
         if bt == 0 {
             return out;
@@ -1989,7 +1995,7 @@ impl TorchEngine {
         assert_eq!(batch.cells_i16.len(), bt * V2_NUM_ENTITIES * V2_MAX_SLOTS);
         assert_eq!(batch.cont_f32.len(), bt * V2_NUM_ENTITIES * V2_CONT_DIM);
         assert_eq!(batch.alphas_f32.len(), bt);
-        assert_eq!(batch.delta_w_f32.len(), b * 4);
+        assert_eq!(batch.cond6_f32.len(), b * 6);
         assert_eq!(batch.legal_masks_u64.len(), bt * 11);
         assert_eq!(batch.executed_actions.len(), bt);
         let has_ora = self.skeleton.config.has_oracle_critic
@@ -2005,7 +2011,12 @@ impl TorchEngine {
                 batch.cells_i16.as_ptr(),
                 batch.cont_f32.as_ptr(),
                 batch.alphas_f32.as_ptr(),
-                batch.delta_w_f32.as_ptr(),
+                batch.cond6_f32.as_ptr(),
+                if want_hero_q {
+                    batch.reward_proj5_f32.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
                 batch.legal_masks_u64.as_ptr(),
                 batch.executed_actions.as_ptr(),
                 if has_ora {
@@ -2024,6 +2035,11 @@ impl TorchEngine {
                 out.v_base.as_mut_ptr(),
                 out.q_exec.as_mut_ptr(),
                 out.pub_v_dp.as_mut_ptr(),
+                if want_hero_q {
+                    out.hero_q_adv684.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
             );
         }
         check_ffi_error();
@@ -2044,9 +2060,7 @@ impl TorchEngine {
         batch: &V2SeqTrainMicroBatch,
         mode: V2TrainMode,
         denoms: V2GlobalDenoms,
-        clip_eps: f32,
-        sigma_epoch: f32,
-        reverse_kl_kappa: f32,
+        reg_alpha: f32,
         q_loss_coef: f32,
         aux_loss_coef: f32,
         use_checkpointing: bool,
@@ -2063,7 +2077,7 @@ impl TorchEngine {
             assert_eq!(batch.cells_i16.len(), bt * V2_NUM_ENTITIES * V2_MAX_SLOTS);
             assert_eq!(batch.cont_f32.len(), bt * V2_NUM_ENTITIES * V2_CONT_DIM);
             assert_eq!(batch.alphas_f32.len(), bt);
-            assert_eq!(batch.delta_w_f32.len(), b * 4);
+            assert_eq!(batch.cond6_f32.len(), b * 6);
             assert_eq!(batch.legal_masks_u64.len(), bt * 11);
             assert_eq!(batch.executed_actions.len(), bt);
             assert_eq!(batch.valid_frame_mask.len(), bt);
@@ -2071,8 +2085,8 @@ impl TorchEngine {
         }
         if b_tbl > 0 {
             assert_eq!(batch.table_obs_f32.len(), b_tbl * TABLE_OBS_DIM);
-            assert_eq!(batch.table_delta_w_f32.len(), b_tbl * 4);
-            assert_eq!(batch.terminal_v_dp.len(), b_tbl * 4);
+            assert_eq!(batch.table_cond6_f32.len(), b_tbl * 6);
+            assert_eq!(batch.terminal_v5.len(), b_tbl * 5);
         }
 
         let has_ora = bt > 0
@@ -2113,10 +2127,10 @@ impl TorchEngine {
                 },
                 ptr_or_null(bt > 0, &batch.cont_f32),
                 ptr_or_null(bt > 0, &batch.alphas_f32),
-                ptr_or_null(b > 0, &batch.delta_w_f32),
+                ptr_or_null(b > 0, &batch.cond6_f32),
                 ptr_or_null(b_tbl > 0, &batch.table_obs_f32),
-                ptr_or_null(b_tbl > 0, &batch.table_delta_w_f32),
-                ptr_or_null(b_tbl > 0, &batch.terminal_v_dp),
+                ptr_or_null(b_tbl > 0, &batch.table_cond6_f32),
+                ptr_or_null(b_tbl > 0, &batch.terminal_v5),
                 if bt > 0 {
                     batch.legal_masks_u64.as_ptr()
                 } else {
@@ -2130,8 +2144,8 @@ impl TorchEngine {
                 ptr_or_null(bt > 0, &batch.valid_frame_mask),
                 ptr_or_null(bt > 0, &batch.actor_active_mask),
                 ptr_or_null(
-                    bt > 0 && batch.target_g16.len() == bt * 16,
-                    &batch.target_g16,
+                    bt > 0 && batch.target_g20.len() == bt * 20,
+                    &batch.target_g20,
                 ),
                 ptr_or_null(has_ora, &batch.ora_sp),
                 ptr_or_null(has_ora, &batch.ora_gl),
@@ -2157,15 +2171,19 @@ impl TorchEngine {
                     &batch.old_log_probs,
                 ),
                 ptr_or_null(
-                    bt > 0 && batch.tilde_advantages.len() == bt,
-                    &batch.tilde_advantages,
+                    bt > 0 && batch.tilde_q_adv684.len() == bt * NUM_V2_ACTIONS,
+                    &batch.tilde_q_adv684,
                 ),
+                ptr_or_null(
+                    bt > 0 && batch.tilde_residuals.len() == bt,
+                    &batch.tilde_residuals,
+                ),
+                ptr_or_null(bt > 0 && batch.beh_corrs.len() == bt, &batch.beh_corrs),
                 denoms.w_active,
-                denoms.n_valid,
+                denoms.n_valid_critic,
+                denoms.n_valid_pub_aux,
                 denoms.b_table_samples,
-                clip_eps,
-                sigma_epoch,
-                reverse_kl_kappa,
+                reg_alpha,
                 q_loss_coef,
                 aux_loss_coef,
                 m8.as_mut_ptr(),
@@ -2272,7 +2290,7 @@ impl TorchEngine {
             assert_eq!(batch.cells_i16.len(), bt * V2_NUM_ENTITIES * V2_MAX_SLOTS);
             assert_eq!(batch.cont_f32.len(), bt * V2_NUM_ENTITIES * V2_CONT_DIM);
             assert_eq!(batch.alphas_f32.len(), bt);
-            assert_eq!(batch.delta_w_f32.len(), b * 4);
+            assert_eq!(batch.cond6_f32.len(), b * 6);
             assert_eq!(batch.legal_masks_u64.len(), bt * 11);
             assert_eq!(batch.executed_actions.len(), bt);
             assert_eq!(batch.valid_frame_mask.len(), bt);
@@ -2280,8 +2298,8 @@ impl TorchEngine {
         }
         if b_tbl > 0 {
             assert_eq!(batch.table_obs_f32.len(), b_tbl * TABLE_OBS_DIM);
-            assert_eq!(batch.table_delta_w_f32.len(), b_tbl * 4);
-            assert_eq!(batch.terminal_v_dp.len(), b_tbl * 4);
+            assert_eq!(batch.table_cond6_f32.len(), b_tbl * 6);
+            assert_eq!(batch.terminal_v5.len(), b_tbl * 5);
         }
         let has_ora = bt > 0
             && self.skeleton.config.has_oracle_critic
@@ -2315,10 +2333,10 @@ impl TorchEngine {
                 },
                 ptr_or_null(bt > 0, &batch.cont_f32),
                 ptr_or_null(bt > 0, &batch.alphas_f32),
-                ptr_or_null(b > 0, &batch.delta_w_f32),
+                ptr_or_null(b > 0, &batch.cond6_f32),
                 ptr_or_null(b_tbl > 0, &batch.table_obs_f32),
-                ptr_or_null(b_tbl > 0, &batch.table_delta_w_f32),
-                ptr_or_null(b_tbl > 0, &batch.terminal_v_dp),
+                ptr_or_null(b_tbl > 0, &batch.table_cond6_f32),
+                ptr_or_null(b_tbl > 0, &batch.terminal_v5),
                 if bt > 0 {
                     batch.legal_masks_u64.as_ptr()
                 } else {
@@ -2332,8 +2350,8 @@ impl TorchEngine {
                 ptr_or_null(bt > 0, &batch.valid_frame_mask),
                 ptr_or_null(bt > 0, &batch.actor_active_mask),
                 ptr_or_null(
-                    bt > 0 && batch.target_g16.len() == bt * 16,
-                    &batch.target_g16,
+                    bt > 0 && batch.target_g20.len() == bt * 20,
+                    &batch.target_g20,
                 ),
                 ptr_or_null(has_ora, &batch.ora_sp),
                 ptr_or_null(has_ora, &batch.ora_gl),
@@ -2351,7 +2369,7 @@ impl TorchEngine {
                     .filter(|v| bt > 0 && v.len() == bt * NUM_V2_ACTIONS)
                     .map_or(std::ptr::null(), |v| v.as_ptr()),
                 denoms.w_active,
-                denoms.n_valid,
+                denoms.n_valid_pub_aux,
                 denoms.b_table_samples,
                 i32::from(use_ema),
                 m8.as_mut_ptr(),

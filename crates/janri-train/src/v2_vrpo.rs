@@ -35,16 +35,16 @@ use crate::trim_process_heap;
 use crate::v2_sl::compute_v2_microbatches_global_denoms;
 use anyhow::{Context, Result, bail};
 use janri_arena::{
-    BatchClient, DuplicateConfig, MaterializedV2TableKyoku, OpponentLeague, RulesetMixConfig,
-    SeatAssignmentConfig, V2CompactHanchanReplay, V2FrameRecord, V2KyokuRecord, V2SelfPlayConfig,
-    V2TableTickRecord, WorkerCoordinator, WorkerCoordinatorConfig, classify_v2_kyoku_ending,
-    compute_terminal_v_dp, evaluate_duplicate_4seat_distributed, extract_v2_aux_targets,
-    generate_v1_teacher_distill_episodes, rotate_abs_g16_to_rel, rotate_rel_g16_to_abs,
+    BatchClient, DuplicateConfig, OpponentLeague, RulesetMixConfig, SeatAssignmentConfig,
+    V2CompactHanchanReplay, V2FrameRecord, V2KyokuRecord, V2SelfPlayConfig, V2TableTickRecord,
+    WorkerCoordinator, WorkerCoordinatorConfig, classify_v2_kyoku_ending, compute_terminal_v5,
+    evaluate_duplicate_4seat_distributed, extract_v2_aux_targets,
+    generate_v1_teacher_distill_episodes, rotate_abs_g20_to_rel, rotate_rel_g20_to_abs,
     run_v2_self_play_compact_hanchans_distributed, sha256_hex,
 };
 use janri_core::{
-    DecisionPhase, KyokuState, MjaiEvent, NUM_V2_ACTIONS, PlayerState, RankWeights, RulesetConfig,
-    V2Action, V2LegalMask, V2TileFamily, open_mjai_reader,
+    DecisionPhase, KyokuState, MjaiEvent, NUM_V2_ACTIONS, PlayerState, RulesetConfig, V2Action,
+    V2LegalMask, V2RewardCond, V2TileFamily, open_mjai_reader,
 };
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, JanriWeights, ModelConfig, ModelGeneration,
@@ -82,29 +82,24 @@ pub fn mikiri_reward_scale(num_players: u8) -> f32 {
     }
 }
 
-/// Project a 4-rank zero-sum advantage vector $\hat{A}_{4} \in \mathbb{R}^4$ into `Mikiri` physical
-/// scalar reward units:
-/// $$\hat{A} = C_{\text{mikiri}}(P) \cdot \frac{\langle w,\, \hat{A}_{4}\rangle}{\mathrm{rms}_P(w)}$$
+/// Project a 5-column zero-sum rank + score advantage vector $\hat{A}_{5} \in \mathbb{R}^5$ into
+/// `Mikiri` physical scalar reward units normalized by covariance-aware `rms_total(w, κ, P)`:
+/// $$\hat{A} = C_{\text{mikiri}}(P) \cdot \frac{\sum_{r<P} w_r \hat{A}_5[r] + \kappa_+ \hat{A}_5[4]}{\mathrm{rms}_{\text{total}}(w, \kappa, P)}$$
 #[inline]
 pub fn project_mikiri_scalar_advantage(
-    rank_weights: RankWeights,
+    cond: V2RewardCond,
     num_players: u8,
-    adv4: &[f32; 4],
+    adv5: &[f32; 5],
 ) -> f32 {
-    let p_cnt = if num_players == 3 { 3 } else { 4 };
-    let mut dot = 0.0f32;
-    for r in 0..p_cnt {
-        dot += rank_weights.0[r] * adv4[r];
-    }
-    let rms = rank_weights.rms_for_players(num_players).max(1e-6);
-    mikiri_reward_scale(num_players) * (dot / rms)
+    let rms = cond.rms_total(num_players).max(1e-6);
+    mikiri_reward_scale(num_players) * (cond.utility_of_v5(adv5, num_players) / rms)
 }
 
-/// Per-seat neural evaluation outputs across one kyoku (`T_s` frames) in seat-relative `[4_rel, 4_rank]` order.
+/// Per-seat neural evaluation outputs across one kyoku (`T_s` frames) in seat-relative `[4_rel, 5]` order.
 #[derive(Clone, Copy, Debug)]
 pub struct V2SeatKyokuEval<'a> {
-    pub v_base_rel: &'a [[[f32; 4]; 4]],
-    pub q_exec_rel: &'a [[[f32; 4]; 4]],
+    pub v_base_rel: &'a [[[f32; 5]; 4]],
+    pub q_exec_rel: &'a [[[f32; 5]; 4]],
     pub eval_log_probs: &'a [f32],
     pub beh_log_probs: &'a [f32],
 }
@@ -112,27 +107,28 @@ pub struct V2SeatKyokuEval<'a> {
 /// Whole-table neural evaluation inputs for one occurred kyoku `m` (`0..M`).
 #[derive(Clone, Copy, Debug)]
 pub struct V2TableKyokuEval<'a> {
-    /// Doubly zero-sum centered $V_{\text{table}}(S_{m+1}) \in \mathbb{R}^{4\times 4}$ for `m < M - 1` (`None` on final kyoku `m = M - 1`).
-    pub next_kyoku_table_v_all: Option<[[f32; 4]; 4]>,
+    /// Centered $V_{\text{table}}(S_{m+1}) \in \mathbb{R}^{4\times 5}$ for `m < M - 1` (`None` on final kyoku `m = M - 1`).
+    pub next_kyoku_table_v_all: Option<[[f32; 5]; 4]>,
     pub ticks: &'a [V2TableTickRecord],
     pub seat_evals: [V2SeatKyokuEval<'a>; 4],
 }
 
-/// Computed whole-table `Q-boosting` targets (`target_g16` in seat-relative `[4_rel, 4_rank]` coordinates)
+/// Computed whole-table `Q-boosting` targets (`target_g20` in seat-relative `[4_rel, 5]` coordinates)
 /// and projected `Mikiri`-unit raw scalar advantages (`seat_raw_advantages`) for one kyoku `m`.
 #[derive(Clone, Debug)]
 pub struct V2TableKyokuTargets {
-    pub seat_target_g16: [Vec<[[f32; 4]; 4]>; 4],
+    pub seat_target_g20: [Vec<[[f32; 5]; 4]>; 4],
     pub seat_raw_advantages: [Vec<f32>; 4],
-    pub g_before_tick0_abs: [[f32; 4]; 4],
+    pub g_before_tick0_abs: [[f32; 5]; 4],
 }
 
 /// Compute whole-Hanchan (`m = M - 1, ..., 0`) synchronous `table_tick` (`k = K_m - 1, ..., 0`)
-/// doubly-robust counterfactual `Q-boosting` targets (`Section 4.2.1 & 4.2.2`).
+/// doubly-robust counterfactual `Q-boosting` targets (`Section 5.1`, Sanma mask `[1, 1, 1, 0, 1]`).
 pub fn compute_whole_table_vrpo_hanchan_targets(
     num_players: u8,
-    rank_weights: RankWeights,
-    terminal_v_dp_all: [[f32; 4]; 4],
+    cond: V2RewardCond,
+    terminal_v5_all: [[f32; 5]; 4],
+    is_learner: [bool; 4],
     kyokus: &[V2TableKyokuEval<'_>],
     lambda_kyoku: f32,
     gamma: f32,
@@ -149,48 +145,58 @@ pub fn compute_whole_table_vrpo_hanchan_targets(
     let ln_rho_max = sim_claim_rho_max.max(1.0).ln();
 
     let mut out_rev: Vec<V2TableKyokuTargets> = Vec::with_capacity(m_total);
-    let mut g_before_next_kyoku_tick0 = terminal_v_dp_all;
+    let mut g_before_next_kyoku_tick0 = terminal_v5_all;
 
     for (m_idx, ky) in kyokus.iter().enumerate().rev() {
-        // 1. Kyoku-end boundary (`Section 4.2.1`):
-        let mut g_after = [[0.0f32; 4]; 4];
+        // 1. Kyoku-end boundary (active mask `[1,1,1,0,1]` in Sanma, `[1,1,1,1,1]` in 4P):
+        let mut g_after = [[0.0f32; 5]; 4];
         if m_idx + 1 == m_total {
             for s in 0..p_cnt {
-                for r in 0..p_cnt {
-                    g_after[s][r] = terminal_v_dp_all[s][r];
+                for c in 0..5 {
+                    if p_cnt == 3 && c == 3 {
+                        continue;
+                    }
+                    g_after[s][c] = terminal_v5_all[s][c];
                 }
             }
         } else if let Some(v_tbl_next) = ky.next_kyoku_table_v_all {
             let one_minus = 1.0 - lam_ky;
             for s in 0..p_cnt {
-                for r in 0..p_cnt {
-                    g_after[s][r] =
-                        one_minus * v_tbl_next[s][r] + lam_ky * g_before_next_kyoku_tick0[s][r];
+                for c in 0..5 {
+                    if p_cnt == 3 && c == 3 {
+                        continue;
+                    }
+                    g_after[s][c] =
+                        one_minus * v_tbl_next[s][c] + lam_ky * g_before_next_kyoku_tick0[s][c];
                 }
             }
         } else {
             for s in 0..p_cnt {
-                for r in 0..p_cnt {
-                    g_after[s][r] = g_before_next_kyoku_tick0[s][r];
+                for c in 0..5 {
+                    if p_cnt == 3 && c == 3 {
+                        continue;
+                    }
+                    g_after[s][c] = g_before_next_kyoku_tick0[s][c];
                 }
             }
         }
 
-        let mut seat_target_g16: [Vec<[[f32; 4]; 4]>; 4] = std::array::from_fn(|s| {
+        let mut seat_target_g20: [Vec<[[f32; 5]; 4]>; 4] = std::array::from_fn(|s| {
             let n_f = ky.seat_evals[s].v_base_rel.len();
-            vec![[[0.0f32; 4]; 4]; n_f]
+            vec![[[0.0f32; 5]; 4]; n_f]
         });
         let mut seat_raw_advantages: [Vec<f32>; 4] = std::array::from_fn(|s| {
             let n_f = ky.seat_evals[s].v_base_rel.len();
             vec![0.0f32; n_f]
         });
 
-        // 2. Synchronous `table_tick` reverse trace (`k = K_m - 1 .. 0`, `Section 4.2.2`):
+        // 2. Synchronous `table_tick` reverse trace (`k = K_m - 1 .. 0`):
         for tick in ky.ticks.iter().rev() {
             let mut active_seats = [0usize; 4];
             let mut m_cnt = 0usize;
             for s in 0..p_cnt {
                 if let Some(fref) = tick.seat_frames[s]
+                    && is_learner[s]
                     && !fref.is_forced
                     && !fref.actor_overridden
                 {
@@ -200,31 +206,45 @@ pub fn compute_whole_table_vrpo_hanchan_targets(
             }
 
             if m_cnt == 0 {
-                // M_k == \varnothing: passive / forced frames take rotated G_after, advantage = 0.0, G_before = G_after.
+                // M_k == \varnothing: passive / forced learner frames take rotated G_after, adv = 0.0, G_before = gamma * G_after.
                 for i in 0..p_cnt {
+                    if !is_learner[i] {
+                        continue;
+                    }
                     if let Some(fref) = tick.seat_frames[i] {
-                        seat_target_g16[i][fref.frame_idx] =
-                            rotate_abs_g16_to_rel(&g_after, i as u8, p_cnt);
+                        seat_target_g20[i][fref.frame_idx] =
+                            rotate_abs_g20_to_rel(&g_after, i as u8, p_cnt);
                         seat_raw_advantages[i][fref.frame_idx] = 0.0;
+                    }
+                }
+                for s in 0..p_cnt {
+                    for c in 0..5 {
+                        if p_cnt == 3 && c == 3 {
+                            continue;
+                        }
+                        g_after[s][c] *= gamma;
                     }
                 }
                 continue;
             }
 
-            let mut v_bar_abs = [[[0.0f32; 4]; 4]; 4];
-            let mut q_exec_abs = [[[0.0f32; 4]; 4]; 4];
-            let mut delta_abs = [[[0.0f32; 4]; 4]; 4];
+            let mut v_bar_abs = [[[0.0f32; 5]; 4]; 4];
+            let mut q_exec_abs = [[[0.0f32; 5]; 4]; 4];
+            let mut delta_abs = [[[0.0f32; 5]; 4]; 4];
             let mut delta_ll = [0.0f32; 4];
 
             for &j in &active_seats[..m_cnt] {
                 let fi = tick.seat_frames[j].expect("active seat frame").frame_idx;
                 v_bar_abs[j] =
-                    rotate_rel_g16_to_abs(&ky.seat_evals[j].v_base_rel[fi], j as u8, p_cnt);
+                    rotate_rel_g20_to_abs(&ky.seat_evals[j].v_base_rel[fi], j as u8, p_cnt);
                 q_exec_abs[j] =
-                    rotate_rel_g16_to_abs(&ky.seat_evals[j].q_exec_rel[fi], j as u8, p_cnt);
+                    rotate_rel_g20_to_abs(&ky.seat_evals[j].q_exec_rel[fi], j as u8, p_cnt);
                 for s in 0..p_cnt {
-                    for r in 0..p_cnt {
-                        delta_abs[j][s][r] = q_exec_abs[j][s][r] - v_bar_abs[j][s][r];
+                    for c in 0..5 {
+                        if p_cnt == 3 && c == 3 {
+                            continue;
+                        }
+                        delta_abs[j][s][c] = q_exec_abs[j][s][c] - v_bar_abs[j][s][c];
                     }
                 }
                 delta_ll[j] = if is_off_policy {
@@ -234,8 +254,8 @@ pub fn compute_whole_table_vrpo_hanchan_targets(
                 };
             }
 
-            let mut y_abs_per_seat = [[[0.0f32; 4]; 4]; 4];
-            let mut g_before = [[0.0f32; 4]; 4];
+            let mut y_abs_per_seat = [[[0.0f32; 5]; 4]; 4];
+            let mut g_before = [[0.0f32; 5]; 4];
 
             if m_cnt == 1 {
                 // Branch A: Single-player decision frame `|M_k| == 1` (`M_k = {j}`)
@@ -247,25 +267,31 @@ pub fn compute_whole_table_vrpo_hanchan_targets(
                 };
                 y_abs_per_seat[j] = g_after;
                 for s in 0..p_cnt {
-                    for r in 0..p_cnt {
-                        g_before[s][r] = gamma
-                            * (v_bar_abs[j][s][r]
-                                + gae_lambda * c_k * (g_after[s][r] - q_exec_abs[j][s][r]));
+                    for c in 0..5 {
+                        if p_cnt == 3 && c == 3 {
+                            continue;
+                        }
+                        g_before[s][c] = gamma
+                            * (v_bar_abs[j][s][c]
+                                + gae_lambda * c_k * (g_after[s][c] - q_exec_abs[j][s][c]));
                     }
                 }
             } else {
                 // Branch B: Simultaneous claim frame `|M_k| >= 2` (log-sum doubly-robust counterfactual correction)
                 let mut sum_dll = 0.0f32;
-                let mut sum_delta = [[0.0f32; 4]; 4];
-                let mut v_avg = [[0.0f32; 4]; 4];
+                let mut sum_delta = [[0.0f32; 5]; 4];
+                let mut v_avg = [[0.0f32; 5]; 4];
                 let inv_m = 1.0f32 / (m_cnt as f32);
 
                 for &j in &active_seats[..m_cnt] {
                     sum_dll += delta_ll[j];
                     for s in 0..p_cnt {
-                        for r in 0..p_cnt {
-                            sum_delta[s][r] += delta_abs[j][s][r];
-                            v_avg[s][r] += inv_m * v_bar_abs[j][s][r];
+                        for c in 0..5 {
+                            if p_cnt == 3 && c == 3 {
+                                continue;
+                            }
+                            sum_delta[s][c] += delta_abs[j][s][c];
+                            v_avg[s][c] += inv_m * v_bar_abs[j][s][c];
                         }
                     }
                 }
@@ -277,52 +303,62 @@ pub fn compute_whole_table_vrpo_hanchan_targets(
                         1.0
                     };
                     for s in 0..p_cnt {
-                        for r in 0..p_cnt {
-                            let other_deltas = sum_delta[s][r] - delta_abs[j][s][r];
-                            y_abs_per_seat[j][s][r] = q_exec_abs[j][s][r]
+                        for c in 0..5 {
+                            if p_cnt == 3 && c == 3 {
+                                continue;
+                            }
+                            let other_deltas = sum_delta[s][c] - delta_abs[j][s][c];
+                            y_abs_per_seat[j][s][c] = q_exec_abs[j][s][c]
                                 + rho_minus_j
-                                    * (g_after[s][r] - q_exec_abs[j][s][r] - other_deltas);
+                                    * (g_after[s][c] - q_exec_abs[j][s][c] - other_deltas);
                         }
                     }
                 }
 
-                let rho_all = if is_off_policy {
-                    sum_dll.clamp(-20.0, ln_rho_max).exp()
+                let rho_trace = if is_off_policy {
+                    sum_dll.clamp(-20.0, 0.0).exp()
                 } else {
                     1.0
                 };
                 for s in 0..p_cnt {
-                    for r in 0..p_cnt {
-                        g_before[s][r] = gamma
-                            * (v_avg[s][r]
+                    for c in 0..5 {
+                        if p_cnt == 3 && c == 3 {
+                            continue;
+                        }
+                        g_before[s][c] = gamma
+                            * (v_avg[s][c]
                                 + gae_lambda
-                                    * rho_all
-                                    * (g_after[s][r] - v_avg[s][r] - sum_delta[s][r]));
+                                    * rho_trace
+                                    * (g_after[s][c] - v_avg[s][c] - sum_delta[s][c]));
                     }
                 }
             }
 
-            // Store rotated `Y_{k,j}` and `Mikiri`-unit projected scalar advantages for active `j in M_k`,
-            // and store rotated `G_{before k}` for passive `i notin M_k` with a `NOOP` frame on tick `k`.
             let mut is_in_mk = [false; 4];
             for &j in &active_seats[..m_cnt] {
                 is_in_mk[j] = true;
                 let fi = tick.seat_frames[j].expect("active seat frame").frame_idx;
-                seat_target_g16[j][fi] = rotate_abs_g16_to_rel(&y_abs_per_seat[j], j as u8, p_cnt);
-                let mut adv4 = [0.0f32; 4];
-                for r in 0..p_cnt {
-                    adv4[r] = y_abs_per_seat[j][j][r] - v_bar_abs[j][j][r];
+                seat_target_g20[j][fi] = rotate_abs_g20_to_rel(&y_abs_per_seat[j], j as u8, p_cnt);
+                let mut adv5 = [0.0f32; 5];
+                for c in 0..5 {
+                    if p_cnt == 3 && c == 3 {
+                        continue;
+                    }
+                    adv5[c] = y_abs_per_seat[j][j][c] - v_bar_abs[j][j][c];
                 }
                 seat_raw_advantages[j][fi] =
-                    project_mikiri_scalar_advantage(rank_weights, num_players, &adv4);
+                    project_mikiri_scalar_advantage(cond, num_players, &adv5);
             }
 
             for i in 0..p_cnt {
+                if !is_learner[i] {
+                    continue;
+                }
                 if !is_in_mk[i]
                     && let Some(fref) = tick.seat_frames[i]
                 {
-                    seat_target_g16[i][fref.frame_idx] =
-                        rotate_abs_g16_to_rel(&g_before, i as u8, p_cnt);
+                    seat_target_g20[i][fref.frame_idx] =
+                        rotate_abs_g20_to_rel(&g_before, i as u8, p_cnt);
                     seat_raw_advantages[i][fref.frame_idx] = 0.0;
                 }
             }
@@ -332,7 +368,7 @@ pub fn compute_whole_table_vrpo_hanchan_targets(
 
         g_before_next_kyoku_tick0 = g_after;
         out_rev.push(V2TableKyokuTargets {
-            seat_target_g16,
+            seat_target_g20,
             seat_raw_advantages,
             g_before_tick0_abs: g_after,
         });
@@ -365,19 +401,28 @@ pub fn compute_unbiased_epoch_mean_std(values: &[f32]) -> (f32, f32, f32) {
 }
 
 const fn default_t_stable() -> usize {
-    500
+    600
 }
 const fn default_macro_steps() -> usize {
     16
+}
+const fn default_actor_macro_steps() -> usize {
+    4
+}
+const fn default_critic_macro_steps() -> usize {
+    16
+}
+const fn default_max_concurrent_tables() -> usize {
+    128
 }
 const fn default_critic_passes() -> usize {
     2
 }
 const fn default_critic_replay_games() -> usize {
-    8_192
+    1_024
 }
 const fn default_lambda_kyoku() -> f32 {
-    0.25
+    1.0
 }
 const fn default_reverse_kl_kappa() -> f32 {
     0.02
@@ -404,13 +449,13 @@ const fn default_max_grad_norm() -> f32 {
     1.0
 }
 const fn default_ema_decay() -> f32 {
-    0.990
+    0.996
 }
 const fn default_tail_ema_decay() -> f32 {
-    0.997
+    0.9985
 }
 const fn default_tail_save_interval() -> usize {
-    10
+    20
 }
 
 /// Full configuration for `Janri v2` Stage 2 Whole-Table Pure Self-Play `VRPO` (`train-v2-vrpo`).
@@ -428,12 +473,21 @@ pub struct V2VrpoConfig {
     pub t_stable: usize,
     /// Total training epochs (`1000` default).
     pub epochs: usize,
-    /// Self-play Hanchan games generated per epoch (`224` default).
+    /// Self-play Hanchan games generated per epoch (`128` default).
     pub games_per_epoch: usize,
-    /// Number of globally shuffled macro-steps per Actor/Critic pass (`16` default).
+    /// Max concurrent self-play tables in Step 0 (`128` default).
+    #[serde(default = "default_max_concurrent_tables")]
+    pub max_concurrent_tables: usize,
+    /// Number of globally shuffled macro-steps (legacy fallback / distill pass, `16` default).
     #[serde(default = "default_macro_steps")]
     pub macro_steps: usize,
-    /// Number of seat-kyoku sequences packed per GPU micro-batch (`8` default on 24GB 3090 Ti; `14` on Dual 5090).
+    /// Number of globally shuffled Actor macro-steps per epoch (`4` default in v3).
+    #[serde(default = "default_actor_macro_steps")]
+    pub actor_macro_steps: usize,
+    /// Number of globally shuffled Critic macro-steps per pass (`16` default in v3).
+    #[serde(default = "default_critic_macro_steps")]
+    pub critic_macro_steps: usize,
+    /// Number of seat-kyoku sequences packed per GPU micro-batch (`16` default on 24GB 3090 Ti).
     pub microbatch_kyokus: usize,
     /// Actor optimization passes over Step 1 on-policy advantages (`1` default per `FTT` Appendix C).
     pub ppo_epochs_per_rollout: usize,
@@ -562,20 +616,23 @@ impl Default for V2VrpoConfig {
             mjson_bc_paths: Vec::new(),
             distill_epochs: 0,
             distill_suit_augment: true,
-            warmup_critic_epochs: 12,
-            t_stable: 500,
+            warmup_critic_epochs: 48,
+            t_stable: 600,
             epochs: 1_000,
-            games_per_epoch: 224,
+            games_per_epoch: 128,
+            max_concurrent_tables: 128,
             macro_steps: 16,
-            microbatch_kyokus: 8,
+            actor_macro_steps: 4,
+            critic_macro_steps: 16,
+            microbatch_kyokus: 16,
             ppo_epochs_per_rollout: 1,
             critic_passes: 2,
-            critic_replay_games: 8_192,
-            alpha_min: 0.0024,
-            alpha_max: 0.0038,
-            lambda_kyoku: 0.25,
+            critic_replay_games: 1_024,
+            alpha_min: 0.003,
+            alpha_max: 0.003,
+            lambda_kyoku: 1.0,
             gamma: 1.0,
-            gae_lambda: 0.95,
+            gae_lambda: 0.99,
             clip_eps: 0.10,
             reverse_kl_kappa: 0.02,
             sim_claim_rho_max: 4.0,
@@ -588,13 +645,13 @@ impl Default for V2VrpoConfig {
             muon_momentum: 0.95,
             muon_wd: 0.01,
             max_grad_norm: 1.0,
-            ema_decay: 0.990,
-            tail_ema_decay: 0.997,
-            tail_save_interval: 10,
+            ema_decay: 0.996,
+            tail_ema_decay: 0.9985,
+            tail_save_interval: 20,
             ruleset_mix: RulesetMixConfig::v2_multi_ruleset(),
             seat_assignment: pure_self_play_seats,
             league_snapshot_interval: 0,
-            max_league_snapshots: 10,
+            max_league_snapshots: 8,
             examiner_weights_path: None,
             examiner_retire_epochs: None,
             model_config: ModelConfig::v2_default(),
@@ -692,12 +749,12 @@ fn from_legacy_rl_metrics(m: RlStepMetrics) -> V2TrainMetrics {
     }
 }
 
-/// Compute a deterministic SHA-256 digest over all `ftt.q_oracle.*` tensor names, shapes, and raw
-/// IEEE-754 `f32` bytes (used by Gate 4 state-lock assertions).
-pub fn hash_v2_q_oracle_tensors(weights: &JanriWeights) -> String {
+/// Compute a deterministic SHA-256 digest over all non-Actor (`!is_v2_actor_param`, incl.
+/// `ftt.critic_cond.fc1.weight` and `ftt.q_oracle.*`) tensor names, shapes, and raw IEEE-754 bytes.
+pub fn hash_v2_non_actor_tensors(weights: &JanriWeights) -> String {
     let mut raw_bytes: Vec<u8> = Vec::with_capacity(1024 * 1024);
     for pt in &weights.tensors {
-        if pt.name.starts_with("ftt.q_oracle.") {
+        if !JanriWeights::is_v2_actor_param(&pt.name) {
             raw_bytes.extend_from_slice(pt.name.as_bytes());
             for &d in &pt.shape {
                 raw_bytes.extend_from_slice(&(d as u64).to_le_bytes());
@@ -710,28 +767,35 @@ pub fn hash_v2_q_oracle_tensors(weights: &JanriWeights) -> String {
     sha256_hex(&raw_bytes)
 }
 
-/// Evaluate `P`-seat (`4`-seat × `4`-rank in 4P; `3`-seat × `3`-rank with `abs=3` & `r=3` locked `0.0` in 3P Sanma)
-/// doubly-zero-sum centered `TableValueHead` predictions across inter-kyoku scoreboard boundaries.
+/// Alias retained for compatibility; hashes all `!is_v2_actor_param` tensors (incl. `ftt.critic_cond.*`).
+#[inline]
+pub fn hash_v2_q_oracle_tensors(weights: &JanriWeights) -> String {
+    hash_v2_non_actor_tensors(weights)
+}
+
+/// Evaluate `P`-seat (`4`-seat × `5` in 4P; `3`-seat × `5` with `abs=3` & `col=3` locked `0.0` in 3P Sanma)
+/// centered `TableValueHead` predictions across inter-kyoku scoreboard boundaries:
+/// cols `0..P` doubly zero-sum centered; col `4` (score delta) 1D seat-mean centered across `0..P`.
 pub fn eval_centered_4seat_table_boundaries(
     engine: &InferenceEngine,
     quads: &[[[f32; TABLE_OBS_DIM]; 4]],
-    rws: &[RankWeights],
+    conds: &[V2RewardCond],
     num_players: u8,
-) -> Vec<[[f32; 4]; 4]> {
+) -> Vec<[[f32; 5]; 4]> {
     if quads.is_empty() {
         return Vec::new();
     }
     if num_players == 3 {
         let mut flat_obs = Vec::with_capacity(quads.len() * 3);
-        let mut flat_rws = Vec::with_capacity(quads.len() * 3);
-        for (q, &rw) in quads.iter().zip(rws.iter()) {
+        let mut flat_conds = Vec::with_capacity(quads.len() * 3);
+        for (q, &c) in quads.iter().zip(conds.iter()) {
             flat_obs.extend_from_slice(&q[..3]);
-            flat_rws.extend([rw; 3]);
+            flat_conds.extend([c; 3]);
         }
-        let raw = engine.forward_table_values(&flat_obs, &flat_rws);
+        let raw = engine.forward_table_values(&flat_obs, &flat_conds);
         let mut out = Vec::with_capacity(quads.len());
         for chunk in raw.as_chunks::<3>().0 {
-            let mut centered = [[0.0f32; 4]; 4];
+            let mut centered = [[0.0f32; 5]; 4];
             let inv3 = 1.0f32 / 3.0f32;
             for s in 0..3 {
                 let row_mean = (chunk[s][0] + chunk[s][1] + chunk[s][2]) * inv3;
@@ -746,21 +810,25 @@ pub fn eval_centered_4seat_table_boundaries(
                     row[r] -= col_mean;
                 }
             }
+            let s_mean = (chunk[0][4] + chunk[1][4] + chunk[2][4]) * inv3;
+            for s in 0..3 {
+                centered[s][4] = chunk[s][4] - s_mean;
+            }
             out.push(centered);
         }
         return out;
     }
 
     let mut flat_obs = Vec::with_capacity(quads.len() * 4);
-    let mut flat_rws = Vec::with_capacity(quads.len() * 4);
-    for (q, &rw) in quads.iter().zip(rws.iter()) {
+    let mut flat_conds = Vec::with_capacity(quads.len() * 4);
+    for (q, &c) in quads.iter().zip(conds.iter()) {
         flat_obs.extend_from_slice(q);
-        flat_rws.extend([rw; 4]);
+        flat_conds.extend([c; 4]);
     }
-    let raw = engine.forward_table_values(&flat_obs, &flat_rws);
+    let raw = engine.forward_table_values(&flat_obs, &flat_conds);
     let mut out = Vec::with_capacity(quads.len());
     for chunk in raw.as_chunks::<4>().0 {
-        let mut centered = [[0.0f32; 4]; 4];
+        let mut centered = [[0.0f32; 5]; 4];
         for s in 0..4 {
             let row_mean = 0.25 * (chunk[s][0] + chunk[s][1] + chunk[s][2] + chunk[s][3]);
             for r in 0..4 {
@@ -773,6 +841,10 @@ pub fn eval_centered_4seat_table_boundaries(
             for s in 0..4 {
                 centered[s][r] -= col_mean;
             }
+        }
+        let s_mean = 0.25 * (chunk[0][4] + chunk[1][4] + chunk[2][4] + chunk[3][4]);
+        for s in 0..4 {
+            centered[s][4] = chunk[s][4] - s_mean;
         }
         out.push(centered);
     }
@@ -812,8 +884,13 @@ pub(crate) fn bounded_seq_microbatch_ranges<F: Fn(usize) -> usize>(
 }
 
 /// Pack a slice of non-empty `[&V2KyokuRecord]` into a padded `[B_seq, T_pad]` [`V2SeqEvalMicroBatch`].
-fn pack_v2_seq_eval_microbatch(kyokus: &[&V2KyokuRecord]) -> V2SeqEvalMicroBatch {
+fn pack_v2_seq_eval_microbatch(
+    kyokus: &[&V2KyokuRecord],
+    include_reward_proj: bool,
+    num_players: u8,
+) -> V2SeqEvalMicroBatch {
     let b = kyokus.len();
+    let p_cnt = if num_players == 3 { 3usize } else { 4usize };
     let t_max = kyokus
         .iter()
         .map(|k| k.frames.len())
@@ -828,7 +905,12 @@ fn pack_v2_seq_eval_microbatch(kyokus: &[&V2KyokuRecord]) -> V2SeqEvalMicroBatch
     let mut cells_i16 = vec![V2_ABSENT_CELL; bt * cells_stride];
     let mut cont_f32 = vec![0.0f32; bt * cont_stride];
     let mut alphas_f32 = vec![V2_DEFAULT_EVAL_ALPHA; bt];
-    let mut delta_w_f32 = Vec::with_capacity(b * 4);
+    let mut cond6_f32 = Vec::with_capacity(b * 6);
+    let mut reward_proj5_f32 = if include_reward_proj {
+        Vec::with_capacity(b * 5)
+    } else {
+        Vec::new()
+    };
     let mut legal_masks_u64 = vec![0u64; bt * 11];
     for i in 0..bt {
         legal_masks_u64[i * 11 + 10] = 1u64 << (683 - 640);
@@ -839,7 +921,16 @@ fn pack_v2_seq_eval_microbatch(kyokus: &[&V2KyokuRecord]) -> V2SeqEvalMicroBatch
 
     for (bi, ky) in kyokus.iter().enumerate() {
         seq_lens.push(ky.frames.len() as i32);
-        delta_w_f32.extend_from_slice(&ky.rank_weights.delta_from_tenhou());
+        cond6_f32.extend_from_slice(&ky.cond.cond_in6(num_players));
+        if include_reward_proj {
+            let scale = mikiri_reward_scale(num_players) / ky.cond.rms_total(num_players).max(1e-6);
+            let mut p5 = [0.0f32; 5];
+            for r in 0..p_cnt {
+                p5[r] = scale * ky.cond.rank_weights.0[r];
+            }
+            p5[4] = scale * ky.cond.point_bonus_per_10k.max(0.0);
+            reward_proj5_f32.extend_from_slice(&p5);
+        }
         for (ti, fr) in ky.frames.iter().enumerate() {
             let idx = bi * t_max + ti;
             for ent in 0..V2_NUM_ENTITIES {
@@ -869,7 +960,8 @@ fn pack_v2_seq_eval_microbatch(kyokus: &[&V2KyokuRecord]) -> V2SeqEvalMicroBatch
         cells_i16,
         cont_f32,
         alphas_f32,
-        delta_w_f32,
+        cond6_f32,
+        reward_proj5_f32,
         legal_masks_u64,
         executed_actions,
         ora_sp,
@@ -877,19 +969,22 @@ fn pack_v2_seq_eval_microbatch(kyokus: &[&V2KyokuRecord]) -> V2SeqEvalMicroBatch
     }
 }
 
-/// Flat scalar targets for Step 1 (`ActorOnly`): stores strictly `old_log_probs` and standardized
-/// `tilde_advantages` (`~0.5 KB/seat-kyoku`, `< 5 MB` across `224` Hanchans).
+/// Flat sparse targets for Step 1 (`ActorOnly` Pearson `χ²` DR-VRPO): stores legal-only
+/// `old_probs` and `q_adv` (compact in Host RAM, scattered into `[BT, 684]` per micro-batch!).
 struct FlatActorSeatTargets {
     is_forced: Box<[bool]>,
+    legal_old_probs: Box<[f32]>,
+    legal_q_adv: Box<[f32]>,
     old_log_probs: Box<[f32]>,
-    tilde_advantages: Box<[f32]>,
+    tilde_residuals: Box<[f32]>,
+    beh_corrs: Box<[f32]>,
+    frame_legal_offsets: Box<[u32]>,
 }
 
-/// Flat scalar targets for Step 2 (`CriticWithPubAux` / `CriticOnlyNoAux`): stores `target_g16`
-/// and sparse legal-only $\pi_{\text{new}}$ (`~3 KB/seat-kyoku`, `< 25 MB` across `224` Hanchans).
+/// Flat scalar targets for Step 2 (`CriticWithPubAux` / `CriticOnlyNoAux`): stores `target_g20`
+/// (uniform-legal-mean Dueling needs no `old_probs` in Step 2!).
 struct FlatCriticSeatTargets {
-    target_g16: Box<[[[f32; 4]; 4]]>,
-    legal_pi_new: Box<[f32]>,
+    target_g20: Box<[[[f32; 5]; 4]]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -903,8 +998,8 @@ struct SeatKyokuRef {
 #[derive(Clone, Copy, Debug)]
 struct TableScoreboardSample {
     table_obs: [f32; TABLE_OBS_DIM],
-    delta_w: [f32; 4],
-    terminal_v_dp: [f32; 4],
+    cond6: [f32; 6],
+    terminal_v5: [f32; 5],
 }
 
 enum EvaluatedPassTargets {
@@ -921,11 +1016,8 @@ enum EvaluatedPassTargets {
     },
 }
 
-/// Stream-evaluate `hanchans` in bounded `16`-Hanchan chunks (`< 250 MB` transient RAM),
-/// running `v2_eval_sequences_no_grad` across all GPUs and executing synchronous whole-table
-/// `compute_whole_table_vrpo_hanchan_targets` (`is_off_policy = false` only for pure 4-seat
-/// synchronous on-policy Step 1 Actor; automatically upgrades to `is_off_policy = true` for
-/// Step 2 Critic, `worker_sync_every > 1`, or any Hanchan containing `!is_learner` seats).
+/// Stream-evaluate `hanchans` in bounded `16`-Hanchan chunks using `materialize_selected_seats_kyoku`
+/// on `learner_mask` (P0-2: zero wasted DP/eval or OOB indexing on historical league seats!).
 fn evaluate_hanchans_vrpo_streaming(
     hanchans: &[Arc<V2CompactHanchanReplay>],
     table_value_eng: &InferenceEngine,
@@ -947,20 +1039,21 @@ fn evaluate_hanchans_vrpo_streaming(
 
     // 1. Batch-evaluate all inter-kyoku scoreboard boundaries `S_{m+1}` (`m + 1 in 1..M`) in one fast call!
     let mut boundary_quads: Vec<[[f32; TABLE_OBS_DIM]; 4]> = Vec::with_capacity(n_games * 11);
-    let mut boundary_rws: Vec<RankWeights> = Vec::with_capacity(n_games * 11);
+    let mut boundary_conds: Vec<V2RewardCond> = Vec::with_capacity(n_games * 11);
     let mut game_boundary_offsets: Vec<usize> = Vec::with_capacity(n_games);
 
     for hc in hanchans {
         game_boundary_offsets.push(boundary_quads.len());
+        let cond = V2RewardCond::from_rules(&hc.rules);
         for nk in hc.kyokus.iter().skip(1) {
             boundary_quads.push(nk.start_table_obs_4seat);
-            boundary_rws.push(hc.rules.rank_weights);
+            boundary_conds.push(cond);
         }
     }
     let centered_boundaries = eval_centered_4seat_table_boundaries(
         table_value_eng,
         &boundary_quads,
-        &boundary_rws,
+        &boundary_conds,
         num_players,
     );
 
@@ -1000,47 +1093,57 @@ fn evaluate_hanchans_vrpo_streaming(
     let mut hi_ent_sum = 0.0f64;
     let mut hi_ent_cnt = 0usize;
 
-    // 2. Process Hanchans in bounded 16-game chunks so expanded `MaterializedV2TableKyoku`s are freed immediately!
+    // 2. Process Hanchans in bounded 16-game chunks so expanded materialized kyokus are freed immediately!
     const HANCHAN_EVAL_CHUNK: usize = 16;
     for chunk_start in (0..n_games).step_by(HANCHAN_EVAL_CHUNK) {
         let chunk_end = (chunk_start + HANCHAN_EVAL_CHUNK).min(n_games);
         let chunk_slice = &hanchans[chunk_start..chunk_end];
 
-        // Materialize all table-kyokus in this 16-game chunk in parallel (strictly 1 DP per active seat per tick!)
         let mut jobs: Vec<(usize, usize)> = Vec::with_capacity(chunk_slice.len() * 12);
         for (local_h, hc) in chunk_slice.iter().enumerate() {
             for m in 0..hc.kyokus.len() {
                 jobs.push((local_h, m));
             }
         }
-        let materialized_flat: Vec<(usize, usize, MaterializedV2TableKyoku)> = jobs
+        let materialized_flat: Vec<(usize, usize, Vec<V2TableTickRecord>, [Option<V2KyokuRecord>; 4])> = jobs
             .into_par_iter()
             .map(|(lh, m)| {
-                let mat = chunk_slice[lh].materialize_table_kyoku(m, true, false);
-                (lh, m, mat)
+                let hc = &chunk_slice[lh];
+                let p_h = hc.rules.active_players();
+                let mut learner_mask = 0u8;
+                for s in 0..p_h {
+                    if hc.is_learner[s] && hc.is_v2_seat[s] {
+                        learner_mask |= 1u8 << s;
+                    }
+                }
+                let (ticks_opt, seat_kyokus) =
+                    hc.materialize_selected_seats_kyoku(m, learner_mask, true, true, false);
+                (lh, m, ticks_opt.unwrap_or_default(), seat_kyokus)
             })
             .collect();
 
-        let mut chunk_mats: Vec<Vec<Option<MaterializedV2TableKyoku>>> = chunk_slice
-            .iter()
-            .map(|hc| (0..hc.kyokus.len()).map(|_| None).collect())
-            .collect();
-        for (lh, m, mat) in materialized_flat {
-            chunk_mats[lh][m] = Some(mat);
+        let mut chunk_mats: Vec<Vec<Option<(Vec<V2TableTickRecord>, [Option<V2KyokuRecord>; 4])>>> =
+            chunk_slice
+                .iter()
+                .map(|hc| (0..hc.kyokus.len()).map(|_| None).collect())
+                .collect();
+        for (lh, m, ticks, sk) in materialized_flat {
+            chunk_mats[lh][m] = Some((ticks, sk));
         }
 
-        // Collect all non-empty active V2 seat sequences `(lh, m, s)` sorted by frame length for tight GPU eval
+        // Collect all non-empty learner V2 seat sequences `(lh, m, s)` sorted by frame length for tight GPU eval
         let mut seq_keys: Vec<(usize, usize, usize, usize)> = Vec::new();
         for (lh, hc) in chunk_slice.iter().enumerate() {
             let p_h = hc.rules.active_players();
             for m in 0..hc.kyokus.len() {
-                let mat = chunk_mats[lh][m].as_ref().unwrap();
+                let (_, sk) = chunk_mats[lh][m].as_ref().unwrap();
                 for s in 0..p_h {
-                    if hc.is_v2_seat[s] {
-                        let flen = mat.seat_kyokus[s].frames.len();
-                        if flen > 0 {
-                            seq_keys.push((lh, m, s, flen));
-                        }
+                    if hc.is_learner[s]
+                        && hc.is_v2_seat[s]
+                        && let Some(ref rec) = sk[s]
+                        && !rec.frames.is_empty()
+                    {
+                        seq_keys.push((lh, m, s, rec.frames.len()));
                     }
                 }
             }
@@ -1058,9 +1161,13 @@ fn evaluate_hanchans_vrpo_streaming(
             .map(|kc| {
                 let refs: Vec<&V2KyokuRecord> = kc
                     .iter()
-                    .map(|&(lh, m, s, _)| &chunk_mats[lh][m].as_ref().unwrap().seat_kyokus[s])
+                    .map(|&(lh, m, s, _)| {
+                        chunk_mats[lh][m].as_ref().unwrap().1[s]
+                            .as_ref()
+                            .unwrap()
+                    })
                     .collect();
-                pack_v2_seq_eval_microbatch(&refs)
+                pack_v2_seq_eval_microbatch(&refs, !for_critic_pass, num_players)
             })
             .collect();
 
@@ -1095,13 +1202,15 @@ fn evaluate_hanchans_vrpo_streaming(
             ordered.into_iter().map(|x| x.unwrap()).collect()
         };
 
-        // Unpack per-seat `[T_s, 4, 4]` `v_base`, `q_exec`, `eval_log_probs`, and sparse `legal_pi`
         struct UnpackedSeatEval {
-            v_base_rel: Vec<[[f32; 4]; 4]>,
-            q_exec_rel: Vec<[[f32; 4]; 4]>,
+            v_base_rel: Vec<[[f32; 5]; 4]>,
+            q_exec_rel: Vec<[[f32; 5]; 4]>,
             eval_log_probs: Vec<f32>,
             beh_log_probs: Vec<f32>,
-            legal_pi_new: Vec<f32>,
+            legal_old_probs: Vec<f32>,
+            legal_q_adv: Vec<f32>,
+            exec_q_adv: Vec<f32>,
+            frame_legal_offsets: Vec<u32>,
         }
         let mut unpacked: Vec<Vec<[Option<UnpackedSeatEval>; 4]>> = chunk_slice
             .iter()
@@ -1115,46 +1224,70 @@ fn evaluate_hanchans_vrpo_streaming(
         for ((kc, mb), out) in key_chunks.iter().zip(eval_mbs.iter()).zip(eval_outs.iter()) {
             let t_max = mb.max_seq_len;
             for (bi, &(lh, m, s, flen)) in kc.iter().enumerate() {
-                let ky_rec = &chunk_mats[lh][m].as_ref().unwrap().seat_kyokus[s];
+                let ky_rec = chunk_mats[lh][m].as_ref().unwrap().1[s].as_ref().unwrap();
                 let mut v_base_rel = Vec::with_capacity(flen);
                 let mut q_exec_rel = Vec::with_capacity(flen);
                 let mut eval_log_probs = Vec::with_capacity(flen);
                 let mut beh_log_probs = Vec::with_capacity(flen);
-                let mut legal_pi_new = if for_critic_pass {
+                let mut legal_old_probs = if !for_critic_pass {
                     Vec::with_capacity(flen * 12)
                 } else {
                     Vec::new()
                 };
+                let mut legal_q_adv = if !for_critic_pass {
+                    Vec::with_capacity(flen * 12)
+                } else {
+                    Vec::new()
+                };
+                let mut exec_q_adv = if !for_critic_pass {
+                    Vec::with_capacity(flen)
+                } else {
+                    Vec::new()
+                };
+                let mut frame_legal_offsets = if !for_critic_pass {
+                    Vec::with_capacity(flen + 1)
+                } else {
+                    Vec::new()
+                };
+                if !for_critic_pass {
+                    frame_legal_offsets.push(0);
+                }
 
                 for (ti, fr) in ky_rec.frames.iter().enumerate() {
                     let flat_i = bi * t_max + ti;
-                    let mut vb = [[0.0f32; 4]; 4];
-                    let mut qe = [[0.0f32; 4]; 4];
-                    let vb_src = &out.v_base[flat_i * 16..(flat_i + 1) * 16];
-                    let qe_src = &out.q_exec[flat_i * 16..(flat_i + 1) * 16];
+                    let mut vb = [[0.0f32; 5]; 4];
+                    let mut qe = [[0.0f32; 5]; 4];
+                    let vb_src = &out.v_base[flat_i * 20..(flat_i + 1) * 20];
+                    let qe_src = &out.q_exec[flat_i * 20..(flat_i + 1) * 20];
                     for rel in 0..4 {
-                        vb[rel].copy_from_slice(&vb_src[rel * 4..(rel + 1) * 4]);
-                        qe[rel].copy_from_slice(&qe_src[rel * 4..(rel + 1) * 4]);
+                        vb[rel].copy_from_slice(&vb_src[rel * 5..(rel + 1) * 5]);
+                        qe[rel].copy_from_slice(&qe_src[rel * 5..(rel + 1) * 5]);
                     }
                     v_base_rel.push(vb);
                     q_exec_rel.push(qe);
                     eval_log_probs.push(out.exec_log_probs[flat_i]);
                     beh_log_probs.push(fr.worker_old_log_prob);
 
-                    if for_critic_pass {
+                    if !for_critic_pass {
                         let pi_slice =
                             &out.old_probs[flat_i * NUM_V2_ACTIONS..(flat_i + 1) * NUM_V2_ACTIONS];
+                        let qa_slice = &out.hero_q_adv684
+                            [flat_i * NUM_V2_ACTIONS..(flat_i + 1) * NUM_V2_ACTIONS];
                         for a in fr.legal_mask.iter() {
-                            legal_pi_new.push(pi_slice[a.index()]);
+                            legal_old_probs.push(pi_slice[a.index()]);
+                            legal_q_adv.push(qa_slice[a.index()]);
                         }
-                    } else if !fr.is_actor_inactive() {
-                        let ent = out.entropies[flat_i];
-                        if ky_rec.alpha < alpha_split {
-                            lo_ent_sum += ent as f64;
-                            lo_ent_cnt += 1;
-                        } else {
-                            hi_ent_sum += ent as f64;
-                            hi_ent_cnt += 1;
+                        frame_legal_offsets.push(legal_old_probs.len() as u32);
+                        exec_q_adv.push(qa_slice[fr.executed_action.index()]);
+                        if !fr.is_actor_inactive() {
+                            let ent = out.entropies[flat_i];
+                            if ky_rec.alpha < alpha_split {
+                                lo_ent_sum += ent as f64;
+                                lo_ent_cnt += 1;
+                            } else {
+                                hi_ent_sum += ent as f64;
+                                hi_ent_cnt += 1;
+                            }
                         }
                     }
                 }
@@ -1164,18 +1297,24 @@ fn evaluate_hanchans_vrpo_streaming(
                     q_exec_rel,
                     eval_log_probs,
                     beh_log_probs,
-                    legal_pi_new,
+                    legal_old_probs,
+                    legal_q_adv,
+                    exec_q_adv,
+                    frame_legal_offsets,
                 });
             }
         }
 
         // Run synchronous whole-table backward trace per Hanchan in this chunk!
-        let empty_g16: &[[[f32; 4]; 4]] = &[];
+        let empty_g20: &[[[f32; 5]; 4]] = &[];
         let empty_f32: &[f32] = &[];
         for (lh, hc) in chunk_slice.iter().enumerate() {
             let global_h = chunk_start + lh;
             let b_off = game_boundary_offsets[global_h];
             let m_len = hc.kyokus.len();
+            let cond = V2RewardCond::from_rules(&hc.rules);
+            let learner_arr: [bool; 4] =
+                std::array::from_fn(|s| s < p_cnt && hc.is_learner[s] && hc.is_v2_seat[s]);
 
             let mut ky_evals: Vec<V2TableKyokuEval<'_>> = Vec::with_capacity(m_len);
             for m in 0..m_len {
@@ -1184,7 +1323,7 @@ fn evaluate_hanchans_vrpo_streaming(
                 } else {
                     None
                 };
-                let ticks = chunk_mats[lh][m].as_ref().unwrap().ticks.as_slice();
+                let ticks = chunk_mats[lh][m].as_ref().unwrap().0.as_slice();
                 let seat_evals: [V2SeatKyokuEval<'_>; 4] = std::array::from_fn(|s| {
                     if let Some(ref u) = unpacked[lh][m][s] {
                         V2SeatKyokuEval {
@@ -1195,8 +1334,8 @@ fn evaluate_hanchans_vrpo_streaming(
                         }
                     } else {
                         V2SeatKyokuEval {
-                            v_base_rel: empty_g16,
-                            q_exec_rel: empty_g16,
+                            v_base_rel: empty_g20,
+                            q_exec_rel: empty_g20,
                             eval_log_probs: empty_f32,
                             beh_log_probs: empty_f32,
                         }
@@ -1209,12 +1348,12 @@ fn evaluate_hanchans_vrpo_streaming(
                 });
             }
 
-            let has_non_learner_seat = (0..p_cnt).any(|s| !hc.is_learner[s] || !hc.is_v2_seat[s]);
-            let is_off_policy = for_critic_pass || force_off_policy || has_non_learner_seat;
+            let is_off_policy = for_critic_pass || force_off_policy;
             let ky_targets = compute_whole_table_vrpo_hanchan_targets(
                 hc.rules.num_players,
-                hc.rules.rank_weights,
-                hc.terminal_v_dp_all,
+                cond,
+                hc.terminal_v5_all,
+                learner_arr,
                 &ky_evals,
                 lambda_kyoku,
                 gamma,
@@ -1224,50 +1363,74 @@ fn evaluate_hanchans_vrpo_streaming(
             );
 
             for (m, kt) in ky_targets.into_iter().enumerate() {
-                let mat = chunk_mats[lh][m].as_ref().unwrap();
+                let (_, sk) = chunk_mats[lh][m].as_ref().unwrap();
+                let mut tg_arr = kt.seat_target_g20;
                 if for_critic_pass {
-                    let mut tg_arr = kt.seat_target_g16;
                     for s in 0..p_cnt {
-                        if !hc.is_learner[s] || !hc.is_v2_seat[s] {
+                        if !learner_arr[s] {
                             continue;
                         }
-                        if let Some(u) = unpacked[lh][m][s].take() {
+                        if unpacked[lh][m][s].take().is_some() {
                             critic_storage[global_h][m][s] = Some(FlatCriticSeatTargets {
-                                target_g16: std::mem::take(&mut tg_arr[s]).into_boxed_slice(),
-                                legal_pi_new: u.legal_pi_new.into_boxed_slice(),
+                                target_g20: std::mem::take(&mut tg_arr[s]).into_boxed_slice(),
                             });
                         }
                     }
                 } else {
-                    let mut adv_arr = kt.seat_raw_advantages;
                     for s in 0..p_cnt {
-                        if !hc.is_learner[s] || !hc.is_v2_seat[s] {
+                        if !learner_arr[s] {
                             continue;
                         }
                         if let Some(u) = unpacked[lh][m][s].take() {
-                            let is_forced: Vec<bool> = mat.seat_kyokus[s]
-                                .frames
-                                .iter()
-                                .map(|f| f.is_actor_inactive())
-                                .collect();
-                            let raw_adv = std::mem::take(&mut adv_arr[s]);
-                            for (&forced, &a_val) in is_forced.iter().zip(raw_adv.iter()) {
-                                if !forced {
-                                    all_active_raw_advs.push(a_val);
+                            let ky_rec = sk[s].as_ref().unwrap();
+                            let flen = ky_rec.frames.len();
+                            let is_forced: Vec<bool> =
+                                ky_rec.frames.iter().map(|f| f.is_actor_inactive()).collect();
+                            let y_seat = &tg_arr[s];
+                            let mut raw_residuals = Vec::with_capacity(flen);
+                            let mut beh_corrs = Vec::with_capacity(flen);
+                            for ti in 0..flen {
+                                if is_forced[ti] {
+                                    raw_residuals.push(0.0);
+                                    beh_corrs.push(1.0);
+                                } else {
+                                    let mut diff5 = [0.0f32; 5];
+                                    for c in 0..5 {
+                                        if p_cnt == 3 && c == 3 {
+                                            continue;
+                                        }
+                                        diff5[c] = y_seat[ti][0][c] - u.q_exec_rel[ti][0][c];
+                                    }
+                                    let r_t =
+                                        project_mikiri_scalar_advantage(cond, num_players, &diff5);
+                                    let a_total = u.exec_q_adv[ti] + r_t;
+                                    all_active_raw_advs.push(a_total);
+                                    raw_residuals.push(r_t);
+                                    let bc = if force_off_policy {
+                                        (u.eval_log_probs[ti] - u.beh_log_probs[ti])
+                                            .clamp(-2.0, 2.0)
+                                            .exp()
+                                    } else {
+                                        1.0
+                                    };
+                                    beh_corrs.push(bc);
                                 }
                             }
-                            // Use behavior policy `beh_log_probs` (identical to current policy under zero-lag Step 0)
+                            // Store Step 1 `eval_log_probs` (same evaluation as `old_probs`!) to avoid BF16 Ring-vs-Seq mismatch.
                             actor_storage[global_h][m][s] = Some(FlatActorSeatTargets {
                                 is_forced: is_forced.into_boxed_slice(),
-                                old_log_probs: u.beh_log_probs.into_boxed_slice(),
-                                tilde_advantages: raw_adv.into_boxed_slice(),
+                                legal_old_probs: u.legal_old_probs.into_boxed_slice(),
+                                legal_q_adv: u.legal_q_adv.into_boxed_slice(),
+                                old_log_probs: u.eval_log_probs.into_boxed_slice(),
+                                tilde_residuals: raw_residuals.into_boxed_slice(),
+                                beh_corrs: beh_corrs.into_boxed_slice(),
+                                frame_legal_offsets: u.frame_legal_offsets.into_boxed_slice(),
                             });
                         }
                     }
                 }
             }
         }
-        // `chunk_mats` drops here, keeping peak materialized RAM strictly bounded to <= 16 Hanchans!
     }
 
     if for_critic_pass {
@@ -1275,31 +1438,35 @@ fn evaluate_hanchans_vrpo_streaming(
             per_hanchan: critic_storage,
         }
     } else {
-        // Whole-epoch unbiased `N - 1` advantage standardization (`Section 4.3.2`) — ZERO `[-4, 4]` clamping!
-        let (mu_epoch, sigma_epoch, raw_adv_std) =
-            compute_unbiased_epoch_mean_std(&all_active_raw_advs);
-        let mut norm_active_vals = Vec::with_capacity(all_active_raw_advs.len());
+        // Spec §5.2: divide strictly by `sigma_epoch = max(Std(A_t^total), 1e-4)` — NO `mu_epoch` subtraction!
+        let (_, _, raw_adv_std) = compute_unbiased_epoch_mean_std(&all_active_raw_advs);
+        let sigma_epoch = raw_adv_std.max(1e-4);
+        let inv_sigma = 1.0f32 / sigma_epoch;
+        let norm_active_vals: Vec<f32> =
+            all_active_raw_advs.iter().map(|&x| x * inv_sigma).collect();
+        let (_, _, norm_adv_std) = compute_unbiased_epoch_mean_std(&norm_active_vals);
+
         for game_vec in &mut actor_storage {
             for ky_seats in game_vec {
                 for slot in ky_seats.iter_mut().flatten() {
-                    for (forced, adv) in slot
-                        .is_forced
-                        .iter()
-                        .copied()
-                        .zip(slot.tilde_advantages.iter_mut())
-                    {
-                        if forced {
-                            *adv = 0.0;
+                    for ti in 0..slot.is_forced.len() {
+                        let st = slot.frame_legal_offsets[ti] as usize;
+                        let en = slot.frame_legal_offsets[ti + 1] as usize;
+                        if slot.is_forced[ti] {
+                            slot.tilde_residuals[ti] = 0.0;
+                            for v in &mut slot.legal_q_adv[st..en] {
+                                *v = 0.0;
+                            }
                         } else {
-                            let z = (*adv - mu_epoch) / sigma_epoch;
-                            *adv = z;
-                            norm_active_vals.push(z);
+                            slot.tilde_residuals[ti] *= inv_sigma;
+                            for v in &mut slot.legal_q_adv[st..en] {
+                                *v *= inv_sigma;
+                            }
                         }
                     }
                 }
             }
         }
-        let (_, _, norm_adv_std) = compute_unbiased_epoch_mean_std(&norm_active_vals);
         let low_alpha_ent = (lo_ent_cnt > 0).then(|| (lo_ent_sum / (lo_ent_cnt as f64)) as f32);
         let high_alpha_ent = (hi_ent_cnt > 0).then(|| (hi_ent_sum / (hi_ent_cnt as f64)) as f32);
 
@@ -1314,9 +1481,10 @@ fn evaluate_hanchans_vrpo_streaming(
     }
 }
 
-/// Pack a Step 1 `ActorOnly` micro-batch (`table_batch_size == 0`, zero `ora_sp`/`ora_gl`/`old_probs` allocation).
+/// Pack a Step 1 `ActorOnly` DR-VRPO micro-batch (zero `ora_sp`/`ora_gl`/`table_*` allocation).
 fn pack_v2_actor_only_microbatch(
     items: &[(&V2KyokuRecord, &FlatActorSeatTargets)],
+    num_players: u8,
 ) -> V2SeqTrainMicroBatch {
     let b = items.len();
     let t_max = items
@@ -1333,7 +1501,7 @@ fn pack_v2_actor_only_microbatch(
     let mut cells_i16 = vec![V2_ABSENT_CELL; bt * cells_stride];
     let mut cont_f32 = vec![0.0f32; bt * cont_stride];
     let mut alphas_f32 = vec![V2_DEFAULT_EVAL_ALPHA; bt];
-    let mut delta_w_f32 = Vec::with_capacity(b * 4);
+    let mut cond6_f32 = Vec::with_capacity(b * 6);
     let mut legal_masks_u64 = vec![0u64; bt * 11];
     for i in 0..bt {
         legal_masks_u64[i * 11 + 10] = 1u64 << (683 - 640);
@@ -1341,12 +1509,15 @@ fn pack_v2_actor_only_microbatch(
     let mut executed_actions = vec![V2Action::NOOP.0 as i64; bt];
     let mut valid_frame_mask = vec![0.0f32; bt];
     let mut actor_active_mask = vec![0.0f32; bt];
+    let mut old_probs = vec![0.0f32; bt * NUM_V2_ACTIONS];
     let mut old_log_probs = vec![0.0f32; bt];
-    let mut tilde_advantages = vec![0.0f32; bt];
+    let mut tilde_q_adv684 = vec![0.0f32; bt * NUM_V2_ACTIONS];
+    let mut tilde_residuals = vec![0.0f32; bt];
+    let mut beh_corrs = vec![1.0f32; bt];
 
     for (bi, &(ky, tgt)) in items.iter().enumerate() {
         seq_lens.push(ky.frames.len() as i32);
-        delta_w_f32.extend_from_slice(&ky.rank_weights.delta_from_tenhou());
+        cond6_f32.extend_from_slice(&ky.cond.cond_in6(num_players));
         for (ti, fr) in ky.frames.iter().enumerate() {
             let idx = bi * t_max + ti;
             valid_frame_mask[idx] = 1.0;
@@ -1365,7 +1536,18 @@ fn pack_v2_actor_only_microbatch(
             legal_masks_u64[idx * 11..(idx + 1) * 11].copy_from_slice(&fr.legal_mask.0);
             executed_actions[idx] = fr.executed_action.0 as i64;
             old_log_probs[idx] = tgt.old_log_probs[ti];
-            tilde_advantages[idx] = tgt.tilde_advantages[ti];
+            tilde_residuals[idx] = tgt.tilde_residuals[ti];
+            beh_corrs[idx] = tgt.beh_corrs[ti];
+
+            let mut cur = tgt.frame_legal_offsets[ti] as usize;
+            let dst_p = &mut old_probs[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
+            let dst_q = &mut tilde_q_adv684[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
+            for a in fr.legal_mask.iter() {
+                dst_p[a.index()] = tgt.legal_old_probs[cur];
+                dst_q[a.index()] = tgt.legal_q_adv[cur];
+                cur += 1;
+            }
+            debug_assert_eq!(cur, tgt.frame_legal_offsets[ti + 1] as usize);
         }
     }
 
@@ -1376,16 +1558,12 @@ fn pack_v2_actor_only_microbatch(
         cells_i16,
         cont_f32,
         alphas_f32,
-        delta_w_f32,
-        table_batch_size: 0,
-        table_obs_f32: Vec::new(),
-        table_delta_w_f32: Vec::new(),
-        terminal_v_dp: Vec::new(),
+        cond6_f32,
         legal_masks_u64,
         executed_actions,
         valid_frame_mask,
         actor_active_mask,
-        target_g16: Vec::new(),
+        target_g20: Vec::new(),
         ora_sp: Vec::new(),
         ora_gl: Vec::new(),
         aux_wait_targets: Vec::new(),
@@ -1393,19 +1571,25 @@ fn pack_v2_actor_only_microbatch(
         aux_danger_targets: Vec::new(),
         ending_targets: Vec::new(),
         target_policy_probs: None,
-        old_probs: Vec::new(),
+        old_probs,
         old_log_probs,
-        tilde_advantages,
+        tilde_q_adv684,
+        tilde_residuals,
+        beh_corrs,
+        table_batch_size: 0,
+        table_obs_f32: Vec::new(),
+        table_cond6_f32: Vec::new(),
+        terminal_v5: Vec::new(),
     }
 }
 
-/// Pack a Step 2 Critic micro-batch (`CriticWithPubAux` or `CriticOnlyNoAux`), with decoupled
-/// `table_samples` (`B_tbl` independent of `B`, supporting `B_tbl > B` and `B_tbl == 0`) and
-/// scattering latest $\pi_{\text{new}}$ into `old_probs` for `Q_oracle` Dueling centering.
+/// Pack a Step 2 Critic micro-batch (`CriticWithPubAux` or `CriticOnlyNoAux`) with decoupled
+/// `table_samples` and zero `old_probs` allocation (uniform-legal-mean Dueling!).
 fn pack_v2_critic_microbatch(
     items: &[(&V2KyokuRecord, &FlatCriticSeatTargets)],
     table_samples: &[TableScoreboardSample],
     include_aux: bool,
+    num_players: u8,
 ) -> V2SeqTrainMicroBatch {
     let b = items.len();
     let t_max = if b == 0 {
@@ -1427,7 +1611,7 @@ fn pack_v2_critic_microbatch(
     let mut cells_i16 = vec![V2_ABSENT_CELL; bt * cells_stride];
     let mut cont_f32 = vec![0.0f32; bt * cont_stride];
     let mut alphas_f32 = vec![V2_DEFAULT_EVAL_ALPHA; bt];
-    let mut delta_w_f32 = Vec::with_capacity(b * 4);
+    let mut cond6_f32 = Vec::with_capacity(b * 6);
     let mut legal_masks_u64 = vec![0u64; bt * 11];
     for i in 0..bt {
         legal_masks_u64[i * 11 + 10] = 1u64 << (683 - 640);
@@ -1435,10 +1619,9 @@ fn pack_v2_critic_microbatch(
     let mut executed_actions = vec![V2Action::NOOP.0 as i64; bt];
     let mut valid_frame_mask = vec![0.0f32; bt];
     let mut actor_active_mask = vec![0.0f32; bt];
-    let mut target_g16 = vec![0.0f32; bt * 16];
+    let mut target_g20 = vec![0.0f32; bt * 20];
     let mut ora_sp = vec![0.0f32; bt * V2_ORACLE_SPATIAL_FLOATS];
     let mut ora_gl = vec![0.0f32; bt * V2_ORACLE_GLOBAL_DIM];
-    let mut old_probs = vec![0.0f32; bt * NUM_V2_ACTIONS];
 
     let mut aux_wait_targets = if include_aux {
         vec![0.0f32; bt * aux_stride]
@@ -1463,11 +1646,10 @@ fn pack_v2_critic_microbatch(
 
     for (bi, &(ky, tgt)) in items.iter().enumerate() {
         seq_lens.push(ky.frames.len() as i32);
-        delta_w_f32.extend_from_slice(&ky.rank_weights.delta_from_tenhou());
+        cond6_f32.extend_from_slice(&ky.cond.cond_in6(num_players));
         if include_aux {
             ending_targets.push(ky.ending_class as i64);
         }
-        let mut pi_cursor = 0usize;
         for (ti, fr) in ky.frames.iter().enumerate() {
             let idx = bi * t_max + ti;
             valid_frame_mask[idx] = 1.0;
@@ -1491,15 +1673,10 @@ fn pack_v2_critic_microbatch(
                 ora_gl[idx * V2_ORACLE_GLOBAL_DIM..(idx + 1) * V2_ORACLE_GLOBAL_DIM]
                     .copy_from_slice(&ora.global);
             }
-            let g16_src = &tgt.target_g16[ti];
+            let g20_src = &tgt.target_g20[ti];
             for rel in 0..4 {
-                target_g16[idx * 16 + rel * 4..idx * 16 + (rel + 1) * 4]
-                    .copy_from_slice(&g16_src[rel]);
-            }
-            let dst_pi = &mut old_probs[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
-            for a in fr.legal_mask.iter() {
-                dst_pi[a.index()] = tgt.legal_pi_new[pi_cursor];
-                pi_cursor += 1;
+                target_g20[idx * 20 + rel * 5..idx * 20 + (rel + 1) * 5]
+                    .copy_from_slice(&g20_src[rel]);
             }
             if include_aux {
                 for opp in 0..3 {
@@ -1513,17 +1690,16 @@ fn pack_v2_critic_microbatch(
                 }
             }
         }
-        debug_assert_eq!(pi_cursor, tgt.legal_pi_new.len());
     }
 
     let b_tbl = table_samples.len();
     let mut table_obs_f32 = Vec::with_capacity(b_tbl * TABLE_OBS_DIM);
-    let mut table_delta_w_f32 = Vec::with_capacity(b_tbl * 4);
-    let mut terminal_v_dp = Vec::with_capacity(b_tbl * 4);
+    let mut table_cond6_f32 = Vec::with_capacity(b_tbl * 6);
+    let mut terminal_v5 = Vec::with_capacity(b_tbl * 5);
     for ts in table_samples {
         table_obs_f32.extend_from_slice(&ts.table_obs);
-        table_delta_w_f32.extend_from_slice(&ts.delta_w);
-        terminal_v_dp.extend_from_slice(&ts.terminal_v_dp);
+        table_cond6_f32.extend_from_slice(&ts.cond6);
+        terminal_v5.extend_from_slice(&ts.terminal_v5);
     }
 
     V2SeqTrainMicroBatch {
@@ -1533,16 +1709,12 @@ fn pack_v2_critic_microbatch(
         cells_i16,
         cont_f32,
         alphas_f32,
-        delta_w_f32,
-        table_batch_size: b_tbl,
-        table_obs_f32,
-        table_delta_w_f32,
-        terminal_v_dp,
+        cond6_f32,
         legal_masks_u64,
         executed_actions,
         valid_frame_mask,
         actor_active_mask,
-        target_g16,
+        target_g20,
         ora_sp,
         ora_gl,
         aux_wait_targets,
@@ -1550,14 +1722,23 @@ fn pack_v2_critic_microbatch(
         aux_danger_targets,
         ending_targets,
         target_policy_probs: None,
-        old_probs,
+        old_probs: Vec::new(),
         old_log_probs: Vec::new(),
-        tilde_advantages: Vec::new(),
+        tilde_q_adv684: Vec::new(),
+        tilde_residuals: Vec::new(),
+        beh_corrs: Vec::new(),
+        table_batch_size: b_tbl,
+        table_obs_f32,
+        table_cond6_f32,
+        terminal_v5,
     }
 }
 
 /// Pack an optional Stage A sequence distillation / `.mjson` BC micro-batch (`V2TrainMode::JointSl`).
-fn pack_v2_distill_joint_microbatch(items: &[&V2KyokuRecord]) -> V2SeqTrainMicroBatch {
+fn pack_v2_distill_joint_microbatch(
+    items: &[&V2KyokuRecord],
+    num_players: u8,
+) -> V2SeqTrainMicroBatch {
     let b = items.len();
     let t_max = items
         .iter()
@@ -1574,9 +1755,9 @@ fn pack_v2_distill_joint_microbatch(items: &[&V2KyokuRecord]) -> V2SeqTrainMicro
     let mut cells_i16 = vec![V2_ABSENT_CELL; bt * cells_stride];
     let mut cont_f32 = vec![0.0f32; bt * cont_stride];
     let mut alphas_f32 = vec![V2_DEFAULT_EVAL_ALPHA; bt];
-    let mut delta_w_f32 = vec![0.0f32; b * 4];
+    let mut cond6_f32 = vec![0.0f32; b * 6];
     let mut table_obs_f32 = vec![0.0f32; b * TABLE_OBS_DIM];
-    let mut terminal_v_dp = vec![0.0f32; b * 4];
+    let mut terminal_v5 = vec![0.0f32; b * 5];
     let mut legal_masks_u64 = vec![0u64; bt * 11];
     for i in 0..bt {
         legal_masks_u64[i * 11 + 10] = 1u64 << (683 - 640);
@@ -1584,7 +1765,7 @@ fn pack_v2_distill_joint_microbatch(items: &[&V2KyokuRecord]) -> V2SeqTrainMicro
     let mut executed_actions = vec![V2Action::NOOP.0 as i64; bt];
     let mut valid_frame_mask = vec![0.0f32; bt];
     let mut actor_active_mask = vec![0.0f32; bt];
-    let mut target_g16 = vec![0.0f32; bt * 16];
+    let mut target_g20 = vec![0.0f32; bt * 20];
     let mut ora_sp = vec![0.0f32; bt * V2_ORACLE_SPATIAL_FLOATS];
     let mut ora_gl = vec![0.0f32; bt * V2_ORACLE_GLOBAL_DIM];
     let mut aux_wait_targets = vec![0.0f32; bt * aux_stride];
@@ -1603,14 +1784,14 @@ fn pack_v2_distill_joint_microbatch(items: &[&V2KyokuRecord]) -> V2SeqTrainMicro
     for (bi, ky) in items.iter().enumerate() {
         let slen = ky.frames.len().min(t_max);
         seq_lens[bi] = slen as i32;
-        delta_w_f32[bi * 4..(bi + 1) * 4].copy_from_slice(&ky.rank_weights.delta_from_tenhou());
+        cond6_f32[bi * 6..(bi + 1) * 6].copy_from_slice(&ky.cond.cond_in6(num_players));
         table_obs_f32[bi * TABLE_OBS_DIM..(bi + 1) * TABLE_OBS_DIM]
             .copy_from_slice(&ky.start_table_obs);
-        terminal_v_dp[bi * 4..(bi + 1) * 4].copy_from_slice(&ky.terminal_v_dp);
+        terminal_v5[bi * 5..(bi + 1) * 5].copy_from_slice(&ky.terminal_v5);
         ending_targets[bi] = ky.ending_class as i64;
-        let mut flat_g16 = [0.0f32; 16];
+        let mut flat_g20 = [0.0f32; 20];
         for rel in 0..4 {
-            flat_g16[rel * 4..(rel + 1) * 4].copy_from_slice(&ky.terminal_g16_rel[rel]);
+            flat_g20[rel * 5..(rel + 1) * 5].copy_from_slice(&ky.terminal_g20_rel[rel]);
         }
         for (ti, fr) in ky.frames.iter().take(slen).enumerate() {
             let idx = bi * t_max + ti;
@@ -1627,7 +1808,7 @@ fn pack_v2_distill_joint_microbatch(items: &[&V2KyokuRecord]) -> V2SeqTrainMicro
             alphas_f32[idx] = fr.obs.alpha;
             legal_masks_u64[idx * 11..(idx + 1) * 11].copy_from_slice(&fr.legal_mask.0);
             executed_actions[idx] = fr.executed_action.0 as i64;
-            target_g16[idx * 16..(idx + 1) * 16].copy_from_slice(&flat_g16);
+            target_g20[idx * 20..(idx + 1) * 20].copy_from_slice(&flat_g20);
             if let Some(ref mut tp_buf) = soft_teacher_probs {
                 let dst_tp = &mut tp_buf[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
                 if let Some(ref tp) = fr.teacher_policy_probs {
@@ -1654,7 +1835,7 @@ fn pack_v2_distill_joint_microbatch(items: &[&V2KyokuRecord]) -> V2SeqTrainMicro
         }
     }
 
-    let table_delta_w_f32 = delta_w_f32.clone();
+    let table_cond6_f32 = cond6_f32.clone();
     V2SeqTrainMicroBatch {
         batch_seqs: b,
         max_seq_len: t_max,
@@ -1662,16 +1843,12 @@ fn pack_v2_distill_joint_microbatch(items: &[&V2KyokuRecord]) -> V2SeqTrainMicro
         cells_i16,
         cont_f32,
         alphas_f32,
-        delta_w_f32,
-        table_batch_size: b,
-        table_obs_f32,
-        table_delta_w_f32,
-        terminal_v_dp,
+        cond6_f32,
         legal_masks_u64,
         executed_actions,
         valid_frame_mask,
         actor_active_mask,
-        target_g16,
+        target_g20,
         ora_sp,
         ora_gl,
         aux_wait_targets,
@@ -1681,7 +1858,13 @@ fn pack_v2_distill_joint_microbatch(items: &[&V2KyokuRecord]) -> V2SeqTrainMicro
         target_policy_probs: soft_teacher_probs,
         old_probs: Vec::new(),
         old_log_probs: Vec::new(),
-        tilde_advantages: Vec::new(),
+        tilde_q_adv684: Vec::new(),
+        tilde_residuals: Vec::new(),
+        beh_corrs: Vec::new(),
+        table_batch_size: b,
+        table_obs_f32,
+        table_cond6_f32,
+        terminal_v5,
     }
 }
 
@@ -1691,9 +1874,7 @@ fn execute_v2_macro_step(
     mbs: &[V2SeqTrainMicroBatch],
     mode: V2TrainMode,
     denoms: V2GlobalDenoms,
-    clip_eps: f32,
-    reverse_kl_kappa: f32,
-    adv_std: f32,
+    reg_alpha_eff: f32,
     q_loss_coef: f32,
     aux_loss_coef: f32,
     opt_cfg: &V2MuonAdamwConfig,
@@ -1724,9 +1905,7 @@ fn execute_v2_macro_step(
                     mb,
                     mode,
                     denoms,
-                    clip_eps,
-                    adv_std,
-                    reverse_kl_kappa,
+                    reg_alpha_eff,
                     q_loss_coef,
                     aux_loss_coef,
                 )
@@ -1749,9 +1928,7 @@ fn execute_v2_macro_step(
                                 mb,
                                 mode,
                                 denoms,
-                                clip_eps,
-                                adv_std,
-                                reverse_kl_kappa,
+                                reg_alpha_eff,
                                 q_loss_coef,
                                 aux_loss_coef,
                             ));
@@ -1811,15 +1988,16 @@ fn even_macro_step_ranges(n: usize, requested_m: usize) -> Vec<(usize, usize)> {
     out
 }
 
-/// Run Step 1 (`ActorOnly`, globally shuffled across all Hanchans into `cfg.macro_steps` macro-steps).
+/// Run Step 1 (`ActorOnly`, globally shuffled across all Hanchans into `cfg.actor_macro_steps` macro-steps).
 /// Returns `(mean_actor_metrics, steps_run, step1_clip_frac, steps_2_to_m_clip_frac)`.
 fn run_step1_actor_macro_steps(
     hanchans: &[Arc<V2CompactHanchanReplay>],
     actor_targets: &[Vec<[Option<FlatActorSeatTargets>; 4]>],
-    sigma_epoch: f32,
-    cur_clip_eps: f32,
+    reg_alpha_eff: f32,
     actor_opt_cfg: &V2MuonAdamwConfig,
+    stage_c_actor_steps_done: &mut usize,
     cfg: &V2VrpoConfig,
+    num_players: u8,
     trainer: &TrainEngine,
     replicas: &[TrainEngine],
     all_train_engines: &[&TrainEngine],
@@ -1847,6 +2025,9 @@ fn run_step1_actor_macro_steps(
 
     let mb_size = cfg.microbatch_kyokus.max(1);
     let passes = cfg.ppo_epochs_per_rollout.max(1);
+    let actor_m_steps = cfg.actor_macro_steps.max(1);
+    let soft_start_total = 12usize.saturating_mul(actor_m_steps);
+    let soft_start_denom = soft_start_total.saturating_sub(1).max(1) as f32;
     let mut agg = V2TrainMetrics::default();
     let mut steps_executed = 0usize;
     let mut first_step_clip = 0.0f32;
@@ -1855,13 +2036,12 @@ fn run_step1_actor_macro_steps(
 
     for pass_i in 0..passes {
         seq_refs.shuffle(rng);
-        let ranges = even_macro_step_ranges(seq_refs.len(), cfg.macro_steps);
+        let ranges = even_macro_step_ranges(seq_refs.len(), actor_m_steps);
 
         for (ms_idx, (st, en)) in ranges.into_iter().enumerate() {
             let mut ms_seqs = seq_refs[st..en].to_vec();
             ms_seqs.sort_by_key(|r| r.frame_count);
 
-            // Compute exact macro-step global `(W_active, N_valid)` from flat metadata before materialization!
             let mut w_act_sum = 0.0f64;
             let mut n_val_sum = 0.0f64;
             for sr in &ms_seqs {
@@ -1873,11 +2053,11 @@ fn run_step1_actor_macro_steps(
             }
             let denoms = V2GlobalDenoms {
                 w_active: (w_act_sum as f32).max(1e-6),
-                n_valid: (n_val_sum as f32).max(1.0),
+                n_valid_critic: (n_val_sum as f32).max(1.0),
+                n_valid_pub_aux: (n_val_sum as f32).max(1.0),
                 b_table_samples: 1.0,
             };
 
-            // Materialize ONLY this macro-step's seat-kyokus (`~530` sequences, `include_oracle = false, include_aux = false`)!
             let materialized: Vec<V2KyokuRecord> = ms_seqs
                 .par_iter()
                 .map(|sr| {
@@ -1902,23 +2082,29 @@ fn run_step1_actor_macro_steps(
                 mb_ranges.into_iter().map(|(a, b)| &paired[a..b]).collect();
             let packed_mbs: Vec<V2SeqTrainMicroBatch> = mb_slices
                 .par_iter()
-                .map(|c| pack_v2_actor_only_microbatch(c))
+                .map(|c| pack_v2_actor_only_microbatch(c, num_players))
                 .collect();
+
+            // Stage C 12-epoch (48-macro-step) linear Actor LR soft-start: 0.1 -> 1.0
+            let soft_mult = (0.1 + 0.9 * (*stage_c_actor_steps_done as f32 / soft_start_denom))
+                .min(1.0);
+            let mut step_opt_cfg = actor_opt_cfg.clone();
+            step_opt_cfg.muon_lr *= soft_mult;
+            step_opt_cfg.adamw_actor_lr *= soft_mult;
 
             let m = execute_v2_macro_step(
                 &packed_mbs,
                 V2TrainMode::ActorOnly,
                 denoms,
-                cur_clip_eps,
-                cfg.reverse_kl_kappa,
-                sigma_epoch,
+                reg_alpha_eff,
                 cfg.q_loss_coef,
                 cfg.aux_loss_coef,
-                actor_opt_cfg,
+                &step_opt_cfg,
                 trainer,
                 replicas,
                 all_train_engines,
             );
+            *stage_c_actor_steps_done = stage_c_actor_steps_done.saturating_add(1);
             if pass_i == 0 && ms_idx == 0 {
                 first_step_clip = m.clip_fraction;
             } else {
@@ -1950,15 +2136,15 @@ fn run_step1_actor_macro_steps(
     (agg, steps_executed, first_step_clip, later_clip)
 }
 
-/// Run one Step 2 Critic pass (`CriticWithPubAux` on Pass 1, `CriticOnlyNoAux` on Pass 2),
-/// globally shuffling all `seat_frame_count > 0` sequences AND all $P$-seat occurred-kyoku
-/// scoreboard samples independently into `cfg.macro_steps` macro-steps!
+/// Run one Step 2 Critic pass (`CriticWithPubAux` on Pass 0, `CriticOnlyNoAux` on Pass 1),
+/// globally shuffling sequences AND $P$-seat scoreboard samples into `cfg.critic_macro_steps` macro-steps!
 fn run_step2_critic_macro_steps(
     hanchans: &[Arc<V2CompactHanchanReplay>],
     critic_targets: &[Vec<[Option<FlatCriticSeatTargets>; 4]>],
     mode: V2TrainMode,
     critic_opt_cfg: &V2MuonAdamwConfig,
     cfg: &V2VrpoConfig,
+    num_players: u8,
     trainer: &TrainEngine,
     replicas: &[TrainEngine],
     all_train_engines: &[&TrainEngine],
@@ -1970,17 +2156,16 @@ fn run_step2_critic_macro_steps(
 
     for (h_idx, hc) in hanchans.iter().enumerate() {
         let p_cnt = hc.rules.active_players();
-        let dw = hc.rules.rank_weights.delta_from_tenhou();
+        let cond6 = V2RewardCond::from_rules(&hc.rules).cond_in6(hc.rules.num_players);
         for (k_idx, tk) in hc.kyokus.iter().enumerate() {
             for s in 0..p_cnt {
                 if !hc.is_learner[s] || !hc.is_v2_seat[s] {
                     continue;
                 }
-                // Full P-seat `TableValueHead` supervision across EVERY occurred kyoku (even `0`-frame idle seats!)
                 tbl_samples.push(TableScoreboardSample {
                     table_obs: tk.start_table_obs_4seat[s],
-                    delta_w: dw,
-                    terminal_v_dp: hc.terminal_v_dp_all[s],
+                    cond6,
+                    terminal_v5: hc.terminal_v5_all[s],
                 });
                 if tk.seat_frame_counts[s] > 0 && critic_targets[h_idx][k_idx][s].is_some() {
                     seq_refs.push(SeatKyokuRef {
@@ -2001,7 +2186,12 @@ fn run_step2_critic_macro_steps(
     seq_refs.shuffle(rng);
     tbl_samples.shuffle(rng);
 
-    let seq_ranges = even_macro_step_ranges(seq_refs.len(), cfg.macro_steps);
+    let steps_per_pass = if cfg.critic_passes > 1 {
+        cfg.critic_macro_steps.div_ceil(cfg.critic_passes).max(1)
+    } else {
+        cfg.critic_macro_steps.max(1)
+    };
+    let seq_ranges = even_macro_step_ranges(seq_refs.len(), steps_per_pass);
     let tbl_ranges = even_macro_step_ranges(tbl_samples.len(), seq_ranges.len());
     let mb_size = cfg.microbatch_kyokus.max(1);
 
@@ -2053,18 +2243,19 @@ fn run_step2_critic_macro_steps(
                     .get(mb_i)
                     .map(|&(a, b)| &ms_tbl[a..b])
                     .unwrap_or(&[]);
-                pack_v2_critic_microbatch(c, t_sub, include_aux)
+                pack_v2_critic_microbatch(c, t_sub, include_aux, num_players)
             })
             .collect();
 
-        let denoms = compute_v2_microbatches_global_denoms(&packed_mbs);
+        let mut denoms = compute_v2_microbatches_global_denoms(&packed_mbs);
+        if !include_aux {
+            denoms.n_valid_pub_aux = 0.0;
+        }
         let m = execute_v2_macro_step(
             &packed_mbs,
             mode,
             denoms,
-            cfg.clip_eps,
-            cfg.reverse_kl_kappa,
-            1.0,
+            0.003,
             cfg.q_loss_coef,
             cfg.aux_loss_coef,
             critic_opt_cfg,
@@ -2156,6 +2347,7 @@ pub(crate) fn replay_mjai_events_into_v2_kyokus(
     let is_sanma = rules.is_sanma();
     let p_cnt = rules.active_players();
     let p_u8 = p_cnt as u8;
+    let cond = V2RewardCond::from_rules(&rules);
     let mut kyokus_by_seat: [Vec<V2KyokuRecord>; 4] = Default::default();
     let mut cur_ks: Option<KyokuState> = None;
     let mut cur_frames: [Vec<V2FrameRecord>; 4] = Default::default();
@@ -2239,7 +2431,7 @@ pub(crate) fn replay_mjai_events_into_v2_kyokus(
                         let obs = V2EntityObs::encode(
                             ks,
                             *actor,
-                            rules.rank_weights,
+                            cond,
                             V2_DEFAULT_EVAL_ALPHA,
                             false,
                         );
@@ -2249,7 +2441,7 @@ pub(crate) fn replay_mjai_events_into_v2_kyokus(
                         dist[v2_act.index()] = 1.0;
                         cur_frames[a].push(V2FrameRecord {
                             obs,
-                            ora_obs: Some(ora),
+                            ora_obs: Some(Box::new(ora)),
                             legal_mask: mask,
                             executed_action: v2_act,
                             is_forced,
@@ -2297,7 +2489,7 @@ pub(crate) fn replay_mjai_events_into_v2_kyokus(
                         ks,
                         &events[idx + 1..],
                         *actor,
-                        rules.rank_weights,
+                        cond,
                         &mut cur_frames,
                     );
                 }
@@ -2311,7 +2503,7 @@ pub(crate) fn replay_mjai_events_into_v2_kyokus(
                         ks,
                         &events[idx + 1..],
                         *actor,
-                        rules.rank_weights,
+                        cond,
                         &mut cur_frames,
                     );
                 }
@@ -2326,7 +2518,7 @@ pub(crate) fn replay_mjai_events_into_v2_kyokus(
                             let obs = V2EntityObs::encode(
                                 ks,
                                 seat,
-                                rules.rank_weights,
+                                cond,
                                 V2_DEFAULT_EVAL_ALPHA,
                                 true,
                             );
@@ -2334,7 +2526,7 @@ pub(crate) fn replay_mjai_events_into_v2_kyokus(
                             let (aw, ao, ad) = extract_v2_aux_targets(ks, seat);
                             cur_frames[seat as usize].push(V2FrameRecord {
                                 obs,
-                                ora_obs: Some(ora),
+                                ora_obs: Some(Box::new(ora)),
                                 legal_mask: V2LegalMask::NOOP_ONLY,
                                 executed_action: V2Action::NOOP,
                                 is_forced: true,
@@ -2365,7 +2557,7 @@ pub(crate) fn replay_mjai_events_into_v2_kyokus(
                         ks,
                         &events[idx + 1..],
                         *actor,
-                        rules.rank_weights,
+                        cond,
                         &mut cur_frames,
                     );
                     let next_real = events[idx + 1..]
@@ -2387,7 +2579,7 @@ pub(crate) fn replay_mjai_events_into_v2_kyokus(
                         ks,
                         &events[idx + 1..],
                         *actor,
-                        rules.rank_weights,
+                        cond,
                         &mut cur_frames,
                     );
                     let next_real = events[idx + 1..]
@@ -2408,7 +2600,7 @@ pub(crate) fn replay_mjai_events_into_v2_kyokus(
                         ks,
                         &events[idx + 1..],
                         *actor,
-                        rules.rank_weights,
+                        cond,
                         &mut cur_frames,
                     );
                     let next_real = events[idx + 1..]
@@ -2504,10 +2696,11 @@ pub(crate) fn replay_mjai_events_into_v2_kyokus(
                             kyoku_seq,
                             alpha: V2_DEFAULT_EVAL_ALPHA,
                             rank_weights: rules.rank_weights,
+                            cond,
                             start_table_obs: cur_start_tbl[s],
                             post_kyoku_table_obs_4seat: None,
-                            terminal_v_dp: [0.0; 4],
-                            terminal_g16_rel: [[0.0; 4]; 4],
+                            terminal_v5: [0.0; 5],
+                            terminal_g20_rel: [[0.0; 5]; 4],
                             ending_class: ending_classes[s],
                             frames,
                         });
@@ -2520,13 +2713,13 @@ pub(crate) fn replay_mjai_events_into_v2_kyokus(
         idx += 1;
     }
 
-    let term_v = compute_terminal_v_dp(&rules, latest_scores, latest_kyotaku);
+    let term_v5 = compute_terminal_v5(&rules, latest_scores, latest_kyotaku);
     let mut flat = Vec::new();
     for s in 0..p_cnt {
-        let rel_g16 = rotate_abs_g16_to_rel(&term_v, s as u8, p_cnt);
+        let rel_g20 = rotate_abs_g20_to_rel(&term_v5, s as u8, p_cnt);
         for mut ky in kyokus_by_seat[s].drain(..) {
-            ky.terminal_v_dp = rel_g16[0];
-            ky.terminal_g16_rel = rel_g16;
+            ky.terminal_v5 = rel_g20[0];
+            ky.terminal_g20_rel = rel_g20;
             flat.push(ky);
         }
     }
@@ -2651,7 +2844,7 @@ fn record_mjai_claim_window_frames(
     ks: &KyokuState,
     tail: &[MjaiEvent],
     discarder: u8,
-    rw: RankWeights,
+    cond: V2RewardCond,
     cur_frames: &mut [Vec<V2FrameRecord>; 4],
 ) {
     let DecisionPhase::Claim { tile: ct, .. } = ks.phase else {
@@ -2794,14 +2987,14 @@ fn record_mjai_claim_window_frames(
         let actor_overridden = !is_forced && overridden[seat as usize];
         let chosen = chosen_all[seat as usize];
 
-        let obs = V2EntityObs::encode(ks, seat, rw, V2_DEFAULT_EVAL_ALPHA, false);
+        let obs = V2EntityObs::encode(ks, seat, cond, V2_DEFAULT_EVAL_ALPHA, false);
         let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, seat));
         let (aw, ao, ad) = extract_v2_aux_targets(ks, seat);
         let mut dist = Box::new([0.0f32; NUM_V2_ACTIONS]);
         dist[chosen.index()] = 1.0;
         cur_frames[seat as usize].push(V2FrameRecord {
             obs,
-            ora_obs: Some(ora),
+            ora_obs: Some(Box::new(ora)),
             legal_mask: mask,
             executed_action: chosen,
             is_forced,
@@ -2819,18 +3012,18 @@ fn record_mjai_meld_discard_frames(
     ks: &KyokuState,
     tail: &[MjaiEvent],
     caller: u8,
-    rw: RankWeights,
+    cond: V2RewardCond,
     cur_frames: &mut [Vec<V2FrameRecord>; 4],
 ) {
     let p_u8 = ks.rules.active_players() as u8;
     for seat in 0..p_u8 {
         if seat != caller {
-            let obs = V2EntityObs::encode(ks, seat, rw, V2_DEFAULT_EVAL_ALPHA, false);
+            let obs = V2EntityObs::encode(ks, seat, cond, V2_DEFAULT_EVAL_ALPHA, false);
             let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, seat));
             let (aw, ao, ad) = extract_v2_aux_targets(ks, seat);
             cur_frames[seat as usize].push(V2FrameRecord {
                 obs,
-                ora_obs: Some(ora),
+                ora_obs: Some(Box::new(ora)),
                 legal_mask: V2LegalMask::NOOP_ONLY,
                 executed_action: V2Action::NOOP,
                 is_forced: true,
@@ -2847,14 +3040,14 @@ fn record_mjai_meld_discard_frames(
                 && mask.contains(v2_act)
             {
                 let is_forced = mask.is_forced();
-                let obs = V2EntityObs::encode(ks, caller, rw, V2_DEFAULT_EVAL_ALPHA, false);
+                let obs = V2EntityObs::encode(ks, caller, cond, V2_DEFAULT_EVAL_ALPHA, false);
                 let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, caller));
                 let (aw, ao, ad) = extract_v2_aux_targets(ks, caller);
                 let mut dist = Box::new([0.0f32; NUM_V2_ACTIONS]);
                 dist[v2_act.index()] = 1.0;
                 cur_frames[caller as usize].push(V2FrameRecord {
                     obs,
-                    ora_obs: Some(ora),
+                    ora_obs: Some(Box::new(ora)),
                     legal_mask: mask,
                     executed_action: v2_act,
                     is_forced,
@@ -3221,7 +3414,9 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     let wall_start = Instant::now();
     let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed ^ ((start_epoch_done as u64) * 0x9E37_79B9));
 
-    // Compact whole-Hanchan Cross-Epoch Critic Replay Buffer (`~6-12 KB/game`, `8,192` games `< 100 MB` RAM)
+    let mut stage_c_actor_steps_done = start_epoch_done
+        .saturating_sub(cfg.distill_epochs + cfg.warmup_critic_epochs)
+        .saturating_mul(cfg.actor_macro_steps.max(1).saturating_mul(cfg.ppo_epochs_per_rollout.max(1)));
     let mut critic_replay_buf: VecDeque<Arc<V2CompactHanchanReplay>> = if loaded_resume.is_some()
         && let Some(rdir) = resume_root
     {
@@ -3295,6 +3490,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             } else {
                 cfg.raw_score_bonus_per_10k
             },
+            max_concurrent_tables: cfg.max_concurrent_tables.max(1),
         };
 
         let mb_size = cfg.microbatch_kyokus.max(1);
@@ -3309,7 +3505,12 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         };
         let cur_actor_lr = cfg.actor_lr * f_anneal;
         let cur_critic_lr = cfg.critic_lr * f_anneal.sqrt();
-        let cur_clip_eps = cfg.clip_eps * f_anneal;
+        // Spec §6.3: fixed `alpha_obs ≡ 0.003`; anneal `reg_alpha` only after `stage_c_idx > T_stable`.
+        let cur_reg_alpha = if is_distill || is_critic_warmup || stage_c_idx <= t_stable_n {
+            0.003f32
+        } else {
+            (0.003f32 * ((t_stable_n as f32) / (stage_c_idx as f32)).sqrt()).max(0.0012f32)
+        };
 
         let sp_secs: f64;
         let grad_t0: Instant;
@@ -3375,16 +3576,14 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                     bounded_seq_microbatch_ranges(sub.len(), |i| sub[i].frames.len(), mb_size);
                 let mbs: Vec<V2SeqTrainMicroBatch> = mb_ranges
                     .par_iter()
-                    .map(|&(ms, me)| pack_v2_distill_joint_microbatch(&sub[ms..me]))
+                    .map(|&(ms, me)| pack_v2_distill_joint_microbatch(&sub[ms..me], num_players))
                     .collect();
                 let denoms = compute_v2_microbatches_global_denoms(&mbs);
                 let m = execute_v2_macro_step(
                     &mbs,
                     V2TrainMode::JointSl,
                     denoms,
-                    cfg.clip_eps,
-                    cfg.reverse_kl_kappa,
-                    1.0,
+                    0.003,
                     cfg.q_loss_coef,
                     cfg.aux_loss_coef,
                     &distill_opt,
@@ -3418,14 +3617,27 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             d_agg
         } else {
             // =========================================================================
-            // Step 0: 100% Pure Current-Policy Zero-Lag Self-Play + Immediate KV Pool Clear
+            // Step 0: Pure 4v0 in Stage B; 80/20 V2 League Mix in Stage C (auto-seeded!)
             // =========================================================================
-            if use_league {
+            let active_league_opt = if use_league && !is_critic_warmup {
+                if league.entries().is_empty() {
+                    let seed_w = trainer.export_ema_weights().strip_oracle_critic();
+                    let seed_eng = Arc::new(InferenceEngine::from_weights_on_device(
+                        seed_w,
+                        cfg.use_cuda,
+                        primary_gpu,
+                        cfg.use_bf16,
+                    )?);
+                    league.add_snapshot("v2_stage_b_seed".to_string(), seed_eng);
+                }
                 league.refresh_epoch_cohort(&mut rng);
-            }
+                Some(&mut league)
+            } else {
+                None
+            };
             let (epoch_hanchans, stats) = run_v2_self_play_compact_hanchans_distributed(
                 &rollout_eng,
-                use_league.then_some(&mut league),
+                active_league_opt,
                 &v2_sp_cfg,
                 epoch as u64,
                 stage_gen_id,
@@ -3446,7 +3658,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
 
             let pre_step1_hash = cfg
                 .verify_epoch_state_locks
-                .then(|| hash_v2_q_oracle_tensors(&trainer.export_weights()));
+                .then(|| hash_v2_non_actor_tensors(&trainer.export_weights()));
 
             // =========================================================================
             // Step 1: Update Actor FIRST (skipped in Stage B `is_critic_warmup`)
@@ -3498,13 +3710,15 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                     max_grad_norm: cfg.max_grad_norm,
                     ..V2MuonAdamwConfig::vrpo_actor_only(cur_actor_lr)
                 };
+                let reg_alpha_eff = cur_reg_alpha / sigma_epoch.max(1e-4);
                 let (am, a_steps, clip1, clip_rest) = run_step1_actor_macro_steps(
                     &epoch_hanchans,
                     &actor_targets,
-                    sigma_epoch,
-                    cur_clip_eps,
+                    reg_alpha_eff,
                     &actor_opt_cfg,
+                    &mut stage_c_actor_steps_done,
                     cfg,
+                    num_players,
                     &trainer,
                     &replicas,
                     &all_train_engines,
@@ -3518,12 +3732,12 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             }
 
             if cfg.verify_epoch_state_locks {
-                let post_step1_hash = hash_v2_q_oracle_tensors(&trainer.export_weights());
+                let post_step1_hash = hash_v2_non_actor_tensors(&trainer.export_weights());
                 if let Some(ref pre_h) = pre_step1_hash
                     && pre_h != &post_step1_hash
                 {
                     bail!(
-                        "Gate 4 state-lock violation: Q_oracle mutated during Step 1 Actor update ({pre_h} != {post_step1_hash})"
+                        "Gate 4 state-lock violation: non-Actor tensor mutated during Step 1 Actor update ({pre_h} != {post_step1_hash})"
                     );
                 }
                 last_pre_step1_q_oracle_hash = pre_step1_hash;
@@ -3531,16 +3745,21 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             }
 
             // =========================================================================
-            // Step 2: Update Critic + Aux SECOND (`CriticWithPubAux` Pass 1 + `CriticOnlyNoAux` Pass 2)
+            // Step 2: Update Critic + Aux SECOND (SAMPLE replay BEFORE pushing fresh games!)
             // =========================================================================
-            if cfg.critic_replay_games > 0 {
-                for hc in &epoch_hanchans {
-                    if critic_replay_buf.len() >= cfg.critic_replay_games {
-                        critic_replay_buf.pop_front();
-                    }
-                    critic_replay_buf.push_back(Arc::clone(hc));
-                }
-            }
+            let n_c_passes = cfg.critic_passes;
+            let replay_hanchans: Vec<Arc<V2CompactHanchanReplay>> =
+                if n_c_passes > 1 && !critic_replay_buf.is_empty() {
+                    let take_n = epoch_hanchans.len().min(critic_replay_buf.len());
+                    let mut idxs: Vec<usize> = (0..critic_replay_buf.len()).collect();
+                    idxs.shuffle(&mut rng);
+                    idxs.truncate(take_n);
+                    idxs.into_iter()
+                        .map(|i| Arc::clone(&critic_replay_buf[i]))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
 
             let critic_opt_cfg = V2MuonAdamwConfig {
                 muon_critic_lr: cur_critic_lr,
@@ -3551,26 +3770,17 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 ..V2MuonAdamwConfig::vrpo_critic_only(cur_critic_lr)
             };
             let mut critic_m = V2TrainMetrics::default();
-            let n_c_passes = cfg.critic_passes;
-            let mut c_passes_ran = 0usize;
+            let mut total_c_steps = 0usize;
 
             for c_pass in 0..n_c_passes {
-                let pass_hanchans: Vec<Arc<V2CompactHanchanReplay>> = if c_pass == 0 {
-                    epoch_hanchans.clone()
+                let pass_hanchans: &[Arc<V2CompactHanchanReplay>] = if c_pass == 0 {
+                    &epoch_hanchans
+                } else if !replay_hanchans.is_empty() {
+                    &replay_hanchans
                 } else {
-                    if critic_replay_buf.is_empty() {
-                        break;
-                    }
-                    let take_n = epoch_hanchans.len().min(critic_replay_buf.len());
-                    let mut idxs: Vec<usize> = (0..critic_replay_buf.len()).collect();
-                    idxs.shuffle(&mut rng);
-                    idxs.truncate(take_n);
-                    idxs.into_iter()
-                        .map(|i| Arc::clone(&critic_replay_buf[i]))
-                        .collect()
+                    break;
                 };
 
-                // Sync latest `TableValueHead` (and Actor) onto `rollout_eng` before target evaluation!
                 if c_pass > 0 || !is_critic_warmup {
                     let stripped_now = trainer.export_weights().strip_oracle_critic();
                     rollout_eng.import_weights(&stripped_now)?;
@@ -3579,7 +3789,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 let EvaluatedPassTargets::Critic {
                     per_hanchan: critic_targets,
                 } = evaluate_hanchans_vrpo_streaming(
-                    &pass_hanchans,
+                    pass_hanchans,
                     &rollout_eng,
                     &trainer,
                     &replicas,
@@ -3605,11 +3815,12 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                     V2TrainMode::CriticOnlyNoAux
                 };
                 let (cm, c_steps) = run_step2_critic_macro_steps(
-                    &pass_hanchans,
+                    pass_hanchans,
                     &critic_targets,
                     pass_mode,
                     &critic_opt_cfg,
                     cfg,
+                    num_players,
                     &trainer,
                     &replicas,
                     &all_train_engines,
@@ -3620,23 +3831,47 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                     critic_m.pub_value_loss = cm.pub_value_loss;
                     critic_m.aux_loss = cm.aux_loss;
                 }
-                critic_m.q_oracle_loss += cm.q_oracle_loss;
-                critic_m.table_value_loss += cm.table_value_loss;
-                critic_m.critic_grad_norm += cm.critic_grad_norm;
-                c_passes_ran += 1;
+                let w_s = c_steps as f32;
+                critic_m.q_oracle_loss += cm.q_oracle_loss * w_s;
+                critic_m.table_value_loss += cm.table_value_loss * w_s;
+                critic_m.critic_grad_norm += cm.critic_grad_norm * w_s;
+                total_c_steps += c_steps;
             }
-            if c_passes_ran > 1 {
-                let inv_cp = 1.0f32 / (c_passes_ran as f32);
-                critic_m.q_oracle_loss *= inv_cp;
-                critic_m.table_value_loss *= inv_cp;
-                critic_m.critic_grad_norm *= inv_cp;
+            if total_c_steps > 0 {
+                let inv_cs = 1.0f32 / (total_c_steps as f32);
+                critic_m.q_oracle_loss *= inv_cs;
+                critic_m.table_value_loss *= inv_cs;
+                critic_m.critic_grad_norm *= inv_cs;
+            }
+
+            // Push fresh epoch Hanchans AFTER sampling replay so `c_pass == 1` only draws historical games!
+            if cfg.critic_replay_games > 0 {
+                for hc in &epoch_hanchans {
+                    if critic_replay_buf.len() >= cfg.critic_replay_games {
+                        critic_replay_buf.pop_front();
+                    }
+                    critic_replay_buf.push_back(Arc::clone(hc));
+                }
             }
 
             // =========================================================================
-            // Step 3: Single Per-Epoch Fixed EMA Update (NO cold-start ramp in Stage 2!)
+            // Step 3: Per-Epoch Fixed EMA Update + Stage B End Hard-Sync Export
             // =========================================================================
             if is_critic_warmup {
-                trainer.v2_update_ema(cfg.ema_decay, /*include_actor=*/ false);
+                if epoch == cfg.distill_epochs + cfg.warmup_critic_epochs {
+                    trainer.v2_update_ema(0.0, /*include_actor=*/ false);
+                    if let Some(ref sdir) = cfg.save_dir {
+                        let warmed_ema = trainer.export_ema_weights();
+                        save_safetensors_atomic(
+                            &warmed_ema,
+                            &sdir.join("stage_b_warmed_v3.safetensors"),
+                            SafetensorsDtype::F32,
+                            false,
+                        )?;
+                    }
+                } else {
+                    trainer.v2_update_ema(cfg.ema_decay, /*include_actor=*/ false);
+                }
             } else {
                 let cur_ema = if stage_c_idx <= t_stable_n {
                     cfg.ema_decay

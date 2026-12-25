@@ -18,7 +18,7 @@ use anyhow::Result;
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use janri_core::{
     Action, DecisionPhase, GameState, KyokuOutcome, KyokuState, LegalActionMask, RankWeights,
-    RulesetConfig, TieBreakPolicy, V2Action, V2LegalMask, V2TableStepper, Wall,
+    RulesetConfig, TieBreakPolicy, V2Action, V2LegalMask, V2RewardCond, V2TableStepper, Wall,
 };
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, ModelGeneration, V2_DEFAULT_EVAL_ALPHA,
@@ -33,7 +33,7 @@ use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+pub(crate) const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 const CI95_Z: f64 = 1.96;
 
 /// Configuration for 4-seat symmetric duplicate wall evaluation.
@@ -634,6 +634,22 @@ pub(crate) struct SideStatsAccum {
 }
 
 impl SideStatsAccum {
+    pub(crate) fn record_finished_seat_game(
+        &mut self,
+        probs: [f64; 4],
+        is_tobi: bool,
+        game_delta_score: f64,
+    ) {
+        self.games += 1;
+        for (dst, &p) in self.rank_counts.iter_mut().zip(probs.iter()) {
+            *dst += p;
+        }
+        if is_tobi {
+            self.tobi_count += 1;
+        }
+        self.game_delta_score_sum += game_delta_score;
+    }
+
     fn merge(&mut self, other: &Self) {
         self.games += other.games;
         self.rounds += other.rounds;
@@ -709,7 +725,8 @@ impl SideStatsAccum {
             let th = 90.0 * rr[0] + 45.0 * rr[1] - 135.0 * rr[3];
             let ms = 144.0 * rr[0] + 76.0 * rr[1] + 12.0 * rr[2] - 232.0 * rr[3]
                 + avg_game_delta_score / 1_000.0;
-            let ml = 50.0 * rr[0] + 10.0 * rr[1] - 10.0 * rr[2] - 50.0 * rr[3];
+            let ml = 45.0 * rr[0] + 5.0 * rr[1] - 15.0 * rr[2] - 35.0 * rr[3]
+                + avg_game_delta_score / 1_000.0;
             (rr, mr, th, ms, ml)
         };
 
@@ -918,7 +935,7 @@ impl SingleDuplicateGameResult {
 /// samples conditional on pre-kyoku table history $\mathcal{F}_{k-}$, guaranteeing exact zero-bias
 /// martingale differences $\mathbb{E}[c_k \mid \mathcal{F}_{k-}] \equiv 0$ even under variable dealer renchans.
 #[allow(clippy::too_many_arguments)]
-fn push_aivat_13tile_obs_quad(
+pub(crate) fn push_aivat_13tile_obs_quad(
     out: &mut Vec<PublicObs>,
     rules: RulesetConfig,
     round_number: u8,
@@ -1009,7 +1026,7 @@ pub(crate) fn score_aivat_tuple_outputs(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_aivat_13tile_v2_obs_quad(
+pub(crate) fn push_aivat_13tile_v2_obs_quad(
     out: &mut Vec<V2EntityObs>,
     rules: RulesetConfig,
     round_number: u8,
@@ -1019,7 +1036,7 @@ fn push_aivat_13tile_v2_obs_quad(
     table_history: [janri_core::SeatGameHistory; 4],
     wall: &Wall,
     cand_seat: u8,
-    cand_rw: RankWeights,
+    cand_cond: V2RewardCond,
 ) {
     let p_cnt = rules.active_players();
     let p_u8 = rules.num_players;
@@ -1068,7 +1085,7 @@ fn push_aivat_13tile_v2_obs_quad(
         out.push(V2EntityObs::encode(
             &ks,
             cand_seat,
-            cand_rw,
+            cand_cond,
             V2_DEFAULT_EVAL_ALPHA,
             false,
         ));
@@ -1076,10 +1093,11 @@ fn push_aivat_13tile_v2_obs_quad(
 }
 
 #[inline]
-fn score_aivat_tuple_v2_outputs(
+pub(crate) fn score_aivat_tuple_v2_outputs(
     outs: &[V2InferenceOutput],
     cand_seat: u8,
     is_sanma: bool,
+    eval_cond: V2RewardCond,
 ) -> (f64, f64) {
     let p_cnt = if is_sanma { 3usize } else { 4usize };
     debug_assert_eq!(outs.len(), p_cnt);
@@ -1089,8 +1107,8 @@ fn score_aivat_tuple_v2_outputs(
     let mut u_sum = 0.0_f64;
     let mut th_sum = 0.0_f64;
     for j in 0..p_cnt {
-        u_vals[j] = outs[j].expected_utility as f64;
         let dp = outs[j].v_dp;
+        u_vals[j] = eval_cond.utility_of_v5(&dp, p_cnt as u8) as f64;
         th_vals[j] = if is_sanma {
             90.0 * (dp[0] as f64) + 22.5 * (dp[1] as f64) - 112.5 * (dp[2] as f64)
         } else {
@@ -1104,7 +1122,7 @@ fn score_aivat_tuple_v2_outputs(
 }
 
 #[inline]
-fn reconstruct_seat_rank_probs(v_dp: [f32; 4], is_sanma: bool) -> [f64; 4] {
+pub(crate) fn reconstruct_seat_rank_probs(v_dp: [f32; 4], is_sanma: bool) -> [f64; 4] {
     if is_sanma {
         let unif = 1.0_f64 / 3.0_f64;
         let mut probs = [
@@ -1169,7 +1187,7 @@ fn is_seat_sole_first_at_start(rules: &RulesetConfig, scores: [i32; 4], seat: us
 }
 
 #[inline]
-fn compute_final_exact_scores(
+pub(crate) fn compute_final_exact_scores(
     rules: &RulesetConfig,
     raw_scores: [i32; 4],
     leftover_kyotaku: u8,
@@ -1207,7 +1225,7 @@ fn compute_final_exact_scores(
     exact
 }
 
-fn record_kyoku_tactical_stats(
+pub(crate) fn record_kyoku_tactical_stats(
     kyoku: &KyokuState,
     round_number: u8,
     kyoku_start_scores: [i32; 4],
@@ -2237,6 +2255,7 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
     let p_cnt = cfg.ruleset.active_players();
     let p_u8 = cfg.ruleset.num_players;
     let cand_rw = cfg.ruleset.rank_weights;
+    let cand_cond = V2RewardCond::from_rules(&cfg.ruleset);
     let base_rw = if cfg.anchor_zero_cond {
         if is_sanma {
             RankWeights::TENHOU_SANMA
@@ -2246,21 +2265,58 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
     } else {
         cfg.ruleset.rank_weights
     };
+    let base_cond = if cfg.anchor_zero_cond {
+        if is_sanma {
+            V2RewardCond::TENHOU_SANMA_ORIGIN
+        } else {
+            V2RewardCond::TENHOU_ORIGIN
+        }
+    } else {
+        cand_cond
+    };
     let base_is_v2 = base_eng.generation() == ModelGeneration::V2;
     let v2_search_cfg = cfg
         .challenger_search
         .filter(|sc| sc.sampler.num_worlds > 0 && cand_eng.generation() == ModelGeneration::V2);
 
-    let max_slots = flat_indices.len().min(MAX_CONCURRENT_V2_SELF_PLAY_TABLES);
+    let cand_is_v2 = cand_eng.generation() == ModelGeneration::V2;
+    let v2_seats_cand = if cand_is_v2 {
+        if base_is_v2 && Arc::ptr_eq(cand_eng, base_eng) {
+            p_cnt
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    let v2_seats_base = if base_is_v2 && !Arc::ptr_eq(cand_eng, base_eng) {
+        p_cnt.saturating_sub(1)
+    } else {
+        0
+    };
+    let max_v2_seats_per_eng = v2_seats_cand.max(v2_seats_base).max(1);
+    let table_cap = if v2_search_cfg.is_some() {
+        MAX_CONCURRENT_V2_SELF_PLAY_TABLES
+    } else {
+        (MAX_CONCURRENT_V2_SELF_PLAY_TABLES * 4) / max_v2_seats_per_eng
+    };
+    let max_slots = flat_indices.len().min(table_cap.max(1));
     // Pre-reserve all user `RingPool` slots upfront so `v2_reserved_user_slots` sits strictly
-    // above every concurrent duplicate table slot (`<= max_slots * 4 + 1`), allowing triggered
-    // Challenger searches to clone directly on-GPU into ephemeral slots with zero PCIe KV traffic.
-    let reserve_cap = (max_slots * 4 + 4).div_ceil(32).saturating_mul(32).max(32);
-    if cand_eng.generation() == ModelGeneration::V2 {
-        cand_eng.v2_pool_init(reserve_cap);
+    // above every concurrent duplicate table slot, allowing triggered Challenger searches to
+    // clone directly on-GPU into ephemeral slots with zero PCIe KV traffic.
+    if cand_is_v2 {
+        let reserve_cand = (max_slots * v2_seats_cand + 8)
+            .div_ceil(32)
+            .saturating_mul(32)
+            .max(32);
+        cand_eng.v2_pool_init(reserve_cand);
     }
     if base_is_v2 && !Arc::ptr_eq(cand_eng, base_eng) {
-        base_eng.v2_pool_init(reserve_cap);
+        let reserve_base = (max_slots * v2_seats_base + 8)
+            .div_ceil(32)
+            .saturating_mul(32)
+            .max(32);
+        base_eng.v2_pool_init(reserve_base);
     }
     let mut ring_pool = V2MultiEngineRingPool::new();
     let aivat_v2_slot = if base_is_v2 {
@@ -2273,6 +2329,11 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
     let mut cursor = 0usize;
     let mut active_count = 0usize;
     let mut finished_tables: Vec<ActiveV2DupTable> = Vec::with_capacity(flat_indices.len());
+    let eval_start_t = std::time::Instant::now();
+    let mut last_report_t = eval_start_t;
+    let mut last_reported_done = 0usize;
+    let mut live_th7d_sum = 0.0_f64;
+    let mut live_rank_sum = 0.0_f64;
 
     let spawn_dup_table =
         |flat_idx: usize, ring_pool: &mut V2MultiEngineRingPool| -> ActiveV2DupTable {
@@ -2317,7 +2378,7 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                     game.table_history,
                     &wall0,
                     cand_seat,
-                    cand_rw,
+                    base_cond,
                 );
             } else {
                 push_aivat_13tile_obs_quad(
@@ -2423,7 +2484,7 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                                 tbl.game.table_history,
                                 &synced_wall,
                                 tbl.cand_seat,
-                                cand_rw,
+                                base_cond,
                             );
                         } else {
                             push_aivat_13tile_obs_quad(
@@ -2485,9 +2546,46 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                 for s in 0..4 {
                     ring_pool.release_slot(&done.seat_engines[s], done.ring_slots[s]);
                 }
+                let all_v_dp =
+                    compute_terminal_v_dp(&done.game.rules, done.game.scores, done.game.kyotaku);
+                let probs =
+                    reconstruct_seat_rank_probs(all_v_dp[done.cand_seat as usize], is_sanma);
+                live_rank_sum +=
+                    probs[0] * 1.0 + probs[1] * 2.0 + probs[2] * 3.0 + probs[3] * 4.0;
+                live_th7d_sum += if is_sanma {
+                    90.0 * probs[0] - 90.0 * probs[2]
+                } else {
+                    90.0 * probs[0] + 45.0 * probs[1] - 135.0 * probs[3]
+                };
                 active_count -= 1;
                 finished_tables.push(done);
             }
+        }
+        if flat_indices.len() >= 200
+            && finished_tables.len() > last_reported_done
+            && last_report_t.elapsed().as_secs() >= 30
+        {
+            let done_n = finished_tables.len();
+            let total_n = flat_indices.len();
+            let elapsed_s = eval_start_t.elapsed().as_secs_f64().max(1e-6);
+            let gps = done_n as f64 / elapsed_s;
+            let rem_min = if gps > 1e-9 {
+                (total_n.saturating_sub(done_n) as f64 / gps) / 60.0
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[janri-v2-eval] {}/{} games ({:.1}%) | {:.2} games/s | ETA {:.1}m | Tenhou 7d (raw) = {:+.2} pt | rank = {:.4}",
+                done_n,
+                total_n,
+                100.0 * done_n as f64 / total_n as f64,
+                gps,
+                rem_min,
+                live_th7d_sum / done_n as f64,
+                live_rank_sum / done_n as f64,
+            );
+            last_reported_done = done_n;
+            last_report_t = std::time::Instant::now();
         }
         if active_count == 0 && cursor >= flat_indices.len() {
             break;
@@ -2508,7 +2606,7 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
             ring_slot: u32,
             awaiting_dmk: bool,
             mask: V2LegalMask,
-            rw: RankWeights,
+            cond: V2RewardCond,
             obs: V2EntityObs,
         }
         struct DupV1Req {
@@ -2536,6 +2634,7 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                     let s = seat as usize;
                     let is_cand = seat == tbl.cand_seat;
                     let rw = if is_cand { cand_rw } else { base_rw };
+                    let cond = if is_cand { cand_cond } else { base_cond };
                     let eng = Arc::clone(&tbl.seat_engines[s]);
                     let ptr_k = Arc::as_ptr(&eng) as usize;
                     if tbl.stepper.has_pending_v2_frame(seat) {
@@ -2543,7 +2642,7 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                         let obs = V2EntityObs::encode(
                             &tbl.game.kyoku,
                             seat,
-                            rw,
+                            cond,
                             V2_DEFAULT_EVAL_ALPHA,
                             awaiting_dmk,
                         );
@@ -2556,7 +2655,7 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                                 ring_slot: tbl.ring_slots[s].unwrap(),
                                 awaiting_dmk,
                                 mask,
-                                rw,
+                                cond,
                                 obs,
                             },
                         ));
@@ -2618,14 +2717,14 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
             let mut rslots = Vec::with_capacity(b);
             let mut frames = Vec::with_capacity(b);
             let mut masks = Vec::with_capacity(b);
-            let mut rws = Vec::with_capacity(b);
+            let mut conds = Vec::with_capacity(b);
             for r in &reqs {
                 rslots.push(r.ring_slot);
                 frames.push(r.obs);
                 masks.push(r.mask);
-                rws.push(r.rw);
+                conds.push(r.cond);
             }
-            let outs = eng.v2_pool_forward_batch(&rslots, true, &frames, None, &masks, &rws);
+            let outs = eng.v2_pool_forward_batch(&rslots, true, &frames, None, &masks, &conds);
             for (r, out) in reqs.into_iter().zip(outs) {
                 if let Some(tbl) = slots[r.table_idx].as_ref() {
                     let is_cand = tbl.cand_seat == r.seat;
@@ -2669,7 +2768,7 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                         r.seat,
                         r.mask,
                         r.awaiting_dmk,
-                        r.rw,
+                        r.cond,
                         V2_DEFAULT_EVAL_ALPHA,
                         cfg.gating,
                         scfg,
@@ -2764,19 +2863,19 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
             let len = end - start;
             let slot_vec = vec![a_slot; len];
             let mask_vec = vec![V2LegalMask::NOOP_ONLY; len];
-            let rw_vec = vec![cand_rw; len];
+            let cond_vec = vec![base_cond; len];
             let outs = base_eng.v2_pool_forward_batch(
                 &slot_vec,
                 false, // commit = false keeps `a_slot` at `total_steps = 0` for every item!
                 &flat_v2_obs[start..end],
                 None,
                 &mask_vec,
-                &rw_vec,
+                &cond_vec,
             );
             for chunk in outs.chunks_exact(p_cnt) {
                 let (idx, c_seat) = tuple_meta[q_cur];
                 q_cur += 1;
-                let (du, dth) = score_aivat_tuple_v2_outputs(chunk, c_seat, is_sanma);
+                let (du, dth) = score_aivat_tuple_v2_outputs(chunk, c_seat, is_sanma, cand_cond);
                 aivat_corrs[idx].0 += du;
                 aivat_corrs[idx].1 += dth;
             }
@@ -2927,9 +3026,10 @@ pub(crate) fn aggregate_duplicate_outcomes(
                         + 12.0 * g.cand_rank_probs[2]
                         - 232.0 * g.cand_rank_probs[3]
                         + g.cand_accum.game_delta_score_sum / 1_000.0,
-                    50.0 * g.cand_rank_probs[0] + 10.0 * g.cand_rank_probs[1]
-                        - 10.0 * g.cand_rank_probs[2]
-                        - 50.0 * g.cand_rank_probs[3],
+                    45.0 * g.cand_rank_probs[0] + 5.0 * g.cand_rank_probs[1]
+                        - 15.0 * g.cand_rank_probs[2]
+                        - 35.0 * g.cand_rank_probs[3]
+                        + g.cand_accum.game_delta_score_sum / 1_000.0,
                 )
             };
             sum_u += gu;

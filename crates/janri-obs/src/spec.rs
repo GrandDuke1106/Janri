@@ -53,5 +53,8 @@ pub const V2_ORACLE_GLOBAL_DIM: usize = 72;
 /// Default evaluation QRE temperature `\alpha` (`0.003`, `cont[38][14] == 0.0` center).
 pub const V2_DEFAULT_ALPHA_OBS: f32 = 0.003;
 
+/// Legacy semantic version tag accepted when loading `v1` checkpoints or auto-upgrading `v2_arch_version = 2` checkpoints.
+pub const LEGACY_OBS_SPEC_V1_V2: &str = "janri-obs-v1.0-96x34-64g-24x34-24o";
+
 /// Semantic version tag embedded in `.safetensors` metadata headers to guard input stem compatibility.
-pub const OBS_SPEC_VERSION: &str = "janri-obs-v1.0-96x34-64g-24x34-24o";
+pub const OBS_SPEC_VERSION: &str = "janri-obs-v3.0-96x34-64g-39x24-24o";

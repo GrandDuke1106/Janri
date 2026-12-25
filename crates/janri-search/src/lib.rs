@@ -999,7 +999,7 @@ mod tests {
             let pre_obs = V2EntityObs::encode(
                 &ks_4th_a,
                 1,
-                RankWeights::TENHOU,
+                janri_core::V2RewardCond::TENHOU_ORIGIN,
                 V2_DEFAULT_EVAL_ALPHA,
                 false,
             );
@@ -1008,7 +1008,7 @@ mod tests {
                 &pre_obs,
                 None,
                 V2LegalMask::NOOP_ONLY,
-                RankWeights::TENHOU,
+                janri_core::V2RewardCond::TENHOU_ORIGIN,
                 true,
             );
             assert_eq!(r.total_steps(), 1);
@@ -1039,7 +1039,7 @@ mod tests {
             1,
             mask_v2,
             false,
-            RankWeights::TENHOU,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
             V2_DEFAULT_EVAL_ALPHA,
             &cfg,
         );
@@ -1050,7 +1050,7 @@ mod tests {
             1,
             mask_v2,
             false,
-            RankWeights::TENHOU,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
             V2_DEFAULT_EVAL_ALPHA,
             &cfg,
         );
@@ -1071,7 +1071,7 @@ mod tests {
         let root_obs = V2EntityObs::encode(
             &ks_4th_a,
             1,
-            RankWeights::TENHOU,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
             V2_DEFAULT_EVAL_ALPHA,
             false,
         );
@@ -1080,7 +1080,7 @@ mod tests {
             &root_obs,
             None,
             mask_v2,
-            RankWeights::TENHOU,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
             true,
         );
         let next_after_a = engine.v2_forward_with_ring(
@@ -1088,7 +1088,7 @@ mod tests {
             &root_obs,
             None,
             mask_v2,
-            RankWeights::TENHOU,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
             false,
         );
         let next_after_ref = engine.v2_forward_with_ring(
@@ -1096,7 +1096,7 @@ mod tests {
             &root_obs,
             None,
             mask_v2,
-            RankWeights::TENHOU,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
             false,
         );
         for i in 0..NUM_V2_ACTIONS {
@@ -1117,7 +1117,7 @@ mod tests {
             1,
             ks_clinch.legal_v2_actions(1),
             false,
-            RankWeights::TENHOU,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
             V2_DEFAULT_EVAL_ALPHA,
             &cfg,
         );
@@ -1227,7 +1227,7 @@ mod tests {
         let root_obs = V2EntityObs::encode(
             &ks,
             0,
-            RankWeights::TENHOU_SANMA,
+            janri_core::V2RewardCond::TENHOU_SANMA_ORIGIN,
             V2_DEFAULT_EVAL_ALPHA,
             false,
         );
@@ -1236,7 +1236,7 @@ mod tests {
             &root_obs,
             None,
             mask,
-            RankWeights::TENHOU_SANMA,
+            janri_core::V2RewardCond::TENHOU_SANMA_ORIGIN,
             false,
         );
 
@@ -1323,7 +1323,7 @@ mod tests {
             0,
             mask,
             false,
-            RankWeights::TENHOU_SANMA,
+            janri_core::V2RewardCond::TENHOU_SANMA_ORIGIN,
             V2_DEFAULT_EVAL_ALPHA,
             &search_cfg,
         );
@@ -1339,7 +1339,7 @@ mod tests {
             &root_obs,
             None,
             mask,
-            RankWeights::TENHOU_SANMA,
+            janri_core::V2RewardCond::TENHOU_SANMA_ORIGIN,
             true,
         );
         let probe_a = engine.v2_forward_with_ring(
@@ -1347,7 +1347,7 @@ mod tests {
             &root_obs,
             None,
             mask,
-            RankWeights::TENHOU_SANMA,
+            janri_core::V2RewardCond::TENHOU_SANMA_ORIGIN,
             false,
         );
         let probe_b = engine.v2_forward_with_ring(
@@ -1355,7 +1355,7 @@ mod tests {
             &root_obs,
             None,
             mask,
-            RankWeights::TENHOU_SANMA,
+            janri_core::V2RewardCond::TENHOU_SANMA_ORIGIN,
             false,
         );
         for i in 0..NUM_V2_ACTIONS {
@@ -1397,14 +1397,14 @@ mod tests {
         );
 
         let user_obs =
-            V2EntityObs::encode(&ks, 0, RankWeights::TENHOU, V2_DEFAULT_EVAL_ALPHA, false);
+            V2EntityObs::encode(&ks, 0, janri_core::V2RewardCond::TENHOU_ORIGIN, V2_DEFAULT_EVAL_ALPHA, false);
         let _ = engine.v2_pool_forward_batch(
             &[0],
             true,
             &[user_obs],
             None,
             &[legal],
-            &[RankWeights::TENHOU],
+            &[janri_core::V2RewardCond::TENHOU_ORIGIN],
         );
         let before_peek = engine.v2_pool_forward_batch(
             &[0],
@@ -1412,7 +1412,7 @@ mod tests {
             &[user_obs],
             None,
             &[legal],
-            &[RankWeights::TENHOU],
+            &[janri_core::V2RewardCond::TENHOU_ORIGIN],
         );
 
         let scfg = SearchConfig {
@@ -1443,7 +1443,7 @@ mod tests {
             0,
             legal,
             false,
-            RankWeights::TENHOU,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
             V2_DEFAULT_EVAL_ALPHA,
             gating,
             &scfg,
@@ -1470,7 +1470,7 @@ mod tests {
             &user_obs,
             None,
             legal,
-            RankWeights::TENHOU,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
             true,
         );
         engine.v2_pool_reset_slots(&[0]);
@@ -1480,7 +1480,7 @@ mod tests {
             &[user_obs],
             None,
             &[legal],
-            &[RankWeights::TENHOU],
+            &[janri_core::V2RewardCond::TENHOU_ORIGIN],
         );
         let res_pool = PosteriorSearchEngine::search_v2_from_committed_pool_slot(
             &engine,
@@ -1490,7 +1490,7 @@ mod tests {
             0,
             legal,
             false,
-            RankWeights::TENHOU,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
             V2_DEFAULT_EVAL_ALPHA,
             gating,
             &scfg,
@@ -1517,7 +1517,7 @@ mod tests {
             &[user_obs],
             None,
             &[V2LegalMask::NOOP_ONLY],
-            &[RankWeights::TENHOU],
+            &[janri_core::V2RewardCond::TENHOU_ORIGIN],
         );
         let before_noop = engine.v2_pool_forward_batch(
             &[0],
@@ -1525,7 +1525,7 @@ mod tests {
             &[user_obs],
             None,
             &[V2LegalMask::NOOP_ONLY],
-            &[RankWeights::TENHOU],
+            &[janri_core::V2RewardCond::TENHOU_ORIGIN],
         );
         assert_eq!(after_peek[0].v_dp, before_peek[0].v_dp);
         assert_eq!(after_peek[0].v_dp, before_noop[0].v_dp);
@@ -1592,7 +1592,7 @@ mod tests {
             0,
             legal0,
             false,
-            RankWeights::TENHOU,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
             V2_DEFAULT_EVAL_ALPHA,
             gating,
             &scfg,
@@ -1604,7 +1604,7 @@ mod tests {
             0,
             legal0,
             false,
-            RankWeights::TENHOU,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
             V2_DEFAULT_EVAL_ALPHA,
             gating,
             &scfg,
@@ -1680,7 +1680,7 @@ mod tests {
             let obs = V2EntityObs::encode(
                 &ksj,
                 seat,
-                RankWeights::TENHOU,
+                janri_core::V2RewardCond::TENHOU_ORIGIN,
                 V2_DEFAULT_EVAL_ALPHA,
                 false,
             );
@@ -1692,12 +1692,12 @@ mod tests {
                 &obs,
                 None,
                 V2LegalMask::NOOP_ONLY,
-                RankWeights::TENHOU,
+                janri_core::V2RewardCond::TENHOU_ORIGIN,
                 true,
             );
             let probe_out = {
                 let mut probe = ref_ring.probe();
-                engine.v2_probe_with_ring(&mut probe, &obs, None, mask, RankWeights::TENHOU)
+                engine.v2_probe_with_ring(&mut probe, &obs, None, mask, janri_core::V2RewardCond::TENHOU_ORIGIN)
             };
             let s_res = PosteriorSearchEngine::search_v2_with_gating(
                 &engine,
@@ -1706,7 +1706,7 @@ mod tests {
                 seat,
                 mask,
                 false,
-                RankWeights::TENHOU,
+                janri_core::V2RewardCond::TENHOU_ORIGIN,
                 V2_DEFAULT_EVAL_ALPHA,
                 InferenceGatingConfig::default(),
                 &SearchConfig {
@@ -1750,12 +1750,12 @@ mod tests {
                         obs,
                         None,
                         V2LegalMask::NOOP_ONLY,
-                        RankWeights::TENHOU,
+                        janri_core::V2RewardCond::TENHOU_ORIGIN,
                         true,
                     );
                     let probe_out = {
                         let mut probe = ring.probe();
-                        eng.v2_probe_with_ring(&mut probe, obs, None, *mask, RankWeights::TENHOU)
+                        eng.v2_probe_with_ring(&mut probe, obs, None, *mask, janri_core::V2RewardCond::TENHOU_ORIGIN)
                     };
                     let s_res = PosteriorSearchEngine::search_v2_with_gating(
                         &eng,
@@ -1764,7 +1764,7 @@ mod tests {
                         *seat,
                         *mask,
                         false,
-                        RankWeights::TENHOU,
+                        janri_core::V2RewardCond::TENHOU_ORIGIN,
                         V2_DEFAULT_EVAL_ALPHA,
                         InferenceGatingConfig::default(),
                         &SearchConfig {
@@ -1849,7 +1849,7 @@ mod tests {
             std::slice::from_ref(root_obs),
             None,
             &[mask],
-            &[RankWeights::TENHOU],
+            &[janri_core::V2RewardCond::TENHOU_ORIGIN],
         );
         let base_ref = ref_eng.v2_pool_forward_batch(
             &[5],
@@ -1857,7 +1857,7 @@ mod tests {
             std::slice::from_ref(root_obs),
             None,
             &[mask],
-            &[RankWeights::TENHOU],
+            &[janri_core::V2RewardCond::TENHOU_ORIGIN],
         );
         let s_fresh = PosteriorSearchEngine::search_v2_from_committed_pool_slot(
             &fresh_eng,
@@ -1867,7 +1867,7 @@ mod tests {
             seat,
             mask,
             false,
-            RankWeights::TENHOU,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
             0.003,
             InferenceGatingConfig::default(),
             &scfg,
@@ -1880,7 +1880,7 @@ mod tests {
             seat,
             mask,
             false,
-            RankWeights::TENHOU,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
             0.003,
             InferenceGatingConfig::default(),
             &scfg,
@@ -1892,7 +1892,7 @@ mod tests {
             std::slice::from_ref(root_obs),
             None,
             &[mask],
-            &[RankWeights::TENHOU],
+            &[janri_core::V2RewardCond::TENHOU_ORIGIN],
         );
         let post_ref = ref_eng.v2_pool_forward_batch(
             &[5],
@@ -1900,7 +1900,7 @@ mod tests {
             std::slice::from_ref(root_obs),
             None,
             &[mask],
-            &[RankWeights::TENHOU],
+            &[janri_core::V2RewardCond::TENHOU_ORIGIN],
         );
         assert_eq!(
             post_fresh[0].v_dp[0].to_bits(),
@@ -2048,7 +2048,7 @@ mod tests {
             0,
             legal_v2,
             false,
-            RankWeights::TENHOU,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
             0.003,
             InferenceGatingConfig::default(),
             &scfg_v2,

@@ -834,9 +834,9 @@ struct PureCpuSmokeState {
     step: u64,
     v2_g_tile20: [f32; 20],
     v2_g_glob4: [f32; 4],
-    v2_g_pubv4: [f32; 4],
-    v2_g_qv4: [f32; 4],
-    v2_g_tbl4: [f32; 4],
+    v2_g_pubv5: [f32; 5],
+    v2_g_qv5: [f32; 5],
+    v2_g_tbl5: [f32; 5],
 }
 
 impl PureCpuSmokeTrainer {
@@ -850,9 +850,9 @@ impl PureCpuSmokeTrainer {
                 step: 0,
                 v2_g_tile20: [0.0; 20],
                 v2_g_glob4: [0.0; 4],
-                v2_g_pubv4: [0.0; 4],
-                v2_g_qv4: [0.0; 4],
-                v2_g_tbl4: [0.0; 4],
+                v2_g_pubv5: [0.0; 5],
+                v2_g_qv5: [0.0; 5],
+                v2_g_tbl5: [0.0; 5],
             }),
             config,
         }
@@ -918,7 +918,8 @@ impl PureCpuSmokeTrainer {
 
     fn update_smoke_ema_filtered(state: &mut PureCpuSmokeState, ema_decay: f32, skip_actor: bool) {
         let is_critic_tensor = |name: &str| -> bool {
-            name.starts_with("ftt.q_oracle.")
+            name.starts_with("ftt.critic_cond.")
+                || name.starts_with("ftt.q_oracle.")
                 || name.starts_with("ftt.pub_value.")
                 || name.starts_with("ftt.table_value.")
                 || name.starts_with("ftt.aux.")
@@ -1430,8 +1431,10 @@ pub enum V2TrainMode {
 pub struct V2GlobalDenoms {
     /// Global sum of `actor_active_mask * valid_frame_mask` (`W_active`) across the macro-step.
     pub w_active: f32,
-    /// Global sum of `valid_frame_mask` (`N_valid`) across the macro-step.
-    pub n_valid: f32,
+    /// Global sum of `valid_frame_mask` across Critic updates (`N_valid_critic`).
+    pub n_valid_critic: f32,
+    /// Global sum of `valid_frame_mask` across fresh `pub_value`/`AuxHidden` updates (`N_valid_pub_aux`).
+    pub n_valid_pub_aux: f32,
     /// Global count of scoreboard `TableValueHead` samples (`B_table_samples`) across the macro-step.
     pub b_table_samples: f32,
 }
@@ -1454,7 +1457,8 @@ impl V2GlobalDenoms {
         }
         Self {
             w_active: w_active.max(1e-6),
-            n_valid: n_valid.max(1.0),
+            n_valid_critic: n_valid.max(1.0),
+            n_valid_pub_aux: n_valid.max(1.0),
             b_table_samples: (batch.table_batch_size as f32).max(1.0),
         }
     }
@@ -1554,7 +1558,10 @@ pub struct V2SeqEvalMicroBatch {
     pub cells_i16: Vec<i16>,
     pub cont_f32: Vec<f32>,
     pub alphas_f32: Vec<f32>,
-    pub delta_w_f32: Vec<f32>,
+    /// Conditioning vector `[B * 6]`.
+    pub cond6_f32: Vec<f32>,
+    /// Optional hero reward projection `[B * 5]` for computing all-action `hero_q_adv684`.
+    pub reward_proj5_f32: Vec<f32>,
     pub legal_masks_u64: Vec<u64>,
     pub executed_actions: Vec<i64>,
     /// Optional 72-channel `V2OracleObs` spatial `[B * T * 2448]` (empty when evaluating Actor policy only).
@@ -1572,12 +1579,14 @@ pub struct V2SeqEvalOutput {
     pub exec_log_probs: Vec<f32>,
     /// Exact policy Shannon entropy `H_t` (`[B * T]`).
     pub entropies: Vec<f32>,
-    /// Whole-table `[4_rel, 4_rank]` doubly-zero-sum `V_base(s_t)` (`[B * T * 16]`).
+    /// Policy-expected whole-table `[4_rel, 5]` `\bar{V}_\pi(s_t)` (`[B * T * 20]`).
     pub v_base: Vec<f32>,
-    /// `\pi`-centered Dueling `Q_oracle(s_t, a_t)` on the executed action (`[B * T * 16]`).
+    /// Uniform-legal-mean Dueling `Q_oracle(s_t, a_t)` on the executed action (`[B * T * 20]`).
     pub q_exec: Vec<f32>,
-    /// Detached public zero-sum `v_dp(I_t)` (`[B * T * 4]`).
+    /// Public zero-sum `v_dp(I_t)` (`[B * T * 5]`).
     pub pub_v_dp: Vec<f32>,
+    /// Optional hero all-action policy-centered scalar Q advantage (`[B * T * 684]`).
+    pub hero_q_adv684: Vec<f32>,
 }
 
 /// Padded whole-kyoku training microbatch `[B_seq, T_pad]` + decoupled `[B_tbl]` `TableValueHead` samples.
@@ -1589,13 +1598,14 @@ pub struct V2SeqTrainMicroBatch {
     pub cells_i16: Vec<i16>,
     pub cont_f32: Vec<f32>,
     pub alphas_f32: Vec<f32>,
-    pub delta_w_f32: Vec<f32>,
+    /// Conditioning vector `[B * 6]`.
+    pub cond6_f32: Vec<f32>,
     pub legal_masks_u64: Vec<u64>,
     pub executed_actions: Vec<i64>,
     pub valid_frame_mask: Vec<f32>,
     pub actor_active_mask: Vec<f32>,
-    /// Whole-table `[4_rel, 4_rank]` target `Y_{16, t}` (`[B * T * 16]`; `rel = 0` is hero target for `pub_value`).
-    pub target_g16: Vec<f32>,
+    /// Whole-table `[4_rel, 5]` target `Y_{20, t}` (`[B * T * 20]`).
+    pub target_g20: Vec<f32>,
     /// 72-channel `V2OracleObs` spatial (`[B * T * 2448]`; empty in `ActorOnly`).
     pub ora_sp: Vec<f32>,
     /// 72-dim `V2OracleObs` global (`[B * T * 72]`; empty in `ActorOnly`).
@@ -1606,20 +1616,24 @@ pub struct V2SeqTrainMicroBatch {
     pub ending_targets: Vec<i64>,
     /// Optional soft policy target distribution (`[B * T * 684]`) for `JointSl`.
     pub target_policy_probs: Option<Vec<f32>>,
-    /// Evaluation policy `\pi_{eval}` (`[B * T * 684]`, specifically `\pi_{new}` in `CriticWithPubAux` / `CriticOnlyNoAux`) for Dueling centering.
+    /// Old policy `\pi_{old}` (`[B * T * 684]`) for Pearson `\chi^2` gate & fallback CE.
     pub old_probs: Vec<f32>,
-    /// Behavior/old policy log-probability `\ln \pi_{old}(a_t | I_t)` (`[B * T]`, used in `ActorOnly`).
+    /// Old policy log-probability `\ln \pi_{old}(a_t | I_t)` (`[B * T]`, used in `ActorOnly`).
     pub old_log_probs: Vec<f32>,
-    /// Whole-epoch pre-standardized advantage `\tilde{A}_t = (\hat{A}_t - \mu_{epoch}) / \sigma_{epoch}` (`[B * T]`, unclipped, used in `ActorOnly`).
-    pub tilde_advantages: Vec<f32>,
-    /// Decoupled `TableValueHead` scoreboard sample count `B_tbl` (independent of `batch_seqs`, may be `0`, `< B`, `== B`, or `> B`).
+    /// All-action policy-centered scalar Q advantage normalized by `sigma_epoch` (`[B * T * 684]`).
+    pub tilde_q_adv684: Vec<f32>,
+    /// Sampled Monte-Carlo residual normalized by `sigma_epoch` (`[B * T]`).
+    pub tilde_residuals: Vec<f32>,
+    /// Behavior correction factor (`[B * T]`, `1.0` when `worker_sync_every == 1`).
+    pub beh_corrs: Vec<f32>,
+    /// Decoupled `TableValueHead` scoreboard sample count `B_tbl`.
     pub table_batch_size: usize,
     /// Decoupled `TableValueHead` scoreboard features (`[B_tbl * 48]`).
     pub table_obs_f32: Vec<f32>,
-    /// Decoupled `TableValueHead` ruleset `\Delta w` (`[B_tbl * 4]`, passed through `no_grad` Actor `ftt.cond.fc1`).
-    pub table_delta_w_f32: Vec<f32>,
-    /// Decoupled `TableValueHead` terminal rank offset targets (`[B_tbl * 4]`).
-    pub terminal_v_dp: Vec<f32>,
+    /// Decoupled `TableValueHead` ruleset conditioning (`[B_tbl * 6]`).
+    pub table_cond6_f32: Vec<f32>,
+    /// Decoupled `TableValueHead` terminal targets (`[B_tbl * 5]`).
+    pub terminal_v5: Vec<f32>,
 }
 
 /// Metrics returned by `Janri v2` sequence microbatch accumulation + `Muon/AdamW` step.
@@ -1651,6 +1665,29 @@ impl V2TrainMetrics {
     }
 }
 
+#[inline]
+fn bce_with_logits_pos_weight(logit: f32, target: f32, pos_weight: f32) -> f32 {
+    let max_val = (-logit).max(0.0);
+    let log_weight = (pos_weight - 1.0) * target + 1.0;
+    (1.0 - target) * logit + log_weight * (max_val + (-logit.abs()).exp().ln_1p())
+}
+
+#[inline]
+fn cross_entropy_logits(logits: &[f32; V2_ENDING_CLASSES], target: usize) -> f32 {
+    let mut max_l = f32::NEG_INFINITY;
+    for &l in logits {
+        if l > max_l {
+            max_l = l;
+        }
+    }
+    let mut sum_e = 0.0f32;
+    for &l in logits {
+        sum_e += (l - max_l).exp();
+    }
+    let lse = max_l + sum_e.max(1e-30).ln();
+    lse - logits[target]
+}
+
 impl PureCpuSmokeTrainer {
     #[allow(clippy::needless_range_loop)]
     pub fn v2_eval_sequences_no_grad(&self, batch: &V2SeqEvalMicroBatch) -> V2SeqEvalOutput {
@@ -1658,13 +1695,19 @@ impl PureCpuSmokeTrainer {
         let b = batch.batch_seqs;
         let t_max = batch.max_seq_len;
         let bt = b * t_max;
+        let want_hero_q = b > 0 && batch.reward_proj5_f32.len() == b * 5;
         let mut out = V2SeqEvalOutput {
             old_probs: vec![0.0; bt * NUM_V2_ACTIONS],
             exec_log_probs: vec![0.0; bt],
             entropies: vec![0.0; bt],
-            v_base: vec![0.0; bt * 16],
-            q_exec: vec![0.0; bt * 16],
-            pub_v_dp: vec![0.0; bt * 4],
+            v_base: vec![0.0; bt * 20],
+            q_exec: vec![0.0; bt * 20],
+            pub_v_dp: vec![0.0; bt * 5],
+            hero_q_adv684: if want_hero_q {
+                vec![0.0; bt * NUM_V2_ACTIONS]
+            } else {
+                Vec::new()
+            },
         };
         let mut ring = V2RingHistory::new(&guard.engine.weights.config);
         let cells_stride = V2_NUM_ENTITIES * V2_MAX_SLOTS;
@@ -1672,14 +1715,15 @@ impl PureCpuSmokeTrainer {
 
         for bi in 0..b {
             ring.reset();
-            let dw = &batch.delta_w_f32[bi * 4..(bi + 1) * 4];
-            let ten = RankWeights::TENHOU.0;
-            let rw = RankWeights([
-                ten[0] + dw[0],
-                ten[1] + dw[1],
-                ten[2] + dw[2],
-                ten[3] + dw[3],
-            ]);
+            let mut c6 = [0.0f32; 6];
+            c6.copy_from_slice(&batch.cond6_f32[bi * 6..(bi + 1) * 6]);
+            let p5 = if want_hero_q {
+                let mut arr = [0.0f32; 5];
+                arr.copy_from_slice(&batch.reward_proj5_f32[bi * 5..(bi + 1) * 5]);
+                Some(arr)
+            } else {
+                None
+            };
             let slen = (batch.seq_lens[bi].max(0) as usize).min(t_max);
             for ti in 0..slen {
                 let idx = bi * t_max + ti;
@@ -1717,12 +1761,13 @@ impl PureCpuSmokeTrainer {
                     None
                 };
 
-                let inf = guard.engine.v2_forward_with_ring(
+                let (inf, _) = guard.engine.v2_forward_with_ring_cond6_ext(
                     &mut ring,
                     &obs,
                     ora.as_ref(),
                     mask,
-                    rw,
+                    &c6,
+                    None,
                     true,
                 );
                 out.old_probs[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS]
@@ -1730,13 +1775,34 @@ impl PureCpuSmokeTrainer {
                 let act = (batch.executed_actions[idx] as usize).min(NUM_V2_ACTIONS - 1);
                 out.exec_log_probs[idx] = inf.masked_log_probs[act];
                 out.entropies[idx] = inf.policy_entropy(mask);
-                out.pub_v_dp[idx * 4..(idx + 1) * 4].copy_from_slice(&inf.v_dp);
+                out.pub_v_dp[idx * 5..(idx + 1) * 5].copy_from_slice(&inf.v_dp);
                 if let Some(oq) = &inf.oracle_q {
+                    // Policy-expected `\bar{V}_\pi` = `v_base + sum_a pi(a) * (q[a] - v_base)`
+                    let mut v_pi = oq.v_base;
+                    for la in mask.iter() {
+                        let a = la.index();
+                        let p = inf.probs[a];
+                        for rel in 0..4 {
+                            for c in 0..5 {
+                                v_pi[rel][c] += p * (oq.q_actions[a][rel][c] - oq.v_base[rel][c]);
+                            }
+                        }
+                    }
                     for rel in 0..4 {
-                        out.v_base[idx * 16 + rel * 4..idx * 16 + (rel + 1) * 4]
-                            .copy_from_slice(&oq.v_base[rel]);
-                        out.q_exec[idx * 16 + rel * 4..idx * 16 + (rel + 1) * 4]
+                        out.v_base[idx * 20 + rel * 5..idx * 20 + (rel + 1) * 5]
+                            .copy_from_slice(&v_pi[rel]);
+                        out.q_exec[idx * 20 + rel * 5..idx * 20 + (rel + 1) * 5]
                             .copy_from_slice(&oq.q_actions[act][rel]);
+                    }
+                    if let Some(proj5) = p5 {
+                        for la in mask.iter() {
+                            let a = la.index();
+                            let mut adv = 0.0f32;
+                            for c in 0..5 {
+                                adv += (oq.q_actions[a][0][c] - v_pi[0][c]) * proj5[c];
+                            }
+                            out.hero_q_adv684[idx * NUM_V2_ACTIONS + a] = adv;
+                        }
                     }
                 }
             }
@@ -1748,9 +1814,9 @@ impl PureCpuSmokeTrainer {
         let mut guard = self.inner.lock();
         guard.v2_g_tile20 = [0.0; 20];
         guard.v2_g_glob4 = [0.0; 4];
-        guard.v2_g_pubv4 = [0.0; 4];
-        guard.v2_g_qv4 = [0.0; 4];
-        guard.v2_g_tbl4 = [0.0; 4];
+        guard.v2_g_pubv5 = [0.0; 5];
+        guard.v2_g_qv5 = [0.0; 5];
+        guard.v2_g_tbl5 = [0.0; 5];
     }
 
     #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
@@ -1759,9 +1825,7 @@ impl PureCpuSmokeTrainer {
         batch: &V2SeqTrainMicroBatch,
         mode: V2TrainMode,
         denoms: V2GlobalDenoms,
-        clip_eps: f32,
-        sigma_epoch: f32,
-        reverse_kl_kappa: f32,
+        reg_alpha: f32,
         q_loss_coef: f32,
         aux_loss_coef: f32,
     ) -> V2TrainMetrics {
@@ -1769,13 +1833,20 @@ impl PureCpuSmokeTrainer {
         let b = batch.batch_seqs;
         let t_max = batch.max_seq_len;
         let p_cnt = guard.engine.weights.config.active_players();
+        let wait_pw = if guard.engine.weights.config.wait_pos_weight > 1e-6 {
+            guard.engine.weights.config.wait_pos_weight
+        } else {
+            6.0
+        };
         let mut ring = V2RingHistory::new(&guard.engine.weights.config);
         let cells_stride = V2_NUM_ENTITIES * V2_MAX_SLOTS;
         let cont_stride = V2_NUM_ENTITIES * V2_CONT_DIM;
 
-        let valid_denom = denoms.n_valid.max(1.0);
+        let valid_pub_aux_denom = denoms.n_valid_pub_aux.max(1.0);
         let active_denom = denoms.w_active.max(1e-6);
         let tbl_denom = denoms.b_table_samples.max(1.0);
+        let active_tiles_per_opp = if p_cnt == 3 { 27 } else { NUM_TILE_TOKENS };
+        let aux_tile_denom = valid_pub_aux_denom * (((p_cnt - 1) * active_tiles_per_opp) as f32);
 
         let mut pol_loss = 0.0f32;
         let mut q_loss = 0.0f32;
@@ -1787,39 +1858,40 @@ impl PureCpuSmokeTrainer {
         let mut top1_sum = 0.0f32;
 
         if mode != V2TrainMode::ActorOnly && batch.table_batch_size > 0 {
-            let ten = RankWeights::TENHOU.0;
             for ti in 0..batch.table_batch_size {
                 let mut tbl_arr = [0.0f32; TABLE_OBS_DIM];
                 tbl_arr.copy_from_slice(
                     &batch.table_obs_f32[ti * TABLE_OBS_DIM..(ti + 1) * TABLE_OBS_DIM],
                 );
-                let dw = &batch.table_delta_w_f32[ti * 4..(ti + 1) * 4];
-                let rw = RankWeights([
-                    ten[0] + dw[0],
-                    ten[1] + dw[1],
-                    ten[2] + dw[2],
-                    ten[3] + dw[3],
-                ]);
-                let tv = guard.engine.v2_forward_table_values(&[tbl_arr], &[rw])[0];
-                let term = &batch.terminal_v_dp[ti * 4..(ti + 1) * 4];
+                let mut c6 = [0.0f32; 6];
+                c6.copy_from_slice(&batch.table_cond6_f32[ti * 6..(ti + 1) * 6]);
+                let tv = guard
+                    .engine
+                    .v2_forward_table_values_cond6(&[tbl_arr], &[c6])[0];
+                let term = &batch.terminal_v5[ti * 5..(ti + 1) * 5];
+                let mut sq = 0.0f32;
                 for r in 0..p_cnt {
                     let diff = tv[r] - term[r];
-                    tbl_loss += 0.5 * diff * diff / tbl_denom;
-                    guard.v2_g_tbl4[r] += diff / tbl_denom;
+                    sq += diff * diff;
+                    guard.v2_g_tbl5[r] += diff / tbl_denom;
                 }
+                let diff_s = tv[4] - term[4];
+                sq += 0.25 * diff_s * diff_s;
+                guard.v2_g_tbl5[4] += 0.25 * diff_s / tbl_denom;
+                tbl_loss += 0.5 * sq / tbl_denom;
             }
         }
 
+        let has_aux_targets = matches!(mode, V2TrainMode::JointSl | V2TrainMode::CriticWithPubAux)
+            && batch.aux_wait_targets.len() >= b * t_max * 3 * NUM_TILE_TOKENS
+            && batch.aux_own_targets.len() >= b * t_max * 3 * NUM_TILE_TOKENS
+            && batch.aux_danger_targets.len() >= b * t_max * 3 * NUM_TILE_TOKENS
+            && batch.ending_targets.len() >= b;
+
         for bi in 0..b {
             ring.reset();
-            let dw = &batch.delta_w_f32[bi * 4..(bi + 1) * 4];
-            let ten = RankWeights::TENHOU.0;
-            let rw = RankWeights([
-                ten[0] + dw[0],
-                ten[1] + dw[1],
-                ten[2] + dw[2],
-                ten[3] + dw[3],
-            ]);
+            let mut c6 = [0.0f32; 6];
+            c6.copy_from_slice(&batch.cond6_f32[bi * 6..(bi + 1) * 6]);
 
             let slen = (batch.seq_lens[bi].max(0) as usize).min(t_max);
             for ti in 0..slen {
@@ -1864,40 +1936,18 @@ impl PureCpuSmokeTrainer {
                     None
                 };
 
-                let mut inf = guard.engine.v2_forward_with_ring(
+                let (inf, ext) = guard.engine.v2_forward_with_ring_cond6_ext(
                     &mut ring,
                     &obs,
                     ora.as_ref(),
                     mask,
-                    rw,
+                    &c6,
+                    None,
                     true,
                 );
-                if batch.old_probs.len() >= (idx + 1) * NUM_V2_ACTIONS
-                    && let Some(oq) = inf.oracle_q.as_mut()
-                {
-                    let pi_eval =
-                        &batch.old_probs[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
-                    let mut shift = [[0.0f32; 4]; 4];
-                    for act in mask.iter() {
-                        let a = act.index();
-                        let p = pi_eval[a];
-                        for rel in 0..p_cnt {
-                            for r in 0..p_cnt {
-                                shift[rel][r] += p * (oq.q_actions[a][rel][r] - oq.v_base[rel][r]);
-                            }
-                        }
-                    }
-                    for q_act in &mut oq.q_actions {
-                        for rel in 0..p_cnt {
-                            for r in 0..p_cnt {
-                                q_act[rel][r] -= shift[rel][r];
-                            }
-                        }
-                    }
-                }
                 let act = (batch.executed_actions[idx] as usize).min(NUM_V2_ACTIONS - 1);
-
                 let w_act = batch.actor_active_mask[idx] * batch.valid_frame_mask[idx];
+
                 if w_act > 0.0 && matches!(mode, V2TrainMode::JointSl | V2TrainMode::ActorOnly) {
                     let ent_f = inf.policy_entropy(mask);
                     entropy_sum += w_act * ent_f / active_denom;
@@ -1940,75 +1990,164 @@ impl PureCpuSmokeTrainer {
                             }
                         }
                     } else {
+                        let old_p = &batch.old_probs[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
                         let old_lp = batch.old_log_probs[idx];
-                        let adv = batch.tilde_advantages[idx];
-                        let log_rho = (inf.masked_log_probs[act] - old_lp).clamp(-20.0, 20.0);
-                        let ratio = log_rho.exp();
-                        if (ratio - 1.0).abs() > clip_eps {
-                            clip_sum += w_act / active_denom;
-                        }
-                        let c_t = adv - reverse_kl_kappa * log_rho;
-                        let s1 = ratio * c_t;
-                        let s2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * c_t;
-                        let legal_cnt = (mask.count() as f32).max(1.0);
-                        let kl_unif = legal_cnt.ln() - ent_f;
-                        let reg_coef = obs.alpha / sigma_epoch.max(1e-8);
-                        pol_loss += w_act * (-s1.min(s2) + reg_coef * kl_unif) / active_denom;
+                        let tq = &batch.tilde_q_adv684[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
+                        let t_res = batch.tilde_residuals[idx];
+                        let b_corr = batch.beh_corrs[idx];
+
+                        let mut chi2 = 0.0f32;
+                        let mut o_best_a = 0usize;
+                        let mut o_best_p = -1.0f32;
+                        let mut s_best_a = 0usize;
+                        let mut s_best_lp = f32::NEG_INFINITY;
+                        let mut legal_cnt = 0usize;
                         for la in mask.iter() {
                             let a = la.index();
-                            let ind = if a == act { 1.0 } else { 0.0 };
-                            let mut g = 0.0f32;
-                            if s1 <= s2 {
-                                g -= ratio * c_t * (ind - inf.probs[a]);
+                            let dp = inf.probs[a] - old_p[a];
+                            chi2 += (dp * dp) / old_p[a].max(1e-8);
+                            legal_cnt += 1;
+                            if old_p[a] > o_best_p {
+                                o_best_p = old_p[a];
+                                o_best_a = a;
                             }
-                            g += reg_coef * inf.probs[a] * (inf.masked_log_probs[a] + ent_f);
-                            let g_scaled = w_act * g / active_denom;
-                            if a < 680 {
-                                guard.v2_g_tile20[a % 20] += g_scaled;
-                            } else {
-                                guard.v2_g_glob4[a - 680] += g_scaled;
+                            if inf.masked_log_probs[a] > s_best_lp {
+                                s_best_lp = inf.masked_log_probs[a];
+                                s_best_a = a;
                             }
                         }
-                        if inf.greedy_action(mask).index() == act {
+                        let g_tr = chi2 <= 0.015;
+                        if !g_tr {
+                            clip_sum += w_act / active_denom;
+                        }
+                        if s_best_a == o_best_a {
                             top1_sum += w_act / active_denom;
+                        }
+                        if g_tr {
+                            let mut dense_q = 0.0f32;
+                            for la in mask.iter() {
+                                let a = la.index();
+                                dense_q -= inf.probs[a] * tq[a];
+                            }
+                            let log_ratio = (inf.masked_log_probs[act] - old_lp).clamp(-20.0, 8.0);
+                            let ratio = log_ratio.exp();
+                            let res_term = -ratio * b_corr * t_res;
+                            let kl_unif = (legal_cnt.max(1) as f32).ln() - ent_f;
+                            pol_loss += w_act * (dense_q + res_term + reg_alpha * kl_unif) / active_denom;
+                            let q_bar = -dense_q;
+                            for la in mask.iter() {
+                                let a = la.index();
+                                let ind = if a == act { 1.0 } else { 0.0 };
+                                let mut g = -inf.probs[a] * (tq[a] - q_bar);
+                                g -= ratio * b_corr * t_res * (ind - inf.probs[a]);
+                                g += reg_alpha * inf.probs[a] * (inf.masked_log_probs[a] + ent_f);
+                                let g_scaled = w_act * g / active_denom;
+                                if a < 680 {
+                                    guard.v2_g_tile20[a % 20] += g_scaled;
+                                } else {
+                                    guard.v2_g_glob4[a - 680] += g_scaled;
+                                }
+                            }
+                        } else {
+                            let mut ce_old = 0.0f32;
+                            for la in mask.iter() {
+                                let a = la.index();
+                                ce_old -= old_p[a] * inf.masked_log_probs[a];
+                                let g_scaled = w_act * 0.25 * (inf.probs[a] - old_p[a]) / active_denom;
+                                if a < 680 {
+                                    guard.v2_g_tile20[a % 20] += g_scaled;
+                                } else {
+                                    guard.v2_g_glob4[a - 680] += g_scaled;
+                                }
+                            }
+                            pol_loss += w_act * (0.25 * ce_old) / active_denom;
                         }
                     }
                 }
 
                 if matches!(mode, V2TrainMode::JointSl | V2TrainMode::CriticWithPubAux)
-                    && batch.target_g16.len() >= (idx + 1) * 16
+                    && batch.target_g20.len() >= (idx + 1) * 20
                 {
-                    let g0 = &batch.target_g16[idx * 16..idx * 16 + 4];
+                    let g20 = &batch.target_g20[idx * 20..(idx + 1) * 20];
+                    let mut rank_sq = 0.0f32;
                     for r in 0..p_cnt {
-                        let diff_p = inf.v_dp[r] - g0[r];
-                        pv_loss += 0.5 * diff_p * diff_p / valid_denom;
-                        guard.v2_g_pubv4[r] += diff_p / valid_denom;
+                        let diff_p = inf.v_dp[r] - g20[r];
+                        rank_sq += diff_p * diff_p;
+                        guard.v2_g_pubv5[r] += diff_p / valid_pub_aux_denom;
                     }
-                    if !batch.ending_targets.is_empty() {
-                        let end_cls =
-                            (batch.ending_targets[bi] as usize).min(V2_ENDING_CLASSES - 1);
-                        aux_loss += -inf.ending_probs[end_cls].max(1e-6).ln() / valid_denom;
+                    let mut score_sq = 0.0f32;
+                    let w_s_pv = 0.25 / (p_cnt as f32);
+                    for rel in 0..p_cnt {
+                        let diff_s = ext.pub_s_centered4[rel] - g20[rel * 5 + 4];
+                        score_sq += diff_s * diff_s;
+                        if rel == 0 {
+                            guard.v2_g_pubv5[4] += w_s_pv * diff_s / valid_pub_aux_denom;
+                        }
                     }
+                    pv_loss += 0.5 * (rank_sq + w_s_pv * score_sq) / valid_pub_aux_denom;
+                }
+
+                if has_aux_targets {
+                    let mut wait_bce = 0.0f32;
+                    let mut own_bce = 0.0f32;
+                    let mut danger_bce = 0.0f32;
+                    let t_base = idx * 3 * NUM_TILE_TOKENS;
+                    for opp in 0..(p_cnt - 1) {
+                        for t in 0..NUM_TILE_TOKENS {
+                            if p_cnt == 3 && (1..=7).contains(&t) {
+                                continue;
+                            }
+                            let ti_off = t_base + opp * NUM_TILE_TOKENS + t;
+                            wait_bce += bce_with_logits_pos_weight(
+                                ext.wait_logits[opp][t],
+                                batch.aux_wait_targets[ti_off],
+                                wait_pw,
+                            );
+                            own_bce += bce_with_logits_pos_weight(
+                                ext.own_logits[opp][t],
+                                batch.aux_own_targets[ti_off],
+                                1.0,
+                            );
+                            danger_bce += bce_with_logits_pos_weight(
+                                ext.danger_logits[opp][t],
+                                batch.aux_danger_targets[ti_off],
+                                wait_pw,
+                            );
+                        }
+                    }
+                    let end_cls = (batch.ending_targets[bi] as usize).min(V2_ENDING_CLASSES - 1);
+                    let end_ce = cross_entropy_logits(&ext.ending_logits, end_cls);
+                    aux_loss += (wait_bce + 0.5 * own_bce + 0.5 * danger_bce) / aux_tile_denom
+                        + 0.25 * end_ce / valid_pub_aux_denom;
                 }
 
                 if mode != V2TrainMode::ActorOnly
-                    && batch.target_g16.len() >= (idx + 1) * 16
+                    && batch.target_g20.len() >= (idx + 1) * 20
                     && let Some(oq) = &inf.oracle_q
                 {
-                    let g16 = &batch.target_g16[idx * 16..(idx + 1) * 16];
+                    let g20 = &batch.target_g20[idx * 20..(idx + 1) * 20];
                     if w_act > 0.0 {
                         let inv_2p = 0.5 / (p_cnt as f32);
+                        let mut q_sq = 0.0f32;
                         for rel in 0..p_cnt {
                             for r in 0..p_cnt {
-                                let diff_q = oq.q_actions[act][rel][r] - g16[rel * 4 + r];
-                                q_loss += w_act * inv_2p * diff_q * diff_q / active_denom;
+                                let diff_q = oq.q_actions[act][rel][r] - g20[rel * 5 + r];
+                                q_sq += diff_q * diff_q;
                                 if rel == 0 {
-                                    guard.v2_g_qv4[r] +=
+                                    guard.v2_g_qv5[r] +=
                                         q_loss_coef * w_act * (diff_q / (p_cnt as f32))
                                             / active_denom;
                                 }
                             }
+                            let diff_s = oq.q_actions[act][rel][4] - g20[rel * 5 + 4];
+                            q_sq += 0.25 * diff_s * diff_s;
+                            if rel == 0 {
+                                guard.v2_g_qv5[4] +=
+                                    q_loss_coef * w_act * (0.25 * diff_s / (p_cnt as f32))
+                                        / active_denom;
+                            }
                         }
+                        q_loss += w_act * inv_2p * q_sq / active_denom;
                     }
                 }
             }
@@ -2040,13 +2179,13 @@ impl PureCpuSmokeTrainer {
             sq_actor += g * g;
         }
         let mut sq_critic = 0.0f32;
-        for &g in &guard.v2_g_pubv4 {
+        for &g in &guard.v2_g_pubv5 {
             sq_critic += g * g;
         }
-        for &g in &guard.v2_g_qv4 {
+        for &g in &guard.v2_g_qv5 {
             sq_critic += g * g;
         }
-        for &g in &guard.v2_g_tbl4 {
+        for &g in &guard.v2_g_tbl5 {
             sq_critic += g * g;
         }
         let actor_gn = sq_actor.sqrt();
@@ -2079,9 +2218,9 @@ impl PureCpuSmokeTrainer {
                 1.0
             };
             let s = cfg.adamw_critic_lr * 10.0 * clip_c;
-            let gpv = guard.v2_g_pubv4;
-            let gqv = guard.v2_g_qv4;
-            let gtb = guard.v2_g_tbl4;
+            let gpv = guard.v2_g_pubv5;
+            let gqv = guard.v2_g_qv5;
+            let gtb = guard.v2_g_tbl5;
             if let Some(pvb) = guard.engine.weights.get_mut("ftt.pub_value.fc2.bias") {
                 for (d, &g) in pvb.data.iter_mut().zip(gpv.iter()) {
                     *d -= s * g;
@@ -2102,9 +2241,9 @@ impl PureCpuSmokeTrainer {
         guard.engine = PureCpuEngine::new(prev);
         guard.v2_g_tile20 = [0.0; 20];
         guard.v2_g_glob4 = [0.0; 4];
-        guard.v2_g_pubv4 = [0.0; 4];
-        guard.v2_g_qv4 = [0.0; 4];
-        guard.v2_g_tbl4 = [0.0; 4];
+        guard.v2_g_pubv5 = [0.0; 5];
+        guard.v2_g_qv5 = [0.0; 5];
+        guard.v2_g_tbl5 = [0.0; 5];
         V2StepGradNorms {
             actor_grad_norm: actor_gn,
             critic_grad_norm: critic_gn,
@@ -2129,13 +2268,13 @@ impl PureCpuSmokeTrainer {
             gb.data.copy_from_slice(&guard.v2_g_glob4);
         }
         if let Some(pvb) = g.get_mut("ftt.pub_value.fc2.bias") {
-            pvb.data.copy_from_slice(&guard.v2_g_pubv4);
+            pvb.data.copy_from_slice(&guard.v2_g_pubv5);
         }
         if let Some(qvb) = g.get_mut("ftt.q_oracle.v_fc2.bias") {
-            qvb.data.copy_from_slice(&guard.v2_g_qv4);
+            qvb.data.copy_from_slice(&guard.v2_g_qv5);
         }
         if let Some(tvb) = g.get_mut("ftt.table_value.fc3.bias") {
-            tvb.data.copy_from_slice(&guard.v2_g_tbl4);
+            tvb.data.copy_from_slice(&guard.v2_g_tbl5);
         }
         g
     }
@@ -2149,13 +2288,13 @@ impl PureCpuSmokeTrainer {
             guard.v2_g_glob4.copy_from_slice(&gb.data);
         }
         if let Some(pvb) = grads.get("ftt.pub_value.fc2.bias") {
-            guard.v2_g_pubv4.copy_from_slice(&pvb.data);
+            guard.v2_g_pubv5.copy_from_slice(&pvb.data);
         }
         if let Some(qvb) = grads.get("ftt.q_oracle.v_fc2.bias") {
-            guard.v2_g_qv4.copy_from_slice(&qvb.data);
+            guard.v2_g_qv5.copy_from_slice(&qvb.data);
         }
         if let Some(tvb) = grads.get("ftt.table_value.fc3.bias") {
-            guard.v2_g_tbl4.copy_from_slice(&tvb.data);
+            guard.v2_g_tbl5.copy_from_slice(&tvb.data);
         }
     }
 
@@ -2180,12 +2319,18 @@ impl PureCpuSmokeTrainer {
             return V2TrainMetrics::default();
         }
         let p_cnt = eval_eng.weights.config.active_players();
+        let wait_pw = if eval_eng.weights.config.wait_pos_weight > 1e-6 {
+            eval_eng.weights.config.wait_pos_weight
+        } else {
+            6.0
+        };
         let mut ring = V2RingHistory::new(&eval_eng.weights.config);
         let cells_stride = V2_NUM_ENTITIES * V2_MAX_SLOTS;
         let cont_stride = V2_NUM_ENTITIES * V2_CONT_DIM;
-        let valid_denom = denoms.n_valid.max(1.0);
+        let valid_denom = denoms.n_valid_pub_aux.max(1.0);
         let active_denom = denoms.w_active.max(1e-6);
         let tbl_denom = denoms.b_table_samples.max(1.0);
+        let aux_tile_denom = valid_denom * (((p_cnt - 1) * NUM_TILE_TOKENS) as f32);
 
         let mut pol_loss = 0.0f32;
         let mut q_loss = 0.0f32;
@@ -2195,36 +2340,34 @@ impl PureCpuSmokeTrainer {
         let mut entropy_sum = 0.0f32;
         let mut top1_sum = 0.0f32;
 
-        let ten = RankWeights::TENHOU.0;
         for ti in 0..batch.table_batch_size {
             let mut tbl_arr = [0.0f32; TABLE_OBS_DIM];
             tbl_arr.copy_from_slice(
                 &batch.table_obs_f32[ti * TABLE_OBS_DIM..(ti + 1) * TABLE_OBS_DIM],
             );
-            let dw = &batch.table_delta_w_f32[ti * 4..(ti + 1) * 4];
-            let rw = RankWeights([
-                ten[0] + dw[0],
-                ten[1] + dw[1],
-                ten[2] + dw[2],
-                ten[3] + dw[3],
-            ]);
-            let tv = eval_eng.v2_forward_table_values(&[tbl_arr], &[rw])[0];
-            let term = &batch.terminal_v_dp[ti * 4..(ti + 1) * 4];
+            let mut c6 = [0.0f32; 6];
+            c6.copy_from_slice(&batch.table_cond6_f32[ti * 6..(ti + 1) * 6]);
+            let tv = eval_eng.v2_forward_table_values_cond6(&[tbl_arr], &[c6])[0];
+            let term = &batch.terminal_v5[ti * 5..(ti + 1) * 5];
+            let mut sq = 0.0f32;
             for r in 0..p_cnt {
                 let diff = tv[r] - term[r];
-                tbl_loss += 0.5 * diff * diff / tbl_denom;
+                sq += diff * diff;
             }
+            let diff_s = tv[4] - term[4];
+            sq += 0.25 * diff_s * diff_s;
+            tbl_loss += 0.5 * sq / tbl_denom;
         }
+
+        let has_aux_targets = batch.aux_wait_targets.len() >= b * t_max * 3 * NUM_TILE_TOKENS
+            && batch.aux_own_targets.len() >= b * t_max * 3 * NUM_TILE_TOKENS
+            && batch.aux_danger_targets.len() >= b * t_max * 3 * NUM_TILE_TOKENS
+            && batch.ending_targets.len() >= b;
 
         for bi in 0..b {
             ring.reset();
-            let dw = &batch.delta_w_f32[bi * 4..(bi + 1) * 4];
-            let rw = RankWeights([
-                ten[0] + dw[0],
-                ten[1] + dw[1],
-                ten[2] + dw[2],
-                ten[3] + dw[3],
-            ]);
+            let mut c6 = [0.0f32; 6];
+            c6.copy_from_slice(&batch.cond6_f32[bi * 6..(bi + 1) * 6]);
             let slen = (batch.seq_lens[bi].max(0) as usize).min(t_max);
             for ti in 0..slen {
                 let idx = bi * t_max + ti;
@@ -2265,8 +2408,15 @@ impl PureCpuSmokeTrainer {
                 } else {
                     None
                 };
-                let inf =
-                    eval_eng.v2_forward_with_ring(&mut ring, &obs, ora.as_ref(), mask, rw, true);
+                let (inf, ext) = eval_eng.v2_forward_with_ring_cond6_ext(
+                    &mut ring,
+                    &obs,
+                    ora.as_ref(),
+                    mask,
+                    &c6,
+                    None,
+                    true,
+                );
                 let act = (batch.executed_actions[idx] as usize).min(NUM_V2_ACTIONS - 1);
                 let w_act = batch.actor_active_mask[idx] * batch.valid_frame_mask[idx];
                 if w_act > 0.0 {
@@ -2300,27 +2450,68 @@ impl PureCpuSmokeTrainer {
                         }
                     }
                 }
-                if batch.target_g16.len() >= (idx + 1) * 16 {
-                    let g16 = &batch.target_g16[idx * 16..(idx + 1) * 16];
+                if batch.target_g20.len() >= (idx + 1) * 20 {
+                    let g20 = &batch.target_g20[idx * 20..(idx + 1) * 20];
+                    let mut rank_sq = 0.0f32;
                     for r in 0..p_cnt {
-                        let diff_p = inf.v_dp[r] - g16[r];
-                        pv_loss += 0.5 * diff_p * diff_p / valid_denom;
+                        let diff_p = inf.v_dp[r] - g20[r];
+                        rank_sq += diff_p * diff_p;
                     }
+                    let mut score_sq = 0.0f32;
+                    let w_s_pv = 0.25 / (p_cnt as f32);
+                    for rel in 0..p_cnt {
+                        let diff_s = ext.pub_s_centered4[rel] - g20[rel * 5 + 4];
+                        score_sq += diff_s * diff_s;
+                    }
+                    pv_loss += 0.5 * (rank_sq + w_s_pv * score_sq) / valid_denom;
                     if w_act > 0.0
                         && let Some(oq) = &inf.oracle_q
                     {
                         let inv_2p = 0.5 / (p_cnt as f32);
+                        let mut q_sq = 0.0f32;
                         for rel in 0..p_cnt {
                             for r in 0..p_cnt {
-                                let diff_q = oq.q_actions[act][rel][r] - g16[rel * 4 + r];
-                                q_loss += w_act * inv_2p * diff_q * diff_q / active_denom;
+                                let diff_q = oq.q_actions[act][rel][r] - g20[rel * 5 + r];
+                                q_sq += diff_q * diff_q;
                             }
+                            let diff_s = oq.q_actions[act][rel][4] - g20[rel * 5 + 4];
+                            q_sq += 0.25 * diff_s * diff_s;
                         }
+                        q_loss += w_act * inv_2p * q_sq / active_denom;
                     }
                 }
-                if !batch.ending_targets.is_empty() {
+                if has_aux_targets {
+                    let mut wait_bce = 0.0f32;
+                    let mut own_bce = 0.0f32;
+                    let mut danger_bce = 0.0f32;
+                    let t_base = idx * 3 * NUM_TILE_TOKENS;
+                    for opp in 0..(p_cnt - 1) {
+                        for t in 0..NUM_TILE_TOKENS {
+                            if p_cnt == 3 && (1..=7).contains(&t) {
+                                continue;
+                            }
+                            let ti_off = t_base + opp * NUM_TILE_TOKENS + t;
+                            wait_bce += bce_with_logits_pos_weight(
+                                ext.wait_logits[opp][t],
+                                batch.aux_wait_targets[ti_off],
+                                wait_pw,
+                            );
+                            own_bce += bce_with_logits_pos_weight(
+                                ext.own_logits[opp][t],
+                                batch.aux_own_targets[ti_off],
+                                1.0,
+                            );
+                            danger_bce += bce_with_logits_pos_weight(
+                                ext.danger_logits[opp][t],
+                                batch.aux_danger_targets[ti_off],
+                                wait_pw,
+                            );
+                        }
+                    }
                     let end_cls = (batch.ending_targets[bi] as usize).min(V2_ENDING_CLASSES - 1);
-                    aux_loss += -inf.ending_probs[end_cls].max(1e-6).ln() / valid_denom;
+                    let end_ce = cross_entropy_logits(&ext.ending_logits, end_cls);
+                    aux_loss += (wait_bce + 0.5 * own_bce + 0.5 * danger_bce) / aux_tile_denom
+                        + 0.25 * end_ce / valid_denom;
                 }
             }
         }
@@ -2355,20 +2546,22 @@ impl PureCpuSmokeTrainer {
             (
                 sg.v2_g_tile20,
                 sg.v2_g_glob4,
-                sg.v2_g_pubv4,
-                sg.v2_g_qv4,
-                sg.v2_g_tbl4,
+                sg.v2_g_pubv5,
+                sg.v2_g_qv5,
+                sg.v2_g_tbl5,
             )
         };
         let mut dg = self.inner.lock();
         for i in 0..20 {
             dg.v2_g_tile20[i] += src_g.0[i];
         }
+        for i in 0..5 {
+            dg.v2_g_pubv5[i] += src_g.2[i];
+            dg.v2_g_qv5[i] += src_g.3[i];
+            dg.v2_g_tbl5[i] += src_g.4[i];
+        }
         for i in 0..4 {
             dg.v2_g_glob4[i] += src_g.1[i];
-            dg.v2_g_pubv4[i] += src_g.2[i];
-            dg.v2_g_qv4[i] += src_g.3[i];
-            dg.v2_g_tbl4[i] += src_g.4[i];
         }
     }
 }
