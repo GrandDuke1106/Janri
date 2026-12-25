@@ -2035,7 +2035,6 @@ pub fn replay_v2_compact_kyoku_for_seat(
                     aux_wait: aw,
                     aux_own: ao,
                     aux_danger: ad,
-                    teacher_policy_probs: None,
                 });
                 hero_pushed_this_tick = true;
             }

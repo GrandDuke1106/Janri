@@ -134,15 +134,8 @@ unsafe extern "C" {
         b: i64,
         pub_sp: *const f32,
         pub_gl: *const f32,
-        v2_sp_nullable: *const f32,
-        v2_gl_nullable: *const f32,
-        events_u32_nullable: *const u32,
-        event_lens_nullable: *const u8,
-        table_obs_nullable: *const f32,
         delta_w: *const f32,
         legal_masks: *const u64,
-        ora_sp_nullable: *const f32,
-        ora_gl_nullable: *const f32,
         out_logits: *mut f32,
         out_log_probs: *mut f32,
         out_probs: *mut f32,
@@ -150,9 +143,6 @@ unsafe extern "C" {
         out_adv: *mut f32,
         out_wait_probs: *mut f32,
         out_own_probs: *mut f32,
-        out_table_v_dp: *mut f32,
-        out_kyoku_delta_ev: *mut f32,
-        out_ora_v_dp_nullable: *mut f32,
     );
 
     fn janri_torch_train_sl_step(
@@ -333,7 +323,6 @@ unsafe extern "C" {
         aux_own_targets_nullable: *const f32,
         aux_danger_targets_nullable: *const f32,
         ending_targets_nullable: *const i64,
-        target_policy_probs_nullable: *const f32,
         old_probs_nullable: *const f32,
         old_log_probs_nullable: *const f32,
         tilde_q_adv684_nullable: *const f32,
@@ -399,7 +388,6 @@ unsafe extern "C" {
         aux_own_targets_nullable: *const f32,
         aux_danger_targets_nullable: *const f32,
         ending_targets_nullable: *const i64,
-        target_policy_probs_nullable: *const f32,
         global_w_active: f32,
         global_n_valid: f32,
         global_b_table: f32,
@@ -938,63 +926,19 @@ impl TorchEngine {
         assert_eq!(b, legal_masks.len());
         assert_eq!(b, rank_weights.len());
 
-        let is_v2 = self.skeleton.config.generation == ModelGeneration::V2;
         let mut pub_sp = Vec::with_capacity(b * PUBLIC_SPATIAL_FLOATS);
         let mut pub_gl = Vec::with_capacity(b * PUBLIC_GLOBAL_DIM);
-        let mut v2_sp = if is_v2 {
-            Vec::with_capacity(b * V2_EXTRA_SPATIAL_FLOATS)
-        } else {
-            Vec::new()
-        };
-        let mut v2_gl = if is_v2 {
-            Vec::with_capacity(b * V2_EXTRA_GLOBAL_DIM)
-        } else {
-            Vec::new()
-        };
-        let mut events_u32 = if is_v2 {
-            Vec::with_capacity(b * MAX_PUBLIC_EVENTS)
-        } else {
-            Vec::new()
-        };
-        let mut event_lens = if is_v2 {
-            Vec::with_capacity(b)
-        } else {
-            Vec::new()
-        };
-        let mut table_obs = if is_v2 {
-            Vec::with_capacity(b * TABLE_OBS_DIM)
-        } else {
-            Vec::new()
-        };
         let mut delta_w = Vec::with_capacity(b * 4);
         let mut masks_u64 = Vec::with_capacity(b);
 
         for i in 0..b {
             pub_sp.extend_from_slice(&pub_obs[i].spatial);
             pub_gl.extend_from_slice(&pub_obs[i].global);
-            if is_v2 {
-                v2_sp.extend_from_slice(&pub_obs[i].v2_spatial);
-                v2_gl.extend_from_slice(&pub_obs[i].v2_global);
-                events_u32.extend_from_slice(&pub_obs[i].events);
-                event_lens.push(pub_obs[i].event_len);
-                table_obs.extend_from_slice(&pub_obs[i].table_obs);
-            }
             delta_w.extend_from_slice(&rank_weights[i].delta_from_tenhou());
             masks_u64.push(legal_masks[i].0);
         }
 
-        let eval_ora = is_v2 && self.skeleton.config.has_oracle_critic && ora_obs.is_some();
-
-        let (mut ora_sp, mut ora_gl) = (Vec::new(), Vec::new());
-        if let (true, Some(oras)) = (eval_ora, ora_obs) {
-            assert_eq!(b, oras.len());
-            ora_sp.reserve(b * ORACLE_SPATIAL_FLOATS);
-            ora_gl.reserve(b * ORACLE_GLOBAL_DIM);
-            for o in oras {
-                ora_sp.extend_from_slice(&o.spatial);
-                ora_gl.extend_from_slice(&o.global);
-            }
-        }
+        let _ = ora_obs;
 
         let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
         let mut out_lp = vec![0.0f32; b * NUM_ACTIONS];
@@ -1003,13 +947,6 @@ impl TorchEngine {
         let mut out_adv = vec![0.0f32; b * NUM_ACTIONS];
         let mut out_wait = vec![0.0f32; b * 3 * NUM_TILE_TOKENS];
         let mut out_own = vec![0.0f32; b * 3 * NUM_TILE_TOKENS];
-        let mut out_tbl_v = vec![0.0f32; b * 4];
-        let mut out_k_ev = vec![0.0f32; b];
-        let mut out_ora_v = if eval_ora {
-            vec![0.0f32; b * 4]
-        } else {
-            Vec::new()
-        };
 
         {
             let guard = self.handle.lock();
@@ -1019,43 +956,8 @@ impl TorchEngine {
                     b as i64,
                     pub_sp.as_ptr(),
                     pub_gl.as_ptr(),
-                    if is_v2 {
-                        v2_sp.as_ptr()
-                    } else {
-                        std::ptr::null()
-                    },
-                    if is_v2 {
-                        v2_gl.as_ptr()
-                    } else {
-                        std::ptr::null()
-                    },
-                    if is_v2 {
-                        events_u32.as_ptr()
-                    } else {
-                        std::ptr::null()
-                    },
-                    if is_v2 {
-                        event_lens.as_ptr()
-                    } else {
-                        std::ptr::null()
-                    },
-                    if is_v2 {
-                        table_obs.as_ptr()
-                    } else {
-                        std::ptr::null()
-                    },
                     delta_w.as_ptr(),
                     masks_u64.as_ptr(),
-                    if eval_ora {
-                        ora_sp.as_ptr()
-                    } else {
-                        std::ptr::null()
-                    },
-                    if eval_ora {
-                        ora_gl.as_ptr()
-                    } else {
-                        std::ptr::null()
-                    },
                     out_logits.as_mut_ptr(),
                     out_lp.as_mut_ptr(),
                     out_probs.as_mut_ptr(),
@@ -1063,13 +965,6 @@ impl TorchEngine {
                     out_adv.as_mut_ptr(),
                     out_wait.as_mut_ptr(),
                     out_own.as_mut_ptr(),
-                    out_tbl_v.as_mut_ptr(),
-                    out_k_ev.as_mut_ptr(),
-                    if eval_ora {
-                        out_ora_v.as_mut_ptr()
-                    } else {
-                        std::ptr::null_mut()
-                    },
                 );
             }
             check_ffi_error();
@@ -1081,14 +976,13 @@ impl TorchEngine {
             let mut masked_log_probs = [f32::NEG_INFINITY; NUM_ACTIONS];
             let mut probs = [0.0f32; NUM_ACTIONS];
             let mut v_dp = [0.0f32; 4];
-            let mut table_v_dp = [0.0f32; 4];
+            let table_v_dp = [0.0f32; 4];
             let mut advantages = [0.0f32; NUM_ACTIONS];
             let mut opp_wait_probs = [[0.0f32; NUM_TILE_TOKENS]; 3];
             let mut opp_owns_probs = [[0.0f32; NUM_TILE_TOKENS]; 3];
 
             policy_logits.copy_from_slice(&out_logits[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS]);
             v_dp.copy_from_slice(&out_v_dp[i * 4..(i + 1) * 4]);
-            table_v_dp.copy_from_slice(&out_tbl_v[i * 4..(i + 1) * 4]);
             advantages.copy_from_slice(&out_adv[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS]);
 
             for opp in 0..3 {
@@ -1127,15 +1021,8 @@ impl TorchEngine {
             let rw = rank_weights[i].0;
             let expected_utility =
                 rw[0] * v_dp[0] + rw[1] * v_dp[1] + rw[2] * v_dp[2] + rw[3] * v_dp[3];
-            let table_expected_utility = rw[0] * table_v_dp[0]
-                + rw[1] * table_v_dp[1]
-                + rw[2] * table_v_dp[2]
-                + rw[3] * table_v_dp[3];
-            let oracle_v_dp = eval_ora.then(|| {
-                let mut ov = [0.0f32; 4];
-                ov.copy_from_slice(&out_ora_v[i * 4..(i + 1) * 4]);
-                ov
-            });
+            let table_expected_utility = 0.0f32;
+            let oracle_v_dp = None;
 
             results.push(InferenceOutput {
                 policy_logits,
@@ -1148,7 +1035,7 @@ impl TorchEngine {
                 opp_owns_probs,
                 table_v_dp,
                 table_expected_utility,
-                kyoku_delta_ev: out_k_ev[i],
+                kyoku_delta_ev: 0.0,
                 oracle_v_dp,
             });
         }
@@ -2157,11 +2044,6 @@ impl TorchEngine {
                 } else {
                     std::ptr::null()
                 },
-                batch
-                    .target_policy_probs
-                    .as_ref()
-                    .filter(|v| bt > 0 && v.len() == bt * NUM_V2_ACTIONS)
-                    .map_or(std::ptr::null(), |v| v.as_ptr()),
                 ptr_or_null(
                     bt > 0 && batch.old_probs.len() == bt * NUM_V2_ACTIONS,
                     &batch.old_probs,
@@ -2363,11 +2245,6 @@ impl TorchEngine {
                 } else {
                     std::ptr::null()
                 },
-                batch
-                    .target_policy_probs
-                    .as_ref()
-                    .filter(|v| bt > 0 && v.len() == bt * NUM_V2_ACTIONS)
-                    .map_or(std::ptr::null(), |v| v.as_ptr()),
                 denoms.w_active,
                 denoms.n_valid_pub_aux,
                 denoms.b_table_samples,

@@ -2,7 +2,23 @@
 //! `--features libtorch` is enabled. Zero C++ compilation or `.so` dependency under `--features pure-cpu`.
 
 fn main() {
-    println!("cargo:rerun-if-changed=csrc/libtorch_bridge.cpp");
+    println!("cargo:rerun-if-changed=csrc");
+    if let Ok(entries) = std::fs::read_dir("csrc") {
+        let mut paths: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                matches!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("cpp" | "hpp" | "inl" | "h")
+                )
+            })
+            .collect();
+        paths.sort();
+        for p in paths {
+            println!("cargo:rerun-if-changed={}", p.display());
+        }
+    }
     println!("cargo:rerun-if-env-changed=LIBTORCH");
     println!("cargo:rerun-if-env-changed=CONDA_PREFIX");
 
@@ -194,6 +210,7 @@ fn compile_libtorch_bridge() {
     build
         .cpp(true)
         .file("csrc/libtorch_bridge.cpp")
+        .include("csrc")
         .include(&inc_base)
         .include(&inc_api)
         .define("JANRI_TORCH_LIB_DIR", lib_dir_define.as_str());

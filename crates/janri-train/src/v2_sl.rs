@@ -172,7 +172,6 @@ pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMi
         aux_own_targets,
         aux_danger_targets,
         ending_targets,
-        target_policy_probs: None,
         old_probs: Vec::new(),
         old_log_probs: Vec::new(),
         tilde_q_adv684: Vec::new(),
