@@ -6,21 +6,21 @@
 
 ## 1. 复盘评估指标
 
-### 1.1 顺位期望效用 $V(s, w)$ 与单步效用损失 $\Delta Q(s, a)$
-给定目标规则的零和顺位权重向量 $w = (w_0, w_1, w_2, w_3)$（满足 $\sum_{r=0}^3 w_r = 0$），模型输出当前局面的零和四顺位价值偏移 $v_{\text{dp}}[0..4]$，基准局面期望效用为：
+### 1.1 期望效用 $V(s; w, \kappa)$ 与单步损失 $\Delta Q(s, a)$
+给定目标赛制的零和顺位权重 $w$ 与素点系数 $\kappa$（`V2RewardCond`），`Janri v1` 输出四顺位偏移 $v_{\text{dp}}[0..4]$，`Janri v2` 额外输出席位中心化素点差 $v_{\text{dp}}[4]$（复盘 JSON 中的 `DecisionReview::v_dp` 保留前 4 列顺位偏移，`expected_utility` 使用完整 5 列合成）：
 
 $$
-V(s, w) = \sum_{r=0}^{3} w_r \cdot v_{\text{dp}}[r]
+V(s; w, \kappa) = \sum_{r=0}^{P-1} w_r \cdot v_{\text{dp}}[r] + \kappa \cdot v_{\text{dp}}[4]
 $$
 
 对于当前合法候选动作 $a \in \mathcal{A}_{\text{legal}}(s)$：
-- 加载 **`Janri v1`** 权重时，由策略中心化并经经验贝叶斯收缩的 `AdvHead` 给出动作优势 $A(s, a; w)$；
-- 加载 **`Janri v2`** 权重时，`review` 按帧发射契约逐事件推进 `V2RingHistory`，默认严格仅基于纯公开信息与 `684` 维策略分布（或开启 `--search-worlds` 后经 `V2RingHistory::probe` 盲推演得到的候选评估值；即使传入未剥离 `ftt.q_oracle.*` 的训练态存档也默认保持盲评，仅在显式附加 `--omniscient-oracle` 时读取三家真实暗手做上帝视角诊断）构造零均值中心化动作优势 $A(s, a; w)$，使手切与摸切、原子立直及红五副露差异均能被直接对比。
+- **`Janri v1`**：由策略中心化并经经验贝叶斯收缩的 `AdvHead` 给出动作优势 $A(s, a; w)$；
+- **`Janri v2`**：`review` 按帧发射契约逐事件推进 `V2RingHistory`，默认仅基于公开信息与 `684` 维策略分布（或开启 `--search-worlds` 后通过 `V2RingHistory::probe` 盲推演得到的候选评估值；仅在显式附加 `--omniscient-oracle` 时读取三家真实暗手并用 `Q_oracle` 的 5 列估值合成）计算动作优势 $A(s, a; w, \kappa)$。
 
-动作条件价值定义为 $Q(s, a; w) = V(s, w) + A(s, a; w)$。设模型推荐最优动作为 $a^\star = \arg\max_a Q(s, a; w)$，实战动作为 $a_{\text{played}}$，则单步顺位效用损失为：
+动作条件价值为 $Q(s, a; w, \kappa) = V(s; w, \kappa) + A(s, a; w, \kappa)$。设首选动作为 $a^\star = \arg\max_a Q(s, a; w, \kappa)$，实战动作为 $a_{\text{played}}$，则单步效用损失为：
 
 $$
-\Delta Q(s, a_{\text{played}}) = Q(s, a^\star; w) - Q(s, a_{\text{played}}; w) \ge 0
+\Delta Q(s, a_{\text{played}}) = Q(s, a^\star; w, \kappa) - Q(s, a_{\text{played}}; w, \kappa) \ge 0
 $$
 
 ### 1.2 失误分级 (`BlunderSeverity`)
@@ -98,7 +98,7 @@ janri review \
 janri review --weights models/janri_v2_soup.safetensors \
   --input south4_critical.mjson --seat 3 --ruleset tenhou-hanchan
 
-# M-League 规则：重争一 (+2.5)、切上满贯、无击飞无和了止
+# M-League 规则：重争一 (+2.25, κ=0.50)、切上满贯、允许箱下立直、无击飞无和了止
 janri review --weights models/janri_v2_soup.safetensors \
   --input south4_critical.mjson --seat 3 --ruleset m-league
 ```

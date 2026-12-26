@@ -1,11 +1,11 @@
 # 代际实力对比与多规则战术风格分析
 
-本节记录 `Janri` 从第一代离线模型（`janri_v1_offline`）到在线强化学习模型（`janri_v1_ppo`）、以及第二代二维 `FTT + RingHistory + Soft-VRPO` 模型（`janri_v2_ftt` / `janri_v2_soup`）的 4 座对称复式评测基准与跨赛制战术特征。
+本节记录 `Janri` 从第一代离线模型（`janri_v1_offline`）到在线强化学习模型（`janri_v1_ppo`）、以及第二代二维 `FTT + RingHistory + 全动作 DR-VRPO` 模型（`janri_v2_ftt` / `janri_v2_soup`）的 4 座对称复式评测基准与跨赛制战术特征。
 
 > **实测数据与待回填项说明**：
 > - 所有评测统一采用 **4 座对称复式牌山（`1v3` 轮换，固定起始种子 `20261211`）**，以 `B0: janri_v1_offline.safetensors` 为零点基准锚点；
 > - `M1: janri_v1_ppo` 对 `B0: janri_v1_offline` 已完成每规则 $N = 25,000$ 牌山簇 = $100,000$ 场半庄（三套规则合计 $300,000$ 场半庄）完整实测；
-> - 表中标注为 `Training in progress (v2)` 的新版 `Janri v2`（`FTT + Soft-VRPO + Muon`）当前正在长程分布式训练中，待训练与 `janri soup` 融合完成后，按相同种子实测回填。
+> - 表中标注为 `Training in progress (v2)` 的 `Janri v2`（`FTT + 全动作 DR-VRPO + Muon`）正在长程训练中，待训练与 `janri soup` 融合完成后，按相同种子实测回填。
 
 ---
 
@@ -19,8 +19,8 @@
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`B0`: `janri_v1_offline`** | 纯前向 (`0` 搜索) | `0.0000` (Anchor) | `0.00 pt/game` (Anchor) | `25.00% / 25.00%` | 12 层等变骨干 + 独立 `kan_select_head` + 收缩 `AdvHead` |
 | **`M1`: `janri_v1_ppo`** | 纯前向 (`0` 搜索) | **`+0.0772 ± 0.0101`** (`AIVAT +0.0777`) | **`+3.48 ± 0.46 pt/game`** (`AIVAT +3.50 ± 0.45`) | **`25.69% / 23.22%`** | 在线 `KL-PPO` 改善离线分布偏移、副露速度与防守控铳 |
-| **`M2`: `janri_v2_ftt`** | 纯前向 (`α = 0.003`) | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | `684` 原子动作 + `16` 役种容量 DP + `6` 层二维 `FTT (W=128)` + `Soft-VRPO + Muon` |
-| **`M3`: `janri_v2_soup`** | 纯前向 (`α = 0.003`) | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | `FTT` Eq. (C.3) 退火尾段 + `EMA(0.997)` 复式验证贪心模型汤 |
+| **`M2`: `janri_v2_ftt`** | 纯前向 (`α = 0.003`) | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | `684` 原子动作 + `cont[39, 24]` + `6` 层 `FTT` + 全动作 `DR-VRPO + Muon` |
+| **`M3`: `janri_v2_soup`** | 纯前向 (`α = 0.003`) | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | 退火尾段 `EMA(0.9985)` 复式验证贪心模型汤 |
 | **`M4`: `janri_v2_soup + Search`** | 按需触发盲后验推演 | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | 136 牌守恒后验采样 + `RingHistory::probe` 盲推演与终局精确结算 |
 
 <details>
@@ -70,16 +70,16 @@
 
 ---
 
-### 1.2 `riichi.dev` OpenSkill 对称排位规则 ($w = (1.5, 0.5, -0.5, -1.5),\; \lVert\Delta w\rVert_1 = 3.0$)
+### 1.2 `riichi.dev` OpenSkill 对称排位规则 ($w = (1.5, 0.5, -0.5, -1.5),\; \kappa = 0.0$)
 
 *刻度说明：平均顺位 $\bar{R} = 2.500 - \bar{D}_{\text{OS}}$（数值越低代表顺位越靠前，基准锚点为 `2.500`）。*
 
-| 模型标识 | 条件向量 $c_{\text{rule}} = [\Delta w \parallel \lVert\Delta w\rVert_1]$ | 净胜顺位效用 $\bar{D}_{\text{OS}}$ | 平均顺位 $\bar{R}$ (`95% CI`) | 连对率 ($p_1 + p_2$) | 规则适配说明 |
+| 模型标识 | 条件向量 `cond_in[6]` | 净胜顺位效用 $\bar{D}_{\text{OS}}$ | 平均顺位 $\bar{R}$ (`95% CI`) | 连对率 ($p_1 + p_2$) | 规则适配说明 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`B0`: `janri_v1_offline`** | 无（固定天凤策略） | `0.0000` (Anchor) | `2.5000` (Anchor) | `50.00%` | 以天凤避四策略运行线性顺位赛制 |
 | **`M1`: `janri_v1_ppo`** | 无（固定天凤策略） | **`+0.0411 ± 0.0060`** (`AIVAT +0.0414`) | **`2.4589` (`[2.4529, 2.4649]`)** | **`51.70%`** | 在线 `KL-PPO` 提升副露推进与防守稳定性 |
-| **`M3`: `janri_v2_soup`** | `(-0.5, -0.5, -0.5, +1.5, 3.0)` | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | `AdaRMSNorm` 适配线性顺位边际权重 |
-| **`M4`: `janri_v2_soup + Search`** | `(-0.5, -0.5, -0.5, +1.5, 3.0)` | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | 开启 `RingHistory::probe` 盲后验搜索 |
+| **`M3`: `janri_v2_soup`** | `(-0.5, -0.5, -0.5, +1.5, 3.0, 0.0)` | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | 条件适配线性顺位边际权重 |
+| **`M4`: `janri_v2_soup + Search`** | `(-0.5, -0.5, -0.5, +1.5, 3.0, 0.0)` | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | 开启 `RingHistory::probe` 盲后验搜索 |
 
 <details>
 <summary>详细对局战术统计面板：`M1 (janri_v1_ppo)` x1 vs `B0 (janri_v1_offline)` x3 (`riichi.dev OpenSkill`, 25,000 复式牌山簇 / 100,000 半庄)</summary>
@@ -128,16 +128,16 @@
 
 ---
 
-### 1.3 `M-League` 职业联赛规则 ($w = (2.5, 0.5, -0.5, -2.5),\; \lVert\Delta w\rVert_1 = 2.0$)
+### 1.3 `M-League` 职业联赛规则 ($w = (2.25, 0.25, -0.75, -1.75),\; \kappa = 0.50$)
 
-*刻度说明：$\Delta \text{pt}_{\text{ML}} = 20.0 \times \bar{D}_{\text{ML}}$（对应零和马点 `+50 / +10 / -10 / -50`；含头跳、切上满贯、无途中流局、无西入、无击飞、同分平分马点）。*
+*刻度说明：官方 `25k/30k` 配点 `+45 / +5 / -15 / -35 pt` + 素点 `+10 pt / 10k`（含头跳、切上满贯、允许箱下立直、禁国士抢暗杠、无途中流局/西入/击飞、同分平分）。以下 `v1` 历史统计表为纯马点 `+50/+10/-10/-50` 评测口径。*
 
-| 模型标识 | 条件向量 $c_{\text{rule}} = [\Delta w \parallel \lVert\Delta w\rVert_1]$ | 净胜顺位效用 $\bar{D}_{\text{ML}}$ | 等价马点净胜 $\Delta \text{pt}_{\text{ML}}$ | 一位率 $p_1$ / 平均和牌打点 | 规则适配说明 |
+| 模型标识 | 条件向量 `cond_in[6]` | 净胜效用 $\bar{D}_{\text{ML}}$ | 等价净胜 $\Delta \text{pt}_{\text{ML}}$ | 一位率 $p_1$ / 平均和牌打点 | 规则适配说明 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`B0`: `janri_v1_offline`** | 无（固定天凤策略） | `0.0000` (Anchor) | `0.00 ML pt/game` (Anchor) | `25.00% / 5725` | 未针对无和了止、切上满贯与争一马点调整 |
-| **`M1`: `janri_v1_ppo`** | 无（固定天凤策略） | **`+0.0668 ± 0.0097`** (`AIVAT +0.0668`) | **`+1.34 ± 0.19 ML pt/game`** | **`25.80% / 5633`** | 降低放铳率（`13.25% -> 11.68%`），但仍保持天凤速攻习惯 |
-| **`M3`: `janri_v2_soup`** | `(+0.5, -0.5, -0.5, +0.5, 2.0)` | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | 结合切上满贯、负分无损逆转表与无和了止规则适应争一权重 |
-| **`M4`: `janri_v2_soup + Search`** | `(+0.5, -0.5, -0.5, +0.5, 2.0)` | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | All-Last 同分平分与头名马点差值的盲后验推演 |
+| **`B0`: `janri_v1_offline`** | 无（固定天凤策略） | `0.0000` (Anchor) | `0.00 ML pt/game` (Anchor) | `25.00% / 5725` | 未针对无和了止、切上满贯与素点权重调整 |
+| **`M1`: `janri_v1_ppo`** | 无（固定天凤策略） | **`+0.0668 ± 0.0097`** (`AIVAT +0.0668`) | **`+1.34 ± 0.19 ML pt/game`** | **`25.80% / 5633`** | 降低放铳率（`13.25% -> 11.68%`），仍保持天凤习惯 |
+| **`M3`: `janri_v2_soup`** | `(+0.25, -0.75, -0.75, +1.25, 3.0, 0.2947)` | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | 结合素点权重、切上满贯、负分编码与无和了止规则 |
+| **`M4`: `janri_v2_soup + Search`** | `(+0.25, -0.75, -0.75, +1.25, 3.0, 0.2947)` | `Training in progress (v2)` | `Training in progress (v2)` | `Training in progress (v2)` | All-Last 同分平分与素点差值的盲后验推演 |
 
 <details>
 <summary>详细对局战术统计面板：`M1 (janri_v1_ppo)` x1 vs `B0 (janri_v1_offline)` x3 (`Official M-League`, 25,000 复式牌山簇 / 100,000 半庄)</summary>
@@ -185,9 +185,9 @@
 
 ---
 
-## 2. 单权重多规则条件调节机制 (`AdaRMSNorm` & 赛制特征)
+## 2. 单权重多规则条件调节机制 (`V2RewardCond` & 赛制特征)
 
-当加载同一份 `Janri v2` 权重并在运行时切换 `RulesetConfig` 时，全局寄存器中的赛制开关、`15` 档逆转表与 `AdaRMSNorm(x, Δw)` 共同驱动策略适配不同顺位收益曲线：
+切换 `RulesetConfig` 时，全局寄存器静态规则开关、`15` 档逆转表与 6 维条件向量 `cond_in[6]` 共同驱动策略切换：
 
 ```mermaid
 flowchart LR
@@ -195,15 +195,15 @@ flowchart LR
         janri_v2_soup.safetensors"]
 
     W -- "Tenhou 00a9
-        Δw = (0, 0, 0, 0)" --> TH["天凤避四策略
-        • 南场 3/4 位侧重弃和控铳
+        cond_in = (0,0,0,0, 0, 0)" --> TH["天凤避四策略
+        • 南场 3/4 位侧重控铳
         • 南四满 30k 亲家利用和了止速和"]
     W -- "riichi.dev OpenSkill
-        Δw = (-0.5, -0.5, -0.5, +1.5)" --> OS["线性顺位策略
-        • 各相邻顺位边际权重均为 1.0
+        Δw = (-0.5,-0.5,-0.5,+1.5), κ=0" --> OS["线性顺位策略
+        • 相邻顺位边际权重相等
         • 劣势位提高对攻与立直积极度"]
     W -- "M-League
-        Δw = (+0.5, -0.5, -0.5, +0.5)" --> ML["争一高打点策略
-        • 头名与二名分差大，利用切上满贯做牌
-        • 无击飞无和了止，落后亲家南四持续连庄"]
+        Δw = (+0.25,-0.75,-0.75,+1.25), κ=0.50" --> ML["争一与素点策略
+        • 利用切上满贯与箱下立直抢打点
+        • 无击飞无和了止，落后亲家持续连庄"]
 ```

@@ -65,12 +65,14 @@ $$
 
 ## 3. 各平台竞技指标换算关系
 
-| 平台与规则集 | 零和顺位权重 $w$（及 $\lVert\Delta w\rVert_1$） | 平台指标换算公式 | 对等基准值 ($A \equiv B$) |
+| 平台与规则集 | 零和顺位权重 $w$ 与素点系数 $\kappa$ | 平台指标换算公式 | 对等基准 ($A \equiv B$) |
 | :--- | :--- | :--- | :---: |
-| **天凤凤凰桌半庄 (`00a9`)** | $w_{\text{TH}} = (2.0, 1.0, 0.0, -3.0)$，$\lVert\Delta w\rVert_1 = 0.0$ | 天凤七段配点 $(+90, +45, 0, -135)$：$\Delta \text{pt}_{\text{7dan}} = 45.0 \times \bar{D}_{\text{TH}}$<br/>凤凰安定段位：$\text{Dan}_{\text{phoenix}} = \frac{6.0\,p_1 + 3.0\,p_2}{p_4} - 2.0$ | `0.00 pt`<br/>(`Dan = 7.00`) |
-| **雀魂玉/王座半庄 (`mahjong-soul`)** | $w_{\text{MS}} = (1.80, 0.95, 0.15, -2.90)$，$\lVert\Delta w\rVert_1 = 0.5$ | 雀圣净胜配点（含终局素点差 $\Delta S$）：$\Delta \text{pt}_{\text{MS}} = 80.0 \times \langle w_{\text{MS}}, p\rangle + \frac{\overline{\Delta S}}{1000}$ | `0.00 pt` |
-| **`riichi.dev` OpenSkill** | $w_{\text{OS}} = (1.5, 0.5, -0.5, -1.5)$，$\lVert\Delta w\rVert_1 = 3.0$ | 平均顺位：$\bar{R} = 2.50 - \bar{D}_{\text{OS}}$ | $\bar{R} = 2.500$ |
-| **`M-League` 联赛规则** | $w_{\text{ML}} = (2.5, 0.5, -0.5, -2.5)$，$\lVert\Delta w\rVert_1 = 2.0$ | 零和马点 $(+50, +10, -10, -50)$：$\Delta \text{pt}_{\text{ML}} = 20.0 \times \bar{D}_{\text{ML}}$ | `0.00 ML pt` |
+| **天凤凤凰桌半庄 (`00a9`)** | $w_{\text{TH}} = (2.0, 1.0, 0.0, -3.0)$, $\kappa = 0.0$ | 天凤七段配点 $(+90, +45, 0, -135)$：$\Delta\text{pt}_{\text{7dan}} = 45.0 \times \bar{D}_{\text{TH}}$<br/>凤凰安定段位：$\text{Dan}_{\text{phoenix}} = \frac{6.0\,p_1 + 3.0\,p_2}{p_4} - 2.0$ | `0.00 pt`<br/>(`Dan = 7.00`) |
+| **雀魂玉/王座半庄 (`mahjong-soul`)** | $w_{\text{MS}} = (1.80, 0.95, 0.15, -2.90)$, $\kappa = 0.12$ | 雀圣配点（含终局素点差 $\Delta S$）：$144\,p_1 + 76\,p_2 + 12\,p_3 - 232\,p_4 + \frac{\overline{\Delta S}}{1000}$ | `0.00 pt` |
+| **`riichi.dev` OpenSkill** | $w_{\text{OS}} = (1.5, 0.5, -0.5, -1.5)$, $\kappa = 0.0$ | 平均顺位：$\bar{R} = 2.50 - \bar{D}_{\text{OS}}$ | $\bar{R} = 2.500$ |
+| **`M-League` 职业联赛** | $w_{\text{ML}} = (2.25, 0.25, -0.75, -1.75)$, $\kappa = 0.50$ | 官方配点（含素点）：$45\,p_1 + 5\,p_2 - 15\,p_3 - 35\,p_4 + \frac{\overline{\Delta S}}{1000}$ | `0.00 ML pt` |
+
+`Janri v2` 的 AIVAT 控制变量直接读取价值头 `[5]` 维输出并按当前评测赛制的 `(w, κ)` 合成（天凤控制变量仅消费前 4 列纯顺位残差，不受素点项影响）。
 
 ---
 

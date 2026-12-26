@@ -10,7 +10,7 @@
 flowchart LR
     ST[".safetensors 统一权重
         ModelGeneration::V1 (21.71M)
-        ModelGeneration::V2 (48.15M)"]
+        ModelGeneration::V2 (48.17M)"]
 
     subgraph PureCPU["--features pure-cpu (纯安全 Rust)"]
         direction TB
@@ -104,7 +104,7 @@ ldd ./target/release/janri | grep -E "torch|c10"
 ## 4. 运行单元测试与双后端对齐测试
 
 ```bash
-# 1. 运行全套纯 Rust 工作区测试（含向听表、16 役种容量 DP、v1/v2 状态机、S3 等变与 Soft-VRPO 回溯测试）
+# 1. 运行全套纯 Rust 工作区测试（含向听表、16 役种容量 DP、v1/v2 状态机、S3 等变与全动作 DR-VRPO 回溯测试）
 cargo test --workspace
 
 # 2. 在配置好 LIBTORCH 后，运行包含 C++20/CUDA 双后端对齐、逐块重计算与 Muon 正交化更新的全量测试
@@ -114,4 +114,4 @@ LD_LIBRARY_PATH="${LIBTORCH}/lib:${LD_LIBRARY_PATH}" \
 
 其中双后端对齐单测验证：
 - **`Janri v1`**：`libtorch` 与 `pure-cpu` 在相同输入下 46 维策略、`v_dp[4]`、`AdvHead` 与 `AuxHiddenHead` 最大绝对误差 `< 1e-5`；
-- **`Janri v2`**：`libtorch`（CPU/CUDA `FP32`）与 `pure-cpu` 在多步 `RingHistory` 增量推进、`RingHistory::probe` 探测及整小局序列前向上的 `684` 维策略、`v_dp[4]`、`Q_oracle[684][4]`、`TableValueHead` 与 `AuxHidden` 最大绝对误差 `< 1e-4`。
+- **`Janri v2`**：`libtorch`（CPU/CUDA `FP32`）与 `pure-cpu` 在多步 `RingHistory` 增量推进、`RingHistory::probe` 探测及整小局序列前向上的 `684` 维策略、`v_dp[5]`、`Q_oracle[684][4][5]`、`TableValueHead[5]` 与 `AuxHidden` 最大绝对误差 `< 1e-4`。

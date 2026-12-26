@@ -1,79 +1,93 @@
-# `Janri v2` 两阶段论文对齐训练：Stage 1 牌谱序列 SL 与 Stage 2 全桌联合 `VRPO`
+# `Janri v2` 序列预训练、全动作双重鲁棒 `VRPO` 与 `Muon` 优化
 
-`Janri v2`（`v2_arch_version = 2`）严格遵循 `VRPO`（`arXiv:2605.19235v2`）、`FTT`（`arXiv:2611.35759v1` Appendix C）、`AtaraxosAI/doudizhu`（`marvel`）源码与 `Mikiri` 物理回报/温度量纲，采用 **Stage 1 离线凤凰牌谱序列监督预训练 (`train-v2-sl`) $\to$ Stage 2 100% 纯当前策略全桌联合 `VRPO` (`train-v2-vrpo`)** 两阶段架构。
+`Janri v2`（`v2_arch_version = 3`）采用两阶段训练：**Stage 1 离线凤凰牌谱序列监督预训练 (`train-v2-sl`)** $\to$ **Stage 2 多赛制全动作双重鲁棒 `VRPO` 自博弈强化学习 (`train-v2-vrpo`)**。
 
 ```mermaid
 flowchart LR
     subgraph S1["Stage 1: 离线牌谱序列 SL (train-v2-sl)"]
         direction TB
-        SH["248 万场天凤凤凰 .jv2shard
-            全桌 [4_rel,4_rank] % P 靶值 + 72ch V2OracleObs"]
+        SH["凤凰牌谱 .jv2shard
+            全桌 [4_rel, 5] 终局靶值 + V2OracleObs"]
         JSL["JointSl 36,000 步 (96 席位小局/步, α = 0.003)
-            全局 (W_active, N_valid, B_table) 等权累加
-            (1+9*step)/(10+9*step) 冷启动去偏 EMA (0.9992 -> 0.9998)"]
-        CB["2,000 场复式评测熔断门禁 vs v1_ppo
-            -5.5 ~ -3.0 pt · 熵 0.60~0.72 · 铳率 12.0%~12.8%"]
-        SH --> JSL --> CB
+            全局 (W_active, N_valid, B_tbl) 分母归一
+            冷启动斜坡 EMA (0.9992 -> 0.9998)"]
+        SH --> JSL
     end
 
-    subgraph S2["Stage 2: 全桌纯自博弈 VRPO (train-v2-vrpo)"]
+    subgraph S2["Stage 2: 多赛制全动作 DR-VRPO (train-v2-vrpo)"]
         direction TB
-        SP["Step 0: 100% 纯当前策略零滞后采样 (224 半庄/轮)
-            整桌共享 table_alpha ∈ [0.0024, 0.0038]
-            V2CompactHanchanReplay (~6KB/场) + 即时清 KV 池"]
-        ACT["Step 1: 先更新 Actor (ActorOnly, 1 epoch × 16 大步)
-            旧 Q_oracle + π_old 无偏回溯 · 全轮 N-1 σ_epoch
-            严禁 [-4,4] 优势截断 · κ=0.02 反向 KL + α/σ_epoch 均匀 KL"]
-        CRT["Step 2: 后更新 Critic (2 遍 × 16 大步, π_new Dueling)
-            第 1 遍新轨迹 CriticWithPubAux
-            第 2 遍 8192 场回放池 CriticOnlyNoAux (跳过 Actor 前向)"]
-        EMA["Step 3: 每轮 1 次固定 EMA (0.990 / 尾段 0.997)
-            FTT Eq.(C.3) f(i) = min(1, T_stable / i) 退火"]
+        SP["Step 0: 128 桌并发 RingPool 自博弈
+            80% 同策略 + 20% PFSP 历史快照
+            固定 α = 0.003 · 紧凑整半庄回放池"]
+        ACT["Step 1: 更新 Actor (ActorOnly, 4 宏步)
+            Pearson χ² ≤ 0.015 公开信任域门控
+            全 684 动作稠密梯度 + 采样残差 + KL(π || Unif)"]
+        CRT["Step 2: 更新 Critic (2 遍 × 16 宏步)
+            当轮新局 CriticWithPubAux
+            1,024 场回放池 CriticOnlyNoAux"]
+        EMA["Step 3: 每轮 1 次 EMA (0.996 / 尾段 0.9985)
+            FTT Eq.(C.3) 退火 + reg_alpha 降温"]
         SP --> ACT --> CRT --> EMA
     end
 
-    CB --> SP
+    JSL --> SP
 ```
 
 ---
 
-## 1. 真 IEEE `FP32` `Muon (match_rms_adamw)` 与零过冲参数分组
+## 1. IEEE `FP32` `Muon (match_rms_adamw)` 与参数分组
 
-1. **全程真 IEEE `FP32` 正交化（禁用 `TF32`）**：
-   - 对齐 `marvel/optim/muon.py`（`cast_dtype = torch.float32`, `eps = 1e-7`, `nesterov = true`, 系数 `(3.4445, -4.7750, 2.0315)`），C++ 引擎在进程初始化阶段永久关闭 cuBLAS/cuDNN `TF32`（`setAllowTF32CuBLAS(false)`，无跨线程全局标志竞争，显式 `BF16` 前向仍正常走 Tensor Core），使 `step_v2_muon_adamw` 在 `--bf16` 混合精度训练下全程保持真 IEEE `FP32` Newton-Schulz 迭代，并内置 `match_rms_adamw` 尺度因子：
-     $$\mathrm{scale} = \sqrt{\max(\mathrm{rows}, \mathrm{cols})} \cdot \sqrt{\frac{1 - 0.9}{1 + 0.9}} = \sqrt{\max(\mathrm{rows}, \mathrm{cols})} \cdot \sqrt{\frac{1}{19}}$$
-2. **零过冲参数分组与双组永远独立梯度裁剪**：
-   - **`Muon` 组（且仅此组启用解耦权重衰减 `muon_wd = 0.01`）**：严格限定为 Actor 6 层 `ftt.blocks.{0..5}.*`（`72` 个二维矩阵）与 Critic 6 层 `ftt.q_oracle.blocks.{0..5}.*`（`36` 个二维矩阵）内部的全部注意力/FFN 权重矩阵（拼接 `QKV` 按 `Q/K/V` 分块独立正交化）；
-   - **`AdamW` 组（强制 `wd = 0.0`）**：其余全部参数，含输入 Embedding、连续投影、`cond.fc1`、`cond_gb`、`RMSNorm`、偏置、`rel_bias` 以及**包括 Actor 动作读出头 `ftt.readout.{tile,global}.*` 在内的全部读出头**（彻底杜绝低频稀疏动作行的 Newton-Schulz 过冲与低温 QRE 尖锐防守 logit 压缩）；
-   - **双组独立裁剪**：在全部训练模式（含 `JointSl`）下，Actor 参数与非 Actor 参数永远各自独立计算 L2 梯度范数并分别裁剪至 `max_grad_norm = 1.0`。
+1. **禁用 `TF32` 的 `FP32` 正交化**：C++ 引擎初始化时关闭 cuBLAS/cuDNN `TF32`（显式 `BF16` 前向仍走 Tensor Core）。`step_v2_muon_adamw` 在 `FP32` 下执行 5 步 Newton-Schulz 正交化（系数 `(3.4445, -4.7750, 2.0315)`，Nesterov 动量 `0.95`），并使用 `match_rms_adamw` 缩放 $\sqrt{\max(\text{rows}, \text{cols}) / 19}$。
+2. **参数分组**：
+   - **`Muon` 组（`muon_wd = 0.01`）**：仅包含 Actor 6 层 `ftt.blocks.{0..5}.*` 内部 `72` 个二维权重矩阵和 `Q_oracle` 6 层 `ftt.q_oracle.blocks.{0..5}.*` 内部 `36` 个二维权重矩阵（融合 `QKV` 按 `Q/K/V` 分块独立正交化）。
+   - **`AdamW` 组（`wd = 0.0`）**：其余全部参数，包括嵌入、一维归一化、偏置、`rel_bias`、`ftt.cond.*`、`ftt.critic_cond.*`、`ftt.q_oracle.cond.*` 与全部读出头。
+   - **独立裁剪**：Actor 与非 Actor 参数永远分别计算 L2 梯度范数并裁剪至 `1.0`。
 
 ---
 
-## 2. Stage 1：离线凤凰牌谱序列 SL (`train-v2-sl`)
+## 2. Stage 1：离线序列预训练 (`train-v2-sl`)
 
-- **全桌 `[4_rel, 4_rank]` 终局靶值与容量感知 `V2OracleObs`**：重放 `.jv2shard` 时对 `rel in 0..P` 取 `target_g16[rel] = term_v_all[(hero + rel) % P]`（三麻 `rel = 3` 恒为 `0`），按 `P` 席位共享 DP 编码并按 $S_3 / S_2$ 增广 `72` 通道 `V2OracleObs`，固定实战温度 `alpha = 0.003`（`rc[14] = 0.0`）。
-- **跨硬件同构大步（`96` 席位小局/步）与全局分母归一**：双 `RTX 5090` 采用 `--cuda-devices 0,1 --microbatch-kyokus 16 --grad-accum-per-gpu 3`，单卡 `RTX 3090 Ti` 采用 `--cuda-devices 0 --microbatch-kyokus 8 --grad-accum-per-gpu 12`；微批梯度与验证集损失统一除以大步预统计全局分母 $(W_{\text{active}}, N_{\text{valid}}, B_{\text{table\_samples}})$。
-- **冷启动去偏 EMA**：`max_steps = 36,000`，`warmup_steps = 1,000`，余弦退火 `1.5e-3 -> 5.0e-5`；每步调用独立 `janri_torch_v2_update_ema`，从零初始化时有效衰减采用 $\min\bigl(\text{target\_decay},\, \frac{1 + 9\cdot\text{step}}{10 + 9\cdot\text{step}}\bigr)$（避免第 `0` 步吞入随机初始化权重；`--init-weights` 热启动直接取 `target_decay`；前 `75%` 步目标 `0.9992`，后 `25%` 现代高分凤凰 `70/30` 退火期目标 `0.9998`）。
+- 重放 `.jv2shard` 时对活跃席位生成 `[4_rel, 5]` 终局靶值（前 4 列纯顺位概率残差，第 5 列终局素点差）和 `72` 通道 `V2OracleObs`，固定 $\alpha = 0.003$，开启 $S_3$（三麻 $S_2$）花色置换增广。
+- 全局分母 `(W_active, N_valid, B_tbl)` 跨微批累加对齐；冷启动 `EMA` 衰减取 $\min(\text{decay}, (1 + 9\cdot\text{step})/(10 + 9\cdot\text{step}))$，热启动直接取 `decay`。最后 `25%` 步数按 `70:30` 从互斥精英池抽取 `2019+` 且 $\hat{\mu}_p \ge +1.0\text{pt}$ 的现代高水平子集。
 
 ---
 
-## 3. Stage 2：紧凑整半庄、双重稳健同时鸣牌 `Q-boosting` 与 `FTT` Appendix C 闭环
+## 3. Stage 2：全动作双重鲁棒 `VRPO` (`train-v2-vrpo`)
 
-### 3.1 紧凑整半庄驻留、首巡 `0` 帧闲家护栏与零滞后清池
-1. **紧凑整半庄 (`V2CompactHanchanReplay`, `~6 KB`/场)**：自博弈轨迹与 `critic_replay_buf`（`8,192` 场仅 `~50 MB`）统一保存整半庄紧凑重放记录（每半庄开局仅采样 1 次整桌共享 `table_alpha`），完整保留每一个已发生桌小局 `0..M`（含首巡天和/九种流局/首巡荣和的 `0` 帧闲家，保证跨局计分板 $S_{m+1}$ 对齐且全桌 $P$ 个活跃席位计分板样本完整喂给解耦 `table_batch_size = B_tbl` 的 `TableValueHead`），仅在送入序列张量时过滤 `seat_frame_count > 0`。
-2. **严格零滞后与即时清池**：分布式握手升级至 `DISTRIBUTED_PROTOCOL_VERSION = 2`，强制 `allow_rollover_overshoot = false`；每轮 Step 0 采样一结束立即排空本地与远程 Worker 环形池并调用 `v2_pool_clear()`（同步清空多卡 `replicas` 环形池）。
+### 3.1 整半庄回溯与非学习者席位隔离 (`lambda_kyoku = 1.0, gae_lambda = 0.99`)
+每半庄按小局 $m = M - 1 \dots 0$ 逆序回溯（终局 $G_{\text{after}} = \text{terminal\_v5\_all}$；跨局取 `lambda_kyoku = 1.0` 直接传回下一局开局价值）。在小局内同步 `table_tick` 上，仅将满足 `is_learner[s]` 的活跃决策席位纳入集合 $M_k$（混桌历史对手自动视作环境转移）：
+- **$M_k = \varnothing$**：$G_{\text{before}} = \gamma G_{\text{after}}$；
+- **$|M_k| = 1$（单学习者 `Retrace(λ)`）**：$c_k = \exp(\mathrm{clamp}(\delta\ell_{k,j}, -20, 0))$，$Y_{k,j} = G_{\text{after}}$，$G_{\text{before}} = \gamma(\bar{V}_k^{(j)} + \lambda c_k(G_{\text{after}} - Q_{k,\text{exec}}^{(j)}))$；
+- **$|M_k| \ge 2$（多人同巡鸣牌双重稳健反事实修正）**：单席位目标 $Y_{k,j}$ 保留留一法重要性比率 $\tilde{\rho}_{k,-j} \le \bar{\rho} = 4.0$，回传 `g_before` 的迹权重截断在 $\rho_{\text{trace}} \le 1.0$。
 
-### 3.2 固定 $\lambda_{\text{kyoku}} = 0.25$ 跨局自举与同步 `table_tick` 双重稳健全桌 `Q-boosting`
-对半庄小局 $m = M-1 \dots 0$ 逆序回溯：终局 $m = M - 1$ 取 $G_{\text{after}} = \text{terminal\_v\_dp\_all}$，非终局取固定 $\lambda_{\text{kyoku}} = 0.25$ 的低方差计分板自举 $G_{\text{after}} = (1 - \lambda_{\text{kyoku}}) V_{\text{table}}(S_{m+1}) + \lambda_{\text{kyoku}} G_{\text{before }(m+1, 0)}$。在小局内同步 `table_tick` $k = K_m - 1 \dots 0$ 上，设非强制活跃决策席位集为 $M_k \subseteq \{0, \dots, P-1\}$，$\Delta_k^{(j)} = Q_{k,\text{exec}}^{(j)} - \bar{V}_k^{(j)}$，$\delta\ell_{k,j} = \log\pi_{\text{eval}, j}(a_{k,j}) - \log\pi_{\text{beh}, j}(a_{k,j})$：
-- **被动帧 ($M_k = \varnothing$)**：$G_{\text{before } k} = G_{\text{after}}$，优势为 `0.0`；
-- **单人决策帧 ($|M_k| = 1, M_k = \{j\}$，对数安全 `Retrace(λ)`)**：$c_k = \exp(\mathrm{clamp}(\delta\ell_{k,j}, -20.0, 0.0))$，$Y_{k,j} = G_{\text{after}}$，$G_{\text{before } k} = \gamma\bigl(\bar{V}_k^{(j)} + \lambda c_k(G_{\text{after}} - Q_{k,\text{exec}}^{(j)})\bigr)$；
-- **多人同时鸣牌帧 ($|M_k| \ge 2$，双重稳健反事实修正，上界 $\bar{\rho} = 4.0$)**：
-  $$Y_{k,j} = Q_{k,\text{exec}}^{(j)} + \tilde{\rho}_{k,-j}\!\left(G_{\text{after}} - Q_{k,\text{exec}}^{(j)} - \sum_{j' \in M_k,\, j' \neq j} \Delta_k^{(j')}\right), \qquad G_{\text{before } k} = \gamma\!\left(\bar{V}_k^{\text{avg}} + \lambda \tilde{\rho}_k \Bigl(G_{\text{after}} - \bar{V}_k^{\text{avg}} - \sum_{j \in M_k} \Delta_k^{(j)}\Bigr)\right)$$
-- **`Mikiri` 物理量纲优势投影**：对每个 $j \in M_k$，将 $\hat{A}_{4,k,j} = Y_{k,j}[\text{abs}=j] - \bar{V}_k^{(j)}[\text{abs}=j]$ 投影至 `Mikiri` 物理回报单位（四麻 $C_{\text{mikiri,4P}} = \frac{9\sqrt{14}}{16}$ 对应 `1 unit = 40.0 pt_7d`；三麻 $C_{\text{mikiri,3P}} = \frac{12\sqrt{14}}{19}$）：
-  $$\hat{A}_{k,j} = C_{\text{mikiri}}(P) \cdot \frac{\langle w,\, \hat{A}_{4,k,j}\rangle}{\mathrm{rms}_P(w)}$$
+标量优势经 `V2RewardCond` 含协方差总尺度 $\mathrm{rms}_{\text{total}}(w, \kappa, P)$ 投影到 `Mikiri` 单位：
 
-### 3.3 每轮先 Actor 后 Critic 闭环与 `FTT` Eq. (C.3) 退火
-1. **Step 1（先更 Actor，`ActorOnly`）**：在更新前旧 `Q_oracle` 与 $\pi_{\text{old}}$ 下一次性计算全轮无偏优势，在当轮全部活跃帧上用 `N - 1` 无偏样本标准差计算全局 $(\mu_{\text{epoch}}, \sigma_{\text{epoch}})$ 标准化为 $\widetilde{A}_t$（**严禁做 `[-4, 4]` 截断**，完整保留倍满放铳重尾负优势与精确 QRE 不动点），跨 `224` 场全局随机打乱切成 `16` 个大步跑 `1` 个 Actor epoch，最小化：
-   $$\mathcal{L}_{\text{actor}} = \frac{1}{W_{\text{active}}} \sum_{t \in \text{active}} \left[ -\min\bigl(\rho_t c_t,\, \mathrm{clip}(\rho_t, 1-\varepsilon, 1+\varepsilon)c_t\bigr) + \frac{\alpha_t}{\sigma_{\text{epoch}}}\,\mathrm{kl\_unif}_t \right], \quad c_t = \mathrm{detach}(\widetilde{A}_t - \kappa\log\rho_t)$$
-2. **Step 2（后更 Critic，2 遍 × `16` 大步）**：第 1 遍在当轮 `224` 场新轨迹上跑 `CriticWithPubAux`；第 2 遍从 `8,192` 场回放池均匀抽样 `224` 场历史半庄跑 `CriticOnlyNoAux`（完全跳过 6 层 Actor 前向），两遍均在最新 $\pi_{\text{new}}$ 下重算离策略靶值并以最新 $\pi_{\text{new}}$ 做 `Q_oracle` Dueling 中心化。
-3. **Step 3（每轮 1 次固定 EMA 与 `FTT` Eq. (C.3) 退火）**：Stage B 预热期（`12` 轮）跳过 Step 1 并调 `update_ema(0.990, include_actor = false)`；Stage C 按 $i = \max(1, \text{epoch} - \text{warmup})$ 执行 $f(i) = \min(1, T_{\text{stable}}/i)$、$\eta_{\text{actor}}(i) = \eta_{\text{actor},0} f(i)$、$\eta_{\text{critic}}(i) = \eta_{\text{critic},0}\sqrt{f(i)}$、$\varepsilon(i) = \varepsilon_0 f(i)$，每轮结束调 1 次 `update_ema(..., include_actor = true)`（$i \le T_{\text{stable}}$ 用 `0.990`，$i > T_{\text{stable}}$ 用 `0.997` 并导出 `tail_epoch_*.safetensors` 供 `janri soup` 融合）。
+$$
+\hat{A}_{\text{mikiri}}(v_5; w, \kappa, P) = C_{\text{mikiri}}(P) \cdot \frac{\sum_{r=0}^{P-1} w_r v_5[r] + \kappa v_5[4]}{\mathrm{rms}_{\text{total}}(w, \kappa, P)}
+$$
+
+### 3.2 三个价值头的加权 L2 损失 (`w_score = 0.25`)
+对误差 $E = \hat{Y} - G$ 使用每席位同尺度的无偏加权 L2：
+- **`TableValueHead`**：$\frac{1}{2 B_{\text{tbl}}}\sum\bigl(\sum_{r<P} E_r^2 + 0.25\,E_4^2\bigr)$；
+- **`pub_value`**：顺位列仅监督本家 `rel = 0`，素点列联合监督全部活跃席位 `0..P` 的席位中心化输出（保留 `t_valid = 1` 全帧，不屏蔽被动截胡帧）：
+  $$\mathcal{L}_{\text{pub}} = \frac{1}{N_{\text{pub}}}\sum t_{\text{valid}}\cdot \frac{1}{2}\Bigl(\sum_{r<P} E_{0,r}^2 + \frac{0.25}{P}\sum_{s<P} E_{s,4}^2\Bigr)$$
+- **`Q_oracle`**：`q_mse` 监督执行动作 $Q_\theta(s, a_t)$；`v_mse` 仅在强制单动作帧（`|A_legal| == 1`）监督 $V_{\text{head}}(s)$，避免回放期行为策略偏置。
+
+### 3.3 Pearson $\chi^2$ 公开信任域门控的全 `684` 动作双重鲁棒梯度
+Step 1 导出本家全合法动作优势 $A_Q^{\text{scalar}}(s_t, a)$（以策略期望 $\bar{V}_{\pi_{\text{old}}}$ 中心化）与 `old_probs` $\pi_{\text{old}}(\cdot \mid o_t)$，计算残差 $R_t = \hat{A}_{\text{mikiri}}(Y_t[0] - Q_\theta(s_t, a_t)[0])$（不减全局均值）和总优势 $A_t^{\text{total}} = A_Q^{\text{scalar}}(s_t, a_t) + R_t$，用全轮活跃帧无偏标准差 $\sigma_{\text{epoch}}$ 归一化得 $\tilde{A}_Q$ 与 $\tilde{R}_t$。
+
+在 4 个 `ActorOnly` 宏步中，对活跃帧定义仅依赖公开观测 $o_t$ 的 Pearson $\chi^2$ 门控：
+
+$$
+g_{\text{tr}}(o_t) = \mathbb{I}\!\left[\sum_{a \in A_{\text{legal}}(o_t)} \frac{\bigl(\pi_\theta(a \mid o_t) - \pi_{\text{old}}(a \mid o_t)\bigr)^2}{\max\bigl(\pi_{\text{old}}(a \mid o_t),\, 10^{-8}\bigr)} \le 0.015\right]
+$$
+
+- **域内（$g_{\text{tr}}(o_t) = 1$）**：
+  $$\ell_t(\theta) = -\sum_{a \in A_{\text{legal}}(o_t)} \pi_\theta(a \mid o_t)\,\tilde{A}_Q(s_t, a) - \exp\!\bigl(\mathrm{clamp}(\ln\pi_\theta(a_t) - \ln\pi_{\text{old}}(a_t), -20, 8)\bigr)\cdot \text{beh\_corr}_t \cdot \tilde{R}_t + \frac{\alpha_{\text{reg}}}{\sigma_{\text{epoch}}}\,\mathrm{KL}\!\bigl(\pi_\theta \,\|\, \mathrm{Unif}(A_{\text{legal}})\bigr)$$
+  门控仅依赖 $o_t$，且对 $a_t \sim \pi_{\text{old}}$ 取期望时两项中的 $Q_\theta(s_t, a)$ 精确抵消，不引入对手暗手泄漏。
+- **域外（$g_{\text{tr}}(o_t) = 0$）**：切换为平滑回拉项 $-0.25 \sum_{a \in A_{\text{legal}}(o_t)} \pi_{\text{old}}(a \mid o_t)\ln\pi_\theta(a \mid o_t)$，避免推向均匀分布引起熵膨胀。
+
+### 3.4 训练日程、PFSP 联赛池与退火
+1. **Stage B（默认 `48` 轮）**：冻结 Actor，全桌 4v0 预热 `Q_oracle`、`ftt.critic_cond`、`pub_value` 与 `TableValueHead`；末轮调用 `v2_update_ema(0.0, false)` 将预热权重同步至 `ema_params` 并归档 `stage_b_warmed_v3.safetensors`。
+2. **Stage C（`80%` 同策略 + `20%` V2 历史快照池）**：`games_per_epoch = 128`、`actor_macro_steps = 4`、`critic_macro_steps = 16`、`critic_replay_games = 1024`。前 `12` 轮对 `actor_lr` 做 `0.1 -> 1.0` 线性预热。Step 2 先从旧回放池抽样再压入当轮新局，`aux_loss` 仅统计 `CriticWithPubAux` 步。
+3. **退火与 EMA**：全程固定输入观测温度 $\alpha_{\text{obs}} = 0.003$。记 `i = max(1, epoch - warmup)`，当 `i > T_stable` 时按 $f(i) = \min(1, T_{\text{stable}}/i)$ 缩放学习率（Actor $\propto f(i)$，Critic $\propto \sqrt{f(i)}$），并将损失正则系数按 $\alpha_{\text{reg}}(i) = \max(0.0012, 0.003\sqrt{T_{\text{stable}}/i})$ 平滑降温；每轮结束更新 1 次 EMA（高原期 `0.996`，退火尾段 `0.9985`），并周期性保存 `tail_epoch_*.safetensors` 供 `janri soup` 融合。

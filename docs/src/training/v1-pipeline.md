@@ -5,7 +5,7 @@
 1. **分片与解析顺位平滑（`make-shards` / `shard.rs`）**：按牌谱年份编年切分训练/验证集，校验合法动作掩码，并预计算 Plackett-Luce 全局顺位平滑目标（`GRP`）；
 2. **基础监督学习（`train-v1-sl` / `v1_sl.rs`）**：使用流式混洗采样器与 $S_3$ 6 倍花色置换增广联合训练策略、零和价值与 `AuxHiddenHead`；
 3. **离线最大后验策略优化（`train-v1-mpo` / `v1_mpo.rs`）**：通过策略中心化与经验贝叶斯向零收缩（`lambda_shrink = 4e-4`）校准优势头 `AdvHead`，并以指数倾斜（`beta_mpo = 4.0`）更新策略头，输出 `janri_v1_offline.safetensors`；
-4. **在线滚动锚点 `KL-PPO`（`train-v1-ppo` / `v1_ppo.rs`）**：运行四人同桌自博弈，结合逐层学习率衰减 `LLRD(0.88)`、4 座复式门控滚动 KL 锚点与离线考官保底抽样，输出 `janri_v1_ppo.safetensors`（同时可作为 `Janri v2` 在线序列蒸馏预热的 Teacher 与跨代复式评测基准）。
+4. **在线滚动锚点 `KL-PPO`（`train-v1-ppo` / `v1_ppo.rs`）**：运行四人同桌自博弈，结合逐层学习率衰减 `LLRD(0.88)`、4 座复式门控滚动 KL 锚点与离线考官保底抽样，输出 `janri_v1_ppo.safetensors`（同时用作跨代复式评测基准）。
 
 ---
 

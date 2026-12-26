@@ -10,7 +10,7 @@
 | :--- | :--- | :--- | :--- |
 | **`pure-cpu` 模式** | `riichi.dev` 在线排位守护进程、本地 `mjai` 单桌对局、单局牌谱复盘（`janri review`）、无显卡容器部署 | 支持 x86_64（建议 AVX2）或 ARM64（Apple Silicon / Graviton）的双核及以上 CPU；内存 `>= 512 MB` | 无外部动态库依赖（无需安装 CUDA 或 `libtorch`） |
 | **`libtorch` (CPU) 模式** | 多线程批量牌谱复盘、无显卡机器上的中等规模复式评测 | 8 核及以上 CPU；内存 `>= 4 GB` | 需链接 C++20 `libtorch`（CPU 版） |
-| **`libtorch` (CUDA) 模式** | 4 座对称复式评测（`janri eval-duplicate`）、`Janri v1` 监督/MPO/KL-PPO 训练、`Janri v2` 在线序列蒸馏与 `Soft-VRPO + Muon` 训练 | 8~32 核 CPU（驱动 `Rayon` 并行状态机）；内存 `>= 32 GB` | 支持 `BF16` 的 NVIDIA Ampere / Ada / Blackwell / Hopper GPU（如 RTX 3090 Ti / RTX 4090 / RTX 5090 / A100，建议显存 `>= 24 GB`） |
+| **`libtorch` (CUDA) 模式** | 对称复式评测（`janri eval-duplicate`）、`Janri v1` 监督/MPO/KL-PPO 训练、`Janri v2` 序列预训练与全动作 `VRPO + Muon` 训练 | 8~32 核 CPU（驱动 `Rayon` 并行状态机）；内存 `>= 32 GB` | 支持 `BF16` 的 NVIDIA Ampere / Ada / Blackwell / Hopper GPU（如 RTX 3090 Ti / RTX 4090 / RTX 5090 / A100，建议显存 `>= 24 GB`） |
 
 支持的操作系统：
 - **Linux**：Ubuntu 22.04 / 24.04 LTS、Debian 12+、Arch Linux、Rocky Linux 9+。
@@ -66,14 +66,14 @@ Janri/
 └── models/
     ├── janri_v1_offline.safetensors   # [v1 · 已发布] 离线监督 + MPO 基座权重 (21.71M, Tenhou)
     ├── janri_v1_ppo.safetensors       # [v1 · 已发布] 在线 KL-PPO 强化权重 (21.71M, Tenhou)
-    ├── janri_v2_ftt.safetensors       # [v2 · 训练中] FTT + 全桌 VRPO 单检查点权重 (48.15M)
-    └── janri_v2_soup.safetensors      # [v2 · 训练中] 退火尾段 EMA(0.997) Greedy Model Soup 权重 (48.15M)
+    ├── janri_v2_ftt.safetensors       # [v2 · 训练中] FTT + 全动作 VRPO 单检查点权重 (48.17M)
+    └── janri_v2_soup.safetensors      # [v2 · 训练中] 退火尾段 EMA(0.9985) Greedy Model Soup 权重 (48.17M)
 ```
 
 > **代际使用说明**：在 `v2` 长程自博弈训练完成并正式发布权重前，所有推理命令（`bot`、`riichi-dev`、`review`、`eval-duplicate`）均可直接指定 `--weights models/janri_v1_ppo.safetensors`（或设置环境变量 `JANRI_WEIGHTS=models/janri_v1_ppo.safetensors`）运行。
 
 ### 训练期 `Q_oracle` 参数自动剥离
-在 `Janri v2` 训练阶段，完整检查点（`69,839,253` 参数，`310` 个张量，`FP32` 约 `266.4 MiB`、`BF16` 约 `133.2 MiB`）包含仅训练期使用的独立 6 层防牌山剧透全桌 Dueling 动作价值网络 `ftt.q_oracle.*`（`113` 个张量共 `21,684,708` 参数，占 `31.05%`）。当训练收官导出部署权重或运行 `janri soup` 时，默认自动零残留剥离 `ftt.q_oracle.*` 分支，输出 `48,154,545` 参数（`197` 个张量，`FP32` 约 `183.7 MiB`、`BF16` 约 `91.9 MiB`）的纯公开推理权重。
+在 `Janri v2` 训练阶段，完整检查点（`69,914,616` 参数，`311` 个张量，`FP32` 约 `266.7 MiB`）包含仅训练期使用的独立 6 层防牌山剧透 `Q_oracle` 网络 `ftt.q_oracle.*`（`113` 个张量，`21,746,821` 参数，占 `31.1%`）。导出部署权重或运行 `janri soup` 时，默认剥离 `ftt.q_oracle.*`（保留 `ftt.critic_cond.*` 供公开价值头与 `TableValueHead` 使用），输出 `48,167,795` 参数（`198` 个张量，`FP32` 约 `183.7 MiB`、`BF16` 约 `98.0 MiB`）的推理权重。
 
 ---
 

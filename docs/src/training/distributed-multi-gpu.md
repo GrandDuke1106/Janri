@@ -38,7 +38,7 @@ flowchart LR
         REPLAY["多核 CPU 确定性高速重放
             还原整小局 V2EntityObs + OracleHandsView"]
         GRAD["no_grad 预计算 π_old & Q_oracle
-            Soft-VRPO 回溯 + Muon/AdamW 反向更新"]
+            DR-VRPO 回溯 + Muon/AdamW 反向更新"]
         COORD --> REPLAY --> GRAD
     end
 
@@ -59,9 +59,9 @@ flowchart LR
 1. **零张量紧凑轨迹回传协议（`< 12 KB/半庄`，实测 `< 2 KB/半庄`）**：
    - 在 `Janri v2` 中，采样 Worker 在本地 GPU 上维护有状态 `RingHistory` 池执行单步（`T = 1`）批量增量前向打牌；
    - **跨网回传严禁传输展开后的帧观测张量**：每打完一场半庄，Worker 仅回传经过压缩的 `CompactV2SelfPlayGame`（包含确定性牌山种子、规则集配置、各小局四席位采样的温度 `alpha`、已执行 `u16` 原子动作 ID 流与采样期 `old_log_prob`）；
-   - 主节点收到紧凑包后，仅在主机内存中驻留 `~6 KB/半庄` 的紧凑整半庄重放记录 `V2CompactHanchanReplay`（不预先在内存中铺开全部 `FP32` 观测张量，`8,192` 场持久化跨轮 Critic 回放池 `critic_replay.bin` 仅占用 `~50 MB` 内存），并在优化阶段由多核 `Rayon` CPU 流式微批确定性重放还原 `V2EntityObs` 与容量感知防剧透 `V2OracleObs`（双端逐位一致性由单测严格验证）。
-2. **`BF16` 高低字节平面 `XOR` 无损增量权重同步**：
-   - 首次连接下发完整压缩权重后，后续轮次协调器将相邻轮次 `BF16` 权重按位 `XOR` 拆分为高/低字节平面再经 `flate2` 压缩传输（`48.15M` 参数的 `Janri v2` 每轮增量包仅约 **`2.3 MiB`**），Worker 解压后执行 `SHA-256` 校验确保逐比特一致；历史 PFSP 联盟快照自动落盘缓存于 `--cache-dir`。
+   - 主节点收到紧凑包后，仅在主机内存中驻留整半庄重放记录 `V2CompactHanchanReplay`（`1,024` 场持久化回放池 `critic_replay.bin`，魔数 `JV2CRPL2`），在优化阶段由 `Rayon` 后台线程双缓冲流式重放还原 `V2EntityObs` 与 `V2OracleObs`。
+2. **`BF16` 高低字节平面 `XOR` 增量权重同步**：
+   - 首次连接下发完整压缩权重后，后续轮次协调器将相邻轮次 `BF16` 权重按位 `XOR` 拆分为高/低字节平面再经 `flate2` 压缩传输（`48.17M` 参数的 `Janri v2` 每轮增量包约 `2.3 MiB`），Worker 解压后执行 `SHA-256` 校验；协议版本锁为 `DISTRIBUTED_PROTOCOL_VERSION = 3`，收到 `Reject` 或 `HTTP 401` 时 Worker 直接报错退出，不进入重连循环。
 3. **按活跃席位按需分配与 `v2_pool_clear()` 动态显存回收**：
    - `V2MultiEngineRingPool` 仅按每个模型实际控制的活跃席位数以 `32` 槽为粒度分配 `RingHistory` KV 缓存；
    - 当上一轮旧学习者模型或轮换出活跃分群的 PFSP 快照在途牌桌归零时，自动调用 `v2_pool_clear()` 立即释放其 GPU `RingPool` 缓存，使长程数千轮训练中的 Worker 显存保持平稳（建议 `24GB` 显卡设 `--num-envs 24~32`，`32GB` 显卡设 `--num-envs 64~80`）。
@@ -79,12 +79,11 @@ export JANRI_WORKER_TOKEN="replace_with_your_secret_token"
 # 1. 主节点：运行 train-v2-vrpo 并监听 10100 协调端口（支持 --cuda-devices 0,1 双卡梯度累加或 --cuda-device 0 单卡）
 ./target/release/janri train-v2-vrpo \
   --init-weights checkpoints/v2_sl/v2_sl_best.safetensors \
-  --distill-epochs 0 \
   --resume \
   --save-dir checkpoints/v2_vrpo \
   --worker-listen 0.0.0.0:10100 \
   --worker-sync-every 1 \
-  --cuda --cuda-devices 0,1 --microbatch-kyokus 14 --bf16 \
+  --cuda --cuda-devices 0,1 --microbatch-kyokus 16 --bf16 \
   --output models/janri_v2_ftt.safetensors
 
 # 2. 主节点同机 GPU 1（32GB 显卡示例）：连接本地回环地址参与采样
