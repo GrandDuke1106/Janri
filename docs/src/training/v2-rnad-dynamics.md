@@ -1,6 +1,6 @@
 # `Janri v2` 序列预训练、全动作双重鲁棒 `VRPO` 与 `Muon` 优化
 
-`Janri v2`（`v2_arch_version = 3`）采用两阶段训练：**Stage 1 离线凤凰牌谱序列监督预训练 (`train-v2-sl`)** $\to$ **Stage 2 多赛制全动作双重鲁棒 `VRPO` 自博弈强化学习 (`train-v2-vrpo`)**。
+`Janri v2`（`v2_arch_version = 3`）的标准管线为两阶段训练：**Stage 1 离线凤凰牌谱序列监督预训练 (`train-v2-sl`)** $\to$ **Stage 2 多赛制全动作双重鲁棒 `VRPO` 自博弈强化学习 (`train-v2-vrpo`)**。Stage 1 属于可选热启动：在 `train-v2-vrpo` 中省略 `--init-weights` 并传入 `--warmup-critic-epochs 0`，即可由 `JanriWeights::init` 随机初始化 `v2_arch_version = 3` 权重，直接在不依赖人类牌谱的条件下从零开始纯自对弈训练。
 
 ```mermaid
 flowchart LR
@@ -60,10 +60,10 @@ flowchart LR
 - **$|M_k| = 1$（单学习者 `Retrace(λ)`）**：$c_k = \exp(\mathrm{clamp}(\delta\ell_{k,j}, -20, 0))$，$Y_{k,j} = G_{\text{after}}$，$G_{\text{before}} = \gamma(\bar{V}_k^{(j)} + \lambda c_k(G_{\text{after}} - Q_{k,\text{exec}}^{(j)}))$；
 - **$|M_k| \ge 2$（多人同巡鸣牌双重稳健反事实修正）**：单席位目标 $Y_{k,j}$ 保留留一法重要性比率 $\tilde{\rho}_{k,-j} \le \bar{\rho} = 4.0$，回传 `g_before` 的迹权重截断在 $\rho_{\text{trace}} \le 1.0$。
 
-标量优势经 `V2RewardCond` 含协方差总尺度 $\mathrm{rms}_{\text{total}}(w, \kappa, P)$ 投影到 `Mikiri` 单位：
+标量优势经 `V2RewardCond` 含协方差总尺度 $\mathrm{rms}_{\text{total}}(w, \kappa, P)$ 投影到物理回报尺度（四麻 $C_{\text{scale}}(4) = \frac{9\sqrt{14}}{16} \approx 2.1047$，`1.0` 单位对应天凤七段 `40 pt`；三麻 $C_{\text{scale}}(3) = \frac{12\sqrt{14}}{19} \approx 2.3628$）：
 
 $$
-\hat{A}_{\text{mikiri}}(v_5; w, \kappa, P) = C_{\text{mikiri}}(P) \cdot \frac{\sum_{r=0}^{P-1} w_r v_5[r] + \kappa v_5[4]}{\mathrm{rms}_{\text{total}}(w, \kappa, P)}
+\hat{A}_{\text{phys}}(v_5; w, \kappa, P) = C_{\text{scale}}(P) \cdot \frac{\sum_{r=0}^{P-1} w_r v_5[r] + \kappa v_5[4]}{\mathrm{rms}_{\text{total}}(w, \kappa, P)}
 $$
 
 ### 3.2 三个价值头的加权 L2 损失 (`w_score = 0.25`)
@@ -74,7 +74,7 @@ $$
 - **`Q_oracle`**：`q_mse` 监督执行动作 $Q_\theta(s, a_t)$；`v_mse` 仅在强制单动作帧（`|A_legal| == 1`）监督 $V_{\text{head}}(s)$，避免回放期行为策略偏置。
 
 ### 3.3 Pearson $\chi^2$ 公开信任域门控的全 `684` 动作双重鲁棒梯度
-Step 1 导出本家全合法动作优势 $A_Q^{\text{scalar}}(s_t, a)$（以策略期望 $\bar{V}_{\pi_{\text{old}}}$ 中心化）与 `old_probs` $\pi_{\text{old}}(\cdot \mid o_t)$，计算残差 $R_t = \hat{A}_{\text{mikiri}}(Y_t[0] - Q_\theta(s_t, a_t)[0])$（不减全局均值）和总优势 $A_t^{\text{total}} = A_Q^{\text{scalar}}(s_t, a_t) + R_t$，用全轮活跃帧无偏标准差 $\sigma_{\text{epoch}}$ 归一化得 $\tilde{A}_Q$ 与 $\tilde{R}_t$。
+Step 1 导出本家全合法动作优势 $A_Q^{\text{scalar}}(s_t, a)$（以策略期望 $\bar{V}_{\pi_{\text{old}}}$ 中心化）与 `old_probs` $\pi_{\text{old}}(\cdot \mid o_t)$，计算残差 $R_t = \hat{A}_{\text{phys}}(Y_t[0] - Q_\theta(s_t, a_t)[0])$（不减全局均值）和总优势 $A_t^{\text{total}} = A_Q^{\text{scalar}}(s_t, a_t) + R_t$，用全轮活跃帧无偏标准差 $\sigma_{\text{epoch}}$ 归一化得 $\tilde{A}_Q$ 与 $\tilde{R}_t$。
 
 在 4 个 `ActorOnly` 宏步中，对活跃帧定义仅依赖公开观测 $o_t$ 的 Pearson $\chi^2$ 门控：
 
@@ -88,6 +88,6 @@ $$
 - **域外（$g_{\text{tr}}(o_t) = 0$）**：切换为平滑回拉项 $-0.25 \sum_{a \in A_{\text{legal}}(o_t)} \pi_{\text{old}}(a \mid o_t)\ln\pi_\theta(a \mid o_t)$，避免推向均匀分布引起熵膨胀。
 
 ### 3.4 训练日程、PFSP 联赛池与退火
-1. **Stage B（默认 `48` 轮）**：冻结 Actor，全桌 4v0 预热 `Q_oracle`、`ftt.critic_cond`、`pub_value` 与 `TableValueHead`；末轮调用 `v2_update_ema(0.0, false)` 将预热权重同步至 `ema_params` 并归档 `stage_b_warmed_v3.safetensors`。
+1. **Stage B（牌谱热启动默认 `48` 轮；从零直训传 `0`）**：冻结 Actor，全桌 4v0 预热 `Q_oracle`、`ftt.critic_cond`、`pub_value` 与 `TableValueHead`；末轮调用 `v2_update_ema(0.0, false)` 将预热权重同步至 `ema_params` 并归档 `stage_b_warmed_v3.safetensors`。若省略 `--init-weights` 从零开始纯自对弈，需将 `--warmup-critic-epochs` 设为 `0`，让 Actor 与 `Q_oracle` 从第 1 轮起同步演化。
 2. **Stage C（`80%` 同策略 + `20%` V2 历史快照池）**：`games_per_epoch = 128`、`actor_macro_steps = 4`、`critic_macro_steps = 16`、`critic_replay_games = 1024`。前 `12` 轮对 `actor_lr` 做 `0.1 -> 1.0` 线性预热。Step 2 先从旧回放池抽样再压入当轮新局，`aux_loss` 仅统计 `CriticWithPubAux` 步。
 3. **退火与 EMA**：全程固定输入观测温度 $\alpha_{\text{obs}} = 0.003$。记 `i = max(1, epoch - warmup)`，当 `i > T_stable` 时按 $f(i) = \min(1, T_{\text{stable}}/i)$ 缩放学习率（Actor $\propto f(i)$，Critic $\propto \sqrt{f(i)}$），并将损失正则系数按 $\alpha_{\text{reg}}(i) = \max(0.0012, 0.003\sqrt{T_{\text{stable}}/i})$ 平滑降温；每轮结束更新 1 次 EMA（高原期 `0.996`，退火尾段 `0.9985`），并周期性保存 `tail_epoch_*.safetensors` 供 `janri soup` 融合。

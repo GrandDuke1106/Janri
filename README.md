@@ -20,7 +20,7 @@
     - **四麻 / 三麻同构 (`num_players = 4 | 3`)**：三麻（`108` 张牌，去除 `2m..8m`）复用同样的 `K = 39` 实体与 `684` 维动作形状，在空间注意力中屏蔽 `2m..8m` 和哑席位实体 `37`；花色增广收缩为筒/索 $S_2$ 置换，支持 `--sanma --init-weights` 从四麻权重迁移初始化。
     - **`K = 39` 实体特征 (`cells [39, 76]` + `cont [39, 24]`)**：包括 `16` 类扣除公开死牌容量的役种距离 DP、`15` 档有符号逆转番符表、跨筋/里筋/立直前手切牌距危险度、切牌保底番数档位、负分连续数值、`8` 个静态规则开关，以及 `8` 项同半庄跨小局对手统计画像。
     - **二维 `FTT` 主干与多赛制条件 (`V2RewardCond`)**：`L = 6` 层 6 子层 Field-Time Transformer（`D = 512, FFN = 1536 ReLU²`，部署态 `198` 张量 / `48.17M` 参数），配 `W = 128` 环形 KV 缓存 `RingHistory`（支持零拷贝分支 `probe`）、固定 $\alpha = 0.003$ 温度旋转和 6 维 `(Δw, ||Δw||₁, κ̃)` 条件归一化（Actor 用 `ftt.cond`，`pub_value` 与 `TableValueHead` 用独立的 `ftt.critic_cond`）。全网对万/筒/索满足 $S_3$ 花色置换等变。
-    - **解耦 5 列价值头与全动作双重鲁棒 `VRPO`**：价值头输出 `[4_rel, 5]`（前 `4` 列为纯顺位零和概率残差，第 `5` 列为席位中心化素点差 `(S - S̄)/10000`），任意赛制 `(w, κ)` 由 $U_{w,\kappa}(v_5) = \sum w_r v_5[r] + \kappa v_5[4]$ 合成。训练期使用无 `Wall` 引用的 `V2OracleHandsView` 驱动独立 6 层 `OD = 512` `Q_oracle`（均匀合法均值 Dueling，完整训练态 `311` 张量 / `69.91M` 参数），配合 Pearson $\chi^2 \le 0.015$ 公开信任域门控的全 `684` 动作双重鲁棒 QRE 梯度、整半庄回溯（`lambda_kyoku = 1.0, gae_lambda = 0.99`）、`1,024` 场紧凑回放池（`JV2CRPL2`）、PFSP 历史快照池以及 IEEE `FP32` `Muon + AdamW` 混合优化器。
+    - **解耦 5 列价值头与全动作双重鲁棒 `VRPO`**：价值头输出 `[4_rel, 5]`（前 `4` 列为纯顺位零和概率残差，第 `5` 列为席位中心化素点差 `(S - S̄)/10000`），任意赛制 `(w, κ)` 由 $U_{w,\kappa}(v_5) = \sum w_r v_5[r] + \kappa v_5[4]$ 合成。训练期使用无 `Wall` 引用的 `V2OracleHandsView` 驱动独立 6 层 `OD = 512` `Q_oracle`（均匀合法均值 Dueling，完整训练态 `311` 张量 / `69.91M` 参数），配合 Pearson $\chi^2 \le 0.015$ 公开信任域门控的全 `684` 动作双重鲁棒 QRE 梯度、整半庄回溯（`lambda_kyoku = 1.0, gae_lambda = 0.99`）、`1,024` 场紧凑回放池（`JV2CRPL2`）、PFSP 历史快照池以及 IEEE `FP32` `Muon + AdamW` 混合优化器。支持从 `train-v2-sl` 牌谱预训练热启动，也支持省略 `--init-weights` 从零开始纯自对弈训练。
 - **盲后验搜索 (`janri-search`)、复式 `AIVAT` 评测与多端工具 (`janri-cli`)**
   - 按策略熵、Top-2 概率差、All-Last 分差或见逃条件触发 136 张（四麻）/ 108 张（三麻）牌守恒 Gibbs 世界采样，支持 `v1` 无状态推演与 `v2` `RingHistory::probe` 分支盲推演。
   - `eval-duplicate` 支持四麻 4 座 / 三麻 3 座对称复式牌山评测（含 `v2` 对 `v1` 跨代同桌）与首摸前 13 张配牌轮换 `AIVAT` 控制变量。
@@ -84,7 +84,7 @@ flowchart LR
 | `crates/janri-nn` | `v1` / `v2` 权重读写与双后端计算图：`--features libtorch`（C++20 `BF16` 训练与推理）与 `--features pure-cpu`（纯 Rust 推理） | 可选 `libtorch` 或无 |
 | `crates/janri-search` | 触发门控、136/108 牌守恒 Gibbs 采样、`v1` 公开盲推演与 `v2` `RingHistory::probe` 分支推演 | 无 |
 | `crates/janri-arena` | 多线程自博弈采样、WebSocket 分布式 Worker（协议版本 `3`）、PFSP 历史联盟与对称复式 `AIVAT` 评测 | 随 `janri-nn` feature |
-| `crates/janri-train` | `v1` 管线（`make-shards / train-v1-sl / train-v1-mpo / train-v1-ppo`）；`v2` 管线（`make-v2-shards / train-v2-sl / train-v2-vrpo`）、断点续训与 `janri soup` | `libtorch` |
+| `crates/janri-train` | `v1` 管线（`make-shards / train-v1-sl / train-v1-mpo / train-v1-ppo`）；`v2` 管线（可选 `make-v2-shards / train-v2-sl`，以及支持牌谱热启动或零牌谱从零直训的 `train-v2-vrpo`）、断点续训与 `janri soup` | `libtorch` |
 | `crates/janri-cli` | 命令行入口 `janri`：`bot`、`riichi-dev`、`review`、`board`、`worker`、`verify-logs`、`eval-duplicate`、`train-*`、`soup` | 单二进制 |
 
 ---

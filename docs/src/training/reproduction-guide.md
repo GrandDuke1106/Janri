@@ -1,6 +1,9 @@
 # 端到端训练与复现操作手册
 
-本手册列出从牌谱校验、`Janri v1` 复现到 `Janri v2`（`make-v2-shards -> train-v2-sl -> train-v2-vrpo -> soup`）的完整命令。
+本手册列出三条完整训练路径：
+- **路线 A（牌谱预训练 + 自博弈，四麻/三麻通用）**：`make-v2-shards -> train-v2-sl -> train-v2-vrpo -> soup`（Step 0 + Step 2.1 + Step 2.2 + Step 3）；
+- **路线 B（零牌谱从零开始纯自对弈，四麻/三麻通用）**：不依赖人类牌谱，直接 `train-v2-vrpo --warmup-critic-epochs 0 -> soup`（Step 0 + Step 2.3 + Step 3）；
+- **路线 C（复现 `Janri v1`）**：`make-shards -> train-v1-sl -> train-v1-mpo -> train-v1-ppo`（Step 0 + Step 1）。
 
 > **精度说明**：训练使用 `--cuda --bf16` 开启 `BF16` 矩阵乘（主权重、残差流、`ReLU²` 平方归约与优化器状态保持 `FP32`）。检查点默认存 `FP32` 以便 `EMA` 与模型汤平均；部署导出可用 `--save-bf16 --strip-oracle-critic`。
 
@@ -222,12 +225,42 @@ mkdir -p checkpoints/v2_vrpo models
   --output models/janri_v2_ftt.safetensors
 ```
 
-### 2.3 三人麻将迁移与零先验直训
+### 2.3 路线 B：从零开始纯自对弈训练（无人类牌谱）
 
-- **三麻迁移**：同时传入 `--sanma --init-weights <4P 权重>`，加载器自动调用 `adapt_4p_to_3p_sanma()` 切换到 `num_players = 3` 并初始化 `682: KITA` 槽位；也可先用 `make-v2-shards --sanma` 打包天凤三麻 `00b9` 牌谱跑 `train-v2-sl --sanma`。
-- **零先验直训**：省略 `--init-weights`，传 `--warmup-critic-epochs 0` 并调大 `--t-stable` 与 `--epochs`。
+`train-v2-vrpo` 不强制要求人类牌谱预训练。省略 `--init-weights` 时，训练器调用 `JanriWeights::init` 从零创建一个全新的 `v2_arch_version = 3` 模型（`311` 个张量、`69.91M` 参数；主干与 Actor 读出权重采用 Xavier 随机初始化，`pub_value.fc2`、`table_value.fc3` 与 `cond_gb` 零初始化），完全依赖自对弈终局奖励学习：
 
-### 2.4 断点续训与退火窗口调整
+- 必须显式传入 `--warmup-critic-epochs 0`（CLI 默认值为 `48`），跳过冻结 Actor 的 Critic 预热阶段，让 Actor 与 `Q_oracle` 从第 1 轮起同步演化；
+- 从随机策略起步时建议适当加大每轮对局数与训练总步数（例如 `--games-per-epoch 256`、`--t-stable 3000 --epochs 6000`），多卡或配合 `janri worker` 可进一步提高吞吐；单张 24GB 显卡可保持 `--max-concurrent-tables 128` 以限制 KV 缓存显存；
+- 保留 `--pfsp-ratio 0.20`，使早期策略与历史快照池持续对弈避免循环遗忘；
+- `--eval-anchor` 可省略（默认以 `t = 0` 初始随机权重为复式评测锚点），也可传入已有权重路径作为固定标尺；
+- 若要从零训练三人麻将，直接追加 `--sanma` 即可。
+
+```bash
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+mkdir -p checkpoints/v2_zero models
+
+./target/release/janri train-v2-vrpo \
+  --warmup-critic-epochs 0 \
+  --t-stable 3000 \
+  --epochs 6000 \
+  --games-per-epoch 256 \
+  --max-concurrent-tables 128 \
+  --actor-macro-steps 4 \
+  --critic-macro-steps 16 \
+  --microbatch-kyokus 16 \
+  --pfsp-ratio 0.20 \
+  --checkpoint-interval 20 \
+  --tail-save-interval 50 \
+  --cuda --bf16 \
+  --save-dir checkpoints/v2_zero \
+  --output models/janri_v2_zero.safetensors
+```
+
+### 2.4 三人麻将迁移（四麻权重热启动）
+
+同时传入 `--sanma --init-weights <4P 权重>`，加载器自动调用 `adapt_4p_to_3p_sanma()` 切换到 `num_players = 3` 并初始化 `682: KITA` 槽位；也可先用 `make-v2-shards --sanma` 打包天凤三麻 `00b9` 牌谱跑 `train-v2-sl --sanma`。
+
+### 2.5 断点续训与退火窗口调整
 
 每 `--checkpoint-interval` 轮在 `<save_dir>/resume/` 原子保存 `master.safetensors`、`ema.safetensors`、`optim_exp_avg.safetensors`、`optim_exp_avg_sq.safetensors`、`critic_replay.bin`（魔数 `JV2CRPL2`）、`league/*.safetensors` 与 `resume_state.json`，同时更新 `<save_dir>/latest_ema.safetensors`（`FP32`）和 `latest_deploy_bf16.safetensors`（剥离 `ftt.q_oracle.*`）。
 
