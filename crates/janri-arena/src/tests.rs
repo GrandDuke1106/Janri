@@ -2409,3 +2409,55 @@ fn test_v2_zero_overshoot_ws_reconnect_no_deadlock_and_bf16_pf_readout_parity() 
     let _ = proxy_handle.join();
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn test_v2_multi_engine_ring_pool_presize_and_league_determinism() {
+    let learner_eng = make_tiny_ftt_v2_engine(9601);
+    let snap_a = make_tiny_ftt_v2_engine(9602);
+    let snap_b = make_tiny_ftt_v2_engine(9603);
+
+    let seat_cfg = SeatAssignmentConfig {
+        self_play_seat_prob: 0.60,
+        pfsp_power: 2.0,
+        min_learner_seats: 1,
+        examiner_floor_prob: 0.0,
+        active_cohort_size: 2,
+    };
+    let sp_cfg = V2SelfPlayConfig {
+        num_games: 8,
+        alpha_min: 0.003,
+        alpha_max: 0.003,
+        fixed_alpha: None,
+        temperature: 1.0,
+        ruleset_mix: RulesetMixConfig::v2_multi_ruleset(),
+        base_seed: 20261226,
+        max_concurrent_tables: 4,
+    };
+
+    let run_once = || {
+        let mut league = OpponentLeague::new(4, seat_cfg);
+        league.add_snapshot("snap_a", Arc::clone(&snap_a));
+        league.add_snapshot("snap_b", Arc::clone(&snap_b));
+        run_v2_self_play_compact_hanchans_updating_league(&learner_eng, Some(&mut league), &sp_cfg)
+            .expect("presized league self-play failed")
+    };
+
+    let (h1, s1) = run_once();
+    let (h2, s2) = run_once();
+    assert_eq!(s1.games_completed, 8);
+    assert_eq!(s2.games_completed, 8);
+    assert_eq!(s1.kyokus_completed, s2.kyokus_completed);
+    assert_eq!(s1.total_steps, s2.total_steps);
+    assert_eq!(s1.learner_rank_counts, s2.learner_rank_counts);
+    assert_eq!(h1.len(), h2.len());
+    for (a, b) in h1.iter().zip(h2.iter()) {
+        assert_eq!(a.game_id, b.game_id);
+        assert_eq!(a.wall_seed, b.wall_seed);
+        assert_eq!(a.table_alpha, b.table_alpha);
+        assert_eq!(a.opp_indices, b.opp_indices);
+        assert_eq!(a.is_learner, b.is_learner);
+        assert_eq!(a.final_ranks, b.final_ranks);
+        assert_eq!(a.final_utilities, b.final_utilities);
+        assert_eq!(a.kyokus.len(), b.kyokus.len());
+    }
+}

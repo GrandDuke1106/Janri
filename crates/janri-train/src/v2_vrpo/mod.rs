@@ -715,6 +715,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 critic_m.table_value_loss *= inv_cs;
                 critic_m.critic_grad_norm *= inv_cs;
             }
+            rollout_eng.v2_pool_clear();
 
             // Push fresh epoch Hanchans AFTER sampling replay so `c_pass == 1` only draws historical games!
             if cfg.critic_replay_games > 0 {
@@ -961,6 +962,8 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             if let Some(ref coord) = coordinator {
                 coord.clear_v2_rollout_pool_and_set_idle();
             }
+            drop(cand_cli);
+            rollout_eng.v2_pool_clear();
         }
 
         // Atomic checkpoint save (`latest_ema.safetensors`, `latest_deploy_bf16.safetensors`, + full `resume/`)

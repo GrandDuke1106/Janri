@@ -101,7 +101,8 @@ pub use replay::{
     rotate_abs_g20_to_rel, rotate_rel_g20_to_abs, write_v2_critic_replay_stream,
 };
 pub(crate) use replay::{
-    replay_compact_v2_self_play_game_hanchan, setup_v2_table_deterministic,
+    DeterministicV2TableSetup, replay_compact_v2_self_play_game_hanchan,
+    setup_v2_table_deterministic,
 };
 
 /// Sample a legal `684`-dim [`V2Action`] and its behavior log-probability `\ln \pi(a | I_t)`.
@@ -199,6 +200,23 @@ impl V2MultiEngineRingPool {
             }
             true
         });
+    }
+
+    /// Pre-size the GPU/CPU `RingPool` of `eng` in a single allocation before acquiring a wave
+    /// of `add_slots` seats, avoiding repeated 32-slot staircase reallocations.
+    pub(crate) fn reserve_additional_slots(&self, eng: &Arc<InferenceEngine>, add_slots: usize) {
+        if eng.generation() != ModelGeneration::V2 || add_slots == 0 {
+            return;
+        }
+        let key = Arc::as_ptr(eng) as usize;
+        let needed = match self.allocators.get(&key) {
+            Some(entry) if entry.weak_eng.upgrade().is_some() => {
+                (entry.next_id as usize).max(entry.active_count + add_slots)
+            }
+            _ => add_slots,
+        };
+        let cap = needed.div_ceil(32).saturating_mul(32).max(16);
+        eng.v2_pool_init(cap);
     }
 
     /// Acquire and reset a `u32` ring slot on `eng` (returns `None` if `eng` is `ModelGeneration::V1`).
@@ -305,19 +323,18 @@ pub(crate) struct ActiveV2RolloutSlot {
 
 impl ActiveV2RolloutSlot {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub(crate) fn from_setup(
         job_id: u64,
         epoch_rev: u64,
         generation_id: u64,
         lease_id: u64,
         game_idx: u32,
         cfg: &V2SelfPlayConfig,
+        setup: DeterministicV2TableSetup,
         learner_eng: &Arc<InferenceEngine>,
         opp_lookup: impl Fn(usize) -> Option<Arc<InferenceEngine>>,
-        sample_opps: impl FnOnce(&mut ChaCha8Rng) -> ([Option<usize>; 4], [bool; 4]),
         ring_pool: &mut V2MultiEngineRingPool,
     ) -> Self {
-        let setup = setup_v2_table_deterministic(game_idx as usize, cfg, sample_opps);
         let p_cnt = setup.game.rules.active_players();
         let seat_engines: [Arc<InferenceEngine>; 4] = std::array::from_fn(|s| {
             if s >= p_cnt || setup.is_learner[s] {
@@ -362,6 +379,34 @@ impl ActiveV2RolloutSlot {
             beh_log_probs: Vec::with_capacity(280),
             safety_ticks: 0,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        job_id: u64,
+        epoch_rev: u64,
+        generation_id: u64,
+        lease_id: u64,
+        game_idx: u32,
+        cfg: &V2SelfPlayConfig,
+        learner_eng: &Arc<InferenceEngine>,
+        opp_lookup: impl Fn(usize) -> Option<Arc<InferenceEngine>>,
+        sample_opps: impl FnOnce(&mut ChaCha8Rng) -> ([Option<usize>; 4], [bool; 4]),
+        ring_pool: &mut V2MultiEngineRingPool,
+    ) -> Self {
+        let setup = setup_v2_table_deterministic(game_idx as usize, cfg, sample_opps);
+        Self::from_setup(
+            job_id,
+            epoch_rev,
+            generation_id,
+            lease_id,
+            game_idx,
+            cfg,
+            setup,
+            learner_eng,
+            opp_lookup,
+            ring_pool,
+        )
     }
 
     /// Settle any finished kyoku(s), resetting all V2 seats' `RingHistory` slots at kyoku boundaries.
@@ -720,23 +765,56 @@ pub(crate) fn collect_local_v2_compact_hanchans_updating_league(
     let mut compact_games: Vec<CompactV2SelfPlayGame> = Vec::with_capacity(total_games);
 
     loop {
-        for s_opt in &mut slots {
+        let mut pending_spawns: Vec<(usize, u32, DeterministicV2TableSetup)> = Vec::new();
+        for (slot_idx, s_opt) in slots.iter().enumerate() {
             if s_opt.is_none() && next_game_idx < total_games {
                 let g_idx = next_game_idx as u32;
                 next_game_idx += 1;
-                *s_opt = Some(ActiveV2RolloutSlot::new(
+                let setup =
+                    setup_v2_table_deterministic(g_idx as usize, cfg, |rng| match league_spec
+                        .as_ref()
+                    {
+                        Some(spec) => spec.sample_table_opponents_for_players(num_players, rng),
+                        None => ([None; 4], default_learners),
+                    });
+                pending_spawns.push((slot_idx, g_idx, setup));
+            }
+        }
+        if !pending_spawns.is_empty() {
+            let mut add_counts: HashMap<usize, (Arc<InferenceEngine>, usize)> = HashMap::new();
+            for (_, _, setup) in &pending_spawns {
+                let p_cnt = setup.game.rules.active_players();
+                for s in 0..p_cnt {
+                    let eng = if setup.is_learner[s] {
+                        Arc::clone(learner_eng)
+                    } else {
+                        setup.opp_indices[s]
+                            .and_then(|idx| opp_engines.get(idx).cloned())
+                            .unwrap_or_else(|| Arc::clone(learner_eng))
+                    };
+                    if eng.generation() == ModelGeneration::V2 {
+                        let key = Arc::as_ptr(&eng) as usize;
+                        add_counts.entry(key).or_insert((eng, 0)).1 += 1;
+                    }
+                }
+            }
+            let mut sorted_keys: Vec<usize> = add_counts.keys().copied().collect();
+            sorted_keys.sort_unstable();
+            for key in sorted_keys {
+                let (eng, add_n) = &add_counts[&key];
+                ring_pool.reserve_additional_slots(eng, *add_n);
+            }
+            for (slot_idx, g_idx, setup) in pending_spawns {
+                slots[slot_idx] = Some(ActiveV2RolloutSlot::from_setup(
                     0,
                     0,
                     0,
                     0,
                     g_idx,
                     cfg,
+                    setup,
                     learner_eng,
                     |idx| opp_engines.get(idx).cloned(),
-                    |rng| match league_spec.as_ref() {
-                        Some(spec) => spec.sample_table_opponents_for_players(num_players, rng),
-                        None => ([None; 4], default_learners),
-                    },
                     &mut ring_pool,
                 ));
                 active_count += 1;

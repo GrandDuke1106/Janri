@@ -962,12 +962,7 @@ void configure_cuda_memory_fraction_once(torch::Device dev) {
             if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && total_bytes > 0) {
                 const double total_d = static_cast<double>(total_bytes);
                 const double free_ratio = static_cast<double>(free_bytes) / total_d;
-                constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-                if (total_d >= 20.0 * kGiB && total_d <= 27.0 * kGiB) {
-                    frac = std::min(0.88 * free_ratio, (14.8 * kGiB) / total_d);
-                } else {
-                    frac = std::min(0.88, 0.90 * free_ratio);
-                }
+                frac = std::min(0.90, 0.92 * free_ratio);
             }
 #endif
             if (frac < 0.25 || frac > 0.95) {

@@ -3867,3 +3867,172 @@ fn test_gate_r3_ring_pool_mixed_lengths_wraparound_and_commit_false_zero_polluti
         );
     }
 }
+
+#[cfg(feature = "libtorch")]
+#[test]
+fn test_ring_pool_idle_and_live_grow_preserves_history() {
+    let mut cfg = ModelConfig::v2_default();
+    cfg.num_layers = 6;
+    cfg.d_model = 192;
+    cfg.num_heads = 6;
+    cfg.ffn_dim = 384;
+    cfg.ftt_temporal_heads = 6;
+    cfg.ftt_temporal_kv_heads = 2;
+    cfg.ftt_window = 128;
+    cfg.has_oracle_critic = true;
+    cfg.oracle_layers = 6;
+    cfg.oracle_dim = 128;
+    cfg.oracle_heads = 4;
+    cfg.oracle_temporal_heads = 4;
+    cfg.oracle_temporal_kv_heads = 2;
+    cfg.oracle_ffn_dim = 256;
+
+    let mut weights = JanriWeights::init(cfg, 20261226);
+    for wn in [
+        "ftt.readout.tile.weight",
+        "ftt.readout.global.weight",
+        "ftt.pub_value.fc2.weight",
+        "ftt.q_oracle.v_fc2.weight",
+        "ftt.q_oracle.a_tile.weight",
+        "ftt.q_oracle.a_global.weight",
+    ] {
+        let t = weights.get_mut(wn).expect("v3 readout weight");
+        for (i, v) in t.data.iter_mut().enumerate() {
+            *v = 0.02 * ((i as f32) * 0.37).sin();
+        }
+    }
+
+    let cond = V2RewardCond::TENHOU_ORIGIN;
+    let mut frames = Vec::with_capacity(4);
+    let mut gs = GameState::new(RulesetConfig::tenhou_hanchan(), 99_123);
+    let mut stepper = V2TableStepper::new_all_v2(&gs.kyoku);
+    let mut guard = 0usize;
+    while frames.len() < 4 && guard < 500 {
+        guard += 1;
+        let pending = stepper.pending_v2_frames_mask();
+        if pending == 0 {
+            break;
+        }
+        let dmk = stepper.is_awaiting_daiminkan_noop();
+        let mut acts = [None; 4];
+        for s in 0..4u8 {
+            if (pending & (1u8 << s)) == 0 {
+                continue;
+            }
+            let mask = stepper.pending_v2_legal_mask(&gs.kyoku, s);
+            if s == 0 && frames.len() < 4 {
+                let obs = V2EntityObs::encode(
+                    &gs.kyoku,
+                    0,
+                    cond,
+                    V2_DEFAULT_EVAL_ALPHA,
+                    dmk,
+                );
+                let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&gs.kyoku, 0));
+                frames.push((obs, ora, mask));
+            }
+            acts[s as usize] = Some(mask.first_action().expect("non-empty legal mask"));
+        }
+        let meld_caller = match gs.kyoku.phase {
+            DecisionPhase::MeldDiscard { actor } => Some(actor),
+            _ => None,
+        };
+        let mut progressed = false;
+        for s in 0..4u8 {
+            if (dmk || (meld_caller.is_some() && meld_caller != Some(s)))
+                && let Some(a) = acts[s as usize].take()
+                && stepper.submit_v2_action(&mut gs.kyoku, s, a)
+            {
+                progressed = true;
+            }
+        }
+        for s in 0..4u8 {
+            if let Some(a) = acts[s as usize].take()
+                && stepper.submit_v2_action(&mut gs.kyoku, s, a)
+            {
+                progressed = true;
+            }
+        }
+        if !progressed || gs.kyoku.phase == DecisionPhase::Finished {
+            break;
+        }
+    }
+    assert_eq!(frames.len(), 4);
+
+    let mut modes = vec![("cpu_fp32", false)];
+    if TorchEngine::cuda_is_available() {
+        modes.push(("cuda_fp32", true));
+    }
+    for (mode_name, use_cuda) in modes {
+        let eng_grow = InferenceEngine::from_weights(weights.clone(), use_cuda, false).unwrap();
+        let eng_ref = InferenceEngine::from_weights(weights.clone(), use_cuda, false).unwrap();
+
+        // Idle grow: 32 -> 96 while no slot has stepped yet (`any_active == false`).
+        eng_grow.v2_pool_init(32);
+        eng_grow.v2_pool_init(96);
+        eng_grow.v2_pool_reset_slots(&[0]);
+
+        eng_ref.v2_pool_init(160);
+        eng_ref.v2_pool_reset_slots(&[0]);
+
+        // Step slot 0 for 3 frames with both Actor and Q_oracle KV history active.
+        for (obs, ora, mask) in &frames[..3] {
+            let _ = eng_grow.v2_pool_forward_batch(
+                &[0],
+                true,
+                &[*obs],
+                Some(&[ora.clone()]),
+                &[*mask],
+                &[cond],
+            );
+            let _ = eng_ref.v2_pool_forward_batch(
+                &[0],
+                true,
+                &[*obs],
+                Some(&[ora.clone()]),
+                &[*mask],
+                &[cond],
+            );
+        }
+
+        // Live grow: 96 -> 160 while slot 0 holds live Actor + Q_oracle KV history (`any_active == true`).
+        eng_grow.v2_pool_init(160);
+
+        let (obs_last, ora_last, mask_last) = &frames[3];
+        let out_grow = eng_grow.v2_pool_forward_batch(
+            &[0],
+            true,
+            &[*obs_last],
+            Some(&[ora_last.clone()]),
+            &[*mask_last],
+            &[cond],
+        );
+        let out_ref = eng_ref.v2_pool_forward_batch(
+            &[0],
+            true,
+            &[*obs_last],
+            Some(&[ora_last.clone()]),
+            &[*mask_last],
+            &[cond],
+        );
+
+        let mut max_diff = 0.0f32;
+        for i in 0..NUM_V2_ACTIONS {
+            max_diff = max_diff.max((out_grow[0].policy_logits[i] - out_ref[0].policy_logits[i]).abs());
+        }
+        for i in 0..out_grow[0].v_dp.len() {
+            max_diff = max_diff.max((out_grow[0].v_dp[i] - out_ref[0].v_dp[i]).abs());
+        }
+        for act in mask_last.iter() {
+            let ai = act.index();
+            max_diff = max_diff.max((out_grow[0].masked_log_probs[ai] - out_ref[0].masked_log_probs[ai]).abs());
+            max_diff = max_diff.max((out_grow[0].probs[ai] - out_ref[0].probs[ai]).abs());
+        }
+        assert!(
+            max_diff < 1e-6,
+            "{mode_name}: idle+live RingPool grow drift={max_diff} (>= 1e-6)"
+        );
+        eng_grow.v2_pool_clear();
+        eng_ref.v2_pool_clear();
+    }
+}

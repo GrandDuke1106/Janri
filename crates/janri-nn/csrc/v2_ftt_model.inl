@@ -317,22 +317,49 @@ void TorchEngineImpl::ftt_ensure_ring_pool(int32_t min_slots) {
         const int64_t t_hd = static_cast<int64_t>(head_dim);
         auto opts = torch::TensorOptions().dtype(compute_dtype).device(device);
 
+        bool any_active = false;
+        if (ring_pool_max_slots > 0) {
+            const size_t check_n = std::min(
+                static_cast<size_t>(ring_pool_max_slots),
+                ring_pool_steps.size()
+            );
+            any_active = std::any_of(
+                ring_pool_steps.begin(),
+                ring_pool_steps.begin() + static_cast<std::ptrdiff_t>(check_n),
+                [](int32_t s) { return s > 0; }
+            );
+        }
+        if (!any_active && ring_pool_max_slots > 0) {
+            ring_pool_k.clear();
+            ring_pool_v.clear();
+#if defined(JANRI_HAS_CUDA_ALLOCATOR) || defined(JANRI_HAS_CUDA_GRAPH)
+            if (device.is_cuda()) {
+                c10::cuda::CUDACachingAllocator::emptyCache();
+            }
+#endif
+        }
+
         ring_pool_k.resize(static_cast<size_t>(num_layers));
         ring_pool_v.resize(static_cast<size_t>(num_layers));
         for (int l = 0; l < num_layers; ++l) {
             const size_t ul = static_cast<size_t>(l);
             auto nk = torch::zeros({new_cap, w_cap, kV2Entities, h_kv, t_hd}, opts);
-            if (ring_pool_max_slots > 0 && ring_pool_k[ul].defined()) {
+            if (any_active && ring_pool_max_slots > 0 && ring_pool_k[ul].defined()) {
                 nk.slice(0, 0, ring_pool_max_slots).copy_(ring_pool_k[ul]);
             }
             ring_pool_k[ul] = std::move(nk);
 
             auto nv = torch::zeros({new_cap, w_cap, kV2Entities, h_kv, t_hd}, opts);
-            if (ring_pool_max_slots > 0 && ring_pool_v[ul].defined()) {
+            if (any_active && ring_pool_max_slots > 0 && ring_pool_v[ul].defined()) {
                 nv.slice(0, 0, ring_pool_max_slots).copy_(ring_pool_v[ul]);
             }
             ring_pool_v[ul] = std::move(nv);
         }
+#if defined(JANRI_HAS_CUDA_ALLOCATOR) || defined(JANRI_HAS_CUDA_GRAPH)
+        if (any_active && device.is_cuda()) {
+            c10::cuda::CUDACachingAllocator::emptyCache();
+        }
+#endif
         ring_pool_steps.resize(static_cast<size_t>(min_slots), 0);
         ring_pool_max_slots = min_slots;
         if (ring_pool_ora_max_slots > 0 && ring_pool_ora_max_slots < min_slots) {
@@ -354,22 +381,49 @@ void TorchEngineImpl::ftt_ensure_ora_ring_pool(int32_t min_slots) {
         const int64_t ohd = static_cast<int64_t>(oracle_dim / oracle_heads);
         auto opts = torch::TensorOptions().dtype(compute_dtype).device(device);
 
+        bool any_ora_active = false;
+        if (ring_pool_ora_max_slots > 0) {
+            const size_t check_n = std::min(
+                static_cast<size_t>(ring_pool_ora_max_slots),
+                ring_pool_ora_steps.size()
+            );
+            any_ora_active = std::any_of(
+                ring_pool_ora_steps.begin(),
+                ring_pool_ora_steps.begin() + static_cast<std::ptrdiff_t>(check_n),
+                [](int32_t s) { return s > 0; }
+            );
+        }
+        if (!any_ora_active && ring_pool_ora_max_slots > 0) {
+            ring_pool_ora_k.clear();
+            ring_pool_ora_v.clear();
+#if defined(JANRI_HAS_CUDA_ALLOCATOR) || defined(JANRI_HAS_CUDA_GRAPH)
+            if (device.is_cuda()) {
+                c10::cuda::CUDACachingAllocator::emptyCache();
+            }
+#endif
+        }
+
         ring_pool_ora_k.resize(static_cast<size_t>(oracle_layers));
         ring_pool_ora_v.resize(static_cast<size_t>(oracle_layers));
         for (int ol = 0; ol < oracle_layers; ++ol) {
             const size_t uol = static_cast<size_t>(ol);
             auto nk = torch::zeros({new_cap, w_cap, kV2Entities, oh_kv, ohd}, opts);
-            if (ring_pool_ora_max_slots > 0 && ring_pool_ora_k[uol].defined()) {
+            if (any_ora_active && ring_pool_ora_max_slots > 0 && ring_pool_ora_k[uol].defined()) {
                 nk.slice(0, 0, ring_pool_ora_max_slots).copy_(ring_pool_ora_k[uol]);
             }
             ring_pool_ora_k[uol] = std::move(nk);
 
             auto nv = torch::zeros({new_cap, w_cap, kV2Entities, oh_kv, ohd}, opts);
-            if (ring_pool_ora_max_slots > 0 && ring_pool_ora_v[uol].defined()) {
+            if (any_ora_active && ring_pool_ora_max_slots > 0 && ring_pool_ora_v[uol].defined()) {
                 nv.slice(0, 0, ring_pool_ora_max_slots).copy_(ring_pool_ora_v[uol]);
             }
             ring_pool_ora_v[uol] = std::move(nv);
         }
+#if defined(JANRI_HAS_CUDA_ALLOCATOR) || defined(JANRI_HAS_CUDA_GRAPH)
+        if (any_ora_active && device.is_cuda()) {
+            c10::cuda::CUDACachingAllocator::emptyCache();
+        }
+#endif
         ring_pool_ora_steps.resize(static_cast<size_t>(target_slots), 0);
         ring_pool_ora_max_slots = target_slots;
     }
