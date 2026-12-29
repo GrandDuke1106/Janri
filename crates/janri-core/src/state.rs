@@ -559,15 +559,14 @@ impl KyokuState {
                     .discards
                     .iter()
                     .position(|d| d.is_riichi_declare)
-                && pos + 1 <= 6
+                && pos < 6
             {
                 h.early_riichi_rounds = h.early_riichi_rounds.saturating_add(1);
             }
             if (won_mask & (1u8 << s)) != 0 {
                 h.win_rounds = h.win_rounds.saturating_add(1);
                 h.v3_win_rounds = h.v3_win_rounds.saturating_add(1);
-                h.win_points_div100_sum =
-                    h.win_points_div100_sum.saturating_add(win_pts_div100[s]);
+                h.win_points_div100_sum = h.win_points_div100_sum.saturating_add(win_pts_div100[s]);
             }
             if (dealt_in_mask & (1u8 << s)) != 0 {
                 h.deal_in_rounds = h.deal_in_rounds.saturating_add(1);
@@ -602,18 +601,18 @@ impl KyokuState {
                             .iter()
                             .any(|od| od.turn_idx < d.turn_idx && od.tile == dt);
                         if !is_gen {
-                            for p in 0..p_cnt {
+                            for (p, player_p) in self.players.iter().enumerate().take(p_cnt) {
                                 if p == o {
                                     continue;
                                 }
-                                if self.players[p].discards.iter().any(|pd| {
+                                if player_p.discards.iter().any(|pd| {
                                     pd.turn_idx > ort && pd.turn_idx < d.turn_idx && pd.tile == dt
                                 }) {
                                     is_gen = true;
                                     break;
                                 }
                                 if dt.0 == 30
-                                    && self.players[p]
+                                    && player_p
                                         .kita_turns
                                         .iter()
                                         .any(|&kt| kt > ort && kt < d.turn_idx)

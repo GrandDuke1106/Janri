@@ -3,9 +3,7 @@ use crate::review::ReviewFormat;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use janri_arena::RulesetMixConfig;
-use janri_core::{
-    GameVerifyStatus, RulesetConfig, open_mjai_reader, verify_mjai_stream,
-};
+use janri_core::{GameVerifyStatus, RulesetConfig, open_mjai_reader, verify_mjai_stream};
 use janri_nn::ModelGeneration;
 use rayon::prelude::*;
 use std::fs;
@@ -1493,4 +1491,3 @@ pub(crate) fn verify_flat_directory_fallback(
         errors,
     ))
 }
-

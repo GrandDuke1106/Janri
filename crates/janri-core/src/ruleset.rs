@@ -185,7 +185,14 @@ impl V2RewardCond {
     pub fn cond_in6(&self, num_players: u8) -> [f32; 6] {
         let dw = self.rank_weights.delta_from_tenhou();
         let l1 = dw[0].abs() + dw[1].abs() + dw[2].abs() + dw[3].abs();
-        [dw[0], dw[1], dw[2], dw[3], l1, self.tilde_kappa(num_players)]
+        [
+            dw[0],
+            dw[1],
+            dw[2],
+            dw[3],
+            l1,
+            self.tilde_kappa(num_players),
+        ]
     }
 
     /// Exact physical utility `U_{w,κ}(v5) = sum_{r<P} w_r * v5[r] + κ * v5[4]`.

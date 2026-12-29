@@ -684,8 +684,7 @@ fn test_audit_tanyao_physical_4copy_cap_monotonicity_and_sanma_pao_tsumo_loss() 
     ctx_oya.seat_wind = 0;
     let sc_oya = score_agari(&ctx_oya).unwrap();
     assert_eq!(sc_oya.hand_points, 32_000);
-    let deltas_oya_pao =
-        settle_hora_deltas_for_table(&sc_oya, 0, 0, 0, 1, 0, pao, 3, 200, true);
+    let deltas_oya_pao = settle_hora_deltas_for_table(&sc_oya, 0, 0, 0, 1, 0, pao, 3, 200, true);
     assert_eq!(
         deltas_oya_pao,
         [32_200, 0, -32_200, 0],

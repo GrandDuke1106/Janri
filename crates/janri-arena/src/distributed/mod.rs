@@ -8,7 +8,9 @@ mod crypto_delta;
 mod wire;
 mod worker;
 
-pub use coord_dup::{evaluate_duplicate_4seat_distributed, evaluate_duplicate_4seat_distributed_sharded};
+pub use coord_dup::{
+    evaluate_duplicate_4seat_distributed, evaluate_duplicate_4seat_distributed_sharded,
+};
 pub use coord_v1_sp::run_self_play_games_distributed;
 pub use coord_v2_sp::{
     run_v2_self_play_compact_hanchans_distributed,

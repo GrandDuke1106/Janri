@@ -41,9 +41,9 @@ pub use runner::{
 };
 pub use v2_runner::{
     CompactV2SelfPlayGame, DEFAULT_CONCURRENT_V2_SELF_PLAY_TABLES,
-    MAX_CONCURRENT_V2_SELF_PLAY_TABLES, MaterializedV2TableKyoku,
-    V2_CRITIC_REPLAY_MAGIC, V2CompactHanchanReplay, V2CompactTableKyoku, V2FrameRecord,
-    V2KyokuRecord, V2RolloutDeviceShard, V2SelfPlayConfig, V2TableTickRecord, V2TickSeatFrameRef,
+    MAX_CONCURRENT_V2_SELF_PLAY_TABLES, MaterializedV2TableKyoku, V2_CRITIC_REPLAY_MAGIC,
+    V2CompactHanchanReplay, V2CompactTableKyoku, V2FrameRecord, V2KyokuRecord,
+    V2RolloutDeviceShard, V2SelfPlayConfig, V2TableTickRecord, V2TickSeatFrameRef,
     aggregate_v2_compact_hanchans_stats, apply_stepper_tick_actions, classify_v2_kyoku_ending,
     extract_v2_aux_targets, permute_aux_tile3_s3, permute_oracle_obs_s3, permute_v2_entity_obs_s3,
     read_v2_critic_replay_stream, rotate_abs_g20_to_rel, rotate_rel_g20_to_abs,

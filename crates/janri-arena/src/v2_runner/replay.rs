@@ -212,7 +212,6 @@ pub fn permute_aux_tile3_s3(
     dst
 }
 
-
 /// Single emitted V2 frame along one seat's single-kyoku sequence (`T_j <= 96`).
 #[derive(Clone, Debug)]
 pub struct V2FrameRecord {
@@ -1222,7 +1221,6 @@ pub fn apply_stepper_tick_actions(
     Ok(())
 }
 
-
 pub(crate) fn replay_compact_v2_self_play_game_hanchan(
     pkt: &CompactV2SelfPlayGame,
     league_spec: Option<&LeagueSamplingSpec>,
@@ -1501,4 +1499,3 @@ pub(crate) fn replay_compact_v2_self_play_game_hanchan(
         beh_log_probs: pkt.beh_log_probs.clone().into_boxed_slice(),
     }))
 }
-

@@ -6,12 +6,12 @@ use super::eval::{
 use janri_arena::{V2CompactHanchanReplay, V2KyokuRecord};
 use janri_core::{NUM_V2_ACTIONS, V2Action, V2RewardCond};
 use janri_nn::{
-    TrainEngine, V2_DEFAULT_EVAL_ALPHA, V2GlobalDenoms, V2MuonAdamwConfig,
-    V2SeqTrainMicroBatch, V2TrainMetrics, V2TrainMode,
+    TrainEngine, V2_DEFAULT_EVAL_ALPHA, V2GlobalDenoms, V2MuonAdamwConfig, V2SeqTrainMicroBatch,
+    V2TrainMetrics, V2TrainMode,
 };
 use janri_obs::{
-    NUM_TILE_TOKENS, TABLE_OBS_DIM, V2_ABSENT_CELL, V2_CONT_DIM, V2_MAX_SLOTS,
-    V2_NUM_ENTITIES, V2_ORACLE_GLOBAL_DIM, V2_ORACLE_SPATIAL_FLOATS,
+    NUM_TILE_TOKENS, TABLE_OBS_DIM, V2_ABSENT_CELL, V2_CONT_DIM, V2_MAX_SLOTS, V2_NUM_ENTITIES,
+    V2_ORACLE_GLOBAL_DIM, V2_ORACLE_SPATIAL_FLOATS,
 };
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
@@ -622,9 +622,9 @@ pub(super) fn run_step1_actor_macro_steps(
                 bounded_seq_microbatch_ranges(paired.len(), |i| paired[i].0.frames.len(), mb_size);
 
             // Stage C 12-epoch (48-macro-step) linear Actor LR soft-start: 0.1 -> 1.0
-            let soft_mult = (0.1 + 0.9 * (*stage_c_actor_steps_done as f32 / soft_start_denom))
-                .min(1.0);
-            let mut step_opt_cfg = actor_opt_cfg.clone();
+            let soft_mult =
+                (0.1 + 0.9 * (*stage_c_actor_steps_done as f32 / soft_start_denom)).min(1.0);
+            let mut step_opt_cfg = *actor_opt_cfg;
             step_opt_cfg.muon_lr *= soft_mult;
             step_opt_cfg.adamw_actor_lr *= soft_mult;
 
@@ -799,7 +799,11 @@ pub(super) fn run_step2_critic_macro_steps(
         let mut n_val_sum = 0.0f64;
         for &(ky, _) in &paired {
             n_val_sum += ky.frames.len() as f64;
-            w_act_sum += ky.frames.iter().filter(|fr| !fr.is_actor_inactive()).count() as f64;
+            w_act_sum += ky
+                .frames
+                .iter()
+                .filter(|fr| !fr.is_actor_inactive())
+                .count() as f64;
         }
         let denoms = V2GlobalDenoms {
             w_active: (w_act_sum as f32).max(1e-6),

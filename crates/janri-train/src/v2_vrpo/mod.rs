@@ -59,15 +59,13 @@ pub use config::{V2VrpoConfig, V2VrpoReport, hash_v2_non_actor_tensors};
 pub use eval::eval_centered_4seat_table_boundaries;
 pub(crate) use steps::bounded_seq_microbatch_ranges;
 pub use targets::{
-    V2SeatKyokuEval, V2TableKyokuEval, V2TableKyokuTargets,
-    compute_unbiased_epoch_mean_std, compute_whole_table_vrpo_hanchan_targets,
-    mikiri_reward_scale, project_mikiri_scalar_advantage,
+    V2SeatKyokuEval, V2TableKyokuEval, V2TableKyokuTargets, compute_unbiased_epoch_mean_std,
+    compute_whole_table_vrpo_hanchan_targets, mikiri_reward_scale, project_mikiri_scalar_advantage,
 };
 
 use config::{from_legacy_rl_metrics, to_legacy_rl_metrics};
 use eval::{
-    EvaluatedPassTargets, evaluate_hanchans_vrpo_streaming,
-    materialize_hanchans_for_learner_seats,
+    EvaluatedPassTargets, evaluate_hanchans_vrpo_streaming, materialize_hanchans_for_learner_seats,
 };
 use steps::{run_step1_actor_macro_steps, run_step2_critic_macro_steps};
 
@@ -280,32 +278,30 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 }
             }
         }
-    } else if use_league {
-        if let Some(ref ex_p) = cfg.examiner_weights_path {
-            let mut ex_w = JanriWeights::load_safetensors(ex_p)?.strip_oracle_critic();
-            if ex_w.config.generation != ModelGeneration::V2 {
-                bail!(
-                    "Stage 2 whole-table VRPO --examiner-weights must be ModelGeneration::V2 (found {:?} at {})",
-                    ex_w.config.generation,
-                    ex_p.display()
-                );
-            }
-            if is_sanma && !ex_w.config.is_sanma() {
-                ex_w.adapt_4p_to_3p_sanma()?;
-            } else if !is_sanma && ex_w.config.is_sanma() {
-                bail!(
-                    "--examiner-weights '{}' is a 3-player Sanma checkpoint (num_players=3); pass --sanma or a 4-player examiner",
-                    ex_p.display()
-                );
-            }
-            let ex_eng = Arc::new(InferenceEngine::from_weights_on_device(
-                ex_w,
-                cfg.use_cuda,
-                primary_gpu,
-                cfg.use_bf16,
-            )?);
-            league.add_examiner_snapshot("baseline_examiner", ex_eng);
+    } else if use_league && let Some(ref ex_p) = cfg.examiner_weights_path {
+        let mut ex_w = JanriWeights::load_safetensors(ex_p)?.strip_oracle_critic();
+        if ex_w.config.generation != ModelGeneration::V2 {
+            bail!(
+                "Stage 2 whole-table VRPO --examiner-weights must be ModelGeneration::V2 (found {:?} at {})",
+                ex_w.config.generation,
+                ex_p.display()
+            );
         }
+        if is_sanma && !ex_w.config.is_sanma() {
+            ex_w.adapt_4p_to_3p_sanma()?;
+        } else if !is_sanma && ex_w.config.is_sanma() {
+            bail!(
+                "--examiner-weights '{}' is a 3-player Sanma checkpoint (num_players=3); pass --sanma or a 4-player examiner",
+                ex_p.display()
+            );
+        }
+        let ex_eng = Arc::new(InferenceEngine::from_weights_on_device(
+            ex_w,
+            cfg.use_cuda,
+            primary_gpu,
+            cfg.use_bf16,
+        )?);
+        league.add_examiner_snapshot("baseline_examiner", ex_eng);
     }
 
     let start_epoch_done = loaded_resume
@@ -394,7 +390,11 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
 
     let mut stage_c_actor_steps_done = start_epoch_done
         .saturating_sub(cfg.warmup_critic_epochs)
-        .saturating_mul(cfg.actor_macro_steps.max(1).saturating_mul(cfg.ppo_epochs_per_rollout.max(1)));
+        .saturating_mul(
+            cfg.actor_macro_steps
+                .max(1)
+                .saturating_mul(cfg.ppo_epochs_per_rollout.max(1)),
+        );
     let mut critic_replay_buf: VecDeque<Arc<V2CompactHanchanReplay>> = if loaded_resume.is_some()
         && let Some(rdir) = resume_root
     {
@@ -721,17 +721,16 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                     }
                 }
 
-                let replay_mat = if c_pass > 0
-                    && pass_hanchans.len() <= cfg.materialize_cache_max_games
-                {
-                    Some(materialize_hanchans_for_learner_seats(
-                        pass_hanchans,
-                        true,
-                        false,
-                    ))
-                } else {
-                    None
-                };
+                let replay_mat =
+                    if c_pass > 0 && pass_hanchans.len() <= cfg.materialize_cache_max_games {
+                        Some(materialize_hanchans_for_learner_seats(
+                            pass_hanchans,
+                            true,
+                            false,
+                        ))
+                    } else {
+                        None
+                    };
                 let pass_cache = if c_pass == 0 {
                     fresh_mat.as_ref()
                 } else {

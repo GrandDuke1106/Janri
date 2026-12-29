@@ -8,9 +8,7 @@ pub mod review;
 pub mod riichi_dev;
 
 use crate::board::{export_multi_run_static_html, run_board_server};
-use crate::bot::{
-    BotRunOptions, BotTransport, build_optional_search_config_with_tuning, run_bot,
-};
+use crate::bot::{BotRunOptions, BotTransport, build_optional_search_config_with_tuning, run_bot};
 use crate::review::{
     ReviewFormat, convert_log_to_mjai_events, evaluate_game_review,
     evaluate_game_review_with_oracle, read_log_file_text, render_review_report,
@@ -33,10 +31,10 @@ mod cli_args;
 mod cmd_train_eval;
 
 pub use cli_args::{
-    BenchArgs, BoardArgs, BotArgs, Cli, Commands, EvalDuplicateArgs, InitWeightsArgs,
-    ReviewArgs, RiichiDevArgs, SoupArgs, TrainPackJshardsArgs, TrainPackV2ShardsArgs,
-    TrainV1MpoArgs, TrainV1PpoArgs, TrainV1SlArgs, TrainV2SlArgs, TrainV2VrpoArgs,
-    VerifyLogsArgs, WORKER_STACK_SIZE_BYTES, WorkerArgs, parse_cuda_devices, parse_ruleset_name,
+    BenchArgs, BoardArgs, BotArgs, Cli, Commands, EvalDuplicateArgs, InitWeightsArgs, ReviewArgs,
+    RiichiDevArgs, SoupArgs, TrainPackJshardsArgs, TrainPackV2ShardsArgs, TrainV1MpoArgs,
+    TrainV1PpoArgs, TrainV1SlArgs, TrainV2SlArgs, TrainV2VrpoArgs, VerifyLogsArgs,
+    WORKER_STACK_SIZE_BYTES, WorkerArgs, parse_cuda_devices, parse_ruleset_name,
 };
 use cli_args::{
     configure_rayon_threads, effective_use_cuda, parse_generation_name,

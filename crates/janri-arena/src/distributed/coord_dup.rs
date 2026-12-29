@@ -1,5 +1,5 @@
-use super::coordinator::*;
 use super::GOLDEN_GAMMA;
+use super::coordinator::*;
 use super::wire::*;
 use crate::batcher::BatchClient;
 use crate::duplicate::{
@@ -288,57 +288,56 @@ pub fn evaluate_duplicate_4seat_distributed_sharded(
             (p_cnt * per_shard_cap).min(MAX_CONCURRENT_DUPLICATE_GAMES)
         };
 
-        let store_flushed_local = |flushed: Vec<(usize, SingleDuplicateGameResult)>,
-                                   partials: &mut HashMap<
-            usize,
-            Vec<Option<SingleDuplicateGameResult>>,
-        >| {
-            if flushed.is_empty() {
-                return;
-            }
-            let mut completed_clusters = Vec::new();
-            for (flat_idx, res) in flushed {
-                let set_idx = flat_idx / p_cnt;
-                let seat = flat_idx % p_cnt;
-                let entry = partials.entry(set_idx).or_insert_with(|| vec![None; p_cnt]);
-                entry[seat] = Some(res);
-                if entry.iter().all(Option::is_some) {
-                    let full = partials.remove(&set_idx).unwrap();
-                    completed_clusters.push((
-                        set_idx,
-                        full.into_iter().map(Option::unwrap).collect::<Vec<_>>(),
-                    ));
+        let store_flushed_local =
+            |flushed: Vec<(usize, SingleDuplicateGameResult)>,
+             partials: &mut HashMap<usize, Vec<Option<SingleDuplicateGameResult>>>| {
+                if flushed.is_empty() {
+                    return;
                 }
-            }
-            if !completed_clusters.is_empty() {
-                let mut notify_done = false;
-                {
-                    let mut st = coord.shared.0.lock();
-                    if st.dup_job_id == job_id {
-                        for (set_idx, cluster) in completed_clusters {
-                            if set_idx < st.dup_completed.len()
-                                && st.dup_completed[set_idx].is_none()
-                            {
-                                st.dup_completed[set_idx] = Some(cluster);
-                                st.dup_completed_count += 1;
-                            }
-                        }
-                        if st.dup_completed_count >= n {
-                            notify_done = true;
-                        }
+                let mut completed_clusters = Vec::new();
+                for (flat_idx, res) in flushed {
+                    let set_idx = flat_idx / p_cnt;
+                    let seat = flat_idx % p_cnt;
+                    let entry = partials.entry(set_idx).or_insert_with(|| vec![None; p_cnt]);
+                    entry[seat] = Some(res);
+                    if entry.iter().all(Option::is_some) {
+                        let full = partials.remove(&set_idx).unwrap();
+                        completed_clusters.push((
+                            set_idx,
+                            full.into_iter().map(Option::unwrap).collect::<Vec<_>>(),
+                        ));
                     }
                 }
-                if notify_done {
-                    coord.shared.1.notify_all();
+                if !completed_clusters.is_empty() {
+                    let mut notify_done = false;
+                    {
+                        let mut st = coord.shared.0.lock();
+                        if st.dup_job_id == job_id {
+                            for (set_idx, cluster) in completed_clusters {
+                                if set_idx < st.dup_completed.len()
+                                    && st.dup_completed[set_idx].is_none()
+                                {
+                                    st.dup_completed[set_idx] = Some(cluster);
+                                    st.dup_completed_count += 1;
+                                }
+                            }
+                            if st.dup_completed_count >= n {
+                                notify_done = true;
+                            }
+                        }
+                    }
+                    if notify_done {
+                        coord.shared.1.notify_all();
+                    }
                 }
-            }
-        };
+            };
 
         let run_v1_rolling_shard = |candidate: &BatchClient, baseline: &BatchClient| {
             let cand_eng = candidate.engine();
             let base_eng = baseline.engine();
-            let same_engine =
-                Arc::ptr_eq(cand_eng, base_eng) && !cfg.anchor_zero_cond && cfg.gating == cfg.anchor_gating;
+            let same_engine = Arc::ptr_eq(cand_eng, base_eng)
+                && !cfg.anchor_zero_cond
+                && cfg.gating == cfg.anchor_gating;
             let mut slots: Vec<Option<ActiveDuplicateTable>> =
                 (0..max_slots).map(|_| None).collect();
             let mut active_slots = 0usize;

@@ -228,16 +228,10 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
         *mut i8,
         *mut u64,
     ) -> i32;
-    type FnProjCreate =
-        unsafe extern "C" fn(i32, i32, i32, *const c_char, *mut i32) -> *mut c_void;
+    type FnProjCreate = unsafe extern "C" fn(i32, i32, i32, *const c_char, *mut i32) -> *mut c_void;
     type FnProjDestroy = unsafe extern "C" fn(*mut c_void);
-    type FnProjStep = unsafe extern "C" fn(
-        *mut c_void,
-        *const c_char,
-        i32,
-        *mut i16,
-        *mut u8,
-    ) -> *const c_char;
+    type FnProjStep =
+        unsafe extern "C" fn(*mut c_void, *const c_char, i32, *mut i16, *mut u8) -> *const c_char;
 
     let c_so = CString::new(so_path.as_str()).unwrap();
     let handle = unsafe { dlopen(c_so.as_ptr(), RTLD_NOW) };
@@ -281,10 +275,7 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
                 let suit = rng.random_range(0..3usize);
                 let rank = rng.random_range(0..7usize);
                 let base = suit * 9 + rank;
-                if used_counts[base] < 4
-                    && used_counts[base + 1] < 4
-                    && used_counts[base + 2] < 4
-                {
+                if used_counts[base] < 4 && used_counts[base + 1] < 4 && used_counts[base + 2] < 4 {
                     used_counts[base] += 1;
                     used_counts[base + 1] += 1;
                     used_counts[base + 2] += 1;
@@ -474,9 +465,8 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
         let mut projs = [core::ptr::null_mut::<c_void>(); 4];
         let mut shape = [0i32; 3];
         for s in 0..4 {
-            projs[s] = unsafe {
-                mikiri_proj_create(4, s as i32, 0, bot_c.as_ptr(), shape.as_mut_ptr())
-            };
+            projs[s] =
+                unsafe { mikiri_proj_create(4, s as i32, 0, bot_c.as_ptr(), shape.as_mut_ptr()) };
             assert!(!projs[s].is_null(), "mikiri_projector_create_v2 failed");
             assert_eq!(shape, [39, 72, 684]);
         }
@@ -589,8 +579,7 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
                         "?".to_string()
                     },
                 };
-                let (c, m) =
-                    feed_event(&projs, viewer, &tsumo_ev).expect("mikiri emits on tsumo");
+                let (c, m) = feed_event(&projs, viewer, &tsumo_ev).expect("mikiri emits on tsumo");
                 mikiri_last_cells[viewer] = c;
                 mikiri_last_masks[viewer] = m;
             }
@@ -650,8 +639,7 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
                             for o in 0..3usize {
                                 for r in 0..3usize {
                                     let slot = 21 + o * 3 + r;
-                                    let slot_off =
-                                        MIKIRI_REV_BASE_OFF + ((o * 3 + r) as i16) * 16;
+                                    let slot_off = MIKIRI_REV_BASE_OFF + ((o * 3 + r) as i16) * 16;
                                     let raw_cell = mikiri_last_cells[su][row_base + slot];
                                     let mikiri_cat = if raw_cell < 0 {
                                         -1i8
@@ -708,12 +696,7 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
                                     false,
                                 ));
                             } else {
-                                evs.push(v2_action_to_mjai_response(
-                                    &game.kyoku,
-                                    actor,
-                                    act,
-                                    true,
-                                ));
+                                evs.push(v2_action_to_mjai_response(&game.kyoku, actor, act, true));
                             }
                             pre_turn_mjai = Some((actor, act, evs));
                         }
@@ -822,8 +805,7 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
                             &mut mikiri_last_cells,
                             &mut mikiri_last_masks,
                         );
-                        let (dt, da) =
-                            game.kyoku.players[discarder as usize].last_drawn.unwrap();
+                        let (dt, da) = game.kyoku.players[discarder as usize].last_drawn.unwrap();
                         broadcast_tsumo(
                             discarder,
                             dt,
@@ -871,11 +853,7 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
                                     let ev = pre_claim_mjai[caller as usize]
                                         .as_ref()
                                         .expect("winning chi/pon event");
-                                    broadcast(
-                                        ev,
-                                        &mut mikiri_last_cells,
-                                        &mut mikiri_last_masks,
-                                    );
+                                    broadcast(ev, &mut mikiri_last_cells, &mut mikiri_last_masks);
                                 }
                                 DecisionPhase::SelfTurn { actor: next_s } => {
                                     let (dt, da) =

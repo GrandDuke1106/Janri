@@ -1,12 +1,12 @@
 #![allow(clippy::needless_range_loop)]
 
 use super::*;
+#[cfg(feature = "libtorch")]
+use janri_core::V2TableStepper;
 use janri_core::{
     Action, DecisionPhase, DiscardRecord, GameState, KyokuState, NUM_ACTIONS, NUM_V2_ACTIONS,
     PlayerState, PublicEventKind, RulesetConfig, Wall, permute_v2_action_array,
 };
-#[cfg(feature = "libtorch")]
-use janri_core::V2TableStepper;
 #[cfg(feature = "libtorch")]
 use janri_obs::{
     V2_CONT_DIM, V2_MAX_SLOTS, V2_NUM_ENTITIES, V2_ORACLE_GLOBAL_DIM, V2_ORACLE_SPATIAL_FLOATS,
@@ -355,8 +355,7 @@ fn test_v1_minogashi_gate_and_genbutsu_reach_risk_gating() {
         },
     );
     assert!(
-        out_with_gate.probs[Action::PASS.index()]
-            > out_no_gate.probs[Action::PASS.index()] + 0.05
+        out_with_gate.probs[Action::PASS.index()] > out_no_gate.probs[Action::PASS.index()] + 0.05
     );
 
     let mut risk_obs = obs.clone();
@@ -400,8 +399,7 @@ fn test_v1_minogashi_gate_and_genbutsu_reach_risk_gating() {
 
     #[cfg(feature = "libtorch")]
     {
-        let torch_eng =
-            TorchEngine::new(&w, OptimGroupConfig::online_rl(), false, false).unwrap();
+        let torch_eng = TorchEngine::new(&w, OptimGroupConfig::online_rl(), false, false).unwrap();
         let t_mino = torch_eng.forward_batch(
             std::slice::from_ref(&obs),
             None,
@@ -440,8 +438,7 @@ fn test_v1_libtorch_vs_pure_cpu_parity_and_sl_mpo_ppo_steps() {
 
     let v1_w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V1), 31415);
     let cpu_eng = PureCpuEngine::new(v1_w.clone());
-    let torch_eng =
-        TorchEngine::new(&v1_w, OptimGroupConfig::online_rl(), false, false).unwrap();
+    let torch_eng = TorchEngine::new(&v1_w, OptimGroupConfig::online_rl(), false, false).unwrap();
 
     let gs1 = GameState::new(RulesetConfig::tenhou_hanchan(), 1001);
     let gs2 = GameState::new(RulesetConfig::m_league(), 2002);
@@ -463,9 +460,7 @@ fn test_v1_libtorch_vs_pure_cpu_parity_and_sl_mpo_ppo_steps() {
         torch_eng.forward_batch(&pubs, None, &masks, &rws, InferenceGatingConfig::default());
     for b in 0..2 {
         for a in 0..NUM_ACTIONS {
-            assert!(
-                (cpu_outs[b].policy_logits[a] - torch_outs[b].policy_logits[a]).abs() < 1e-5
-            );
+            assert!((cpu_outs[b].policy_logits[a] - torch_outs[b].policy_logits[a]).abs() < 1e-5);
             assert!((cpu_outs[b].probs[a] - torch_outs[b].probs[a]).abs() < 1e-5);
             assert!((cpu_outs[b].advantages[a] - torch_outs[b].advantages[a]).abs() < 1e-5);
         }
@@ -1054,14 +1049,8 @@ fn test_gate2_v2_ftt_s3_hard_equivariance_multi_step_ring_and_anti_spoiler() {
                 permute_v2_oracle_obs_s3(&ref_oras[step_idx], perm),
                 "V2OracleObs encoding S_3 mismatch at step {step_idx} perm {perm:?}"
             );
-            let out_p = engine.v2_forward_with_ring(
-                &mut ring_p,
-                &obs_p,
-                Some(&ora_p),
-                mask_p,
-                rw,
-                true,
-            );
+            let out_p =
+                engine.v2_forward_with_ring(&mut ring_p, &obs_p, Some(&ora_p), mask_p, rw, true);
 
             let (_, ref_out) = &ref_outs[step_idx];
             let perm_logits = permute_v2_action_array(&ref_out.policy_logits, &perm);
@@ -1091,8 +1080,7 @@ fn test_gate2_v2_ftt_s3_hard_equivariance_multi_step_ring_and_anti_spoiler() {
                 assert!((ref_out.v_dp[r] - out_p.v_dp[r]).abs() < 1e-5);
                 for rel in 0..4 {
                     assert!(
-                        (ref_out.oracle_q.as_ref().unwrap().v_base[rel][r]
-                            - oq_p.v_base[rel][r])
+                        (ref_out.oracle_q.as_ref().unwrap().v_base[rel][r] - oq_p.v_base[rel][r])
                             .abs()
                             < 1e-5
                     );
@@ -1113,8 +1101,7 @@ fn test_gate2_v2_ftt_s3_hard_equivariance_multi_step_ring_and_anti_spoiler() {
                             < 1e-5
                     );
                     assert!(
-                        (ref_out.opp_danger_probs[opp][t] - out_p.opp_danger_probs[opp][pt])
-                            .abs()
+                        (ref_out.opp_danger_probs[opp][t] - out_p.opp_danger_probs[opp][pt]).abs()
                             < 1e-5
                     );
                 }
@@ -1127,8 +1114,7 @@ fn test_gate2_v2_ftt_s3_hard_equivariance_multi_step_ring_and_anti_spoiler() {
         let obs3_p = V2EntityObs::encode(&ks3_p, 0, rw, alpha, false);
         let ora3_p = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks3_p, 0));
         let mut probe_p = ring_p.probe();
-        let out3_p =
-            engine.v2_probe_with_ring(&mut probe_p, &obs3_p, Some(&ora3_p), mask3_p, rw);
+        let out3_p = engine.v2_probe_with_ring(&mut probe_p, &obs3_p, Some(&ora3_p), mask3_p, rw);
         let perm_logits3 = permute_v2_action_array(&out3_ref.policy_logits, &perm);
         for a in 0..NUM_V2_ACTIONS {
             assert!((perm_logits3[a] - out3_p.policy_logits[a]).abs() < 1e-5);
@@ -1407,14 +1393,8 @@ fn test_sanma_v2_ftt_s2_hard_equivariance_under_1e_5_and_4p_to_3p_transfer() {
             assert_eq!(mask_p, ref_outs[step_idx].0.permute_suit(&perm));
             let obs_p = V2EntityObs::encode(&ks_p, 0, rw, alpha, false);
             let ora_p = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks_p, 0));
-            let out_p = engine.v2_forward_with_ring(
-                &mut ring_p,
-                &obs_p,
-                Some(&ora_p),
-                mask_p,
-                rw,
-                true,
-            );
+            let out_p =
+                engine.v2_forward_with_ring(&mut ring_p, &obs_p, Some(&ora_p), mask_p, rw, true);
 
             let (_, ref_out) = &ref_outs[step_idx];
             let perm_logits = permute_v2_action_array(&ref_out.policy_logits, &perm);
@@ -1444,8 +1424,7 @@ fn test_sanma_v2_ftt_s2_hard_equivariance_under_1e_5_and_4p_to_3p_transfer() {
                 assert!((ref_out.v_dp[r] - out_p.v_dp[r]).abs() < 1e-5);
                 for rel in 0..4 {
                     assert!(
-                        (ref_out.oracle_q.as_ref().unwrap().v_base[rel][r]
-                            - oq_p.v_base[rel][r])
+                        (ref_out.oracle_q.as_ref().unwrap().v_base[rel][r] - oq_p.v_base[rel][r])
                             .abs()
                             < 1e-5
                     );
@@ -1467,8 +1446,7 @@ fn test_sanma_v2_ftt_s2_hard_equivariance_under_1e_5_and_4p_to_3p_transfer() {
         let obs2_p = V2EntityObs::encode(&ks2_p, 0, rw, alpha, false);
         let ora2_p = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks2_p, 0));
         let mut probe_p = ring_p.probe();
-        let out2_p =
-            engine.v2_probe_with_ring(&mut probe_p, &obs2_p, Some(&ora2_p), mask2_p, rw);
+        let out2_p = engine.v2_probe_with_ring(&mut probe_p, &obs2_p, Some(&ora2_p), mask2_p, rw);
         let perm_logits2 = permute_v2_action_array(&out2_ref.policy_logits, &perm);
         for a in 0..NUM_V2_ACTIONS {
             assert!((perm_logits2[a] - out2_p.policy_logits[a]).abs() < 1e-5);
@@ -1639,10 +1617,10 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
                     for rel in 0..4 {
                         for r in 0..4 {
                             let d_q =
-                                (ref_pool_outs[step][bi].oracle_q.as_ref().unwrap().q_actions
-                                    [a][rel][r]
-                                    - commit_out[bi].oracle_q.as_ref().unwrap().q_actions[a]
-                                        [rel][r])
+                                (ref_pool_outs[step][bi].oracle_q.as_ref().unwrap().q_actions[a]
+                                    [rel][r]
+                                    - commit_out[bi].oracle_q.as_ref().unwrap().q_actions[a][rel]
+                                        [r])
                                     .abs();
                             assert!(
                                 d_q < 1e-5,
@@ -1759,8 +1737,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
             assert!((seq_eval.exec_log_probs[idx] - ref_o.masked_log_probs[act]).abs() < 1e-4);
             for a in 0..NUM_V2_ACTIONS {
                 assert!(
-                    (seq_eval.old_probs[idx * NUM_V2_ACTIONS + a] - ref_o.probs[a]).abs()
-                        < 1e-4
+                    (seq_eval.old_probs[idx * NUM_V2_ACTIONS + a] - ref_o.probs[a]).abs() < 1e-4
                 );
             }
             for r in 0..5 {
@@ -1788,8 +1765,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
         let _ = sw_cfg;
         let sw_cpu = InferenceEngine::new_pure_cpu(sw_w.clone());
         let sw_tr =
-            TrainEngine::new(&sw_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
-                .unwrap();
+            TrainEngine::new(&sw_w, OptimGroupConfig::online_rl(), use_cuda, false, false).unwrap();
 
         let mut sw_ring = V2RingHistory::new(&sw_w.config);
         let t_long = 40usize;
@@ -1818,14 +1794,8 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
             let a_cur = 0.0024 + (ti as f32 * 0.00003);
             let fr = V2EntityObs::encode(&ksw, ksw.oya, ml_cond, a_cur, false);
             let or_obs = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ksw, ksw.oya));
-            let ro_ring = sw_cpu.v2_forward_with_ring(
-                &mut sw_ring,
-                &fr,
-                Some(&or_obs),
-                m,
-                ml_cond,
-                true,
-            );
+            let ro_ring =
+                sw_cpu.v2_forward_with_ring(&mut sw_ring, &fr, Some(&or_obs), m, ml_cond, true);
             ring_lps.push(ro_ring.masked_log_probs[act]);
             ring_q20.push(ro_ring.oracle_q.unwrap().q_actions[act]);
 
@@ -1848,8 +1818,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
             );
             for rel in 0..4 {
                 for r in 0..5 {
-                    let dq =
-                        (sw_seq.q_exec[ti * 20 + rel * 5 + r] - ring_q20[ti][rel][r]).abs();
+                    let dq = (sw_seq.q_exec[ti * 20 + rel * 5 + r] - ring_q20[ti][rel][r]).abs();
                     assert!(
                         dq < 1e-5,
                         "T > ftt_window Q_oracle parity failed at t={ti} [{rel}][{r}]: diff={dq}"
@@ -1877,14 +1846,16 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
             v
         },
         table_cond6_f32: eval_mb.cond6_f32.clone(),
-        terminal_v5: vec![0.45, 0.05, -0.15, -0.35, 0.5, -0.30, -0.10, 0.15, 0.25, -0.5],
+        terminal_v5: vec![
+            0.45, 0.05, -0.15, -0.35, 0.5, -0.30, -0.10, 0.15, 0.25, -0.5,
+        ],
         legal_masks_u64: eval_mb.legal_masks_u64.clone(),
         executed_actions: eval_mb.executed_actions.clone(),
         valid_frame_mask: vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.0],
         actor_active_mask: vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.0],
         target_g20: [
-            0.40f32, 0.10, -0.20, -0.30, 0.3, -0.15, 0.25, 0.05, -0.15, -0.1, -0.10, -0.20,
-            0.25, 0.05, -0.1, -0.15, -0.15, -0.10, 0.40, -0.1,
+            0.40f32, 0.10, -0.20, -0.30, 0.3, -0.15, 0.25, 0.05, -0.15, -0.1, -0.10, -0.20, 0.25,
+            0.05, -0.1, -0.15, -0.15, -0.10, 0.40, -0.1,
         ]
         .repeat(bt),
         ora_sp: eval_mb.ora_sp.clone(),
@@ -1974,11 +1945,9 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
     // + Gate 4 Per-Block Gradient Checkpointing (`use_checkpointing = true` vs `false`) All-200+-Tensor Parity
     {
         let ckpt_eng =
-            TrainEngine::new(&v2_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
-                .unwrap();
+            TrainEngine::new(&v2_w, OptimGroupConfig::online_rl(), use_cuda, false, false).unwrap();
         let ref_autograd_eng =
-            TrainEngine::new(&v2_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
-                .unwrap();
+            TrainEngine::new(&v2_w, OptimGroupConfig::online_rl(), use_cuda, false, false).unwrap();
 
         ckpt_eng.v2_zero_grad();
         let m_ckpt = ckpt_eng.v2_accum_seq_microbatch_with_ckpt(
@@ -2374,14 +2343,8 @@ fn test_hotfix_p0_1_dueling_q_oracle_active_off_policy_unbiased_fixed_point() {
 
     for _ in 0..160 {
         eng.v2_zero_grad();
-        let _ = eng.v2_accum_seq_microbatch(
-            &mb,
-            V2TrainMode::CriticOnlyNoAux,
-            denoms,
-            0.003,
-            1.0,
-            0.0,
-        );
+        let _ =
+            eng.v2_accum_seq_microbatch(&mb, V2TrainMode::CriticOnlyNoAux, denoms, 0.003, 1.0, 0.0);
         let _ = eng.v2_step_muon_adamw(&critic_cfg);
     }
 
@@ -2525,10 +2488,8 @@ fn test_hotfix_p0_3_cuda_bf16_fp32_6layer_residual_relu2_and_ring_pool_parity() 
                     for act in mask.iter() {
                         let ai = act.index();
                         assert!(
-                            (pool_outs[0].policy_logits[ai] - out_b.policy_logits[ai]).abs()
-                                < 1e-4
-                                && (pool_outs[1].policy_logits[ai] - out_b.policy_logits[ai])
-                                    .abs()
+                            (pool_outs[0].policy_logits[ai] - out_b.policy_logits[ai]).abs() < 1e-4
+                                && (pool_outs[1].policy_logits[ai] - out_b.policy_logits[ai]).abs()
                                     < 1e-4,
                             "BF16 RingPool clone/import diverged from v2_forward_with_ring"
                         );
@@ -2658,8 +2619,8 @@ fn test_hotfix_p0_3_cuda_bf16_fp32_6layer_residual_relu2_and_ring_pool_parity() 
             "Non-finite grad norms in {mode:?}: fp32={gnf:?}, bf16={gnb:?}"
         );
         if mode != V2TrainMode::CriticWithPubAux {
-            let rel_a = (gnf.actor_grad_norm - gnb.actor_grad_norm).abs()
-                / gnf.actor_grad_norm.max(1e-4);
+            let rel_a =
+                (gnf.actor_grad_norm - gnb.actor_grad_norm).abs() / gnf.actor_grad_norm.max(1e-4);
             assert!(
                 rel_a < 0.05,
                 "6-layer BF16 Actor grad_norm drifted from FP32 in {mode:?}: {} vs {}",
@@ -2798,8 +2759,7 @@ fn test_hotfix_m2_sanma_spatial_ghost_entities_zero_leak_and_s2_equivariance() {
             _ => act,
         };
         assert!(
-            (out_clean.policy_logits[act.index()] - out_perm.policy_logits[mapped.index()])
-                .abs()
+            (out_clean.policy_logits[act.index()] - out_perm.policy_logits[mapped.index()]).abs()
                 < 1e-5,
             "Sanma S2 equivariance broken at {act:?}"
         );
@@ -2809,8 +2769,7 @@ fn test_hotfix_m2_sanma_spatial_ghost_entities_zero_leak_and_s2_equivariance() {
     #[cfg(feature = "libtorch")]
     {
         let use_cuda = TorchEngine::cuda_is_available();
-        let torch_infer =
-            InferenceEngine::from_weights(weights.clone(), use_cuda, false).unwrap();
+        let torch_infer = InferenceEngine::from_weights(weights.clone(), use_cuda, false).unwrap();
         let mut tr_c = torch_infer.v2_new_ring();
         let mut tr_p = torch_infer.v2_new_ring();
         let to_c = torch_infer.v2_forward_with_ring(
@@ -3169,11 +3128,9 @@ fn test_audit_v2_exact_param_counts_3p_cond_zeroing_1d_fp32_bf16_rmsnorm_and_ffi
         cfg_3p.num_players = 3;
         let w_3p = JanriWeights::init(cfg_3p, 95_301);
         let tr_clean =
-            TrainEngine::new(&w_3p, OptimGroupConfig::online_rl(), use_cuda, false, true)
-                .unwrap();
+            TrainEngine::new(&w_3p, OptimGroupConfig::online_rl(), use_cuda, false, true).unwrap();
         let tr_poisoned =
-            TrainEngine::new(&w_3p, OptimGroupConfig::online_rl(), use_cuda, false, true)
-                .unwrap();
+            TrainEngine::new(&w_3p, OptimGroupConfig::online_rl(), use_cuda, false, true).unwrap();
 
         let mut rules_3p = janri_core::RulesetConfig::tenhou_sanma_hanchan();
         rules_3p.num_players = 3;
@@ -3185,8 +3142,7 @@ fn test_audit_v2_exact_param_counts_3p_cond_zeroing_1d_fp32_bf16_rmsnorm_and_ffi
             V2_DEFAULT_EVAL_ALPHA,
             false,
         );
-        let ora_3p =
-            V2OracleObs::encode(janri_obs::V2OracleHandsView::from_kyoku(&g_3p.kyoku, 0));
+        let ora_3p = V2OracleObs::encode(janri_obs::V2OracleHandsView::from_kyoku(&g_3p.kyoku, 0));
         let mask_3p = g_3p.kyoku.legal_v2_actions(0);
         let act_3p = mask_3p.first_action().unwrap();
         let _ = &mut g_3p;
@@ -3232,8 +3188,8 @@ fn test_audit_v2_exact_param_counts_3p_cond_zeroing_1d_fp32_bf16_rmsnorm_and_ffi
                 valid_frame_mask: vec![1.0],
                 actor_active_mask: vec![1.0],
                 target_g20: vec![
-                    0.5, 0.0, -0.5, 0.0, 0.25, -0.25, 0.25, 0.0, 0.0, -0.1, -0.25, -0.25, 0.5,
-                    0.0, -0.15, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.5, 0.0, -0.5, 0.0, 0.25, -0.25, 0.25, 0.0, 0.0, -0.1, -0.25, -0.25, 0.5, 0.0,
+                    -0.15, 0.0, 0.0, 0.0, 0.0, 0.0,
                 ],
                 ora_sp: ora_3p.spatial.to_vec(),
                 ora_gl: ora_3p.global.to_vec(),
@@ -3269,14 +3225,8 @@ fn test_audit_v2_exact_param_counts_3p_cond_zeroing_1d_fp32_bf16_rmsnorm_and_ffi
 
         tr_clean.v2_zero_grad();
         tr_poisoned.v2_zero_grad();
-        let ac_c = tr_clean.v2_accum_seq_microbatch(
-            &mb_clean,
-            V2TrainMode::JointSl,
-            den,
-            0.003,
-            1.0,
-            1.0,
-        );
+        let ac_c =
+            tr_clean.v2_accum_seq_microbatch(&mb_clean, V2TrainMode::JointSl, den, 0.003, 1.0, 1.0);
         let ac_p = tr_poisoned.v2_accum_seq_microbatch(
             &mb_poison,
             V2TrainMode::JointSl,
@@ -3307,11 +3257,6 @@ fn test_audit_v2_exact_param_counts_3p_cond_zeroing_1d_fp32_bf16_rmsnorm_and_ffi
 #[cfg(feature = "libtorch")]
 #[test]
 fn test_gate_r3_ring_pool_mixed_lengths_wraparound_and_commit_false_zero_pollution() {
-    assert!(
-        TorchEngine::cuda_is_available(),
-        "Gate R3 requires CUDA GPU on this host"
-    );
-
     let mut cfg = ModelConfig::v2_default();
     cfg.num_layers = 6;
     cfg.d_model = 192;
@@ -3374,13 +3319,8 @@ fn test_gate_r3_ring_pool_mixed_lengths_wraparound_and_commit_false_zero_polluti
                     }
                     let mask = stepper.pending_v2_legal_mask(&gs.kyoku, s);
                     if s == 0 && out.len() < count {
-                        let obs = V2EntityObs::encode(
-                            &gs.kyoku,
-                            0,
-                            cond,
-                            V2_DEFAULT_EVAL_ALPHA,
-                            dmk,
-                        );
+                        let obs =
+                            V2EntityObs::encode(&gs.kyoku, 0, cond, V2_DEFAULT_EVAL_ALPHA, dmk);
                         let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&gs.kyoku, 0));
                         out.push(FrameSample { obs, ora, mask });
                     }
@@ -3420,11 +3360,18 @@ fn test_gate_r3_ring_pool_mixed_lengths_wraparound_and_commit_false_zero_polluti
         .map(|(idx, &len)| collect_frames(71_000 + (idx as u64) * 97, len))
         .collect();
     let probe_frames: Vec<FrameSample> = (0..5)
-        .map(|idx| collect_frames(93_000 + (idx as u64) * 131, 1).pop().unwrap())
+        .map(|idx| {
+            collect_frames(93_000 + (idx as u64) * 131, 1)
+                .pop()
+                .unwrap()
+        })
         .collect();
 
     let assert_ring_eq_exact = |label: &str, a: &V2RingHistory, b: &V2RingHistory| {
-        assert_eq!(a.total_steps, b.total_steps, "{label}: total_steps mismatch");
+        assert_eq!(
+            a.total_steps, b.total_steps,
+            "{label}: total_steps mismatch"
+        );
         assert_eq!(
             a.ora_total_steps, b.ora_total_steps,
             "{label}: ora_total_steps mismatch"
@@ -3447,57 +3394,66 @@ fn test_gate_r3_ring_pool_mixed_lengths_wraparound_and_commit_false_zero_polluti
         );
     };
 
-    let assert_out_eq_exact = |label: &str, a: &V2InferenceOutput, b: &V2InferenceOutput, mask: V2LegalMask| {
-        let mut mx = 0.0f32;
-        for i in 0..NUM_V2_ACTIONS {
-            mx = mx.max((a.policy_logits[i] - b.policy_logits[i]).abs());
-        }
-        for act in mask.iter() {
-            let ai = act.index();
-            mx = mx.max((a.masked_log_probs[ai] - b.masked_log_probs[ai]).abs());
-            mx = mx.max((a.probs[ai] - b.probs[ai]).abs());
-        }
-        for c in 0..5 {
-            mx = mx.max((a.v_dp[c] - b.v_dp[c]).abs());
-        }
-        let qa = a.oracle_q.as_ref().expect("oracle_q a");
-        let qb = b.oracle_q.as_ref().expect("oracle_q b");
-        for rel in 0..4 {
-            for c in 0..5 {
-                mx = mx.max((qa.v_base[rel][c] - qb.v_base[rel][c]).abs());
+    let assert_out_eq_exact =
+        |label: &str, a: &V2InferenceOutput, b: &V2InferenceOutput, mask: V2LegalMask| {
+            let mut mx = 0.0f32;
+            for i in 0..NUM_V2_ACTIONS {
+                mx = mx.max((a.policy_logits[i] - b.policy_logits[i]).abs());
             }
             for act in mask.iter() {
                 let ai = act.index();
+                mx = mx.max((a.masked_log_probs[ai] - b.masked_log_probs[ai]).abs());
+                mx = mx.max((a.probs[ai] - b.probs[ai]).abs());
+            }
+            for c in 0..5 {
+                mx = mx.max((a.v_dp[c] - b.v_dp[c]).abs());
+            }
+            let qa = a.oracle_q.as_ref().expect("oracle_q a");
+            let qb = b.oracle_q.as_ref().expect("oracle_q b");
+            for rel in 0..4 {
                 for c in 0..5 {
-                    mx = mx.max((qa.q_actions[ai][rel][c] - qb.q_actions[ai][rel][c]).abs());
+                    mx = mx.max((qa.v_base[rel][c] - qb.v_base[rel][c]).abs());
+                }
+                for act in mask.iter() {
+                    let ai = act.index();
+                    for c in 0..5 {
+                        mx = mx.max((qa.q_actions[ai][rel][c] - qb.q_actions[ai][rel][c]).abs());
+                    }
                 }
             }
-        }
-        assert_eq!(mx, 0.0, "{label}: output max_abs_diff={mx}");
-    };
+            assert_eq!(mx, 0.0, "{label}: output max_abs_diff={mx}");
+        };
 
-    let assert_policy_eq_exact = |label: &str, a: &V2InferenceOutput, b: &V2InferenceOutput, mask: V2LegalMask| {
-        let mut mx = 0.0f32;
-        for i in 0..NUM_V2_ACTIONS {
-            mx = mx.max((a.policy_logits[i] - b.policy_logits[i]).abs());
-        }
-        for act in mask.iter() {
-            let ai = act.index();
-            mx = mx.max((a.masked_log_probs[ai] - b.masked_log_probs[ai]).abs());
-            mx = mx.max((a.probs[ai] - b.probs[ai]).abs());
-        }
-        assert_eq!(mx, 0.0, "{label}: policy-only max_abs_diff={mx}");
-    };
+    let assert_policy_eq_exact =
+        |label: &str, a: &V2InferenceOutput, b: &V2InferenceOutput, mask: V2LegalMask| {
+            let mut mx = 0.0f32;
+            for i in 0..NUM_V2_ACTIONS {
+                mx = mx.max((a.policy_logits[i] - b.policy_logits[i]).abs());
+            }
+            for act in mask.iter() {
+                let ai = act.index();
+                mx = mx.max((a.masked_log_probs[ai] - b.masked_log_probs[ai]).abs());
+                mx = mx.max((a.probs[ai] - b.probs[ai]).abs());
+            }
+            assert_eq!(mx, 0.0, "{label}: policy-only max_abs_diff={mx}");
+        };
 
-    for (mode_name, use_cuda, use_bf16, tol) in [
-        ("cpu_fp32", false, false, 3e-6f32),
-        ("cuda_fp32", true, false, 3e-6f32),
-        ("cuda_bf16", true, true, 2.5e-3f32),
-    ] {
+    let mut modes = vec![("cpu_fp32", false, false, 3e-6f32)];
+    if TorchEngine::cuda_is_available() {
+        modes.push(("cuda_fp32", true, false, 3e-6f32));
+        modes.push(("cuda_bf16", true, true, 2.5e-3f32));
+    }
+    for (mode_name, use_cuda, use_bf16, tol) in modes {
         let eng = InferenceEngine::from_weights(weights.clone(), use_cuda, use_bf16).unwrap();
-        let tr =
-            TrainEngine::new_on_device(&weights, OptimGroupConfig::online_rl(), use_cuda, 0, use_bf16, false)
-                .unwrap();
+        let tr = TrainEngine::new_on_device(
+            &weights,
+            OptimGroupConfig::online_rl(),
+            use_cuda,
+            0,
+            use_bf16,
+            false,
+        )
+        .unwrap();
         eng.v2_pool_init(80);
         eng.v2_pool_reset_slots(&[0, 1, 2, 3, 4, 5, 6, 7]);
 
@@ -3530,8 +3486,9 @@ fn test_gate_r3_ring_pool_mixed_lengths_wraparound_and_commit_false_zero_polluti
         // `policy_only` (`commit = false`) vs full `pool` (`commit = false`).
         {
             let f012: Vec<V2EntityObs> = (0..3).map(|s| trajs[s][step_cursors[s]].obs).collect();
-            let o012: Vec<V2OracleObs> =
-                (0..3).map(|s| trajs[s][step_cursors[s]].ora.clone()).collect();
+            let o012: Vec<V2OracleObs> = (0..3)
+                .map(|s| trajs[s][step_cursors[s]].ora.clone())
+                .collect();
             let m012: Vec<V2LegalMask> = (0..3).map(|s| trajs[s][step_cursors[s]].mask).collect();
             let c012 = [cond; 3];
             let p_only_47 =
@@ -3574,8 +3531,9 @@ fn test_gate_r3_ring_pool_mixed_lengths_wraparound_and_commit_false_zero_polluti
 
         // 1. Mixed-length final step `[0, 6, 46, 127, 134]` vs policy-only (`commit=false`) and full-sequence forward.
         let final_obs: Vec<V2EntityObs> = (0..5).map(|s| trajs[s][step_cursors[s]].obs).collect();
-        let final_ora: Vec<V2OracleObs> =
-            (0..5).map(|s| trajs[s][step_cursors[s]].ora.clone()).collect();
+        let final_ora: Vec<V2OracleObs> = (0..5)
+            .map(|s| trajs[s][step_cursors[s]].ora.clone())
+            .collect();
         let final_masks: Vec<V2LegalMask> =
             (0..5).map(|s| trajs[s][step_cursors[s]].mask).collect();
         let final_conds = [cond; 5];
@@ -3671,14 +3629,16 @@ fn test_gate_r3_ring_pool_mixed_lengths_wraparound_and_commit_false_zero_polluti
                 max_prob_err = max_prob_err
                     .max((po.probs[ai] - ev.old_probs[last_t * NUM_V2_ACTIONS + ai]).abs());
             }
-            max_lp_err = max_lp_err.max((po.masked_log_probs[exec_ai] - ev.exec_log_probs[last_t]).abs());
+            max_lp_err =
+                max_lp_err.max((po.masked_log_probs[exec_ai] - ev.exec_log_probs[last_t]).abs());
             for c in 0..5 {
                 max_vdp_err = max_vdp_err.max((po.v_dp[c] - ev.pub_v_dp[last_t * 5 + c]).abs());
             }
             for rel in 0..4 {
                 for c in 0..5 {
                     max_q_err = max_q_err.max(
-                        (pq.q_actions[exec_ai][rel][c] - ev.q_exec[last_t * 20 + rel * 5 + c]).abs(),
+                        (pq.q_actions[exec_ai][rel][c] - ev.q_exec[last_t * 20 + rel * 5 + c])
+                            .abs(),
                     );
                     let mut vb_calc = 0.0f32;
                     for act in mask.iter() {
@@ -3697,8 +3657,8 @@ fn test_gate_r3_ring_pool_mixed_lengths_wraparound_and_commit_false_zero_polluti
                     max_b70_seq_vs_ring = max_b70_seq_vs_ring
                         .max((bo.probs[ai] - ev.old_probs[last_t * NUM_V2_ACTIONS + ai]).abs());
                 }
-                max_b70_seq_vs_ring =
-                    max_b70_seq_vs_ring.max((bo.masked_log_probs[exec_ai] - ev.exec_log_probs[last_t]).abs());
+                max_b70_seq_vs_ring = max_b70_seq_vs_ring
+                    .max((bo.masked_log_probs[exec_ai] - ev.exec_log_probs[last_t]).abs());
                 for c in 0..5 {
                     max_b70_seq_vs_ring =
                         max_b70_seq_vs_ring.max((bo.v_dp[c] - ev.pub_v_dp[last_t * 5 + c]).abs());
@@ -3921,13 +3881,7 @@ fn test_ring_pool_idle_and_live_grow_preserves_history() {
             }
             let mask = stepper.pending_v2_legal_mask(&gs.kyoku, s);
             if s == 0 && frames.len() < 4 {
-                let obs = V2EntityObs::encode(
-                    &gs.kyoku,
-                    0,
-                    cond,
-                    V2_DEFAULT_EVAL_ALPHA,
-                    dmk,
-                );
+                let obs = V2EntityObs::encode(&gs.kyoku, 0, cond, V2_DEFAULT_EVAL_ALPHA, dmk);
                 let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&gs.kyoku, 0));
                 frames.push((obs, ora, mask));
             }
@@ -3981,7 +3935,7 @@ fn test_ring_pool_idle_and_live_grow_preserves_history() {
                 &[0],
                 true,
                 &[*obs],
-                Some(&[ora.clone()]),
+                Some(std::slice::from_ref(ora)),
                 &[*mask],
                 &[cond],
             );
@@ -3989,7 +3943,7 @@ fn test_ring_pool_idle_and_live_grow_preserves_history() {
                 &[0],
                 true,
                 &[*obs],
-                Some(&[ora.clone()]),
+                Some(std::slice::from_ref(ora)),
                 &[*mask],
                 &[cond],
             );
@@ -4003,7 +3957,7 @@ fn test_ring_pool_idle_and_live_grow_preserves_history() {
             &[0],
             true,
             &[*obs_last],
-            Some(&[ora_last.clone()]),
+            Some(std::slice::from_ref(ora_last)),
             &[*mask_last],
             &[cond],
         );
@@ -4011,21 +3965,23 @@ fn test_ring_pool_idle_and_live_grow_preserves_history() {
             &[0],
             true,
             &[*obs_last],
-            Some(&[ora_last.clone()]),
+            Some(std::slice::from_ref(ora_last)),
             &[*mask_last],
             &[cond],
         );
 
         let mut max_diff = 0.0f32;
         for i in 0..NUM_V2_ACTIONS {
-            max_diff = max_diff.max((out_grow[0].policy_logits[i] - out_ref[0].policy_logits[i]).abs());
+            max_diff =
+                max_diff.max((out_grow[0].policy_logits[i] - out_ref[0].policy_logits[i]).abs());
         }
         for i in 0..out_grow[0].v_dp.len() {
             max_diff = max_diff.max((out_grow[0].v_dp[i] - out_ref[0].v_dp[i]).abs());
         }
         for act in mask_last.iter() {
             let ai = act.index();
-            max_diff = max_diff.max((out_grow[0].masked_log_probs[ai] - out_ref[0].masked_log_probs[ai]).abs());
+            max_diff = max_diff
+                .max((out_grow[0].masked_log_probs[ai] - out_ref[0].masked_log_probs[ai]).abs());
             max_diff = max_diff.max((out_grow[0].probs[ai] - out_ref[0].probs[ai]).abs());
         }
         assert!(

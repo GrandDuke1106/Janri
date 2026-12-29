@@ -81,7 +81,13 @@ fn test_v2_oracle_dp_monotonicity_karaten_filter_wall_non_spoiler_and_shared_dp(
         )
     });
     for s in 0..4u8 {
-        let e_standalone = V2EntityObs::encode(&ks, s, janri_core::V2RewardCond::TENHOU_ORIGIN, 0.003, false);
+        let e_standalone = V2EntityObs::encode(
+            &ks,
+            s,
+            janri_core::V2RewardCond::TENHOU_ORIGIN,
+            0.003,
+            false,
+        );
         let e_shared = V2EntityObs::encode_with_dp(
             &ks,
             s,
@@ -140,8 +146,7 @@ fn test_v2_oracle_dp_monotonicity_karaten_filter_wall_non_spoiler_and_shared_dp(
     assert_eq!(d_2sh.tile_struct[11][0], 2);
 
     let h_agari14 = HandCounts::from_tenhou_str("123456m234p345s22z").unwrap();
-    let d_agari14 =
-        compute_private_distances_public_capped(&h_agari14.counts, &[], &[0; 34], 0, 0);
+    let d_agari14 = compute_private_distances_public_capped(&h_agari14.counts, &[], &[0; 34], 0, 0);
     assert_eq!(d_agari14.seat_yaku[0], 9);
 
     let ora0 = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks, 0));

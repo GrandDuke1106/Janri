@@ -183,11 +183,10 @@ pub fn compute_matagi_ura_suji_danger(
                 continue;
             }
             let has_matagi = tedashi_pre[base + a] || tedashi_pre[base + a + 1];
-            let has_ura = (a >= 2 && tedashi_pre[base + a - 2])
-                || (a + 3 < 9 && tedashi_pre[base + a + 3]);
-            let danger = (if has_matagi { 1.0f32 } else { 0.0 }
-                + if has_ura { 0.7f32 } else { 0.0 })
-                * cap;
+            let has_ura =
+                (a >= 2 && tedashi_pre[base + a - 2]) || (a + 3 < 9 && tedashi_pre[base + a + 3]);
+            let danger =
+                (if has_matagi { 1.0f32 } else { 0.0 } + if has_ura { 0.7f32 } else { 0.0 }) * cap;
             if danger > 0.0 {
                 out[base + w1] += danger;
                 out[base + w2] += danger;
@@ -223,7 +222,13 @@ pub fn compute_last_tedashi_proximity(
             .iter()
             .find(|d| d.is_riichi_declare)
             .map(|d| d.tile.index())
-            .or_else(|| tp.discards.iter().rev().find(|d| !d.tsumogiri).map(|d| d.tile.index()))
+            .or_else(|| {
+                tp.discards
+                    .iter()
+                    .rev()
+                    .find(|d| !d.tsumogiri)
+                    .map(|d| d.tile.index())
+            })
     } else {
         tp.discards
             .iter()

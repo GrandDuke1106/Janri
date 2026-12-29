@@ -69,6 +69,19 @@ impl InferenceEngine {
 
     /// Construct the fastest compiled inference engine (`TorchEngine` when `libtorch` feature is active,
     /// otherwise `PureCpuEngine`) on default CUDA device `0` (or CPU).
+    /// Returns `true` when compiled with `--features libtorch` and a CUDA device is available at runtime.
+    #[inline]
+    pub fn cuda_is_available() -> bool {
+        #[cfg(feature = "libtorch")]
+        {
+            TorchEngine::cuda_is_available()
+        }
+        #[cfg(not(feature = "libtorch"))]
+        {
+            false
+        }
+    }
+
     pub fn from_weights(weights: JanriWeights, use_cuda: bool, use_bf16: bool) -> Result<Self> {
         Self::from_weights_on_device(weights, use_cuda, 0, use_bf16)
     }
@@ -338,14 +351,9 @@ impl InferenceEngine {
                 conds,
             ),
             #[cfg(feature = "libtorch")]
-            Self::Torch(e) => e.v2_pool_forward_batch(
-                slot_ids,
-                commit,
-                frames,
-                ora_obs,
-                legal_masks,
-                conds,
-            ),
+            Self::Torch(e) => {
+                e.v2_pool_forward_batch(slot_ids, commit, frames, ora_obs, legal_masks, conds)
+            }
         }
     }
 
@@ -391,14 +399,11 @@ impl InferenceEngine {
         commit: bool,
     ) -> V2InferenceOutput {
         match self {
-            Self::PureCpu(e) => {
-                e.read()
-                    .v2_forward_with_ring(ring, obs, ora_obs, legal_mask, cond, commit)
-            }
+            Self::PureCpu(e) => e
+                .read()
+                .v2_forward_with_ring(ring, obs, ora_obs, legal_mask, cond, commit),
             #[cfg(feature = "libtorch")]
-            Self::Torch(e) => {
-                e.v2_forward_with_ring(ring, obs, ora_obs, legal_mask, cond, commit)
-            }
+            Self::Torch(e) => e.v2_forward_with_ring(ring, obs, ora_obs, legal_mask, cond, commit),
         }
     }
 
@@ -412,10 +417,9 @@ impl InferenceEngine {
         cond: V2RewardCond,
     ) -> V2InferenceOutput {
         match self {
-            Self::PureCpu(e) => {
-                e.read()
-                    .v2_probe_with_ring(probe, obs, ora_obs, legal_mask, cond)
-            }
+            Self::PureCpu(e) => e
+                .read()
+                .v2_probe_with_ring(probe, obs, ora_obs, legal_mask, cond),
             #[cfg(feature = "libtorch")]
             Self::Torch(e) => e.v2_probe_with_ring(probe, obs, ora_obs, legal_mask, cond),
         }

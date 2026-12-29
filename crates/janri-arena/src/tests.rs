@@ -101,9 +101,7 @@ fn test_batch_inference_queue_coalescing_and_direct_parity() {
                     "thread {t_idx} logit mismatch at action {a}: {diff}"
                 );
                 if mask.contains(janri_core::Action(a as u8)) {
-                    assert!(
-                        (q_out.masked_log_probs[a] - d_out.masked_log_probs[a]).abs() < 1e-6
-                    );
+                    assert!((q_out.masked_log_probs[a] - d_out.masked_log_probs[a]).abs() < 1e-6);
                 }
             }
             for r in 0..4 {
@@ -270,8 +268,7 @@ fn test_self_play_table_coherence_flags_anchor_and_ring_buffer() {
                     for act in step.legal_mask.iter() {
                         let i = act.index();
                         assert!(
-                            (step.ref_log_probs[i] - anchor_out.masked_log_probs[i]).abs()
-                                < 1e-6
+                            (step.ref_log_probs[i] - anchor_out.masked_log_probs[i]).abs() < 1e-6
                         );
                     }
                 }
@@ -517,9 +514,7 @@ fn test_duplicate_4seat_exact_zero_bias_self_symmetry() {
     let rep1 = evaluate_duplicate_4seat(&candidate, &other_client, &diff_cfg);
     let rep2 = evaluate_duplicate_4seat(&candidate, &other_client, &diff_cfg);
     assert_eq!(rep1, rep2);
-    assert!(
-        rep1.ci95_utility.0 <= rep1.mean_utility && rep1.mean_utility <= rep1.ci95_utility.1
-    );
+    assert!(rep1.ci95_utility.0 <= rep1.mean_utility && rep1.mean_utility <= rep1.ci95_utility.1);
     assert!((rep1.rank_rates.iter().sum::<f64>() - 1.0).abs() < 1e-9);
 
     // Verify `challenger_search` (`search_trigger_rate > 0`) and `anchor_zero_cond = true` modes.
@@ -1060,20 +1055,17 @@ fn test_distributed_hot_plug_mid_run_unplug_and_duplicate_parity() {
     assert!((dist_rep.mean_utility - local_rep.mean_utility).abs() < 1e-12);
     assert!((dist_rep.aivat_utility - local_rep.aivat_utility).abs() < aivat_tol);
     assert!(
-        (dist_rep.paired_se_aivat_utility - local_rep.paired_se_aivat_utility).abs()
-            < aivat_tol
+        (dist_rep.paired_se_aivat_utility - local_rep.paired_se_aivat_utility).abs() < aivat_tol
     );
     assert_eq!(
         dist_rep.challenger_stats.rounds,
         local_rep.challenger_stats.rounds
     );
     assert!(
-        (dist_rep.challenger_stats.win_rate - local_rep.challenger_stats.win_rate).abs()
-            < 1e-12
+        (dist_rep.challenger_stats.win_rate - local_rep.challenger_stats.win_rate).abs() < 1e-12
     );
     assert!(
-        (dist_rep.challenger_stats.deal_in_rate - local_rep.challenger_stats.deal_in_rate)
-            .abs()
+        (dist_rep.challenger_stats.deal_in_rate - local_rep.challenger_stats.deal_in_rate).abs()
             < 1e-12
     );
 
@@ -1106,15 +1098,13 @@ fn test_bf16_xor_byte_plane_delta_lossless_with_shuffled_header_and_compression(
     // while keeping the exact same 16-bit tensor data section.
     let (orig_base_hdr, base_data) =
         split_safetensors_header_and_data(&base_bytes).expect("split base");
-    let (next_hdr, next_data) =
-        split_safetensors_header_and_data(&next_bytes).expect("split next");
+    let (next_hdr, next_data) = split_safetensors_header_and_data(&next_bytes).expect("split next");
     assert_eq!(base_data.len(), next_data.len());
 
     let orig_json = std::str::from_utf8(&orig_base_hdr[8..]).unwrap();
     // Pad valid JSON header with extra trailing spaces (changing header byte length & bytes)
     let padded_json = format!("{orig_json}        ");
-    let mut shuffled_hdr_base_bytes =
-        Vec::with_capacity(8 + padded_json.len() + base_data.len());
+    let mut shuffled_hdr_base_bytes = Vec::with_capacity(8 + padded_json.len() + base_data.len());
     shuffled_hdr_base_bytes.extend_from_slice(&(padded_json.len() as u64).to_le_bytes());
     shuffled_hdr_base_bytes.extend_from_slice(padded_json.as_bytes());
     shuffled_hdr_base_bytes.extend_from_slice(base_data);
@@ -1330,8 +1320,7 @@ fn test_distributed_worker_sync_every_3_xor_delta_and_generation_force_sync() {
     // Epoch 5 (`gen = 2`, Warmup Unfreeze 1 epoch after sync):
     // `generation_id` bump must immediately force sync via XOR delta AND drop stale gen=1 rollovers
     perturb_engine(&learner_eng, 5.0);
-    let new_learner_key =
-        hash_janri_weights(&learner_eng.export_weights(), SafetensorsDtype::BF16);
+    let new_learner_key = hash_janri_weights(&learner_eng.export_weights(), SafetensorsDtype::BF16);
     assert!(!new_learner_key.is_empty());
     assert!(
         coord.will_sync_on_epoch(5, 2),
@@ -1492,10 +1481,9 @@ fn test_hybrid_master_rollover_cache_upgrade_zigzag_carry_and_smooth_cohort() {
         zz_gz.len(),
         n_st.len()
     );
-    let rec_st = decode_safetensors_xor_delta_gz(&zz_gz, |k| {
-        (k == "carry_base").then_some(b_st.as_slice())
-    })
-    .unwrap();
+    let rec_st =
+        decode_safetensors_xor_delta_gz(&zz_gz, |k| (k == "carry_base").then_some(b_st.as_slice()))
+            .unwrap();
     assert_eq!(rec_st, n_st);
 
     // 2. Verify smooth 1-slot cohort rotation preserves `k - 1` active snapshots per cycle.
@@ -1810,9 +1798,12 @@ fn test_v2_compact_distributed_self_play_distillation_and_crossgen_duplicate_aiv
     )
     .expect("distributed V2 self-play failed");
 
-    let (mut local_hcs, local_stats) =
-        run_v2_self_play_compact_hanchans_updating_league(&v2_learner, Some(&mut local_lg), &v2_sp_cfg)
-            .expect("local V2 self-play failed");
+    let (mut local_hcs, local_stats) = run_v2_self_play_compact_hanchans_updating_league(
+        &v2_learner,
+        Some(&mut local_lg),
+        &v2_sp_cfg,
+    )
+    .expect("local V2 self-play failed");
 
     assert_eq!(dist_stats.games_completed, 3);
     assert_eq!(dist_stats.kyokus_completed, local_stats.kyokus_completed);
@@ -1828,7 +1819,10 @@ fn test_v2_compact_distributed_self_play_distillation_and_crossgen_duplicate_aiv
         assert_eq!(dh.game_id, lh.game_id);
         assert_eq!(dh.final_ranks, lh.final_ranks);
         for s in 0..4 {
-            assert_eq!(dh.final_utilities[s].to_bits(), lh.final_utilities[s].to_bits());
+            assert_eq!(
+                dh.final_utilities[s].to_bits(),
+                lh.final_utilities[s].to_bits()
+            );
         }
         assert_eq!(dh.kyokus.len(), lh.kyokus.len());
         for k_idx in 0..dh.kyokus.len() {
@@ -2069,8 +2063,7 @@ fn test_sanma_3seat_duplicate_zero_bias_aivat_and_v2_self_play_league() {
     assert_eq!(self_rep.rank_rates[3], 0.0);
     assert!(self_rep.tenhou_7dan_pt_ev.abs() < 1e-4);
     assert!(self_rep.aivat_tenhou_7dan_pt_ev.abs() < 1e-4);
-    let md =
-        self_rep.render_markdown_details("sanma_v2_a", "sanma_v2_a", "tenhou-sanma-hanchan");
+    let md = self_rep.render_markdown_details("sanma_v2_a", "sanma_v2_a", "tenhou-sanma-hanchan");
     assert!(md.contains("三顺位分布"));
     assert!(md.contains("x2"));
 
@@ -2096,8 +2089,9 @@ fn test_v2_duplicate_gpu_resident_challenger_search_parallel_determinism() {
     cfg_v2.has_oracle_critic = false;
     let w_cand = JanriWeights::init(cfg_v2.clone(), 2_026_122_401);
     let w_base = JanriWeights::init(cfg_v2, 2_026_122_402);
-    let cand_eng = Arc::new(InferenceEngine::from_weights(w_cand, true, false).unwrap());
-    let base_eng = Arc::new(InferenceEngine::from_weights(w_base, true, false).unwrap());
+    let use_cuda = InferenceEngine::cuda_is_available();
+    let cand_eng = Arc::new(InferenceEngine::from_weights(w_cand, use_cuda, false).unwrap());
+    let base_eng = Arc::new(InferenceEngine::from_weights(w_base, use_cuda, false).unwrap());
     let cli_cand = BatchClient::direct(Arc::clone(&cand_eng));
     let cli_base = BatchClient::direct(Arc::clone(&base_eng));
 
@@ -2250,9 +2244,8 @@ fn test_v2_zero_overshoot_ws_reconnect_no_deadlock_and_bf16_pf_readout_parity() 
             .to_safetensors_bytes(SafetensorsDtype::BF16, false)
             .unwrap();
         let delta = encode_safetensors_xor_delta_gz(&h0, &b0, &b1).unwrap();
-        let rec =
-            decode_safetensors_xor_delta_gz(&delta, |k| (k == h0).then_some(b0.as_slice()))
-                .unwrap();
+        let rec = decode_safetensors_xor_delta_gz(&delta, |k| (k == h0).then_some(b0.as_slice()))
+            .unwrap();
         assert_eq!(rec, b1);
     }
 
@@ -2503,8 +2496,9 @@ fn test_v2_sharded_self_play_exact_parity_with_single_shard() {
         learner_eng: Arc::clone(&learner_1),
         opp_engines: vec![Some(Arc::clone(&snap_a_1)), Some(Arc::clone(&snap_b_1))],
     }];
-    let (h1, s1) = run_v2_self_play_compact_hanchans_sharded(&shard_1, Some(&mut league_1), &sp_cfg)
-        .expect("single-shard V2 self-play failed");
+    let (h1, s1) =
+        run_v2_self_play_compact_hanchans_sharded(&shard_1, Some(&mut league_1), &sp_cfg)
+            .expect("single-shard V2 self-play failed");
 
     // 2) 3-shard isolated CPU replicas (mirrors 3 GPUs owning separate RingPools)
     let learner_lg3 = Arc::new(InferenceEngine::new_pure_cpu(learner_w.clone()));
@@ -2559,7 +2553,10 @@ fn test_v2_sharded_self_play_exact_parity_with_single_shard() {
             assert_eq!(ua.to_bits(), ub.to_bits());
         }
     }
-    assert_eq!(league_1.learner_elo().to_bits(), league_3.learner_elo().to_bits());
+    assert_eq!(
+        league_1.learner_elo().to_bits(),
+        league_3.learner_elo().to_bits()
+    );
     for (e1, e3) in league_1.entries().iter().zip(league_3.entries().iter()) {
         assert_eq!(e1.games_played, e3.games_played);
         assert_eq!(e1.win_score_ema.to_bits(), e3.win_score_ema.to_bits());

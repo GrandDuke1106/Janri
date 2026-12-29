@@ -17,181 +17,174 @@ use rayon::prelude::*;
 use std::time::Instant;
 
 pub(crate) fn run_bench(args: BenchArgs) -> Result<()> {
-            configure_rayon_threads(args.threads);
-            let use_cuda = effective_use_cuda(args.cuda);
-            let devices = parse_cuda_devices(args.cuda_device, args.cuda_devices.as_deref())?;
-            let bsz = args.batch_size.max(1);
-            let loaded_weights = match args.weights {
-                Some(ref p) => Some(JanriWeights::load_safetensors(p)?),
-                None => None,
-            };
-            let weights_is_sanma = loaded_weights.as_ref().is_some_and(|w| w.config.is_sanma());
-            let rules = match args.ruleset.as_deref() {
-                Some(rs) => parse_ruleset_name(rs)?,
-                None if args.sanma || weights_is_sanma => RulesetConfig::tenhou_sanma_hanchan(),
-                None => RulesetConfig::tenhou_hanchan(),
-            };
-            let p_u8 = rules.active_players() as u8;
+    configure_rayon_threads(args.threads);
+    let use_cuda = effective_use_cuda(args.cuda);
+    let devices = parse_cuda_devices(args.cuda_device, args.cuda_devices.as_deref())?;
+    let bsz = args.batch_size.max(1);
+    let loaded_weights = match args.weights {
+        Some(ref p) => Some(JanriWeights::load_safetensors(p)?),
+        None => None,
+    };
+    let weights_is_sanma = loaded_weights.as_ref().is_some_and(|w| w.config.is_sanma());
+    let rules = match args.ruleset.as_deref() {
+        Some(rs) => parse_ruleset_name(rs)?,
+        None if args.sanma || weights_is_sanma => RulesetConfig::tenhou_sanma_hanchan(),
+        None => RulesetConfig::tenhou_hanchan(),
+    };
+    let p_u8 = rules.active_players() as u8;
 
-            // 1. Single-core primitive microbenchmarks (`ns/call` & `µs/call`).
-            run_primitive_microbenchmarks(rules);
+    // 1. Single-core primitive microbenchmarks (`ns/call` & `µs/call`).
+    run_primitive_microbenchmarks(rules);
 
-            // 2. State-machine parallel self-play throughput benchmark (`games/sec`).
-            let t_sm = Instant::now();
-            let (total_kyokus, total_decisions): (usize, usize) = (0..args.games)
-                .into_par_iter()
-                .map(|g_idx| {
-                    use rand::prelude::*;
-                    use rand_chacha::ChaCha8Rng;
-                    let seed = 0xBEEF_0000 + (g_idx as u64);
-                    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-                    let mut game = GameState::new(rules, seed);
-                    let mut kyokus = 0usize;
-                    let mut decisions = 0usize;
-                    while !game.is_game_over {
-                        kyokus += 1;
-                        while game.kyoku.phase != DecisionPhase::Finished {
-                            for seat in 0..p_u8 {
-                                let m = game.kyoku.legal_actions(seat);
-                                if !m.is_empty() {
-                                    decisions += 1;
-                                    let chosen = if m.is_forced() {
-                                        m.first_action().unwrap()
-                                    } else {
-                                        let count = m.count() as usize;
-                                        let pick = rng.random_range(0..count);
-                                        m.iter().nth(pick).unwrap()
-                                    };
-                                    game.kyoku.apply_action(seat, chosen);
-                                    break;
-                                }
-                            }
+    // 2. State-machine parallel self-play throughput benchmark (`games/sec`).
+    let t_sm = Instant::now();
+    let (total_kyokus, total_decisions): (usize, usize) = (0..args.games)
+        .into_par_iter()
+        .map(|g_idx| {
+            use rand::prelude::*;
+            use rand_chacha::ChaCha8Rng;
+            let seed = 0xBEEF_0000 + (g_idx as u64);
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let mut game = GameState::new(rules, seed);
+            let mut kyokus = 0usize;
+            let mut decisions = 0usize;
+            while !game.is_game_over {
+                kyokus += 1;
+                while game.kyoku.phase != DecisionPhase::Finished {
+                    for seat in 0..p_u8 {
+                        let m = game.kyoku.legal_actions(seat);
+                        if !m.is_empty() {
+                            decisions += 1;
+                            let chosen = if m.is_forced() {
+                                m.first_action().unwrap()
+                            } else {
+                                let count = m.count() as usize;
+                                let pick = rng.random_range(0..count);
+                                m.iter().nth(pick).unwrap()
+                            };
+                            game.kyoku.apply_action(seat, chosen);
+                            break;
                         }
-                        game.advance_after_kyoku();
-                    }
-                    (kyokus, decisions)
-                })
-                .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-            let sm_secs = t_sm.elapsed().as_secs_f64().max(1e-6);
-
-            // 3. Neural inference benchmark (`steps/sec` & `decisions/sec`).
-            let engine = match loaded_weights {
-                Some(loaded) => {
-                    InferenceEngine::from_weights_on_devices(loaded, use_cuda, &devices, args.bf16)?
-                }
-                None => {
-                    let init_mc = if rules.is_sanma() {
-                        ModelConfig::tiny_sanma_smoke()
-                    } else {
-                        ModelConfig::tiny_smoke(ModelGeneration::V2)
-                    };
-                    let init_w = JanriWeights::init(init_mc, 2026);
-                    InferenceEngine::from_weights_on_devices(init_w, use_cuda, &devices, args.bf16)?
-                }
-            };
-            let sample_gs = GameState::new(rules, 777);
-            let t_nn = Instant::now();
-            if engine.generation() == ModelGeneration::V2 {
-                let cond = janri_core::V2RewardCond::from_rules(&rules);
-                let v2_obs = V2EntityObs::encode(
-                    &sample_gs.kyoku,
-                    sample_gs.kyoku.oya,
-                    cond,
-                    V2_DEFAULT_EVAL_ALPHA,
-                    false,
-                );
-                let v2_mask = sample_gs.kyoku.legal_v2_actions(sample_gs.kyoku.oya);
-                if bsz == 1 {
-                    let mut ring = engine.v2_new_ring();
-                    for step in 0..args.infer_steps {
-                        if step > 0 && step.is_multiple_of(64) {
-                            ring.reset();
-                        }
-                        let out = engine.v2_forward_with_ring(
-                            &mut ring,
-                            &v2_obs,
-                            None,
-                            v2_mask,
-                            cond,
-                            true,
-                        );
-                        std::hint::black_box(out.expected_utility);
-                    }
-                } else {
-                    engine.v2_pool_init(bsz);
-                    let slot_ids: Vec<u32> = (0..bsz as u32).collect();
-                    engine.v2_pool_reset_slots(&slot_ids);
-                    let obs_batch = vec![v2_obs; bsz];
-                    let mask_batch = vec![v2_mask; bsz];
-                    let cond_batch = vec![cond; bsz];
-                    for step in 0..args.infer_steps {
-                        if step > 0 && step.is_multiple_of(64) {
-                            engine.v2_pool_reset_slots(&slot_ids);
-                        }
-                        let outs = engine.v2_pool_forward_batch(
-                            &slot_ids,
-                            true,
-                            &obs_batch,
-                            None,
-                            &mask_batch,
-                            &cond_batch,
-                        );
-                        std::hint::black_box(outs[0].expected_utility);
                     }
                 }
-            } else {
-                let pub_obs = PublicObs::encode(&sample_gs.kyoku, sample_gs.kyoku.oya);
-                let legal_mask = sample_gs.kyoku.legal_actions(sample_gs.kyoku.oya);
-                if bsz == 1 {
-                    for _ in 0..args.infer_steps {
-                        let out = engine.forward_single(
-                            &pub_obs,
-                            None,
-                            legal_mask,
-                            rules.rank_weights,
-                            InferenceGatingConfig::default(),
-                        );
-                        std::hint::black_box(out.expected_utility);
-                    }
-                } else {
-                    let pub_batch = vec![pub_obs; bsz];
-                    let mask_batch = vec![legal_mask; bsz];
-                    let rw_batch = vec![rules.rank_weights; bsz];
-                    for _ in 0..args.infer_steps {
-                        let outs = engine.forward_batch(
-                            &pub_batch,
-                            None,
-                            &mask_batch,
-                            &rw_batch,
-                            InferenceGatingConfig::default(),
-                        );
-                        std::hint::black_box(outs[0].expected_utility);
-                    }
-                }
+                game.advance_after_kyoku();
             }
-            let nn_secs = t_nn.elapsed().as_secs_f64().max(1e-6);
-            let total_nn_items = args.infer_steps.saturating_mul(bsz);
+            (kyokus, decisions)
+        })
+        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let sm_secs = t_sm.elapsed().as_secs_f64().max(1e-6);
 
-            println!(
-                "State Machine : {} games ({} kyokus, {} decisions) in {:.3}s -> {:.1} games/sec ({:.0} decisions/sec)",
-                args.games,
-                total_kyokus,
-                total_decisions,
-                sm_secs,
-                (args.games as f64) / sm_secs,
-                (total_decisions as f64) / sm_secs,
-            );
-            println!(
-                "Neural Engine : {} batches x B={} ({} decisions) in {:.3}s -> {:.1} decisions/sec ({:.3} ms/batch)",
-                args.infer_steps,
-                bsz,
-                total_nn_items,
-                nn_secs,
-                (total_nn_items as f64) / nn_secs,
-                (nn_secs * 1_000.0) / (args.infer_steps.max(1) as f64),
-            );
-            Ok(())
+    // 3. Neural inference benchmark (`steps/sec` & `decisions/sec`).
+    let engine = match loaded_weights {
+        Some(loaded) => {
+            InferenceEngine::from_weights_on_devices(loaded, use_cuda, &devices, args.bf16)?
+        }
+        None => {
+            let init_mc = if rules.is_sanma() {
+                ModelConfig::tiny_sanma_smoke()
+            } else {
+                ModelConfig::tiny_smoke(ModelGeneration::V2)
+            };
+            let init_w = JanriWeights::init(init_mc, 2026);
+            InferenceEngine::from_weights_on_devices(init_w, use_cuda, &devices, args.bf16)?
+        }
+    };
+    let sample_gs = GameState::new(rules, 777);
+    let t_nn = Instant::now();
+    if engine.generation() == ModelGeneration::V2 {
+        let cond = janri_core::V2RewardCond::from_rules(&rules);
+        let v2_obs = V2EntityObs::encode(
+            &sample_gs.kyoku,
+            sample_gs.kyoku.oya,
+            cond,
+            V2_DEFAULT_EVAL_ALPHA,
+            false,
+        );
+        let v2_mask = sample_gs.kyoku.legal_v2_actions(sample_gs.kyoku.oya);
+        if bsz == 1 {
+            let mut ring = engine.v2_new_ring();
+            for step in 0..args.infer_steps {
+                if step > 0 && step.is_multiple_of(64) {
+                    ring.reset();
+                }
+                let out =
+                    engine.v2_forward_with_ring(&mut ring, &v2_obs, None, v2_mask, cond, true);
+                std::hint::black_box(out.expected_utility);
+            }
+        } else {
+            engine.v2_pool_init(bsz);
+            let slot_ids: Vec<u32> = (0..bsz as u32).collect();
+            engine.v2_pool_reset_slots(&slot_ids);
+            let obs_batch = vec![v2_obs; bsz];
+            let mask_batch = vec![v2_mask; bsz];
+            let cond_batch = vec![cond; bsz];
+            for step in 0..args.infer_steps {
+                if step > 0 && step.is_multiple_of(64) {
+                    engine.v2_pool_reset_slots(&slot_ids);
+                }
+                let outs = engine.v2_pool_forward_batch(
+                    &slot_ids,
+                    true,
+                    &obs_batch,
+                    None,
+                    &mask_batch,
+                    &cond_batch,
+                );
+                std::hint::black_box(outs[0].expected_utility);
+            }
+        }
+    } else {
+        let pub_obs = PublicObs::encode(&sample_gs.kyoku, sample_gs.kyoku.oya);
+        let legal_mask = sample_gs.kyoku.legal_actions(sample_gs.kyoku.oya);
+        if bsz == 1 {
+            for _ in 0..args.infer_steps {
+                let out = engine.forward_single(
+                    &pub_obs,
+                    None,
+                    legal_mask,
+                    rules.rank_weights,
+                    InferenceGatingConfig::default(),
+                );
+                std::hint::black_box(out.expected_utility);
+            }
+        } else {
+            let pub_batch = vec![pub_obs; bsz];
+            let mask_batch = vec![legal_mask; bsz];
+            let rw_batch = vec![rules.rank_weights; bsz];
+            for _ in 0..args.infer_steps {
+                let outs = engine.forward_batch(
+                    &pub_batch,
+                    None,
+                    &mask_batch,
+                    &rw_batch,
+                    InferenceGatingConfig::default(),
+                );
+                std::hint::black_box(outs[0].expected_utility);
+            }
+        }
+    }
+    let nn_secs = t_nn.elapsed().as_secs_f64().max(1e-6);
+    let total_nn_items = args.infer_steps.saturating_mul(bsz);
 
+    println!(
+        "State Machine : {} games ({} kyokus, {} decisions) in {:.3}s -> {:.1} games/sec ({:.0} decisions/sec)",
+        args.games,
+        total_kyokus,
+        total_decisions,
+        sm_secs,
+        (args.games as f64) / sm_secs,
+        (total_decisions as f64) / sm_secs,
+    );
+    println!(
+        "Neural Engine : {} batches x B={} ({} decisions) in {:.3}s -> {:.1} decisions/sec ({:.3} ms/batch)",
+        args.infer_steps,
+        bsz,
+        total_nn_items,
+        nn_secs,
+        (total_nn_items as f64) / nn_secs,
+        (nn_secs * 1_000.0) / (args.infer_steps.max(1) as f64),
+    );
+    Ok(())
 }
 
 fn run_primitive_microbenchmarks(rules: RulesetConfig) {
@@ -600,4 +593,3 @@ fn run_primitive_microbenchmarks(rules: RulesetConfig) {
     println!("encode_oracle_obs_into      : {ora_us:.3} us/call");
     println!("=== System Throughput Benchmarks ===");
 }
-

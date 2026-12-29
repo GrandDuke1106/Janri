@@ -706,9 +706,9 @@ impl KyokuState {
                             0
                         };
                         let pure_pts = (dv - kyotaku_pts - honba_pts).max(0);
-                        self.stream_win_points_div100[*actor as usize] =
-                            self.stream_win_points_div100[*actor as usize]
-                                .saturating_add((pure_pts / 100) as u32);
+                        self.stream_win_points_div100[*actor as usize] = self
+                            .stream_win_points_div100[*actor as usize]
+                            .saturating_add((pure_pts / 100) as u32);
                     }
                 }
                 if let Some(sc) = scores {

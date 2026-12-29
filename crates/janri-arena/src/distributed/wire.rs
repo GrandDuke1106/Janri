@@ -111,7 +111,6 @@ pub(super) enum CoordToWorkerMsg {
     },
 }
 
-
 pub(super) fn encode_weight_chunk_frame(
     model_key: &str,
     cache_on_disk: bool,
@@ -142,7 +141,9 @@ pub(super) fn encode_weight_chunk_frame(
 }
 
 #[allow(clippy::type_complexity)]
-pub(super) fn decode_weight_chunk_frame(frame: &[u8]) -> Result<(String, bool, bool, u32, u32, u64, &[u8])> {
+pub(super) fn decode_weight_chunk_frame(
+    frame: &[u8],
+) -> Result<(String, bool, bool, u32, u32, u64, &[u8])> {
     let mut cur = Cursor::new(frame);
     let tag = cur.read_u8()?;
     if tag != BIN_TAG_WEIGHT_CHUNK {

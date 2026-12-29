@@ -160,7 +160,6 @@ pub struct ReviewReport {
     pub decisions: Vec<DecisionReview>,
 }
 
-
 mod eval_v1;
 mod eval_v2;
 mod parse_majsoul;

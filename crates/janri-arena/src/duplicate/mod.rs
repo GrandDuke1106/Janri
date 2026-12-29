@@ -9,7 +9,6 @@
 //! achieving exact zero-bias symmetry (`mean_utility == 0.0`, `mean_rank == 2.50`, `paired_se == 0.0`,
 //! and identical Challenger vs Anchor tactical rates) whenever `candidate == baseline`.
 
-
 mod stats;
 mod v1_eval;
 mod v2_eval;
@@ -23,8 +22,8 @@ pub(crate) use stats::{
 };
 pub(crate) use v1_eval::{
     AIVAT_FLUSH_THRESHOLD_TABLES, ActiveDuplicateTable, MAX_CONCURRENT_DUPLICATE_GAMES,
-    PendingDupDecision, advance_duplicate_table_to_neural,
-    finalize_duplicate_table, forward_dup_chunked, init_duplicate_table, play_duplicate_game,
+    PendingDupDecision, advance_duplicate_table_to_neural, finalize_duplicate_table,
+    forward_dup_chunked, init_duplicate_table, play_duplicate_game,
 };
 pub(crate) use v2_eval::{SharedV2DupProgress, play_duplicate_v2_or_crossgen_indices};
 

@@ -4,6 +4,8 @@
 //! `EMA(0.9999)` 4-Seat Symmetric Duplicate Greedy Model Soup library.
 
 pub mod checkpoint;
+#[cfg(test)]
+mod gate_a_v3_tests;
 pub mod optim;
 pub mod shard;
 pub mod soup;
@@ -14,8 +16,6 @@ pub mod v1_sl;
 pub mod v2_shard;
 pub mod v2_sl;
 pub mod v2_vrpo;
-#[cfg(test)]
-mod gate_a_v3_tests;
 
 pub use checkpoint::{
     LoadedRlCheckpoint, LoadedStepCheckpoint, RlCheckpointMeta, SavedLeagueEntryMeta,

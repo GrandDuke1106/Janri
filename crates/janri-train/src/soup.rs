@@ -374,7 +374,13 @@ pub fn run_greedy_model_soup(cfg: &SoupConfig) -> Result<SoupReport> {
                     anchor_num_players
                 );
             }
-            evaluate_weights_multi_ruleset(&w, &anchor_clients, &gpu_ids, cfg, coordinator.as_ref())?
+            evaluate_weights_multi_ruleset(
+                &w,
+                &anchor_clients,
+                &gpu_ids,
+                cfg,
+                coordinator.as_ref(),
+            )?
         };
         eprintln!(
             "[soup] candidate {}/{} ({}) | mean_utility {:+.5} | {:.1}s",

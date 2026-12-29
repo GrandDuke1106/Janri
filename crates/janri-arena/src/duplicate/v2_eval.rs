@@ -1,8 +1,8 @@
 use super::stats::{
     DuplicateConfig, GOLDEN_GAMMA, SideStatsAccum, SingleDuplicateGameResult,
-    compute_final_exact_scores, push_aivat_13tile_obs_quad,
-    push_aivat_13tile_v2_obs_quad, reconstruct_seat_rank_probs, record_kyoku_tactical_stats,
-    score_aivat_tuple_outputs, score_aivat_tuple_v2_outputs,
+    compute_final_exact_scores, push_aivat_13tile_obs_quad, push_aivat_13tile_v2_obs_quad,
+    reconstruct_seat_rank_probs, record_kyoku_tactical_stats, score_aivat_tuple_outputs,
+    score_aivat_tuple_v2_outputs,
 };
 use crate::buffer::compute_terminal_v_dp;
 use crate::v2_runner::{
@@ -840,4 +840,3 @@ pub(super) fn play_duplicate_v2_or_crossgen_with_claim(
         })
         .collect()
 }
-

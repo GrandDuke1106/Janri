@@ -1,8 +1,8 @@
 use super::*;
 use crate::sampler::sample_consistent_worlds_with_audit;
 use janri_core::{
-    Action, DecisionPhase, DiscardRecord, KyokuState, LegalActionMask, NUM_ACTIONS,
-    PlayerState, RankWeights, RulesetConfig, Wall,
+    Action, DecisionPhase, DiscardRecord, KyokuState, LegalActionMask, NUM_ACTIONS, PlayerState,
+    RankWeights, RulesetConfig, Wall,
 };
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, InferenceOutput, JanriWeights, ModelConfig,
@@ -940,17 +940,8 @@ fn test_v2_ring_probe_search_non_cheating_parent_invariance_and_minogashi() {
             ..Default::default()
         };
 
-        let mut ks = KyokuState::new_from_stream(
-            rules,
-            1,
-            3,
-            0,
-            0,
-            3,
-            scores,
-            Tile34::E,
-            [p0, p1, p2, p3],
-        );
+        let mut ks =
+            KyokuState::new_from_stream(rules, 1, 3, 0, 0, 3, scores, Tile34::E, [p0, p1, p2, p3]);
         ks.any_call_or_kan = true;
         ks.live_remaining = 68;
         ks.global_turn_counter = 2;
@@ -1347,15 +1338,14 @@ fn test_sanma_108_tile_and_kita_physical_conservation_plus_v2_probe_search() {
 }
 
 #[test]
-fn test_hotfix_e1_v2_search_batched_ring_pool_riichi_candidate_opp_context_and_no_slot_collision()
- {
+fn test_hotfix_e1_v2_search_batched_ring_pool_riichi_candidate_opp_context_and_no_slot_collision() {
     use janri_core::{GameState, V2DecodedAction, V2LegalMask};
     use janri_nn::V2_DEFAULT_EVAL_ALPHA;
     use janri_obs::V2EntityObs;
 
-    let weights =
-        JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 2_026_122_305);
-    let engine = InferenceEngine::from_weights(weights, true, true).unwrap();
+    let weights = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 2_026_122_305);
+    let use_cuda = InferenceEngine::cuda_is_available();
+    let engine = InferenceEngine::from_weights(weights, use_cuda, use_cuda).unwrap();
 
     // Pre-allocate and populate user pool slot `0` (simulating `eval-duplicate` active table slots)
     // to prove `search_v2_with_context`'s ephemeral lease never overwrites user slots
@@ -1375,8 +1365,13 @@ fn test_hotfix_e1_v2_search_batched_ring_pool_riichi_candidate_opp_context_and_n
         "expected at least one legal atomic Riichi candidate"
     );
 
-    let user_obs =
-        V2EntityObs::encode(&ks, 0, janri_core::V2RewardCond::TENHOU_ORIGIN, V2_DEFAULT_EVAL_ALPHA, false);
+    let user_obs = V2EntityObs::encode(
+        &ks,
+        0,
+        janri_core::V2RewardCond::TENHOU_ORIGIN,
+        V2_DEFAULT_EVAL_ALPHA,
+        false,
+    );
     let _ = engine.v2_pool_forward_batch(
         &[0],
         true,
@@ -1517,9 +1512,9 @@ fn test_v2_search_hard_invariants_concurrency_bit_parity_and_anti_spoiler_blindn
     use janri_obs::V2EntityObs;
     use std::sync::{Arc, Barrier};
 
-    let weights =
-        JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 2_026_122_399);
-    let engine = Arc::new(InferenceEngine::from_weights(weights, true, false).unwrap());
+    let weights = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 2_026_122_399);
+    let use_cuda = InferenceEngine::cuda_is_available();
+    let engine = Arc::new(InferenceEngine::from_weights(weights, use_cuda, false).unwrap());
 
     // ---- Invariant A: Anti-spoiler blindness invariance ----
     // Two `KyokuState`s with 100% identical public state & hero hand (`seat = 0`), but completely
@@ -1676,7 +1671,13 @@ fn test_v2_search_hard_invariants_concurrency_bit_parity_and_anti_spoiler_blindn
         );
         let probe_out = {
             let mut probe = ref_ring.probe();
-            engine.v2_probe_with_ring(&mut probe, &obs, None, mask, janri_core::V2RewardCond::TENHOU_ORIGIN)
+            engine.v2_probe_with_ring(
+                &mut probe,
+                &obs,
+                None,
+                mask,
+                janri_core::V2RewardCond::TENHOU_ORIGIN,
+            )
         };
         let s_res = PosteriorSearchEngine::search_v2_with_gating(
             &engine,
@@ -1734,7 +1735,13 @@ fn test_v2_search_hard_invariants_concurrency_bit_parity_and_anti_spoiler_blindn
                 );
                 let probe_out = {
                     let mut probe = ring.probe();
-                    eng.v2_probe_with_ring(&mut probe, obs, None, *mask, janri_core::V2RewardCond::TENHOU_ORIGIN)
+                    eng.v2_probe_with_ring(
+                        &mut probe,
+                        obs,
+                        None,
+                        *mask,
+                        janri_core::V2RewardCond::TENHOU_ORIGIN,
+                    )
                 };
                 let s_res = PosteriorSearchEngine::search_v2_with_gating(
                     &eng,
@@ -1806,8 +1813,8 @@ fn test_v2_search_hard_invariants_concurrency_bit_parity_and_anti_spoiler_blindn
     // without calling `v2_pool_init` beforehand must have slot `5` auto-protected from ephemeral slots
     let (ref ks, seat, mask, ref root_obs) = job_states[0];
     let w_clone = engine.export_weights();
-    let fresh_eng = InferenceEngine::from_weights(w_clone.clone(), true, false).unwrap();
-    let ref_eng = InferenceEngine::from_weights(w_clone, true, false).unwrap();
+    let fresh_eng = InferenceEngine::from_weights(w_clone.clone(), use_cuda, false).unwrap();
+    let ref_eng = InferenceEngine::from_weights(w_clone, use_cuda, false).unwrap();
     ref_eng.v2_pool_init(8);
     let scfg = SearchConfig {
         force_trigger: true,
@@ -1891,9 +1898,7 @@ fn test_v2_search_hard_invariants_concurrency_bit_parity_and_anti_spoiler_blindn
 #[test]
 #[allow(clippy::field_reassign_with_default)]
 fn test_sanma_kyoku_transition_and_v2_quiet_horizon_hero_sync() {
-    use janri_core::{
-        Action, KyokuState, PlayerState, RankWeights, RulesetConfig, V2TableStepper,
-    };
+    use janri_core::{Action, KyokuState, PlayerState, RankWeights, RulesetConfig, V2TableStepper};
     use janri_nn::{
         InferenceEngine, InferenceGatingConfig, JanriWeights, ModelConfig, ModelGeneration,
     };

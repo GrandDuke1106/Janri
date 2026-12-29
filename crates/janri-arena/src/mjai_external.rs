@@ -22,8 +22,7 @@ use janri_core::mjai::{decode_mjai_chi, parse_known_tile};
 use janri_core::{
     Action, DecisionPhase, DrawReason, GameState, KyokuOutcome, KyokuState, LegalActionMask,
     MjaiEvent, PublicEventKind, RankWeights, RulesetConfig, V2Action, V2LegalMask, V2RewardCond,
-    V2TableStepper,
-    V2TileFamily, Wall,
+    V2TableStepper, V2TileFamily, Wall,
 };
 use janri_nn::{
     InferenceEngine, ModelGeneration, V2_DEFAULT_EVAL_ALPHA, V2InferenceOutput,
@@ -2554,9 +2553,14 @@ mod tests {
         // 3. 3-player Sanma: Native V2 Challenger vs External MJAI Anchor
         let mut v2_sanma_cfg = ModelConfig::tiny_smoke(ModelGeneration::V2);
         v2_sanma_cfg.num_players = 3;
+        let use_cuda = InferenceEngine::cuda_is_available();
         let v2_sanma_eng = Arc::new(
-            InferenceEngine::from_weights(JanriWeights::init(v2_sanma_cfg, 20261225), true, false)
-                .unwrap(),
+            InferenceEngine::from_weights(
+                JanriWeights::init(v2_sanma_cfg, 20261225),
+                use_cuda,
+                false,
+            )
+            .unwrap(),
         );
         let pool3 = Arc::new(ExternalMjaiPool::new(py_bot).unwrap());
         let cfg3 = DuplicateConfig {

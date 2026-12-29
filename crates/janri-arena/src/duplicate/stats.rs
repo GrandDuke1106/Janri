@@ -1,14 +1,14 @@
+use anyhow::Result;
+use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use janri_core::{
     DecisionPhase, KyokuOutcome, KyokuState, RulesetConfig, TieBreakPolicy, V2RewardCond, Wall,
 };
-use anyhow::Result;
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use janri_nn::{InferenceGatingConfig, V2_DEFAULT_EVAL_ALPHA, V2InferenceOutput};
-use janri_search::SearchConfig;
-use std::io::{Read, Write};
 use janri_obs::{PublicObs, V2EntityObs};
+use janri_search::SearchConfig;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
+use std::io::{Read, Write};
 
 pub(crate) const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 const CI95_Z: f64 = 1.96;
@@ -1137,7 +1137,11 @@ pub(crate) fn reconstruct_seat_rank_probs(v_dp: [f32; 4], is_sanma: bool) -> [f6
 }
 
 #[inline]
-pub(super) fn is_seat_sole_first_at_start(rules: &RulesetConfig, scores: [i32; 4], seat: usize) -> bool {
+pub(super) fn is_seat_sole_first_at_start(
+    rules: &RulesetConfig,
+    scores: [i32; 4],
+    seat: usize,
+) -> bool {
     let p_cnt = rules.active_players();
     if seat >= p_cnt {
         return false;
@@ -1342,8 +1346,6 @@ pub(crate) fn record_kyoku_tactical_stats(
         }
     }
 }
-
-/// Play a single duplicate Hanchan with `(round_number, honba)`-synchronized walls.
 
 pub(crate) fn aggregate_duplicate_outcomes(
     n: usize,

@@ -3,8 +3,8 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use janri_arena::{PlayerEpisode, StepRecord};
 use janri_core::{
-    Action, DecisionPhase, DrawReason, GameState, GameVerifyStatus, KyokuOutcome,
-    LegalActionMask, MjaiEvent, NUM_ACTIONS, RankWeights, RulesetConfig, V2RewardCond, Wall,
+    Action, DecisionPhase, DrawReason, GameState, GameVerifyStatus, KyokuOutcome, LegalActionMask,
+    MjaiEvent, NUM_ACTIONS, RankWeights, RulesetConfig, V2RewardCond, Wall,
     action_to_mjai_response, verify_mjai_stream,
 };
 use janri_nn::{
@@ -108,10 +108,8 @@ fn generate_verified_complete_mjson_game(seed: u64, rules: RulesetConfig) -> Str
 
         while game.kyoku.phase != DecisionPhase::Finished {
             let prev_dora_len = game.kyoku.dora_indicators.len();
-            let prev_riichi: [bool; 4] =
-                std::array::from_fn(|s| game.kyoku.players[s].is_riichi);
-            let prev_melds: [usize; 4] =
-                std::array::from_fn(|s| game.kyoku.players[s].melds.len());
+            let prev_riichi: [bool; 4] = std::array::from_fn(|s| game.kyoku.players[s].is_riichi);
+            let prev_melds: [usize; 4] = std::array::from_fn(|s| game.kyoku.players[s].melds.len());
 
             match game.kyoku.phase {
                 DecisionPhase::SelfTurn { actor }
@@ -152,8 +150,7 @@ fn generate_verified_complete_mjson_game(seed: u64, rules: RulesetConfig) -> Str
                 }
                 DecisionPhase::Claim { .. } => {
                     // Collect all open claimants simultaneously before resolving
-                    let mut claim_ev_for_seat: [Option<MjaiEvent>; 4] =
-                        [None, None, None, None];
+                    let mut claim_ev_for_seat: [Option<MjaiEvent>; 4] = [None, None, None, None];
                     let mut submissions = Vec::new();
                     for seat in 0..4u8 {
                         let mask = game.kyoku.legal_actions(seat);
@@ -592,8 +589,7 @@ fn test_3_rnad_gae_micro_step_invariance_proof() {
     let gae_lambda = 0.95;
     let oracle_alpha = 0.4;
 
-    let (adv_two, tv_two) =
-        compute_rnad_gae_episode(&ep_two_step, gamma, gae_lambda, oracle_alpha);
+    let (adv_two, tv_two) = compute_rnad_gae_episode(&ep_two_step, gamma, gae_lambda, oracle_alpha);
     let (adv_one, tv_one) =
         compute_rnad_gae_episode(&ep_single_step, gamma, gae_lambda, oracle_alpha);
 
@@ -626,8 +622,7 @@ fn test_3_rnad_gae_micro_step_invariance_proof() {
     // Counterfactual sanity check: if `is_micro_followup` were `false`, intermediate `v_mix` & discounting WOULD alter Turn 0.
     let mut ep_unmasked = ep_two_step.clone();
     ep_unmasked.steps[2].is_micro_followup = false;
-    let (adv_unmasked, _) =
-        compute_rnad_gae_episode(&ep_unmasked, gamma, gae_lambda, oracle_alpha);
+    let (adv_unmasked, _) = compute_rnad_gae_episode(&ep_unmasked, gamma, gae_lambda, oracle_alpha);
     assert!(
         (adv_unmasked[0] - adv_two[0]).abs() > 1e-4,
         "non-micro step must alter upstream GAE when gamma < 1 or lambda < 1"
@@ -832,7 +827,10 @@ fn test_gate3_whole_table_vrpo_exact_gae_degeneration_passive_telescoping_and_si
     for t in 0..4 {
         let y_s0 = out_deg[0].seat_target_g20[0][t][0];
         let sum_y: f32 = y_s0[0..4].iter().sum();
-        assert!(sum_y.abs() < 1e-6, "Y_20 rank row must be zero-sum: {sum_y}");
+        assert!(
+            sum_y.abs() < 1e-6,
+            "Y_20 rank row must be zero-sum: {sum_y}"
+        );
         for r in 0..5 {
             let vrpo_adv_r = y_s0[r] - v_abs_seq[t][0][r];
             assert!(
@@ -1599,10 +1597,8 @@ fn generate_verified_complete_sanma_mjson_game(seed: u64, rules: RulesetConfig) 
         let mut stepper = V2TableStepper::new_all_v2(&game.kyoku);
         while game.kyoku.phase != DecisionPhase::Finished {
             let prev_dora_len = game.kyoku.dora_indicators.len();
-            let prev_riichi: [bool; 3] =
-                std::array::from_fn(|s| game.kyoku.players[s].is_riichi);
-            let prev_melds: [usize; 3] =
-                std::array::from_fn(|s| game.kyoku.players[s].melds.len());
+            let prev_riichi: [bool; 3] = std::array::from_fn(|s| game.kyoku.players[s].is_riichi);
+            let prev_melds: [usize; 3] = std::array::from_fn(|s| game.kyoku.players[s].melds.len());
             let prev_daiminkan_wait = stepper.is_awaiting_daiminkan_noop();
 
             let v2_pend = stepper.pending_v2_frames_mask();
@@ -1638,11 +1634,7 @@ fn generate_verified_complete_sanma_mjson_game(seed: u64, rules: RulesetConfig) 
                 DecisionPhase::SelfTurn { actor } | DecisionPhase::MeldDiscard { actor } => {
                     for s in 0..3u8 {
                         if s != actor && (v2_pend & (1u8 << s)) != 0 {
-                            assert!(stepper.submit_v2_action(
-                                &mut game.kyoku,
-                                s,
-                                V2Action::NOOP
-                            ));
+                            assert!(stepper.submit_v2_action(&mut game.kyoku, s, V2Action::NOOP));
                         }
                     }
                     let mask = stepper.pending_v2_legal_mask(&game.kyoku, actor);
@@ -1740,10 +1732,8 @@ fn generate_verified_complete_sanma_mjson_game(seed: u64, rules: RulesetConfig) 
                             }) {
                                 ron_a
                             } else {
-                                let calls: Vec<V2Action> = all_c
-                                    .into_iter()
-                                    .filter(|&a| a != V2Action::PASS)
-                                    .collect();
+                                let calls: Vec<V2Action> =
+                                    all_c.into_iter().filter(|&a| a != V2Action::PASS).collect();
                                 if !calls.is_empty() && rng.random_bool(0.35) {
                                     calls[rng.random_range(0..calls.len())]
                                 } else {
@@ -1799,10 +1789,8 @@ fn generate_verified_complete_sanma_mjson_game(seed: u64, rules: RulesetConfig) 
                             for di in prev_dora_len..game.kyoku.dora_indicators.len() {
                                 let ind_c = wall_ref_sanma_dora_card(&wall_ref, rules, di);
                                 lines.push(
-                                    serde_json::to_string(&MjaiEvent::Dora {
-                                        dora_marker: ind_c,
-                                    })
-                                    .unwrap(),
+                                    serde_json::to_string(&MjaiEvent::Dora { dora_marker: ind_c })
+                                        .unwrap(),
                                 );
                             }
                             lines.push(serde_json::to_string(&ev).unwrap());
@@ -1836,9 +1824,7 @@ fn generate_verified_complete_sanma_mjson_game(seed: u64, rules: RulesetConfig) 
             }
             for di in prev_dora_len..game.kyoku.dora_indicators.len() {
                 let ind_c = wall_ref_sanma_dora_card(&wall_ref, rules, di);
-                lines.push(
-                    serde_json::to_string(&MjaiEvent::Dora { dora_marker: ind_c }).unwrap(),
-                );
+                lines.push(serde_json::to_string(&MjaiEvent::Dora { dora_marker: ind_c }).unwrap());
             }
             if let DecisionPhase::SelfTurn { actor } = game.kyoku.phase
                 && let Some((dt, d_aka)) = game.kyoku.players[actor as usize].last_drawn
@@ -1948,8 +1934,7 @@ fn test_sanma_v2_shard_s2_sl_4p_to_3p_transfer_vrpo_and_soup() {
     let ranks_neg = compute_tenhou_final_ranks_for_players([-5_000, 75_000, 35_000, 0], 0, 3);
     assert_eq!(ranks_neg, [2, 0, 1, 3]);
     assert!(
-        (estimate_tenhou_sanma_phoenix_stable_dan([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0])
-            - 7.0)
+        (estimate_tenhou_sanma_phoenix_stable_dan([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0]) - 7.0)
             .abs()
             < 1e-9
     );
@@ -2084,8 +2069,8 @@ fn test_sanma_v2_shard_s2_sl_4p_to_3p_transfer_vrpo_and_soup() {
     // 5) Cross-Mode `4麻 -> 3麻` Weight Transfer (`--sanma --init-weights <4p_v2_stripped.safetensors>`)
     //    into `run_v2_vrpo` (Stage B Critic + KITA Warmup -> Stage C Damped Soft-VRPO + 3-Seat Duplicate Eval + Tail Soup)
     let four_p_v2_path = tmp.join("four_p_v2_stripped.safetensors");
-    let mut four_p_w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 99)
-        .strip_oracle_critic();
+    let mut four_p_w =
+        JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 99).strip_oracle_critic();
     assert_eq!(four_p_w.config.num_players, 4);
     assert!(!four_p_w.config.has_oracle_critic);
     // Set negative dummy bias on global slot 2 (`682`) before saving 4P weights to verify `+2.5` KITA reset.
@@ -2221,24 +2206,23 @@ fn test_paper_aligned_whole_table_qboost_retrace_raw_score_bonus_and_legacy_v2_r
             [0.00, -0.10, 0.00, 0.10],
         ],
     ];
-    let make_centered_q =
-        |j: usize, probs: &[f32], raw: &[[[f32; 4]; 4]]| -> Vec<[[f32; 4]; 4]> {
-            let mut mean = [[0.0f32; 4]; 4];
-            for (k, &p) in probs.iter().enumerate() {
-                for s in 0..4 {
-                    for r in 0..4 {
-                        mean[s][r] += p * raw[k][s][r];
-                    }
+    let make_centered_q = |j: usize, probs: &[f32], raw: &[[[f32; 4]; 4]]| -> Vec<[[f32; 4]; 4]> {
+        let mut mean = [[0.0f32; 4]; 4];
+        for (k, &p) in probs.iter().enumerate() {
+            for s in 0..4 {
+                for r in 0..4 {
+                    mean[s][r] += p * raw[k][s][r];
                 }
             }
-            (0..probs.len())
-                .map(|k| {
-                    std::array::from_fn(|s| {
-                        std::array::from_fn(|r| v_bar[j][s][r] + (raw[k][s][r] - mean[s][r]))
-                    })
+        }
+        (0..probs.len())
+            .map(|k| {
+                std::array::from_fn(|s| {
+                    std::array::from_fn(|r| v_bar[j][s][r] + (raw[k][s][r] - mean[s][r]))
                 })
-                .collect()
-        };
+            })
+            .collect()
+    };
     let raw0 = [
         [
             [0.30, -0.10, -0.10, -0.10],
@@ -2387,12 +2371,20 @@ fn test_paper_aligned_whole_table_qboost_retrace_raw_score_bonus_and_legacy_v2_r
                     ],
                 }];
                 let res = compute_whole_table_vrpo_hanchan_targets(
-                    4, cond, pad5(g_end), [true; 4], &ke, 0.25, 1.0, 1.0, 4.0, false,
+                    4,
+                    cond,
+                    pad5(g_end),
+                    [true; 4],
+                    &ke,
+                    0.25,
+                    1.0,
+                    1.0,
+                    4.0,
+                    false,
                 );
                 for s in 0..4 {
                     for r in 0..4 {
-                        exp_y0_given_a0[a0][s][r] +=
-                            p_minus_0 * res[0].seat_target_g20[0][0][s][r];
+                        exp_y0_given_a0[a0][s][r] += p_minus_0 * res[0].seat_target_g20[0][0][s][r];
                         exp_true_given_a0[a0][s][r] += p_minus_0 * g_end[s][r];
                     }
                 }
@@ -2499,8 +2491,7 @@ fn test_paper_aligned_whole_table_qboost_retrace_raw_score_bonus_and_legacy_v2_r
         4, cond, term, [true; 4], &ke_clip1, 0.25, 1.0, 0.90, 4.0, true,
     );
     assert!(
-        (g_on[0].seat_target_g20[0][0][0][0] - g_clip1[0].seat_target_g20[0][0][0][0]).abs()
-            < 1e-6,
+        (g_on[0].seat_target_g20[0][0][0][0] - g_clip1[0].seat_target_g20[0][0][0][0]).abs() < 1e-6,
         "Retrace rho > 1 must clip identically to on-policy rho = 1"
     );
     let eval_lp_shrunk = [-1.0f32, -3.0];
@@ -2707,8 +2698,7 @@ fn test_v2_compact_kyoku_streaming_replay_bit_exact_4p_and_sanma() {
             for k_idx in 0..hc.kyokus.len() {
                 let mat_tbl = hc.materialize_table_kyoku(k_idx, true, true);
                 for s in 0..p_cnt {
-                    let mat_single =
-                        hc.materialize_single_seat_kyoku(k_idx, s as u8, true, true);
+                    let mat_single = hc.materialize_single_seat_kyoku(k_idx, s as u8, true, true);
                     assert_eq!(
                         mat_single.frames.len(),
                         hc.kyokus[k_idx].seat_frame_counts[s] as usize
@@ -2810,8 +2800,7 @@ fn test_gate1_obs_spec_version_and_real_v1_ppo_duplicate_eval() {
 #[cfg(feature = "libtorch")]
 #[test]
 #[allow(clippy::needless_range_loop)]
-fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_claims_game_tree()
- {
+fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_claims_game_tree() {
     use janri_arena::{
         V2TableTickRecord, V2TickSeatFrameRef, rotate_abs_g20_to_rel, rotate_rel_g20_to_abs,
     };
@@ -2920,8 +2909,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
 
             for t in 0..n_st {
                 let (pid, fi) = tick_actor_frame[t];
-                let y_abs =
-                    rotate_rel_g20_to_abs(&res[0].seat_target_g20[pid][fi], pid as u8, 4);
+                let y_abs = rotate_rel_g20_to_abs(&res[0].seat_target_g20[pid][fi], pid as u8, 4);
                 for p in 0..4 {
                     let py_q_lbd = g_gae["qvalue_lbd_true"][b][t][p].as_f64().unwrap() as f32;
                     let rust_q_lbd = y_abs[p][0];
@@ -2991,8 +2979,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
                 }
                 legal_masks_u64[idx * 11..(idx + 1) * 11].copy_from_slice(&m.0);
                 executed_actions[idx] = g_loss["action_taken"][b][t].as_i64().unwrap();
-                old_log_probs[idx] =
-                    g_loss["ref_taken_logprobs"][b][t].as_f64().unwrap() as f32;
+                old_log_probs[idx] = g_loss["ref_taken_logprobs"][b][t].as_f64().unwrap() as f32;
                 let a_raw = g_loss["player_advantage"][b][t].as_f64().unwrap() as f32;
                 raw_adv_bt[idx] = a_raw;
                 if active {
@@ -3001,8 +2988,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
             }
         }
 
-        let (rust_mean, rust_sigma, rust_std) =
-            compute_unbiased_epoch_mean_std(&active_raw_advs);
+        let (rust_mean, rust_sigma, rust_std) = compute_unbiased_epoch_mean_std(&active_raw_advs);
         assert!(
             (rust_mean - py_adv_mean).abs() < 1e-5,
             "adv_mean mismatch: rust={rust_mean} vs py={py_adv_mean}"
@@ -3116,7 +3102,11 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
             if actor_active_mask[idx] > 0.5 {
                 let a_norm = raw_adv_bt[idx] / rust_sigma;
                 tilde_residuals[idx] = 0.6 * a_norm;
-                beh_corrs[idx] = if seen_active % 3 == 0 { 1.15 } else { 0.85 };
+                beh_corrs[idx] = if seen_active.is_multiple_of(3) {
+                    1.15
+                } else {
+                    0.85
+                };
                 for a in m.iter() {
                     let ai = a.index();
                     tilde_q_adv684[idx * NUM_V2_ACTIONS + ai] =
@@ -3550,8 +3540,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
                     q_true_t3[k0][t0][a3] = term_outcome(k0, t0, 1, 1, 1, a3);
                     for s in 0..4 {
                         for r in 0..4 {
-                            v_true_t3[k0][t0][s][r] +=
-                                pi_ev_t3[a3] * q_true_t3[k0][t0][a3][s][r];
+                            v_true_t3[k0][t0][s][r] += pi_ev_t3[a3] * q_true_t3[k0][t0][a3][s][r];
                         }
                     }
                 }
@@ -3588,10 +3577,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
         }
 
         // Construct an IMPERFECT (perturbed, unconverged) Dueling Critic `\hat{Q}` centered wrt `\pi_{eval}`.
-        let make_duel_2 = |v_b: [[f32; 4]; 4],
-                           probs: [f32; 2],
-                           scale: f32|
-         -> [[[f32; 4]; 4]; 2] {
+        let make_duel_2 = |v_b: [[f32; 4]; 4], probs: [f32; 2], scale: f32| -> [[[f32; 4]; 4]; 2] {
             let raw_d = [
                 [[0.18 * scale, -0.06 * scale, -0.04 * scale, -0.08 * scale]; 4],
                 [[-0.14 * scale, 0.08 * scale, 0.02 * scale, 0.04 * scale]; 4],
@@ -3658,7 +3644,8 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
                                         ],
                                     }];
                                     let k0_vb_s0 = [rotate_abs_g20_to_rel(&pad5_mat(vb_k0), 0, 4)];
-                                    let k0_qe_s0 = [rotate_abs_g20_to_rel(&pad5_mat(q_k0[k0]), 0, 4)];
+                                    let k0_qe_s0 =
+                                        [rotate_abs_g20_to_rel(&pad5_mat(q_k0[k0]), 0, 4)];
                                     let k0_ev_lp = [pi_ev_k0[k0].ln()];
                                     let k0_bh_lp = [p_k0[k0].ln()];
 
@@ -3721,8 +3708,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
                                         rotate_abs_g20_to_rel(&pad5_mat(q_t0[t0]), 1, 4),
                                         rotate_abs_g20_to_rel(&pad5_mat(q_c1[c1]), 1, 4),
                                     ];
-                                    let mut s1_ev_lp =
-                                        vec![pi_ev_t0[t0].ln(), pi_ev_c1[c1].ln()];
+                                    let mut s1_ev_lp = vec![pi_ev_t0[t0].ln(), pi_ev_c1[c1].ln()];
                                     let mut s1_bh_lp = vec![p_t0[t0].ln(), p_c1[c1].ln()];
                                     if all_pass {
                                         k1_ticks.push(V2TableTickRecord {
@@ -3738,7 +3724,11 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
                                             ],
                                         });
                                         s1_vb.push(rotate_abs_g20_to_rel(&pad5_mat(vb_t3), 1, 4));
-                                        s1_qe.push(rotate_abs_g20_to_rel(&pad5_mat(q_t3[a3]), 1, 4));
+                                        s1_qe.push(rotate_abs_g20_to_rel(
+                                            &pad5_mat(q_t3[a3]),
+                                            1,
+                                            4,
+                                        ));
                                         s1_ev_lp.push(pi_ev_t3[a3].ln());
                                         s1_bh_lp.push(p_t3[a3].ln());
                                     }
@@ -3821,44 +3811,25 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
                                         is_off_policy,
                                     );
 
-                                    let y_k0_abs = rotate_rel_g20_to_abs(
-                                        &out[0].seat_target_g20[0][0],
-                                        0,
-                                        4,
-                                    );
-                                    let y_t0_abs = rotate_rel_g20_to_abs(
-                                        &out[1].seat_target_g20[1][0],
-                                        1,
-                                        4,
-                                    );
-                                    let y_c1_abs = rotate_rel_g20_to_abs(
-                                        &out[1].seat_target_g20[1][1],
-                                        1,
-                                        4,
-                                    );
-                                    let y_c2_abs = rotate_rel_g20_to_abs(
-                                        &out[1].seat_target_g20[2][0],
-                                        2,
-                                        4,
-                                    );
-                                    let y_c3_abs = rotate_rel_g20_to_abs(
-                                        &out[1].seat_target_g20[3][0],
-                                        3,
-                                        4,
-                                    );
-                                    let gbef2_abs = rotate_rel_g20_to_abs(
-                                        &out[1].seat_target_g20[0][1],
-                                        0,
-                                        4,
-                                    );
+                                    let y_k0_abs =
+                                        rotate_rel_g20_to_abs(&out[0].seat_target_g20[0][0], 0, 4);
+                                    let y_t0_abs =
+                                        rotate_rel_g20_to_abs(&out[1].seat_target_g20[1][0], 1, 4);
+                                    let y_c1_abs =
+                                        rotate_rel_g20_to_abs(&out[1].seat_target_g20[1][1], 1, 4);
+                                    let y_c2_abs =
+                                        rotate_rel_g20_to_abs(&out[1].seat_target_g20[2][0], 2, 4);
+                                    let y_c3_abs =
+                                        rotate_rel_g20_to_abs(&out[1].seat_target_g20[3][0], 3, 4);
+                                    let gbef2_abs =
+                                        rotate_rel_g20_to_abs(&out[1].seat_target_g20[0][1], 0, 4);
 
                                     for s in 0..4 {
                                         for r in 0..4 {
                                             exp_y_k0[k0][s][r] +=
                                                 (p_t0[t0] * w_claims) * y_k0_abs[s][r];
                                             exp_y_t0[k0][t0][s][r] += w_claims * y_t0_abs[s][r];
-                                            exp_gbef_t2[k0][t0][s][r] +=
-                                                w_claims * gbef2_abs[s][r];
+                                            exp_gbef_t2[k0][t0][s][r] += w_claims * gbef2_abs[s][r];
                                             exp_y_c[k0][t0][0][c1][s][r] +=
                                                 (p_c2[c2] * p_c3[c3] * w_t3) * y_c1_abs[s][r];
                                             exp_y_c[k0][t0][1][c2][s][r] +=
@@ -3897,8 +3868,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
                         for cl in 0..3 {
                             for act in 0..2 {
                                 assert!(
-                                    (on_c[k0][t0][cl][act][s][r]
-                                        - q_true_c[k0][t0][cl][act][s][r])
+                                    (on_c[k0][t0][cl][act][s][r] - q_true_c[k0][t0][cl][act][s][r])
                                         .abs()
                                         < 1e-5,
                                     "On-policy simultaneous-claim (Ron>Pon>Chi) bias at cl={cl} act={act}: {} vs {}",
@@ -3928,24 +3898,21 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
                     for r in 0..4 {
                         // Seat 3 Ron (`cl = 2, act = 0`)
                         assert!(
-                            (off_c[k0][t0][2][0][s][r] - q_true_c[k0][t0][2][0][s][r]).abs()
-                                < 1e-5,
+                            (off_c[k0][t0][2][0][s][r] - q_true_c[k0][t0][2][0][s][r]).abs() < 1e-5,
                             "Off-policy doubly-robust Seat 3 Ron mismatch: {} vs {}",
                             off_c[k0][t0][2][0][s][r],
                             q_true_c[k0][t0][2][0][s][r]
                         );
                         // Seat 2 Pon (`cl = 1, act = 0`, overridden when Seat 3 Rons under \pi_{eval}!)
                         assert!(
-                            (off_c[k0][t0][1][0][s][r] - q_true_c[k0][t0][1][0][s][r]).abs()
-                                < 1e-5,
+                            (off_c[k0][t0][1][0][s][r] - q_true_c[k0][t0][1][0][s][r]).abs() < 1e-5,
                             "Off-policy doubly-robust Seat 2 Pon (Ron>Pon override) mismatch: {} vs {}",
                             off_c[k0][t0][1][0][s][r],
                             q_true_c[k0][t0][1][0][s][r]
                         );
                         // Seat 1 Chi (`cl = 0, act = 0`, overridden when Seat 3 Rons OR Seat 2 Pons under \pi_{eval}!)
                         assert!(
-                            (off_c[k0][t0][0][0][s][r] - q_true_c[k0][t0][0][0][s][r]).abs()
-                                < 1e-5,
+                            (off_c[k0][t0][0][0][s][r] - q_true_c[k0][t0][0][0][s][r]).abs() < 1e-5,
                             "Off-policy doubly-robust Seat 1 Chi (Ron>Pon>Chi override) mismatch: {} vs {}",
                             off_c[k0][t0][0][0][s][r],
                             q_true_c[k0][t0][0][0][s][r]
@@ -3962,16 +3929,16 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
 #[test]
 #[allow(clippy::needless_range_loop)]
 fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_16step_state_locks()
- {
+{
     use janri_core::{NUM_V2_ACTIONS, PublicEventKind, V2Action};
     use janri_nn::{
         OptimGroupConfig, TorchEngine, TrainEngine, V2GlobalDenoms, V2MuonAdamwConfig,
         V2SeqEvalMicroBatch, V2SeqTrainMicroBatch, V2TrainMetrics, V2TrainMode,
     };
     use janri_obs::{
-        NUM_TILE_TOKENS, TABLE_OBS_DIM, V2_ABSENT_CELL, V2_CONT_DIM, V2_MAX_SLOTS,
-        V2_NUM_ENTITIES, V2_ORACLE_GLOBAL_DIM, V2_ORACLE_SPATIAL_FLOATS, V2EntityObs,
-        V2OracleHandsView, V2OracleObs, encode_table_obs,
+        NUM_TILE_TOKENS, TABLE_OBS_DIM, V2_ABSENT_CELL, V2_CONT_DIM, V2_MAX_SLOTS, V2_NUM_ENTITIES,
+        V2_ORACLE_GLOBAL_DIM, V2_ORACLE_SPATIAL_FLOATS, V2EntityObs, V2OracleHandsView,
+        V2OracleObs, encode_table_obs,
     };
     use janri_shanten::Tile34;
 
@@ -4041,15 +4008,15 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
         let mut active = Vec::with_capacity(slen);
         let mut tilde_advs = Vec::with_capacity(slen);
 
-    let c_mleague = V2RewardCond::from_rules(&rules);
-    let c6_mleague = c_mleague.cond_in6(4);
-    let mut eval_mb = V2SeqEvalMicroBatch {
-        batch_seqs: 1,
-        max_seq_len: slen,
-        seq_lens: vec![slen as i32],
-        cond6_f32: c6_mleague.to_vec(),
-        ..Default::default()
-    };
+        let c_mleague = V2RewardCond::from_rules(&rules);
+        let c6_mleague = c_mleague.cond_in6(4);
+        let mut eval_mb = V2SeqEvalMicroBatch {
+            batch_seqs: 1,
+            max_seq_len: slen,
+            seq_lens: vec![slen as i32],
+            cond6_f32: c6_mleague.to_vec(),
+            ..Default::default()
+        };
 
         for ti in 0..slen {
             if ti >= 1 {
@@ -4090,8 +4057,8 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
         }
         let ev_out = eval_eng.v2_eval_sequences_no_grad(&eval_mb);
         let g16 = [
-            0.35f32, 0.10, -0.15, -0.30, -0.15, 0.25, 0.05, -0.15, -0.10, -0.20, 0.20, 0.10,
-            -0.10, -0.15, -0.10, 0.35,
+            0.35f32, 0.10, -0.15, -0.30, -0.15, 0.25, 0.05, -0.15, -0.10, -0.20, 0.20, 0.10, -0.10,
+            -0.15, -0.10, 0.35,
         ];
         items.push(RawSeqItem {
             frames,
@@ -4128,124 +4095,122 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
         all_tbl_term.push([0.40, 0.10, -0.20, -0.30]);
     }
 
-    let pack_subset = |sub: &[&RawSeqItem],
-                       tbl_range: std::ops::Range<usize>|
-     -> V2SeqTrainMicroBatch {
-        let b = sub.len();
-        let t_max = sub.iter().map(|s| s.frames.len()).max().unwrap_or(1);
-        let bt = b * t_max;
-        let c_stride = V2_NUM_ENTITIES * V2_MAX_SLOTS;
-        let f_stride = V2_NUM_ENTITIES * V2_CONT_DIM;
-        let a_stride = 3 * NUM_TILE_TOKENS;
+    let pack_subset =
+        |sub: &[&RawSeqItem], tbl_range: std::ops::Range<usize>| -> V2SeqTrainMicroBatch {
+            let b = sub.len();
+            let t_max = sub.iter().map(|s| s.frames.len()).max().unwrap_or(1);
+            let bt = b * t_max;
+            let c_stride = V2_NUM_ENTITIES * V2_MAX_SLOTS;
+            let f_stride = V2_NUM_ENTITIES * V2_CONT_DIM;
+            let a_stride = 3 * NUM_TILE_TOKENS;
 
-        let mut seq_lens = Vec::with_capacity(b);
-        let mut cells_i16 = vec![V2_ABSENT_CELL; bt * c_stride];
-        let mut cont_f32 = vec![0.0f32; bt * f_stride];
-        let mut alphas_f32 = vec![0.003f32; bt];
-        let mut cond6_f32 = Vec::with_capacity(b * 6);
-        let mut legal_masks_u64 = vec![0u64; bt * 11];
-        for i in 0..bt {
-            legal_masks_u64[i * 11 + 10] = 1u64 << (683 - 640);
-        }
-        let mut executed_actions = vec![V2Action::NOOP.0 as i64; bt];
-        let mut valid_frame_mask = vec![0.0f32; bt];
-        let mut actor_active_mask = vec![0.0f32; bt];
-        let mut target_g20 = vec![0.0f32; bt * 20];
-        let mut ora_sp = vec![0.0f32; bt * V2_ORACLE_SPATIAL_FLOATS];
-        let mut ora_gl = vec![0.0f32; bt * V2_ORACLE_GLOBAL_DIM];
-        let aux_wait_targets = vec![0.1f32; bt * a_stride];
-        let aux_own_targets = vec![0.2f32; bt * a_stride];
-        let aux_danger_targets = vec![0.05f32; bt * a_stride];
-        let mut ending_targets = Vec::with_capacity(b);
-        let mut old_probs = vec![0.0f32; bt * NUM_V2_ACTIONS];
-        let mut old_log_probs = vec![0.0f32; bt];
-        let mut tilde_q_adv684 = vec![0.0f32; bt * NUM_V2_ACTIONS];
-        let mut tilde_residuals = vec![0.0f32; bt];
-        let beh_corrs = vec![1.0f32; bt];
-
-        for (bi, item) in sub.iter().enumerate() {
-            let slen = item.frames.len();
-            seq_lens.push(slen as i32);
-            let c6 = V2RewardCond::from_rules(&RulesetConfig::m_league()).cond_in6(4);
-            cond6_f32.extend_from_slice(&c6);
-            ending_targets.push(item.ending);
-            for ti in 0..slen {
-                let idx = bi * t_max + ti;
-                valid_frame_mask[idx] = 1.0;
-                actor_active_mask[idx] = item.active[ti];
-                for ent in 0..V2_NUM_ENTITIES {
-                    cells_i16[idx * c_stride + ent * V2_MAX_SLOTS
-                        ..idx * c_stride + (ent + 1) * V2_MAX_SLOTS]
-                        .copy_from_slice(&item.frames[ti].cells[ent]);
-                    cont_f32[idx * f_stride + ent * V2_CONT_DIM
-                        ..idx * f_stride + (ent + 1) * V2_CONT_DIM]
-                        .copy_from_slice(&item.frames[ti].cont[ent]);
-                }
-                alphas_f32[idx] = item.frames[ti].alpha;
-                legal_masks_u64[idx * 11..(idx + 1) * 11].copy_from_slice(&item.masks[ti].0);
-                executed_actions[idx] = item.acts[ti];
-                for rel in 0..4 {
-                    target_g20[idx * 20 + rel * 5..idx * 20 + rel * 5 + 4]
-                        .copy_from_slice(&item.g16[rel * 4..(rel + 1) * 4]);
-                    target_g20[idx * 20 + rel * 5 + 4] =
-                        if rel == 0 { 0.3 } else { -0.1 };
-                }
-                ora_sp[idx * V2_ORACLE_SPATIAL_FLOATS..(idx + 1) * V2_ORACLE_SPATIAL_FLOATS]
-                    .copy_from_slice(&item.oras[ti].spatial);
-                ora_gl[idx * V2_ORACLE_GLOBAL_DIM..(idx + 1) * V2_ORACLE_GLOBAL_DIM]
-                    .copy_from_slice(&item.oras[ti].global);
-                old_probs[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS].copy_from_slice(
-                    &item.old_probs[ti * NUM_V2_ACTIONS..(ti + 1) * NUM_V2_ACTIONS],
-                );
-                old_log_probs[idx] = item.old_lps[ti];
-                tilde_residuals[idx] = item.tilde_advs[ti];
-                tilde_q_adv684[idx * NUM_V2_ACTIONS + item.acts[ti] as usize] =
-                    0.25 * item.tilde_advs[ti];
+            let mut seq_lens = Vec::with_capacity(b);
+            let mut cells_i16 = vec![V2_ABSENT_CELL; bt * c_stride];
+            let mut cont_f32 = vec![0.0f32; bt * f_stride];
+            let mut alphas_f32 = vec![0.003f32; bt];
+            let mut cond6_f32 = Vec::with_capacity(b * 6);
+            let mut legal_masks_u64 = vec![0u64; bt * 11];
+            for i in 0..bt {
+                legal_masks_u64[i * 11 + 10] = 1u64 << (683 - 640);
             }
-        }
+            let mut executed_actions = vec![V2Action::NOOP.0 as i64; bt];
+            let mut valid_frame_mask = vec![0.0f32; bt];
+            let mut actor_active_mask = vec![0.0f32; bt];
+            let mut target_g20 = vec![0.0f32; bt * 20];
+            let mut ora_sp = vec![0.0f32; bt * V2_ORACLE_SPATIAL_FLOATS];
+            let mut ora_gl = vec![0.0f32; bt * V2_ORACLE_GLOBAL_DIM];
+            let aux_wait_targets = vec![0.1f32; bt * a_stride];
+            let aux_own_targets = vec![0.2f32; bt * a_stride];
+            let aux_danger_targets = vec![0.05f32; bt * a_stride];
+            let mut ending_targets = Vec::with_capacity(b);
+            let mut old_probs = vec![0.0f32; bt * NUM_V2_ACTIONS];
+            let mut old_log_probs = vec![0.0f32; bt];
+            let mut tilde_q_adv684 = vec![0.0f32; bt * NUM_V2_ACTIONS];
+            let mut tilde_residuals = vec![0.0f32; bt];
+            let beh_corrs = vec![1.0f32; bt];
 
-        let b_tbl = tbl_range.len();
-        let mut table_obs_f32 = Vec::with_capacity(b_tbl * TABLE_OBS_DIM);
-        let mut table_cond6_f32 = Vec::with_capacity(b_tbl * 6);
-        let mut terminal_v5 = Vec::with_capacity(b_tbl * 5);
-        let ml_c6 = V2RewardCond::from_rules(&RulesetConfig::m_league()).cond_in6(4);
-        for ti in tbl_range {
-            table_obs_f32.extend_from_slice(&all_tbl_obs[ti]);
-            table_cond6_f32.extend_from_slice(&ml_c6);
-            terminal_v5.extend_from_slice(&all_tbl_term[ti]);
-            terminal_v5.push(0.25 * ((ti % 3) as f32 - 1.0));
-        }
+            for (bi, item) in sub.iter().enumerate() {
+                let slen = item.frames.len();
+                seq_lens.push(slen as i32);
+                let c6 = V2RewardCond::from_rules(&RulesetConfig::m_league()).cond_in6(4);
+                cond6_f32.extend_from_slice(&c6);
+                ending_targets.push(item.ending);
+                for ti in 0..slen {
+                    let idx = bi * t_max + ti;
+                    valid_frame_mask[idx] = 1.0;
+                    actor_active_mask[idx] = item.active[ti];
+                    for ent in 0..V2_NUM_ENTITIES {
+                        cells_i16[idx * c_stride + ent * V2_MAX_SLOTS
+                            ..idx * c_stride + (ent + 1) * V2_MAX_SLOTS]
+                            .copy_from_slice(&item.frames[ti].cells[ent]);
+                        cont_f32[idx * f_stride + ent * V2_CONT_DIM
+                            ..idx * f_stride + (ent + 1) * V2_CONT_DIM]
+                            .copy_from_slice(&item.frames[ti].cont[ent]);
+                    }
+                    alphas_f32[idx] = item.frames[ti].alpha;
+                    legal_masks_u64[idx * 11..(idx + 1) * 11].copy_from_slice(&item.masks[ti].0);
+                    executed_actions[idx] = item.acts[ti];
+                    for rel in 0..4 {
+                        target_g20[idx * 20 + rel * 5..idx * 20 + rel * 5 + 4]
+                            .copy_from_slice(&item.g16[rel * 4..(rel + 1) * 4]);
+                        target_g20[idx * 20 + rel * 5 + 4] = if rel == 0 { 0.3 } else { -0.1 };
+                    }
+                    ora_sp[idx * V2_ORACLE_SPATIAL_FLOATS..(idx + 1) * V2_ORACLE_SPATIAL_FLOATS]
+                        .copy_from_slice(&item.oras[ti].spatial);
+                    ora_gl[idx * V2_ORACLE_GLOBAL_DIM..(idx + 1) * V2_ORACLE_GLOBAL_DIM]
+                        .copy_from_slice(&item.oras[ti].global);
+                    old_probs[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS].copy_from_slice(
+                        &item.old_probs[ti * NUM_V2_ACTIONS..(ti + 1) * NUM_V2_ACTIONS],
+                    );
+                    old_log_probs[idx] = item.old_lps[ti];
+                    tilde_residuals[idx] = item.tilde_advs[ti];
+                    tilde_q_adv684[idx * NUM_V2_ACTIONS + item.acts[ti] as usize] =
+                        0.25 * item.tilde_advs[ti];
+                }
+            }
 
-        V2SeqTrainMicroBatch {
-            batch_seqs: b,
-            max_seq_len: t_max,
-            seq_lens,
-            cells_i16,
-            cont_f32,
-            alphas_f32,
-            cond6_f32,
-            table_batch_size: b_tbl,
-            table_obs_f32,
-            table_cond6_f32,
-            terminal_v5,
-            legal_masks_u64,
-            executed_actions,
-            valid_frame_mask,
-            actor_active_mask,
-            target_g20,
-            ora_sp,
-            ora_gl,
-            aux_wait_targets,
-            aux_own_targets,
-            aux_danger_targets,
-            ending_targets,
-            old_probs,
-            old_log_probs,
-            tilde_q_adv684,
-            tilde_residuals,
-            beh_corrs,
-        }
-    };
+            let b_tbl = tbl_range.len();
+            let mut table_obs_f32 = Vec::with_capacity(b_tbl * TABLE_OBS_DIM);
+            let mut table_cond6_f32 = Vec::with_capacity(b_tbl * 6);
+            let mut terminal_v5 = Vec::with_capacity(b_tbl * 5);
+            let ml_c6 = V2RewardCond::from_rules(&RulesetConfig::m_league()).cond_in6(4);
+            for ti in tbl_range {
+                table_obs_f32.extend_from_slice(&all_tbl_obs[ti]);
+                table_cond6_f32.extend_from_slice(&ml_c6);
+                terminal_v5.extend_from_slice(&all_tbl_term[ti]);
+                terminal_v5.push(0.25 * ((ti % 3) as f32 - 1.0));
+            }
+
+            V2SeqTrainMicroBatch {
+                batch_seqs: b,
+                max_seq_len: t_max,
+                seq_lens,
+                cells_i16,
+                cont_f32,
+                alphas_f32,
+                cond6_f32,
+                table_batch_size: b_tbl,
+                table_obs_f32,
+                table_cond6_f32,
+                terminal_v5,
+                legal_masks_u64,
+                executed_actions,
+                valid_frame_mask,
+                actor_active_mask,
+                target_g20,
+                ora_sp,
+                ora_gl,
+                aux_wait_targets,
+                aux_own_targets,
+                aux_danger_targets,
+                ending_targets,
+                old_probs,
+                old_log_probs,
+                tilde_q_adv684,
+                tilde_residuals,
+                beh_corrs,
+            }
+        };
 
     let all_refs: Vec<&RawSeqItem> = items.iter().collect();
     let mut sorted_refs = all_refs.clone();
@@ -4384,8 +4349,8 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
         V2TrainMode::CriticOnlyNoAux,
     ] {
         eng_single.v2_zero_grad();
-        let m_single = eng_single
-            .v2_accum_seq_microbatch(&mb_single, mode, denoms, 0.003, 1.0, 0.25);
+        let m_single =
+            eng_single.v2_accum_seq_microbatch(&mb_single, mode, denoms, 0.003, 1.0, 0.25);
 
         eng_mb8.v2_zero_grad();
         let mut m_8 = V2TrainMetrics::default();
@@ -4406,8 +4371,7 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
         eng_dp0.v2_zero_grad();
         eng_dp1.v2_sync_weights_from(&eng_dp0);
         eng_dp1.v2_zero_grad();
-        let mut m_dp = eng_dp0
-            .v2_accum_seq_microbatch(&mbs_8[0], mode, denoms, 0.003, 1.0, 0.25);
+        let mut m_dp = eng_dp0.v2_accum_seq_microbatch(&mbs_8[0], mode, denoms, 0.003, 1.0, 0.25);
         m_dp.add_assign_micro(
             &eng_dp1.v2_accum_seq_microbatch(&mbs_8[1], mode, denoms, 0.003, 1.0, 0.25),
         );
@@ -4455,8 +4419,7 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
             ("2-engine-dp", eng_dp0.v2_export_grads()),
         ] {
             for (tr, to) in g_ref.tensors.iter().zip(g_other.tensors.iter()) {
-                if mode == V2TrainMode::CriticOnlyNoAux
-                    && JanriWeights::is_v2_actor_param(&tr.name)
+                if mode == V2TrainMode::CriticOnlyNoAux && JanriWeights::is_v2_actor_param(&tr.name)
                 {
                     assert!(
                         to.data.iter().all(|&v| v == 0.0),
@@ -4596,12 +4559,8 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
 
         let rl_dir = tmp.join("rl_ckpt");
         let dummy_anchor = std::sync::Arc::new(
-            janri_nn::InferenceEngine::from_weights(
-                init_w.strip_oracle_critic(),
-                use_cuda,
-                true,
-            )
-            .unwrap(),
+            janri_nn::InferenceEngine::from_weights(init_w.strip_oracle_critic(), use_cuda, true)
+                .unwrap(),
         );
         let dummy_league =
             janri_arena::OpponentLeague::new(2, janri_arena::SeatAssignmentConfig::default());
@@ -4970,8 +4929,7 @@ fn test_gate5_tenhou_pt7d_physical_units_and_probabilistic_baiman_dealin_qre_fix
     for step in 0..300usize {
         let ev = eng.v2_eval_sequences_no_grad(&eval_2states);
         let p_def_row = &ev.old_probs[0..janri_core::NUM_V2_ACTIONS];
-        let p_bg_row =
-            &ev.old_probs[janri_core::NUM_V2_ACTIONS..2 * janri_core::NUM_V2_ACTIONS];
+        let p_bg_row = &ev.old_probs[janri_core::NUM_V2_ACTIONS..2 * janri_core::NUM_V2_ACTIONS];
 
         let pi_d = [p_def_row[0], p_def_row[1], p_def_row[2]];
         let lp_d = [
@@ -5053,8 +5011,8 @@ fn test_gate5_tenhou_pt7d_physical_units_and_probabilistic_baiman_dealin_qre_fix
             mb.old_log_probs.copy_from_slice(&unrolled_lps);
             for fi in 0..FRAMES_UNROLLED {
                 let row = if fi < n_def_mb { p_def_row } else { p_bg_row };
-                mb.old_probs[fi * janri_core::NUM_V2_ACTIONS
-                    ..(fi + 1) * janri_core::NUM_V2_ACTIONS]
+                mb.old_probs
+                    [fi * janri_core::NUM_V2_ACTIONS..(fi + 1) * janri_core::NUM_V2_ACTIONS]
                     .copy_from_slice(row);
                 mb.tilde_residuals[fi] = raw_advs[fi] / sigma_ep;
             }
@@ -5067,8 +5025,8 @@ fn test_gate5_tenhou_pt7d_physical_units_and_probabilistic_baiman_dealin_qre_fix
             ]);
             for fi in 0..8 {
                 let row = if fi < 4 { p_def_row } else { p_bg_row };
-                mb.old_probs[fi * janri_core::NUM_V2_ACTIONS
-                    ..(fi + 1) * janri_core::NUM_V2_ACTIONS]
+                mb.old_probs
+                    [fi * janri_core::NUM_V2_ACTIONS..(fi + 1) * janri_core::NUM_V2_ACTIONS]
                     .copy_from_slice(row);
             }
             mb.actor_active_mask.copy_from_slice(&[
@@ -5373,7 +5331,7 @@ fn test_audit_v2_sl_ema_ramp_disjoint_elite_sampler_double_ron_bc_and_cross_dir_
         });
         shard_games.push(V2CompactGame {
             year: 2015,
-            seat_w_sl_milli: [500; 4], // marker w_sl = 0.5 for non-elite
+            seat_w_sl_milli: [500; 4],   // marker w_sl = 0.5 for non-elite
             seat_eb_pt_centi: [-100; 4], // -1.00 pt
             seat_valid_kyoku_mask: [1; 4],
             final_scores: [40_000, 30_000, 20_000, 10_000],
@@ -5416,8 +5374,7 @@ fn test_audit_v2_sl_ema_ramp_disjoint_elite_sampler_double_ron_bc_and_cross_dir_
     std::fs::write(&p40, b"old").unwrap();
     std::fs::write(&p60, b"keep").unwrap();
     let mut tracked = vec![p40.clone(), p60.clone()];
-    let pruned =
-        prune_tail_checkpoints_outside_window(Some(&tail_dir), 51, 1_000, &mut tracked);
+    let pruned = prune_tail_checkpoints_outside_window(Some(&tail_dir), 51, 1_000, &mut tracked);
     assert_eq!(pruned, 1);
     assert_eq!(tracked, vec![p60.clone()]);
     assert!(!p40.exists());
@@ -5434,8 +5391,7 @@ fn test_audit_v2_sl_ema_ramp_disjoint_elite_sampler_double_ron_bc_and_cross_dir_
     std::fs::write(&src_p40, b"source_a_must_survive").unwrap();
     std::fs::write(&dst_p45, b"dest_b_premature").unwrap();
     let mut forked_tracked = vec![src_p40.clone(), dst_p45.clone()];
-    let _ =
-        prune_tail_checkpoints_outside_window(Some(&dst_dir_b), 51, 1_000, &mut forked_tracked);
+    let _ = prune_tail_checkpoints_outside_window(Some(&dst_dir_b), 51, 1_000, &mut forked_tracked);
     assert!(
         src_p40.is_file(),
         "Cross-directory prune MUST NOT delete source directory A's tail_epoch_0040.safetensors!"
@@ -5528,8 +5484,8 @@ fn test_v2_claim_override_vrpo_unbiasedness_and_right_censored_sl_guard() {
     };
     use janri_arena::{V2TableTickRecord, V2TickSeatFrameRef, rotate_abs_g20_to_rel};
     use janri_core::{
-        KyokuState, MultiRonPolicy, PlayerState, RankWeights, RulesetConfig, V2Action,
-        V2LegalMask, V2TileFamily, compute_v2_claim_overridden_seats, v2_action_claim_priority,
+        KyokuState, MultiRonPolicy, PlayerState, RankWeights, RulesetConfig, V2Action, V2LegalMask,
+        V2TileFamily, compute_v2_claim_overridden_seats, v2_action_claim_priority,
     };
     use janri_nn::keep_tensor_fp32_in_bf16_safetensors;
     use janri_shanten::{HandCounts, Tile34};
@@ -5602,12 +5558,10 @@ fn test_v2_claim_override_vrpo_unbiasedness_and_right_censored_sl_guard() {
     assert!(m1_ron.contains(ron_3m));
     let masks_ata = [None, Some(m1_ron), Some(m2), Some(m3)];
     // Upstream Seat 1 calls `Ron`: BOTH Seat 2 (`Pon`) and downstream Seat 3 (`Ron`) are overridden.
-    let ov_ata_s1 =
-        compute_v2_claim_overridden_seats(&ks_ata, &masks_ata, &[0, 3, 0, 3], false);
+    let ov_ata_s1 = compute_v2_claim_overridden_seats(&ks_ata, &masks_ata, &[0, 3, 0, 3], false);
     assert_eq!(ov_ata_s1, [false, false, true, true]);
     // Upstream Seat 1 passes `Ron` and downstream Seat 3 calls `Ron`: Seat 1's pass WAS causal (`false`), Seat 2 (`Pon`) is overridden (`true`).
-    let ov_ata_s3 =
-        compute_v2_claim_overridden_seats(&ks_ata, &masks_ata, &[0, 0, 0, 3], false);
+    let ov_ata_s3 = compute_v2_claim_overridden_seats(&ks_ata, &masks_ata, &[0, 0, 0, 3], false);
     assert_eq!(ov_ata_s3, [false, false, true, false]);
 
     // 2. Algebraic QRE Fixed-Point & Off-Policy `\tilde{\rho}` Isolation on `compute_whole_table_vrpo_hanchan_targets`:
@@ -5731,7 +5685,16 @@ fn test_v2_claim_override_vrpo_unbiasedness_and_right_censored_sl_guard() {
         ],
     }];
     let out_c = compute_whole_table_vrpo_hanchan_targets(
-        4, cond, pad5_g(u_pon), [true; 4], &ke_clean, 0.25, 1.0, 0.95, 4.0, true,
+        4,
+        cond,
+        pad5_g(u_pon),
+        [true; 4],
+        &ke_clean,
+        0.25,
+        1.0,
+        0.95,
+        4.0,
+        true,
     );
     let out_d = compute_whole_table_vrpo_hanchan_targets(
         4,
@@ -5851,56 +5814,63 @@ fn test_v2_vrpo_multi_device_sharded_pipeline_cpu_parity() {
     let out_1 = tmp.join("out_1dev.safetensors");
     let out_2 = tmp.join("out_2dev.safetensors");
 
-    let base_cfg = |save_dir: PathBuf, out_p: PathBuf, devs: Vec<usize>, epochs: usize, resume: bool| {
-        V2VrpoConfig {
-            init_weights_path: None,
-            warmup_critic_epochs: 1,
-            t_stable: 1,
-            tail_save_interval: 1,
-            epochs,
-            games_per_epoch: 2,
-            max_concurrent_tables: 2,
-            actor_macro_steps: 2,
-            critic_macro_steps: 2,
-            microbatch_kyokus: 1,
-            ppo_epochs_per_rollout: 1,
-            critic_passes: 1,
-            critic_replay_games: 0,
-            seat_assignment: janri_arena::SeatAssignmentConfig {
-                self_play_seat_prob: 0.5,
-                pfsp_power: 2.0,
-                min_learner_seats: 1,
-                examiner_floor_prob: 0.0,
-                active_cohort_size: 2,
-            },
-            league_snapshot_interval: 1,
-            model_config: ModelConfig::tiny_smoke(ModelGeneration::V2),
-            use_cuda: false,
-            cuda_device: 0,
-            cuda_devices: devs,
-            use_bf16: false,
-            allow_pure_cpu_smoke: true,
-            seed: 909,
-            eval_anchor_path: None,
-            eval_interval: 3,
-            eval_wall_sets: 1,
-            eval_rulesets: vec![(
-                "tenhou-hanchan".to_string(),
-                RulesetConfig::tenhou_hanchan(),
-            )],
-            checkpoint_interval: 1,
-            resume,
-            save_dir: Some(save_dir),
-            output_path: out_p,
-            verify_epoch_state_locks: true,
-            ..Default::default()
-        }
-    };
+    let base_cfg =
+        |save_dir: PathBuf, out_p: PathBuf, devs: Vec<usize>, epochs: usize, resume: bool| {
+            V2VrpoConfig {
+                init_weights_path: None,
+                warmup_critic_epochs: 1,
+                t_stable: 1,
+                tail_save_interval: 1,
+                epochs,
+                games_per_epoch: 2,
+                max_concurrent_tables: 2,
+                actor_macro_steps: 2,
+                critic_macro_steps: 2,
+                microbatch_kyokus: 1,
+                ppo_epochs_per_rollout: 1,
+                critic_passes: 1,
+                critic_replay_games: 0,
+                seat_assignment: janri_arena::SeatAssignmentConfig {
+                    self_play_seat_prob: 0.5,
+                    pfsp_power: 2.0,
+                    min_learner_seats: 1,
+                    examiner_floor_prob: 0.0,
+                    active_cohort_size: 2,
+                },
+                league_snapshot_interval: 1,
+                model_config: ModelConfig::tiny_smoke(ModelGeneration::V2),
+                use_cuda: false,
+                cuda_device: 0,
+                cuda_devices: devs,
+                use_bf16: false,
+                allow_pure_cpu_smoke: true,
+                seed: 909,
+                eval_anchor_path: None,
+                eval_interval: 3,
+                eval_wall_sets: 1,
+                eval_rulesets: vec![(
+                    "tenhou-hanchan".to_string(),
+                    RulesetConfig::tenhou_hanchan(),
+                )],
+                checkpoint_interval: 1,
+                resume,
+                save_dir: Some(save_dir),
+                output_path: out_p,
+                verify_epoch_state_locks: true,
+                ..Default::default()
+            }
+        };
 
     let rep1 = run_v2_vrpo(&base_cfg(dir_1.clone(), out_1.clone(), vec![0], 3, false))
         .expect("1-device VRPO run failed");
-    let rep2 = run_v2_vrpo(&base_cfg(dir_2.clone(), out_2.clone(), vec![0, 1], 3, false))
-        .expect("2-device sharded VRPO run failed");
+    let rep2 = run_v2_vrpo(&base_cfg(
+        dir_2.clone(),
+        out_2.clone(),
+        vec![0, 1],
+        3,
+        false,
+    ))
+    .expect("2-device sharded VRPO run failed");
 
     assert_eq!(rep1.total_games, rep2.total_games);
     assert_eq!(rep1.total_kyokus, rep2.total_kyokus);
@@ -5912,14 +5882,46 @@ fn test_v2_vrpo_multi_device_sharded_pipeline_cpu_parity() {
             (a - b).abs()
         );
     };
-    check_close("policy_loss", rep1.final_metrics.policy_loss, rep2.final_metrics.policy_loss);
-    check_close("q_oracle_loss", rep1.final_metrics.q_oracle_loss, rep2.final_metrics.q_oracle_loss);
-    check_close("pub_value_loss", rep1.final_metrics.pub_value_loss, rep2.final_metrics.pub_value_loss);
-    check_close("table_value_loss", rep1.final_metrics.table_value_loss, rep2.final_metrics.table_value_loss);
-    check_close("aux_loss", rep1.final_metrics.aux_loss, rep2.final_metrics.aux_loss);
-    check_close("policy_entropy", rep1.final_metrics.policy_entropy, rep2.final_metrics.policy_entropy);
-    check_close("grad_norm", rep1.final_metrics.grad_norm, rep2.final_metrics.grad_norm);
-    check_close("critic_grad_norm", rep1.final_metrics.critic_grad_norm, rep2.final_metrics.critic_grad_norm);
+    check_close(
+        "policy_loss",
+        rep1.final_metrics.policy_loss,
+        rep2.final_metrics.policy_loss,
+    );
+    check_close(
+        "q_oracle_loss",
+        rep1.final_metrics.q_oracle_loss,
+        rep2.final_metrics.q_oracle_loss,
+    );
+    check_close(
+        "pub_value_loss",
+        rep1.final_metrics.pub_value_loss,
+        rep2.final_metrics.pub_value_loss,
+    );
+    check_close(
+        "table_value_loss",
+        rep1.final_metrics.table_value_loss,
+        rep2.final_metrics.table_value_loss,
+    );
+    check_close(
+        "aux_loss",
+        rep1.final_metrics.aux_loss,
+        rep2.final_metrics.aux_loss,
+    );
+    check_close(
+        "policy_entropy",
+        rep1.final_metrics.policy_entropy,
+        rep2.final_metrics.policy_entropy,
+    );
+    check_close(
+        "grad_norm",
+        rep1.final_metrics.grad_norm,
+        rep2.final_metrics.grad_norm,
+    );
+    check_close(
+        "critic_grad_norm",
+        rep1.final_metrics.critic_grad_norm,
+        rep2.final_metrics.critic_grad_norm,
+    );
 
     let w1 = JanriWeights::load_safetensors(&out_1).unwrap();
     let w2 = JanriWeights::load_safetensors(&out_2).unwrap();

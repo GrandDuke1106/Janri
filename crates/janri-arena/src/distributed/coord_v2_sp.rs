@@ -304,8 +304,7 @@ fn collect_v2_compact_self_play_outcomes_distributed_sharded(
         let mut local_pools = coord.local_v2_sp_pools.lock();
         // Prepare each shard's local ring pool and count retained rollover slots before launching threads.
         for (shard, local_pool) in shards.iter().zip(local_pools.iter_mut()) {
-            let mut active_master_ptrs: Vec<usize> =
-                vec![Arc::as_ptr(&shard.learner_eng) as usize];
+            let mut active_master_ptrs: Vec<usize> = vec![Arc::as_ptr(&shard.learner_eng) as usize];
             if let Some(ref spec) = cur_ctx.league_spec {
                 for (e_opt, &p) in shard.opp_engines.iter().zip(spec.sampling_probs.iter()) {
                     if p > 0.0
@@ -349,38 +348,190 @@ fn collect_v2_compact_self_play_outcomes_distributed_sharded(
             active_local_total.fetch_add(retained, Ordering::Relaxed);
         }
 
-        let run_shard_loop =
-            |shard: &V2RolloutDeviceShard, local_pool: &mut LocalMasterV2SpPool| -> Result<()> {
-                let mut active_local_count =
-                    local_pool.slots.iter().filter(|s| s.is_some()).count();
-                let mut leftover_drain_steps = 0usize;
-                const MAX_LEFTOVER_DRAIN_STEPS: usize = 64;
+        let run_shard_loop = |shard: &V2RolloutDeviceShard,
+                              local_pool: &mut LocalMasterV2SpPool|
+         -> Result<()> {
+            let mut active_local_count = local_pool.slots.iter().filter(|s| s.is_some()).count();
+            let mut leftover_drain_steps = 0usize;
+            const MAX_LEFTOVER_DRAIN_STEPS: usize = 64;
 
-                let drain_remote = || {
-                    let mut batch_pkts: Vec<(CompactV2SelfPlayGame, Arc<V2SelfPlayEpochContext>)> =
-                        Vec::new();
-                    let cur_done = completed_len.load(Ordering::Acquire);
-                    if cur_done >= target_games {
-                        return;
+            let drain_remote = || {
+                let mut batch_pkts: Vec<(CompactV2SelfPlayGame, Arc<V2SelfPlayEpochContext>)> =
+                    Vec::new();
+                let cur_done = completed_len.load(Ordering::Acquire);
+                if cur_done >= target_games {
+                    return;
+                }
+                let room = target_games.saturating_sub(cur_done);
+                {
+                    let mut st = coord.shared.0.lock();
+                    while batch_pkts.len() < room {
+                        let Some(pkt) = st.v2_sp_inbox.pop_front() else {
+                            break;
+                        };
+                        if pkt.generation_id == generation_id
+                            && pkt.epoch_rev <= epoch_rev
+                            && pkt.epoch_rev.saturating_add(max_lag) >= epoch_rev
+                            && let Some(ctx) = st.v2_sp_contexts.get(&pkt.epoch_rev).cloned()
+                        {
+                            batch_pkts.push((pkt, ctx));
+                        }
                     }
-                    let room = target_games.saturating_sub(cur_done);
+                }
+                if !batch_pkts.is_empty() {
+                    let replayed = replay_v2_batch(batch_pkts);
+                    if !replayed.is_empty() {
+                        let mut comp = completed_mutex.lock();
+                        let new_len = {
+                            comp.extend(replayed);
+                            comp.len()
+                        };
+                        completed_len.store(new_len, Ordering::Release);
+                        drop(comp);
+                        if new_len >= target_games {
+                            coord.shared.1.notify_all();
+                        }
+                    }
+                }
+            };
+
+            loop {
+                if completed_len.load(Ordering::Acquire) < target_games {
+                    drain_remote();
+                }
+                let still_need_for_epoch = completed_len.load(Ordering::Acquire) < target_games;
+                if !still_need_for_epoch {
+                    if !allow_rollover
+                        || active_local_count == 0
+                        || leftover_drain_steps >= MAX_LEFTOVER_DRAIN_STEPS
                     {
-                        let mut st = coord.shared.0.lock();
-                        while batch_pkts.len() < room {
-                            let Some(pkt) = st.v2_sp_inbox.pop_front() else {
-                                break;
+                        break;
+                    }
+                    leftover_drain_steps += 1;
+                }
+
+                if still_need_for_epoch && max_local_slots > 0 {
+                    let n_rem_now = coord.connected_workers();
+                    let desired_cap = max_local_slots;
+                    if local_pool.slots.len() < desired_cap {
+                        local_pool.slots.resize_with(desired_cap, || None);
+                    }
+                    let done_now = completed_len.load(Ordering::Acquire);
+                    let active_all = active_local_total.load(Ordering::Acquire);
+                    let deficit = target_games.saturating_sub(done_now + active_all);
+                    let can_spawn = if n_rem_now > 0 || !allow_rollover {
+                        deficit.min(desired_cap.saturating_sub(active_local_count))
+                    } else {
+                        desired_cap.saturating_sub(active_local_count)
+                    };
+
+                    if can_spawn > 0 {
+                        let mut empty_slot_indices = Vec::with_capacity(can_spawn);
+                        for (s_idx, s_opt) in local_pool.slots.iter().take(desired_cap).enumerate()
+                        {
+                            if s_opt.is_none() {
+                                empty_slot_indices.push(s_idx);
+                                if empty_slot_indices.len() == can_spawn {
+                                    break;
+                                }
+                            }
+                        }
+                        if !empty_slot_indices.is_empty() {
+                            let claimed_seeds = {
+                                let mut st = coord.shared.0.lock();
+                                let cap_total = if allow_rollover {
+                                    (target_games.saturating_mul(2)
+                                        + st.total_worker_envs().saturating_mul(2)
+                                        + desired_cap.saturating_mul(n_local)
+                                        + 32)
+                                        .min(u32::MAX as usize)
+                                        as u32
+                                } else {
+                                    target_games.min(u32::MAX as usize) as u32
+                                };
+                                st.claim_sp_seeds_locked(empty_slot_indices.len(), cap_total)
                             };
-                            if pkt.generation_id == generation_id
-                                && pkt.epoch_rev <= epoch_rev
-                                && pkt.epoch_rev.saturating_add(max_lag) >= epoch_rev
-                                && let Some(ctx) = st.v2_sp_contexts.get(&pkt.epoch_rev).cloned()
+                            for (slot_idx, g_idx) in
+                                empty_slot_indices.into_iter().zip(claimed_seeds)
                             {
-                                batch_pkts.push((pkt, ctx));
+                                let num_p = cfg.ruleset_mix.num_players();
+                                let def_lrn = if num_p == 3 {
+                                    [true, true, true, false]
+                                } else {
+                                    [true; 4]
+                                };
+                                let sl = ActiveV2RolloutSlot::new(
+                                    0,
+                                    epoch_rev,
+                                    generation_id,
+                                    0,
+                                    g_idx,
+                                    cfg,
+                                    &shard.learner_eng,
+                                    |idx| {
+                                        shard.opp_engines.get(idx).and_then(|o| o.as_ref()).cloned()
+                                    },
+                                    |rng| match cur_ctx.league_spec.as_ref() {
+                                        Some(spec) => {
+                                            spec.sample_table_opponents_for_players(num_p, rng)
+                                        }
+                                        None => ([None; 4], def_lrn),
+                                    },
+                                    &mut local_pool.ring_pool,
+                                );
+                                local_pool.slots[slot_idx] = Some(sl);
+                                active_local_count += 1;
+                                active_local_total.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
-                    if !batch_pkts.is_empty() {
-                        let replayed = replay_v2_batch(batch_pkts);
+                }
+
+                if active_local_count == 0 {
+                    if completed_len.load(Ordering::Acquire) >= target_games {
+                        break;
+                    }
+                    let (lock, cvar) = &*coord.shared;
+                    let mut st = lock.lock();
+                    if st.v2_sp_inbox.is_empty()
+                        && completed_len.load(Ordering::Acquire) < target_games
+                    {
+                        cvar.wait_for(&mut st, Duration::from_millis(20));
+                    }
+                    continue;
+                }
+
+                let done_slots = step_active_v2_rollout_slots(&mut local_pool.slots)?;
+                if !done_slots.is_empty() {
+                    let mut to_replay_now: Vec<(
+                        CompactV2SelfPlayGame,
+                        Arc<V2SelfPlayEpochContext>,
+                    )> = Vec::new();
+                    for done_sl in done_slots {
+                        active_local_count -= 1;
+                        active_local_total.fetch_sub(1, Ordering::Relaxed);
+                        let pkt = done_sl.release_rings_and_into_compact(&mut local_pool.ring_pool);
+                        let (accepted, ctx_opt) = {
+                            let mut st = coord.shared.0.lock();
+                            if pkt.epoch_rev == st.current_epoch_rev {
+                                st.sp_requeued_seeds.retain(|&s| s != pkt.game_idx);
+                            }
+                            let ins = st.sp_completed_keys.insert((pkt.epoch_rev, pkt.game_idx));
+                            let ctx = st.v2_sp_contexts.get(&pkt.epoch_rev).cloned();
+                            (ins, ctx)
+                        };
+                        if accepted && let Some(ctx) = ctx_opt {
+                            if completed_len.load(Ordering::Acquire) + to_replay_now.len()
+                                < target_games
+                            {
+                                to_replay_now.push((pkt, ctx));
+                            } else if allow_rollover {
+                                local_pool.overflow_packets.push_back(pkt);
+                            }
+                        }
+                    }
+                    if !to_replay_now.is_empty() {
+                        let replayed = replay_v2_batch(to_replay_now);
                         if !replayed.is_empty() {
                             let mut comp = completed_mutex.lock();
                             let new_len = {
@@ -394,169 +545,10 @@ fn collect_v2_compact_self_play_outcomes_distributed_sharded(
                             }
                         }
                     }
-                };
-
-                loop {
-                    if completed_len.load(Ordering::Acquire) < target_games {
-                        drain_remote();
-                    }
-                    let still_need_for_epoch =
-                        completed_len.load(Ordering::Acquire) < target_games;
-                    if !still_need_for_epoch {
-                        if !allow_rollover
-                            || active_local_count == 0
-                            || leftover_drain_steps >= MAX_LEFTOVER_DRAIN_STEPS
-                        {
-                            break;
-                        }
-                        leftover_drain_steps += 1;
-                    }
-
-                    if still_need_for_epoch && max_local_slots > 0 {
-                        let n_rem_now = coord.connected_workers();
-                        let desired_cap = max_local_slots;
-                        if local_pool.slots.len() < desired_cap {
-                            local_pool.slots.resize_with(desired_cap, || None);
-                        }
-                        let done_now = completed_len.load(Ordering::Acquire);
-                        let active_all = active_local_total.load(Ordering::Acquire);
-                        let deficit = target_games.saturating_sub(done_now + active_all);
-                        let can_spawn = if n_rem_now > 0 || !allow_rollover {
-                            deficit.min(desired_cap.saturating_sub(active_local_count))
-                        } else {
-                            desired_cap.saturating_sub(active_local_count)
-                        };
-
-                        if can_spawn > 0 {
-                            let mut empty_slot_indices = Vec::with_capacity(can_spawn);
-                            for (s_idx, s_opt) in
-                                local_pool.slots.iter().take(desired_cap).enumerate()
-                            {
-                                if s_opt.is_none() {
-                                    empty_slot_indices.push(s_idx);
-                                    if empty_slot_indices.len() == can_spawn {
-                                        break;
-                                    }
-                                }
-                            }
-                            if !empty_slot_indices.is_empty() {
-                                let claimed_seeds = {
-                                    let mut st = coord.shared.0.lock();
-                                    let cap_total = if allow_rollover {
-                                        (target_games.saturating_mul(2)
-                                            + st.total_worker_envs().saturating_mul(2)
-                                            + desired_cap.saturating_mul(n_local)
-                                            + 32)
-                                            .min(u32::MAX as usize)
-                                            as u32
-                                    } else {
-                                        target_games.min(u32::MAX as usize) as u32
-                                    };
-                                    st.claim_sp_seeds_locked(empty_slot_indices.len(), cap_total)
-                                };
-                                for (slot_idx, g_idx) in
-                                    empty_slot_indices.into_iter().zip(claimed_seeds)
-                                {
-                                    let num_p = cfg.ruleset_mix.num_players();
-                                    let def_lrn = if num_p == 3 {
-                                        [true, true, true, false]
-                                    } else {
-                                        [true; 4]
-                                    };
-                                    let sl = ActiveV2RolloutSlot::new(
-                                        0,
-                                        epoch_rev,
-                                        generation_id,
-                                        0,
-                                        g_idx,
-                                        cfg,
-                                        &shard.learner_eng,
-                                        |idx| {
-                                            shard
-                                                .opp_engines
-                                                .get(idx)
-                                                .and_then(|o| o.as_ref())
-                                                .cloned()
-                                        },
-                                        |rng| match cur_ctx.league_spec.as_ref() {
-                                            Some(spec) => {
-                                                spec.sample_table_opponents_for_players(num_p, rng)
-                                            }
-                                            None => ([None; 4], def_lrn),
-                                        },
-                                        &mut local_pool.ring_pool,
-                                    );
-                                    local_pool.slots[slot_idx] = Some(sl);
-                                    active_local_count += 1;
-                                    active_local_total.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                    }
-
-                    if active_local_count == 0 {
-                        if completed_len.load(Ordering::Acquire) >= target_games {
-                            break;
-                        }
-                        let (lock, cvar) = &*coord.shared;
-                        let mut st = lock.lock();
-                        if st.v2_sp_inbox.is_empty()
-                            && completed_len.load(Ordering::Acquire) < target_games
-                        {
-                            cvar.wait_for(&mut st, Duration::from_millis(20));
-                        }
-                        continue;
-                    }
-
-                    let done_slots = step_active_v2_rollout_slots(&mut local_pool.slots)?;
-                    if !done_slots.is_empty() {
-                        let mut to_replay_now: Vec<(
-                            CompactV2SelfPlayGame,
-                            Arc<V2SelfPlayEpochContext>,
-                        )> = Vec::new();
-                        for done_sl in done_slots {
-                            active_local_count -= 1;
-                            active_local_total.fetch_sub(1, Ordering::Relaxed);
-                            let pkt =
-                                done_sl.release_rings_and_into_compact(&mut local_pool.ring_pool);
-                            let (accepted, ctx_opt) = {
-                                let mut st = coord.shared.0.lock();
-                                if pkt.epoch_rev == st.current_epoch_rev {
-                                    st.sp_requeued_seeds.retain(|&s| s != pkt.game_idx);
-                                }
-                                let ins = st.sp_completed_keys.insert((pkt.epoch_rev, pkt.game_idx));
-                                let ctx = st.v2_sp_contexts.get(&pkt.epoch_rev).cloned();
-                                (ins, ctx)
-                            };
-                            if accepted && let Some(ctx) = ctx_opt {
-                                if completed_len.load(Ordering::Acquire) + to_replay_now.len()
-                                    < target_games
-                                {
-                                    to_replay_now.push((pkt, ctx));
-                                } else if allow_rollover {
-                                    local_pool.overflow_packets.push_back(pkt);
-                                }
-                            }
-                        }
-                        if !to_replay_now.is_empty() {
-                            let replayed = replay_v2_batch(to_replay_now);
-                            if !replayed.is_empty() {
-                                let mut comp = completed_mutex.lock();
-                                let new_len = {
-                                    comp.extend(replayed);
-                                    comp.len()
-                                };
-                                completed_len.store(new_len, Ordering::Release);
-                                drop(comp);
-                                if new_len >= target_games {
-                                    coord.shared.1.notify_all();
-                                }
-                            }
-                        }
-                    }
                 }
-                Ok(())
-            };
+            }
+            Ok(())
+        };
 
         if shards.len() == 1 {
             run_shard_loop(&shards[0], &mut local_pools[0])?;

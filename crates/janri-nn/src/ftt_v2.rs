@@ -1167,13 +1167,9 @@ impl PureCpuEngine {
         // 4. Optional Independent 6-Layer $S_3$-Equivariant Whole-Table Uniform-Legal-Mean Dueling `Q_oracle`
         let oracle_q = if cfg.has_oracle_critic {
             match (ora_obs, ora_ctx) {
-                (Some(ora), Some(ctx)) => Some(Box::new(self.v2_forward_q_oracle(
-                    obs,
-                    cond6,
-                    ora,
-                    ctx,
-                    legal_mask,
-                ))),
+                (Some(ora), Some(ctx)) => Some(Box::new(
+                    self.v2_forward_q_oracle(obs, cond6, ora, ctx, legal_mask),
+                )),
                 _ => None,
             }
         } else {
@@ -2361,7 +2357,8 @@ impl PureCpuEngine {
         legal_masks: &[V2LegalMask],
         conds: &[V2RewardCond],
     ) -> Vec<V2InferenceOutput> {
-        let mut outs = self.v2_pool_forward_batch(slot_ids, commit, frames, None, legal_masks, conds);
+        let mut outs =
+            self.v2_pool_forward_batch(slot_ids, commit, frames, None, legal_masks, conds);
         for o in &mut outs {
             o.v_dp = [0.0; 5];
             o.expected_utility = 0.0;

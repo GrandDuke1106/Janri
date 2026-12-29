@@ -201,11 +201,12 @@ impl JanriWeights {
         let st = SafeTensors::deserialize(bytes).context("invalid safetensors payload")?;
 
         // Build canonical skeleton matching the checkpoint's on-disk arch version.
-        let mut skeleton = if config.generation == ModelGeneration::V2 && config.v2_arch_version == 2 {
-            Self::init_v2_arch2_skeleton(config)
-        } else {
-            Self::init(config, 0)
-        };
+        let mut skeleton =
+            if config.generation == ModelGeneration::V2 && config.v2_arch_version == 2 {
+                Self::init_v2_arch2_skeleton(config)
+            } else {
+                Self::init(config, 0)
+            };
         for pt in &mut skeleton.tensors {
             let view = st
                 .tensor(&pt.name)

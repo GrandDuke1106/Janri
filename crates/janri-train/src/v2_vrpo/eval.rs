@@ -272,7 +272,11 @@ pub(super) fn materialize_hanchans_for_learner_seats(
         tmp[h_idx][m] = Some(slot);
     }
     tmp.into_iter()
-        .map(|v| v.into_iter().map(|s| s.expect("materialized kyoku")).collect())
+        .map(|v| {
+            v.into_iter()
+                .map(|s| s.expect("materialized kyoku"))
+                .collect()
+        })
         .collect()
 }
 
@@ -542,8 +546,8 @@ pub(super) fn evaluate_hanchans_vrpo_streaming(
                         beh_log_probs.push(fr.worker_old_log_prob);
 
                         if !for_critic_pass {
-                            let pi_slice =
-                                &out.old_probs[flat_i * NUM_V2_ACTIONS..(flat_i + 1) * NUM_V2_ACTIONS];
+                            let pi_slice = &out.old_probs
+                                [flat_i * NUM_V2_ACTIONS..(flat_i + 1) * NUM_V2_ACTIONS];
                             let qa_slice = &out.hero_q_adv684
                                 [flat_i * NUM_V2_ACTIONS..(flat_i + 1) * NUM_V2_ACTIONS];
                             for a in fr.legal_mask.iter() {
@@ -658,8 +662,11 @@ pub(super) fn evaluate_hanchans_vrpo_streaming(
                         if let Some(u) = unpacked[lh][m][s].take() {
                             let ky_rec = sk[s].as_ref().unwrap();
                             let flen = ky_rec.frames.len();
-                            let is_forced: Vec<bool> =
-                                ky_rec.frames.iter().map(|f| f.is_actor_inactive()).collect();
+                            let is_forced: Vec<bool> = ky_rec
+                                .frames
+                                .iter()
+                                .map(|f| f.is_actor_inactive())
+                                .collect();
                             let y_seat = &tg_arr[s];
                             let mut raw_residuals = Vec::with_capacity(flen);
                             let mut beh_corrs = Vec::with_capacity(flen);

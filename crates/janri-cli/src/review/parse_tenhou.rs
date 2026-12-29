@@ -1426,4 +1426,3 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
     events.push(MjaiEvent::EndGame);
     Ok(events)
 }
-

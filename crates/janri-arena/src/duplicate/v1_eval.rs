@@ -1,13 +1,12 @@
 use super::stats::{
     DuplicateConfig, GOLDEN_GAMMA, SideStatsAccum, SingleDuplicateGameResult,
-    compute_final_exact_scores, push_aivat_13tile_obs_quad,
-    reconstruct_seat_rank_probs, record_kyoku_tactical_stats, score_aivat_tuple_outputs,
+    compute_final_exact_scores, push_aivat_13tile_obs_quad, reconstruct_seat_rank_probs,
+    record_kyoku_tactical_stats, score_aivat_tuple_outputs,
 };
 use crate::batcher::BatchClient;
 use crate::buffer::compute_terminal_v_dp;
 use janri_core::{
-    Action, DecisionPhase, GameState, KyokuState, LegalActionMask, RankWeights,
-    Wall,
+    Action, DecisionPhase, GameState, KyokuState, LegalActionMask, RankWeights, Wall,
 };
 use janri_nn::InferenceGatingConfig;
 use janri_obs::PublicObs;
@@ -774,4 +773,3 @@ pub(super) fn evaluate_duplicate_rolling_vectorized(
         })
         .collect()
 }
-

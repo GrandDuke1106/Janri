@@ -95,11 +95,11 @@ mod replay;
 
 pub use replay::{
     CompactV2SelfPlayGame, MaterializedV2TableKyoku, V2_CRITIC_REPLAY_MAGIC,
-    V2CompactHanchanReplay, V2CompactTableKyoku, V2FrameRecord, V2KyokuRecord,
-    V2TableTickRecord, V2TickSeatFrameRef, apply_stepper_tick_actions,
-    classify_v2_kyoku_ending, extract_v2_aux_targets, permute_aux_tile3_s3,
-    permute_oracle_obs_s3, permute_v2_entity_obs_s3, read_v2_critic_replay_stream,
-    rotate_abs_g20_to_rel, rotate_rel_g20_to_abs, write_v2_critic_replay_stream,
+    V2CompactHanchanReplay, V2CompactTableKyoku, V2FrameRecord, V2KyokuRecord, V2TableTickRecord,
+    V2TickSeatFrameRef, apply_stepper_tick_actions, classify_v2_kyoku_ending,
+    extract_v2_aux_targets, permute_aux_tile3_s3, permute_oracle_obs_s3, permute_v2_entity_obs_s3,
+    read_v2_critic_replay_stream, rotate_abs_g20_to_rel, rotate_rel_g20_to_abs,
+    write_v2_critic_replay_stream,
 };
 pub(crate) use replay::{
     DeterministicV2TableSetup, replay_compact_v2_self_play_game_hanchan,
@@ -524,13 +524,8 @@ pub(crate) fn step_active_v2_rollout_slots(
                     } else {
                         V2_DEFAULT_EVAL_ALPHA
                     };
-                    let obs = V2EntityObs::encode(
-                        &sl.game.kyoku,
-                        seat,
-                        sl.cond,
-                        alpha,
-                        awaiting_dmk,
-                    );
+                    let obs =
+                        V2EntityObs::encode(&sl.game.kyoku, seat, sl.cond, alpha, awaiting_dmk);
                     let eng = Arc::clone(&sl.seat_engines[s]);
                     let ptr_key = Arc::as_ptr(&eng) as usize;
                     v2_list.push((
@@ -668,12 +663,6 @@ pub(crate) fn step_active_v2_rollout_slots(
 
     Ok(finished)
 }
-
-/// Deterministically validate a `< 2 KB` [`CompactV2SelfPlayGame`] on CPU and build an
-/// [`Arc<V2CompactHanchanReplay>`] retaining **every occurred table kyoku `m in 0..M`**
-/// (including `0`-frame idle seats on Turn-1 Tenhou / Kyuushu / Turn-1 Ron) with zero eager
-/// observation tensor allocation.
-#[allow(clippy::needless_range_loop)]
 
 pub fn aggregate_v2_compact_hanchans_stats(
     hanchans: &[Arc<V2CompactHanchanReplay>],
@@ -873,10 +862,7 @@ pub fn run_v2_self_play_compact_hanchans_sharded(
     let per_shard_cap = cfg
         .max_concurrent_tables
         .clamp(1, MAX_CONCURRENT_V2_SELF_PLAY_TABLES);
-    let max_slots = total_games
-        .div_ceil(shards.len())
-        .max(1)
-        .min(per_shard_cap);
+    let max_slots = total_games.div_ceil(shards.len()).max(1).min(per_shard_cap);
 
     let mut compact_games = if shards.len() == 1 {
         let local_idx = std::cell::Cell::new(0usize);

@@ -523,14 +523,9 @@ impl LiveMjaiSession {
         let awaiting_dmk =
             matches!(ev, MjaiEvent::Daiminkan { actor, .. } if *actor != self.hero_seat);
         if awaiting_dmk {
-            let cond = janri_core::V2RewardCond::new(self.rank_weights, self.rules.point_bonus_per_10k);
-            let obs = V2EntityObs::encode(
-                ks,
-                self.hero_seat,
-                cond,
-                V2_DEFAULT_EVAL_ALPHA,
-                true,
-            );
+            let cond =
+                janri_core::V2RewardCond::new(self.rank_weights, self.rules.point_bonus_per_10k);
+            let obs = V2EntityObs::encode(ks, self.hero_seat, cond, V2_DEFAULT_EVAL_ALPHA, true);
             self.v2_pending_frames
                 .borrow_mut()
                 .push((obs, V2LegalMask::NOOP_ONLY));
@@ -622,13 +617,7 @@ impl LiveMjaiSession {
             }
         };
         let cond = janri_core::V2RewardCond::new(self.rank_weights, self.rules.point_bonus_per_10k);
-        let obs = V2EntityObs::encode(
-            ks,
-            self.hero_seat,
-            cond,
-            V2_DEFAULT_EVAL_ALPHA,
-            false,
-        );
+        let obs = V2EntityObs::encode(ks, self.hero_seat, cond, V2_DEFAULT_EVAL_ALPHA, false);
         ks.phase = saved_phase;
         self.v2_pending_frames.borrow_mut().push((obs, mask));
     }
@@ -814,13 +803,7 @@ impl LiveMjaiSession {
             let _ = engine.v2_probe_with_ring(&mut probe, f_obs, None, *f_mask, cond);
         }
         let obs = pending.last().map(|(o, _)| *o).unwrap_or_else(|| {
-            V2EntityObs::encode(
-                ks,
-                self.hero_seat,
-                cond,
-                V2_DEFAULT_EVAL_ALPHA,
-                false,
-            )
+            V2EntityObs::encode(ks, self.hero_seat, cond, V2_DEFAULT_EVAL_ALPHA, false)
         });
         let out = engine.v2_probe_with_ring(&mut probe, &obs, None, custom_mask, cond);
         Some(Box::new(out))
@@ -882,14 +865,7 @@ impl LiveMjaiSession {
         if !actionable {
             // Advance `V2RingHistory` across all passive / non-actionable frames (`NOOP`).
             for (f_obs, f_mask) in &pending {
-                let _ = engine.v2_forward_with_ring(
-                    ring,
-                    f_obs,
-                    None,
-                    *f_mask,
-                    cond,
-                    true,
-                );
+                let _ = engine.v2_forward_with_ring(ring, f_obs, None, *f_mask, cond, true);
             }
             return Ok(MjaiEvent::None);
         }
@@ -897,21 +873,13 @@ impl LiveMjaiSession {
         // Flush any strictly-preceding passive frames before Hero's active decision frame.
         let prior_count = pending.len().saturating_sub(1);
         for (f_obs, f_mask) in pending.iter().take(prior_count) {
-            let _ =
-                engine.v2_forward_with_ring(ring, f_obs, None, *f_mask, cond, true);
+            let _ = engine.v2_forward_with_ring(ring, f_obs, None, *f_mask, cond, true);
         }
 
         let legal = ks.legal_v2_actions(self.hero_seat);
         if legal.is_empty() || legal == V2LegalMask::NOOP_ONLY {
             if let Some((last_obs, last_mask)) = pending.last() {
-                let _ = engine.v2_forward_with_ring(
-                    ring,
-                    last_obs,
-                    None,
-                    *last_mask,
-                    cond,
-                    true,
-                );
+                let _ = engine.v2_forward_with_ring(ring, last_obs, None, *last_mask, cond, true);
             }
             return Ok(MjaiEvent::None);
         }
@@ -934,16 +902,9 @@ impl LiveMjaiSession {
             (res.chosen_action, res.base_output)
         } else {
             let root_obs = pending.last().map(|(o, _)| *o).unwrap_or_else(|| {
-                V2EntityObs::encode(
-                    ks,
-                    self.hero_seat,
-                    cond,
-                    V2_DEFAULT_EVAL_ALPHA,
-                    false,
-                )
+                V2EntityObs::encode(ks, self.hero_seat, cond, V2_DEFAULT_EVAL_ALPHA, false)
             });
-            let out =
-                engine.v2_forward_with_ring(ring, &root_obs, None, legal, cond, true);
+            let out = engine.v2_forward_with_ring(ring, &root_obs, None, legal, cond, true);
             let act = select_v2_greedy_with_gating(ks, self.hero_seat, legal, &out, self.gating);
             (act, Box::new(out))
         };

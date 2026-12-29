@@ -349,7 +349,13 @@ fn test_sanma_v2_obs_isomorphism_s2_equivariance_oracle_table_and_defense() {
     assert_eq!(obs_maru.cont[V2_REG_ENTITY][15], 0.0);
 
     let g4 = GameState::new(RulesetConfig::tenhou_hanchan(), 42);
-    let obs_4p = V2EntityObs::encode(&g4.kyoku, 0, janri_core::V2RewardCond::TENHOU_ORIGIN, 0.01, false);
+    let obs_4p = V2EntityObs::encode(
+        &g4.kyoku,
+        0,
+        janri_core::V2RewardCond::TENHOU_ORIGIN,
+        0.01,
+        false,
+    );
     assert_eq!(obs_4p.cont[V2_REG_ENTITY][15], 1.0);
 
     // Check 0-aka Sanma (`with_red_fives(0)`): an Ankan on `5p` (`aka_count = 0`) adds 0 phantom red dora.
@@ -377,7 +383,13 @@ fn test_sanma_v2_obs_isomorphism_s2_equivariance_oracle_table_and_defense() {
         Tile34(0), // 1m indicator -> 9m dora (so 5p is not dora)
         p_0aka,
     );
-    let obs_0aka = V2EntityObs::encode(&ks_0aka, 0, janri_core::V2RewardCond::new(RankWeights::TENHOU_SANMA, 0.0), 0.01, false);
+    let obs_0aka = V2EntityObs::encode(
+        &ks_0aka,
+        0,
+        janri_core::V2RewardCond::new(RankWeights::TENHOU_SANMA, 0.0),
+        0.01,
+        false,
+    );
     // Seat 0 (`entity 34`), slot 16 (`seat_m_dora`) must be strictly `0` (not `1`!)
     assert_eq!(obs_0aka.cells[34][16], janri_obs_seat_offset_16());
     // Tile `5p` (`entity 13`), slot 60 (`not_public`) must be `0` (`V2_TILE_OFFSETS[60] + 0`)
@@ -435,7 +447,13 @@ fn test_audit_exhausted_wait_discard_furiten_dama_post_discard_furiten_and_4p_ze
         is_ankan: false,
         is_kita: false,
     };
-    let obs_claim = V2EntityObs::encode(&ks, 0, janri_core::V2RewardCond::TENHOU_ORIGIN, 0.003, false);
+    let obs_claim = V2EntityObs::encode(
+        &ks,
+        0,
+        janri_core::V2RewardCond::TENHOU_ORIGIN,
+        0.003,
+        false,
+    );
     let fur_slot = V2_SEAT_SLOTS - 1;
     let fur_kind = obs_claim.cells[34][fur_slot] - V2_SEAT_OFFSETS[fur_slot];
     assert_eq!(
@@ -453,7 +471,13 @@ fn test_audit_exhausted_wait_discard_furiten_dama_post_discard_furiten_and_4p_ze
     ks.players[0].hand.add(Tile34(17), false); // 9p
     ks.players[0].last_drawn = Some((Tile34(17), false));
     ks.phase = DecisionPhase::SelfTurn { actor: 0 };
-    let obs_turn = V2EntityObs::encode(&ks, 0, janri_core::V2RewardCond::TENHOU_ORIGIN, 0.003, false);
+    let obs_turn = V2EntityObs::encode(
+        &ks,
+        0,
+        janri_core::V2RewardCond::TENHOU_ORIGIN,
+        0.003,
+        false,
+    );
     let vf_after_9p = obs_turn.cells[17][18] - V2_TILE_OFFSETS[18];
     assert_eq!(
         vf_after_9p, 3,
@@ -486,14 +510,26 @@ fn test_audit_exhausted_wait_discard_furiten_dama_post_discard_furiten_and_4p_ze
         ],
     );
     ks_dama.phase = DecisionPhase::SelfTurn { actor: 0 };
-    let obs_dama = V2EntityObs::encode(&ks_dama, 0, janri_core::V2RewardCond::TENHOU_ORIGIN, 0.003, false);
+    let obs_dama = V2EntityObs::encode(
+        &ks_dama,
+        0,
+        janri_core::V2RewardCond::TENHOU_ORIGIN,
+        0.003,
+        false,
+    );
     assert_eq!(
         obs_dama.cells[17][18] - V2_TILE_OFFSETS[18],
         2,
         "Own discard in non-riichi dama clears temp_furiten -> post-discard viewer_furiten[9p] must be 2"
     );
     ks_dama.players[0].is_riichi = true;
-    let obs_riichi = V2EntityObs::encode(&ks_dama, 0, janri_core::V2RewardCond::TENHOU_ORIGIN, 0.003, false);
+    let obs_riichi = V2EntityObs::encode(
+        &ks_dama,
+        0,
+        janri_core::V2RewardCond::TENHOU_ORIGIN,
+        0.003,
+        false,
+    );
     assert_eq!(
         obs_riichi.cells[17][18] - V2_TILE_OFFSETS[18],
         3,
@@ -513,8 +549,13 @@ fn test_audit_exhausted_wait_discard_furiten_dama_post_discard_furiten_and_4p_ze
         Tile34(0),
         Default::default(),
     );
-    let obs_4p_no_aka =
-        V2EntityObs::encode(&ks_4p_no_aka, 0, janri_core::V2RewardCond::TENHOU_ORIGIN, 0.003, false);
+    let obs_4p_no_aka = V2EntityObs::encode(
+        &ks_4p_no_aka,
+        0,
+        janri_core::V2RewardCond::TENHOU_ORIGIN,
+        0.003,
+        false,
+    );
     assert_eq!(
         obs_4p_no_aka.cells[13][60] - V2_TILE_OFFSETS[60],
         4,

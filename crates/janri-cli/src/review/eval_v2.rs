@@ -1,13 +1,13 @@
 use super::eval_v1::{format_hand_and_melds, format_kyoku_label, phase_kind_name};
 use super::{
-    BlunderSeverity, CandidateActionReview, DecisionReview, DetectedLogFormat,
-    KyokuReviewSummary, ReviewReport, ReviewSummary,
+    BlunderSeverity, CandidateActionReview, DecisionReview, DetectedLogFormat, KyokuReviewSummary,
+    ReviewReport, ReviewSummary,
 };
 use anyhow::Result;
 use janri_core::mjai::parse_known_tile;
 use janri_core::{
-    DecisionPhase, KyokuState, MjaiEvent, NUM_V2_ACTIONS, RulesetConfig, V2Action,
-    V2DecodedAction, V2LegalMask, V2TileFamily, v2_action_to_mjai_response,
+    DecisionPhase, KyokuState, MjaiEvent, NUM_V2_ACTIONS, RulesetConfig, V2Action, V2DecodedAction,
+    V2LegalMask, V2TileFamily, v2_action_to_mjai_response,
 };
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, V2_DEFAULT_EVAL_ALPHA, V2RingHistory,
@@ -388,13 +388,7 @@ pub(super) fn evaluate_game_review_v2(
         let cond = janri_core::V2RewardCond::from_rules(&rules);
         let p_u8 = rules.active_players() as u8;
         if !is_reviewable {
-            let obs = V2EntityObs::encode(
-                ks,
-                seat,
-                cond,
-                V2_DEFAULT_EVAL_ALPHA,
-                awaiting_dmk,
-            );
+            let obs = V2EntityObs::encode(ks, seat, cond, V2_DEFAULT_EVAL_ALPHA, awaiting_dmk);
             let _ = engine.v2_forward_with_ring(
                 &mut rings[seat as usize],
                 &obs,

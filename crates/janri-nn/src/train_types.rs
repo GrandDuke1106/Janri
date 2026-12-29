@@ -1965,9 +1965,11 @@ impl PureCpuSmokeTrainer {
                             top1_sum += w_act / active_denom;
                         }
                     } else {
-                        let old_p = &batch.old_probs[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
+                        let old_p =
+                            &batch.old_probs[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
                         let old_lp = batch.old_log_probs[idx];
-                        let tq = &batch.tilde_q_adv684[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
+                        let tq =
+                            &batch.tilde_q_adv684[idx * NUM_V2_ACTIONS..(idx + 1) * NUM_V2_ACTIONS];
                         let t_res = batch.tilde_residuals[idx];
                         let b_corr = batch.beh_corrs[idx];
 
@@ -2008,7 +2010,8 @@ impl PureCpuSmokeTrainer {
                             let ratio = log_ratio.exp();
                             let res_term = -ratio * b_corr * t_res;
                             let kl_unif = (legal_cnt.max(1) as f32).ln() - ent_f;
-                            pol_loss += w_act * (dense_q + res_term + reg_alpha * kl_unif) / active_denom;
+                            pol_loss +=
+                                w_act * (dense_q + res_term + reg_alpha * kl_unif) / active_denom;
                             let q_bar = -dense_q;
                             for la in mask.iter() {
                                 let a = la.index();
@@ -2028,7 +2031,8 @@ impl PureCpuSmokeTrainer {
                             for la in mask.iter() {
                                 let a = la.index();
                                 ce_old -= old_p[a] * inf.masked_log_probs[a];
-                                let g_scaled = w_act * 0.25 * (inf.probs[a] - old_p[a]) / active_denom;
+                                let g_scaled =
+                                    w_act * 0.25 * (inf.probs[a] - old_p[a]) / active_denom;
                                 if a < 680 {
                                     guard.v2_g_tile20[a % 20] += g_scaled;
                                 } else {

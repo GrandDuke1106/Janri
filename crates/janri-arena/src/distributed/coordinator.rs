@@ -24,7 +24,9 @@
 
 use crate::duplicate::SingleDuplicateGameResult;
 use crate::league::LeagueSamplingSpec;
-use crate::runner::{ActiveSelfPlayTable, CompactSelfPlayGame, CompletedGameOutcome, SelfPlayConfig};
+use crate::runner::{
+    ActiveSelfPlayTable, CompactSelfPlayGame, CompletedGameOutcome, SelfPlayConfig,
+};
 use crate::v2_runner::{
     ActiveV2RolloutSlot, CompactV2SelfPlayGame, V2MultiEngineRingPool, V2SelfPlayConfig,
 };
@@ -41,7 +43,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tungstenite::handshake::server::{Request as HsRequest, Response as HsResponse};
 use tungstenite::{Error as WsError, Message, WebSocket};
-
 
 use super::crypto_delta::*;
 use super::wire::*;
@@ -410,7 +411,11 @@ impl CoordSharedState {
         sp_requeued
     }
 
-    pub(super) fn resume_worker_instance_leases(&mut self, new_worker_id: u64, instance_id: u64) -> usize {
+    pub(super) fn resume_worker_instance_leases(
+        &mut self,
+        new_worker_id: u64,
+        instance_id: u64,
+    ) -> usize {
         if instance_id == 0 {
             return 0;
         }
@@ -617,7 +622,8 @@ pub(super) struct LocalSpTableSlot {
     pub(super) tbl: ActiveSelfPlayTable,
 }
 
-pub(super) type LocalFinalizedSpOutcome = (CompletedGameOutcome, u64, u64, u32, [Option<String>; 4]);
+pub(super) type LocalFinalizedSpOutcome =
+    (CompletedGameOutcome, u64, u64, u32, [Option<String>; 4]);
 
 #[derive(Default)]
 pub(super) struct LocalMasterSpPool {

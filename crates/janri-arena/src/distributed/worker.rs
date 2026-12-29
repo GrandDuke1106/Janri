@@ -31,8 +31,8 @@ use crate::duplicate::{
 use crate::league::LeagueSamplingSpec;
 use crate::runner::{
     ActiveSelfPlayTable, CompactLearnerStep, CompactSelfPlayGame, SelfPlayConfig,
-    eval_centered_table_values_4seat, forward_engine_chunked,
-    init_self_play_table_from_spec, sample_policy_action,
+    eval_centered_table_values_4seat, forward_engine_chunked, init_self_play_table_from_spec,
+    sample_policy_action,
 };
 use crate::v2_runner::{
     ActiveV2RolloutSlot, CompactV2SelfPlayGame, MAX_CONCURRENT_V2_SELF_PLAY_TABLES,
@@ -64,7 +64,9 @@ use tungstenite::{Error as WsError, Message, WebSocket};
 use super::coord_dup::flush_dist_dup_aivat;
 use super::crypto_delta::*;
 use super::wire::*;
-use super::{DISTRIBUTED_PROTOCOL_VERSION, FatalWorkerAuthError, GOLDEN_GAMMA, WORKER_THREAD_STACK_BYTES};
+use super::{
+    DISTRIBUTED_PROTOCOL_VERSION, FatalWorkerAuthError, GOLDEN_GAMMA, WORKER_THREAD_STACK_BYTES,
+};
 
 /// Configuration for [`run_worker`] (`janri worker`).
 #[derive(Clone, Debug)]

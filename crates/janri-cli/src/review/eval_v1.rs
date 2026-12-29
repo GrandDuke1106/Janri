@@ -1,6 +1,6 @@
 use super::{
-    BlunderSeverity, CandidateActionReview, DecisionReview, DetectedLogFormat,
-    KyokuReviewSummary, ReviewReport, ReviewSummary,
+    BlunderSeverity, CandidateActionReview, DecisionReview, DetectedLogFormat, KyokuReviewSummary,
+    ReviewReport, ReviewSummary,
 };
 use anyhow::{Result, bail};
 use janri_core::mjai::{decode_mjai_chi, parse_known_tile};
@@ -39,7 +39,11 @@ pub(super) fn format_kyoku_label(round_wind: u8, kyoku_idx: u8, honba: u8) -> St
     format!("{wind_name} {} (Honba {honba})", kyoku_idx + 1)
 }
 
-pub(super) fn format_hand_and_melds(hand: &HandCounts, melds: &[MeldInfo], kita_count: u8) -> String {
+pub(super) fn format_hand_and_melds(
+    hand: &HandCounts,
+    melds: &[MeldInfo],
+    kita_count: u8,
+) -> String {
     let mut out = String::with_capacity(48);
     for (suit_idx, suffix) in [(0usize, 'm'), (9, 'p'), (18, 's'), (27, 'z')] {
         let len = if suffix == 'z' { 7 } else { 9 };

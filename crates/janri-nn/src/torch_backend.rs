@@ -1705,14 +1705,7 @@ impl TorchEngine {
             .iter()
             .map(|&s| user_slot_to_raw_i32(s, Self::V2_POOL_USER_SLOT_OFFSET))
             .collect();
-        self.v2_raw_slots_forward(
-            &raw_slots,
-            commit,
-            frames,
-            ora_obs,
-            legal_masks,
-            conds,
-        )
+        self.v2_raw_slots_forward(&raw_slots, commit, frames, ora_obs, legal_masks, conds)
     }
 
     pub fn v2_pool_forward_policy_only_batch(

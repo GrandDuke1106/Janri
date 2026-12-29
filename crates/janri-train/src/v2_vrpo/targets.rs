@@ -332,4 +332,3 @@ pub fn compute_unbiased_epoch_mean_std(values: &[f32]) -> (f32, f32, f32) {
     let sigma = raw_std.max(1e-6) + 1e-8;
     (mean as f32, sigma, raw_std)
 }
-

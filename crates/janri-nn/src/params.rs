@@ -24,53 +24,170 @@ pub const V3_CELL_CLONE_PAIRS: &[(usize, usize)] = &[
     (1358, 1359), // REG slot 13: bust_ends_game=0 <- bust_ends_game=1
     (1361, 1360), // REG slot 14: is_split_tie=1 <- is_split_tie=0
     // 2. Extreme count tails (25)
-    (1293, 1292), (1294, 1292), (1295, 1292),
-    (1305, 1304), (1306, 1304), (1307, 1304), (1308, 1304),
-    (1309, 1304), (1310, 1304), (1311, 1304),
+    (1293, 1292),
+    (1294, 1292),
+    (1295, 1292),
+    (1305, 1304),
+    (1306, 1304),
+    (1307, 1304),
+    (1308, 1304),
+    (1309, 1304),
+    (1310, 1304),
+    (1311, 1304),
     (765, 764),
     (774, 773),
     (791, 790),
-    (805, 804), (806, 804), (807, 804), (808, 804), (809, 804), (810, 804),
-    (811, 804), (812, 804), (813, 804), (814, 804), (815, 804),
+    (805, 804),
+    (806, 804),
+    (807, 804),
+    (808, 804),
+    (809, 804),
+    (810, 804),
+    (811, 804),
+    (812, 804),
+    (813, 804),
+    (814, 804),
+    (815, 804),
     (659, 658),
     // 3. Rare 4th-meld red-kan & tedashi[0] cat 8 (9)
-    (373, 368), (374, 369), (417, 412), (418, 413),
-    (461, 456), (462, 457), (505, 500), (506, 501),
+    (373, 368),
+    (374, 369),
+    (417, 412),
+    (418, 413),
+    (461, 456),
+    (462, 457),
+    (505, 500),
+    (506, 501),
     (515, 514),
     // 4. Rare called_away combinations in TILE slots 68..71 (16)
-    (680, 679), (681, 679), (684, 683), (685, 683),
-    (689, 688), (690, 688), (693, 692), (694, 692),
-    (698, 697), (699, 697), (702, 701), (703, 701),
-    (707, 706), (708, 706), (711, 710), (712, 710),
+    (680, 679),
+    (681, 679),
+    (684, 683),
+    (685, 683),
+    (689, 688),
+    (690, 688),
+    (693, 692),
+    (694, 692),
+    (698, 697),
+    (699, 697),
+    (702, 701),
+    (703, 701),
+    (707, 706),
+    (708, 706),
+    (711, 710),
+    (712, 710),
     // 5. Sanma kita_count slots 53..56 (32; strictly excludes 4P active cat 0 IDs 595, 604, 613, 622)
-    (596, 595), (597, 595), (598, 595), (599, 595), (600, 595), (601, 595), (602, 595), (603, 595),
-    (605, 604), (606, 604), (607, 604), (608, 604), (609, 604), (610, 604), (611, 604), (612, 604),
-    (614, 613), (615, 613), (616, 613), (617, 613), (618, 613), (619, 613), (620, 613), (621, 613),
-    (623, 622), (624, 622), (625, 622), (626, 622), (627, 622), (628, 622), (629, 622), (630, 622),
+    (596, 595),
+    (597, 595),
+    (598, 595),
+    (599, 595),
+    (600, 595),
+    (601, 595),
+    (602, 595),
+    (603, 595),
+    (605, 604),
+    (606, 604),
+    (607, 604),
+    (608, 604),
+    (609, 604),
+    (610, 604),
+    (611, 604),
+    (612, 604),
+    (614, 613),
+    (615, 613),
+    (616, 613),
+    (617, 613),
+    (618, 613),
+    (619, 613),
+    (620, 613),
+    (621, 613),
+    (623, 622),
+    (624, 622),
+    (625, 622),
+    (626, 622),
+    (627, 622),
+    (628, 622),
+    (629, 622),
+    (630, 622),
 ];
 
 /// Static closed table of `69` structurally unreachable / post-game dead cell-embedding IDs zeroed in `v2 -> v3`.
 pub const V3_CELL_ZERO_IDS: &[usize] = &[
     // TILE slots 2..17 cat 9: 11 + 19*f + 9 for f in 0..16 (16)
-    20, 39, 58, 77, 96, 115, 134, 153, 172, 191, 210, 229, 248, 267, 286, 305,
+    20,
+    39,
+    58,
+    77,
+    96,
+    115,
+    134,
+    153,
+    172,
+    191,
+    210,
+    229,
+    248,
+    267,
+    286,
+    305,
     // TILE slot 2 cat 18 (1)
     29,
     // SEAT slots 28..43 cat 0: 964 + 19*f for f in 0..16 (16)
-    964, 983, 1002, 1021, 1040, 1059, 1078, 1097, 1116, 1135, 1154, 1173, 1192, 1211, 1230, 1249,
+    964,
+    983,
+    1002,
+    1021,
+    1040,
+    1059,
+    1078,
+    1097,
+    1116,
+    1135,
+    1154,
+    1173,
+    1192,
+    1211,
+    1230,
+    1249,
     // SEAT slot 28 cat 18 (1)
     982,
     // TILE slots 21..36 cats 2 & 7: 331 + 11*s + {2, 7} for s in 0..16 (32)
-    333, 338, 344, 349, 355, 360, 366, 371, 377, 382, 388, 393, 399, 404, 410, 415,
-    331 + 11 * 8 + 2, 331 + 11 * 8 + 7,
-    331 + 11 * 9 + 2, 331 + 11 * 9 + 7,
-    331 + 11 * 10 + 2, 331 + 11 * 10 + 7,
-    331 + 11 * 11 + 2, 331 + 11 * 11 + 7,
-    331 + 11 * 12 + 2, 331 + 11 * 12 + 7,
-    331 + 11 * 13 + 2, 331 + 11 * 13 + 7,
-    331 + 11 * 14 + 2, 331 + 11 * 14 + 7,
-    331 + 11 * 15 + 2, 331 + 11 * 15 + 7,
+    333,
+    338,
+    344,
+    349,
+    355,
+    360,
+    366,
+    371,
+    377,
+    382,
+    388,
+    393,
+    399,
+    404,
+    410,
+    415,
+    331 + 11 * 8 + 2,
+    331 + 11 * 8 + 7,
+    331 + 11 * 9 + 2,
+    331 + 11 * 9 + 7,
+    331 + 11 * 10 + 2,
+    331 + 11 * 10 + 7,
+    331 + 11 * 11 + 2,
+    331 + 11 * 11 + 7,
+    331 + 11 * 12 + 2,
+    331 + 11 * 12 + 7,
+    331 + 11 * 13 + 2,
+    331 + 11 * 13 + 7,
+    331 + 11 * 14 + 2,
+    331 + 11 * 14 + 7,
+    331 + 11 * 15 + 2,
+    331 + 11 * 15 + 7,
     // won_tile cats 1, 2 & Phase::Finished (3)
-    661, 662, 1337,
+    661,
+    662,
+    1337,
 ];
 
 /// Named contiguous `FP32` parameter tensor (`shape` + row-major `data`).
@@ -506,7 +623,11 @@ impl JanriWeights {
         config.is_ftt_v2 = true;
         config.v2_arch_version = arch_ver;
         let is_v3 = arch_ver >= 3;
-        let cont_dim = if is_v3 { V2_CONT_DIM } else { V2_LEGACY_CONT_DIM };
+        let cont_dim = if is_v3 {
+            V2_CONT_DIM
+        } else {
+            V2_LEGACY_CONT_DIM
+        };
         let cond_in_dim = if is_v3 { 6 } else { 5 };
         let val_dim = if is_v3 { 5 } else { 4 };
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
@@ -813,7 +934,11 @@ impl JanriWeights {
         rng: &mut ChaCha8Rng,
     ) {
         let is_v3 = config.v2_arch_version >= 3;
-        let cont_dim = if is_v3 { V2_CONT_DIM } else { V2_LEGACY_CONT_DIM };
+        let cont_dim = if is_v3 {
+            V2_CONT_DIM
+        } else {
+            V2_LEGACY_CONT_DIM
+        };
         let cond_in_dim = if is_v3 { 6 } else { 5 };
         let val_dim = if is_v3 { 5 } else { 4 };
         let per_action_q = 4 * val_dim; // 20 in v3, 16 in v2
@@ -982,10 +1107,7 @@ impl JanriWeights {
             "ftt.q_oracle.v_fc2.weight",
             vec![val_dim, od],
         ));
-        tensors.push(ParamTensor::zeros(
-            "ftt.q_oracle.v_fc2.bias",
-            vec![val_dim],
-        ));
+        tensors.push(ParamTensor::zeros("ftt.q_oracle.v_fc2.bias", vec![val_dim]));
 
         // Zero-init raw advantage readouts (`A_raw == 0` at step 0 => exact GAE equivalence)
         tensors.push(ParamTensor::zeros(
@@ -1133,7 +1255,10 @@ impl JanriWeights {
                 .get_mut("ftt.table_value.fc1.weight")
                 .ok_or_else(|| anyhow::anyhow!("missing ftt.table_value.fc1.weight"))?;
             if tv_w.shape != vec![mid_d, tv_cols] {
-                bail!("unexpected shape {:?} on ftt.table_value.fc1.weight", tv_w.shape);
+                bail!(
+                    "unexpected shape {:?} on ftt.table_value.fc1.weight",
+                    tv_w.shape
+                );
             }
             for r in 0..mid_d {
                 let row = &mut tv_w.data[r * tv_cols..(r + 1) * tv_cols];
@@ -1146,35 +1271,51 @@ impl JanriWeights {
         }
 
         // Expand value readout heads by appending zero 5th channel
-        let expand_rows_4_to_5 = |w: &mut JanriWeights, wn: &str, bn: &str, cols: usize| -> Result<()> {
-            let wt = w
-                .get_mut(wn)
-                .ok_or_else(|| anyhow::anyhow!("missing {wn}"))?;
-            if wt.shape != vec![4, cols] {
-                bail!("unexpected shape {:?} on {wn}", wt.shape);
-            }
-            let mut nw = vec![0.0f32; 5 * cols];
-            nw[..4 * cols].copy_from_slice(&wt.data);
-            wt.shape = vec![5, cols];
-            wt.data = nw;
+        let expand_rows_4_to_5 =
+            |w: &mut JanriWeights, wn: &str, bn: &str, cols: usize| -> Result<()> {
+                let wt = w
+                    .get_mut(wn)
+                    .ok_or_else(|| anyhow::anyhow!("missing {wn}"))?;
+                if wt.shape != vec![4, cols] {
+                    bail!("unexpected shape {:?} on {wn}", wt.shape);
+                }
+                let mut nw = vec![0.0f32; 5 * cols];
+                nw[..4 * cols].copy_from_slice(&wt.data);
+                wt.shape = vec![5, cols];
+                wt.data = nw;
 
-            let bt = w
-                .get_mut(bn)
-                .ok_or_else(|| anyhow::anyhow!("missing {bn}"))?;
-            if bt.shape != vec![4] {
-                bail!("unexpected shape {:?} on {bn}", bt.shape);
-            }
-            let mut nb = vec![0.0f32; 5];
-            nb[..4].copy_from_slice(&bt.data);
-            bt.shape = vec![5];
-            bt.data = nb;
-            Ok(())
-        };
-        expand_rows_4_to_5(self, "ftt.pub_value.fc2.weight", "ftt.pub_value.fc2.bias", mid_d)?;
-        expand_rows_4_to_5(self, "ftt.table_value.fc3.weight", "ftt.table_value.fc3.bias", mid_d)?;
+                let bt = w
+                    .get_mut(bn)
+                    .ok_or_else(|| anyhow::anyhow!("missing {bn}"))?;
+                if bt.shape != vec![4] {
+                    bail!("unexpected shape {:?} on {bn}", bt.shape);
+                }
+                let mut nb = vec![0.0f32; 5];
+                nb[..4].copy_from_slice(&bt.data);
+                bt.shape = vec![5];
+                bt.data = nb;
+                Ok(())
+            };
+        expand_rows_4_to_5(
+            self,
+            "ftt.pub_value.fc2.weight",
+            "ftt.pub_value.fc2.bias",
+            mid_d,
+        )?;
+        expand_rows_4_to_5(
+            self,
+            "ftt.table_value.fc3.weight",
+            "ftt.table_value.fc3.bias",
+            mid_d,
+        )?;
 
         if self.config.has_oracle_critic {
-            expand_rows_4_to_5(self, "ftt.q_oracle.v_fc2.weight", "ftt.q_oracle.v_fc2.bias", od)?;
+            expand_rows_4_to_5(
+                self,
+                "ftt.q_oracle.v_fc2.weight",
+                "ftt.q_oracle.v_fc2.bias",
+                od,
+            )?;
             let expand_interleaved_q =
                 |w: &mut JanriWeights, wn: &str, bn: &str, n_acts: usize| -> Result<()> {
                     let wt = w
@@ -1206,15 +1347,26 @@ impl JanriWeights {
                         for rel in 0..4 {
                             let src_off = a * 16 + rel * 4;
                             let dst_off = a * 20 + rel * 5;
-                            nb[dst_off..dst_off + 4].copy_from_slice(&bt.data[src_off..src_off + 4]);
+                            nb[dst_off..dst_off + 4]
+                                .copy_from_slice(&bt.data[src_off..src_off + 4]);
                         }
                     }
                     bt.shape = vec![n_acts * 20];
                     bt.data = nb;
                     Ok(())
                 };
-            expand_interleaved_q(self, "ftt.q_oracle.a_tile.weight", "ftt.q_oracle.a_tile.bias", V2_TILE_FAMILIES)?;
-            expand_interleaved_q(self, "ftt.q_oracle.a_global.weight", "ftt.q_oracle.a_global.bias", V2_GLOBAL_ACTIONS)?;
+            expand_interleaved_q(
+                self,
+                "ftt.q_oracle.a_tile.weight",
+                "ftt.q_oracle.a_tile.bias",
+                V2_TILE_FAMILIES,
+            )?;
+            expand_interleaved_q(
+                self,
+                "ftt.q_oracle.a_global.weight",
+                "ftt.q_oracle.a_global.bias",
+                V2_GLOBAL_ACTIONS,
+            )?;
         }
 
         // Apply static cell-embedding clone and zero tables to both actor and q_oracle.
@@ -1239,7 +1391,12 @@ impl JanriWeights {
 
         // Deterministic fixed-seed re-init of conditioning layers and 192-col value slices.
         let mut rng = ChaCha8Rng::seed_from_u64(0x4A41_4E52_4956_3300);
-        let draw_xavier = |len: usize, fan_in: usize, fan_out: usize, scale: f32, r: &mut ChaCha8Rng| -> Vec<f32> {
+        let draw_xavier = |len: usize,
+                           fan_in: usize,
+                           fan_out: usize,
+                           scale: f32,
+                           r: &mut ChaCha8Rng|
+         -> Vec<f32> {
             use rand::Rng;
             let bound = scale * (6.0f32 / ((fan_in + fan_out) as f32)).sqrt();
             (0..len).map(|_| r.random_range(-bound..bound)).collect()
@@ -1461,9 +1618,9 @@ impl JanriWeights {
             };
             let rows = w_old.shape[0];
             let mut col15 = vec![0.0f32; rows];
-            for r in 0..rows {
+            for (r, c15) in col15.iter_mut().enumerate().take(rows) {
                 let idx = r * V2_CONT_DIM + 15;
-                col15[r] = w_old.data[idx];
+                *c15 = w_old.data[idx];
                 w_old.data[idx] = 0.0;
             }
             if let Some(b) = self.get_mut(&bn) {

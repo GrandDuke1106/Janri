@@ -13,8 +13,7 @@ use crate::defense::{
 };
 use crate::symmetry::permute_tile34;
 use janri_core::{
-    DecisionPhase, KyokuState, MultiRonPolicy, RulesetConfig, TieBreakPolicy,
-    V2RewardCond,
+    DecisionPhase, KyokuState, MultiRonPolicy, RulesetConfig, TieBreakPolicy, V2RewardCond,
 };
 use janri_shanten::{
     MeldKind, NUM_DISTANCE_FAMILIES, PrivateDistanceResult, Tile34,
@@ -900,8 +899,7 @@ pub fn encode_v2_entity_obs_with_dp_into(
         let gm = compute_genbutsu_mask(kyoku, s as u8);
         opp_genbutsu[r - 1] = gm;
         opp_suji[r - 1] = compute_suji_scores(gm);
-        opp_matagi_ura[r - 1] =
-            compute_matagi_ura_suji_danger(kyoku, s as u8, gm, &visible_all);
+        opp_matagi_ura[r - 1] = compute_matagi_ura_suji_danger(kyoku, s as u8, gm, &visible_all);
         opp_prox[r - 1] = compute_last_tedashi_proximity(kyoku, s as u8, gm);
     }
     let (kabe_nc, kabe_oc) = compute_kabe_barriers(&visible_all);
@@ -936,9 +934,7 @@ pub fn encode_v2_entity_obs_with_dp_into(
                     }
                 }
                 places[s] = higher as i32;
-                let sum_w: f32 = (higher..(higher + equal))
-                    .map(|r| rank_weights.0[r])
-                    .sum();
+                let sum_w: f32 = (higher..(higher + equal)).map(|r| rank_weights.0[r]).sum();
                 tie_mean_w[s] = sum_w / (equal.max(1) as f32);
             }
         }
@@ -1240,7 +1236,7 @@ pub fn encode_v2_entity_obs_with_dp_into(
             let mut best_bp = 0i32;
             for f in 0..NUM_DISTANCE_FAMILIES {
                 let cat = dist.tile_struct[t][f];
-                if cat < 0 || cat >= 18 {
+                if !(0..18).contains(&cat) {
                     continue;
                 }
                 let rem_draws = (cat % 9) as i32;

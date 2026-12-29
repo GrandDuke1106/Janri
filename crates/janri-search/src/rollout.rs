@@ -689,9 +689,10 @@ impl PosteriorSearchEngine {
                         rows[obs_s][2] - col_mean[2],
                         0.0,
                     ];
-                    traj_utilities[idx] =
-                        w[0] * centered[0] + w[1] * centered[1] + w[2] * centered[2]
-                            + cond.point_bonus_per_10k * centered_s;
+                    traj_utilities[idx] = w[0] * centered[0]
+                        + w[1] * centered[1]
+                        + w[2] * centered[2]
+                        + cond.point_bonus_per_10k * centered_s;
                 }
             } else {
                 for (&idx, quad_tv) in table_leaf_indices.iter().zip(tbl_vs.as_chunks::<4>().0) {
@@ -857,21 +858,10 @@ impl PosteriorSearchEngine {
         gating: InferenceGatingConfig,
         cfg: &SearchConfig,
     ) -> V2SearchResult {
-        let root_obs = V2EntityObs::encode(
-            kyoku,
-            observer_seat,
-            cond,
-            alpha,
-            awaiting_daiminkan_noop,
-        );
-        let base_out = engine.v2_forward_with_ring(
-            parent_ring,
-            &root_obs,
-            None,
-            legal_mask,
-            cond,
-            true,
-        );
+        let root_obs =
+            V2EntityObs::encode(kyoku, observer_seat, cond, alpha, awaiting_daiminkan_noop);
+        let base_out =
+            engine.v2_forward_with_ring(parent_ring, &root_obs, None, legal_mask, cond, true);
         Self::run_v2_search_from_root(
             engine,
             HeroRootSource::HostRing(parent_ring),
@@ -1374,9 +1364,10 @@ impl PosteriorSearchEngine {
                         rows[obs_s][2] - col_mean[2],
                         0.0,
                     ];
-                    traj_utilities[idx] =
-                        w[0] * centered[0] + w[1] * centered[1] + w[2] * centered[2]
-                            + cond.point_bonus_per_10k * centered_s;
+                    traj_utilities[idx] = w[0] * centered[0]
+                        + w[1] * centered[1]
+                        + w[2] * centered[2]
+                        + cond.point_bonus_per_10k * centered_s;
                 }
             } else {
                 for (&idx, quad_tv) in table_leaf_indices.iter().zip(tbl_vs.as_chunks::<4>().0) {
