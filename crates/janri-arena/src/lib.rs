@@ -40,7 +40,8 @@ pub use runner::{
     sample_policy_action,
 };
 pub use v2_runner::{
-    CompactV2SelfPlayGame, MAX_CONCURRENT_V2_SELF_PLAY_TABLES, MaterializedV2TableKyoku,
+    CompactV2SelfPlayGame, DEFAULT_CONCURRENT_V2_SELF_PLAY_TABLES,
+    MAX_CONCURRENT_V2_SELF_PLAY_TABLES, MaterializedV2TableKyoku,
     V2_CRITIC_REPLAY_MAGIC, V2CompactHanchanReplay, V2CompactTableKyoku, V2FrameRecord,
     V2KyokuRecord, V2RolloutDeviceShard, V2SelfPlayConfig, V2TableTickRecord, V2TickSeatFrameRef,
     aggregate_v2_compact_hanchans_stats, apply_stepper_tick_actions, classify_v2_kyoku_ending,

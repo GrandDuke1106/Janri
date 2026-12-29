@@ -12,7 +12,7 @@
 use crate::batcher::BatchClient;
 use crate::buffer::compute_terminal_v_dp;
 use crate::v2_runner::{
-    MAX_CONCURRENT_V2_SELF_PLAY_TABLES, V2MultiEngineRingPool, apply_stepper_tick_actions,
+    DEFAULT_CONCURRENT_V2_SELF_PLAY_TABLES, V2MultiEngineRingPool, apply_stepper_tick_actions,
 };
 use anyhow::Result;
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
@@ -2495,9 +2495,9 @@ fn play_duplicate_v2_or_crossgen_with_claim(
     };
     let max_v2_seats_per_eng = v2_seats_cand.max(v2_seats_base).max(1);
     let table_cap = if v2_search_cfg.is_some() {
-        MAX_CONCURRENT_V2_SELF_PLAY_TABLES
+        DEFAULT_CONCURRENT_V2_SELF_PLAY_TABLES
     } else {
-        (MAX_CONCURRENT_V2_SELF_PLAY_TABLES * 4) / max_v2_seats_per_eng
+        (DEFAULT_CONCURRENT_V2_SELF_PLAY_TABLES * 4) / max_v2_seats_per_eng
     };
     let max_slots = est_games.max(1).min(table_cap.max(1));
     // Pre-reserve all user `RingPool` slots upfront so `v2_reserved_user_slots` sits strictly

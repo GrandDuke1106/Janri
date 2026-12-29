@@ -25,12 +25,13 @@ use std::sync::Arc;
 
 pub(super) const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 pub(super) const MAX_TICKS_PER_V2_GAME: usize = 50_000;
-/// Cap concurrent V2 tables per GPU worker to `128` (`<= 512` active ring slots),
-/// saturating local `RTX 3090 Ti` (`22.49 GiB`) within `<= 14.0 GiB` BF16 VRAM budget.
-pub const MAX_CONCURRENT_V2_SELF_PLAY_TABLES: usize = 128;
+/// Default concurrent V2 tables per GPU worker (`128`, fitting `24 GB` GPUs within `~15 GiB` BF16 VRAM).
+pub const DEFAULT_CONCURRENT_V2_SELF_PLAY_TABLES: usize = 128;
+/// Hard upper clamp on concurrent V2 self-play tables per GPU shard (`256`, for `32 GB+` GPUs such as `RTX 5090`).
+pub const MAX_CONCURRENT_V2_SELF_PLAY_TABLES: usize = 256;
 
 const fn default_max_concurrent_v2_tables() -> usize {
-    MAX_CONCURRENT_V2_SELF_PLAY_TABLES
+    DEFAULT_CONCURRENT_V2_SELF_PLAY_TABLES
 }
 
 /// Configuration for `Janri v2` stateful `RingHistory` self-play rollouts.
@@ -62,7 +63,7 @@ impl Default for V2SelfPlayConfig {
             temperature: 1.0,
             ruleset_mix: RulesetMixConfig::v2_multi_ruleset(),
             base_seed: 20261218,
-            max_concurrent_tables: MAX_CONCURRENT_V2_SELF_PLAY_TABLES,
+            max_concurrent_tables: DEFAULT_CONCURRENT_V2_SELF_PLAY_TABLES,
         }
     }
 }
