@@ -4,13 +4,20 @@
 // and losses) execute in FP32 (`torch::kFloat32`), while matmuls/convs run in `BF16` (CUDA) or `FP32` (CPU).
 
 #include <torch/torch.h>
+#if __has_include(<torch/version.h>)
+#include <torch/version.h>
+#endif
 #include <c10/core/DeviceGuard.h>
-#ifdef JANRI_HAS_CUDA_ALLOCATOR
+#if defined(JANRI_HAS_CUDA_ALLOCATOR) || defined(JANRI_HAS_CUDA_GRAPH)
 #include <c10/cuda/CUDACachingAllocator.h>
+#elif defined(TORCH_VERSION_MAJOR) && \
+    ((TORCH_VERSION_MAJOR > 2) || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 9)) && \
+    __has_include(<c10/core/CachingDeviceAllocator.h>)
+#include <c10/core/CachingDeviceAllocator.h>
+#define JANRI_HAS_C10_DEVICE_ALLOCATOR 1
 #endif
 #ifdef JANRI_HAS_CUDA_GRAPH
 #include <ATen/cuda/CUDAGraph.h>
-#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime_api.h>
@@ -929,6 +936,24 @@ torch::Tensor v2_masks_u64_to_bool(const uint64_t* masks11, int64_t N, torch::De
     return dev.is_cpu() ? cpu_bool : cpu_bool.to(dev);
 }
 
+inline void empty_cuda_cache_if_available(const torch::Device& dev) {
+    if (!dev.is_cuda()) {
+        return;
+    }
+#if defined(JANRI_HAS_CUDA_ALLOCATOR) || defined(JANRI_HAS_CUDA_GRAPH)
+    c10::cuda::CUDACachingAllocator::emptyCache();
+#elif defined(JANRI_HAS_C10_DEVICE_ALLOCATOR)
+    try {
+        if (auto* alloc = dynamic_cast<c10::DeviceAllocator*>(c10::GetAllocator(c10::kCUDA))) {
+            if (alloc->initialized()) {
+                alloc->emptyCache();
+            }
+        }
+    } catch (...) {
+    }
+#endif
+}
+
 void configure_cuda_memory_fraction_once(torch::Device dev) {
     if (!dev.is_cuda()) {
         return;
@@ -1374,15 +1399,10 @@ void janri_torch_destroy(void* handle) {
             eng->replicas.clear();
         }
         delete eng;
-#ifdef JANRI_HAS_CUDA_GRAPH
-        if (release_cuda_cache) {
+        if (release_cuda_cache && dev.is_cuda()) {
             c10::OptionalDeviceGuard dev_guard(dev);
-            c10::cuda::CUDACachingAllocator::emptyCache();
+            empty_cuda_cache_if_available(dev);
         }
-#else
-        (void)release_cuda_cache;
-        (void)dev;
-#endif
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[janri_torch_destroy] exception: %s\n", e.what());
     } catch (...) {

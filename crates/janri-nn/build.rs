@@ -21,6 +21,8 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=LIBTORCH");
     println!("cargo:rerun-if-env-changed=CONDA_PREFIX");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    println!("cargo:rerun-if-env-changed=CUDA_PATH");
 
     #[cfg(feature = "libtorch")]
     compile_libtorch_bridge();
@@ -198,13 +200,19 @@ fn compile_libtorch_bridge() {
 
     let has_cuda_lib =
         lib_dir.join("libtorch_cuda.so").exists() || lib_dir.join("torch_cuda.lib").exists();
-    let has_cuda_allocator =
-        has_cuda_lib && inc_base.join("c10/cuda/CUDACachingAllocator.h").exists();
+    let has_cuda_headers = cuda_rt_inc.is_some() && cuda_crt_inc.is_some();
     let has_cuda_graph = has_cuda_lib
         && inc_base.join("ATen/cuda/CUDAGraph.h").exists()
-        && cuda_rt_inc.is_some()
-        && cuda_crt_inc.is_some()
+        && has_cuda_headers
         && cudart_resolved.is_some();
+    // `<c10/cuda/CUDACachingAllocator.h>` transitively includes `<cuda_runtime_api.h>` via
+    // `CUDAStream.h` and references `c10_cuda` symbols directly. On Windows, `c10_cuda.lib`
+    // is only linked when `has_cuda_graph` is enabled so pure-CPU hosts can start without
+    // CUDA DLLs in the static PE import table.
+    let has_cuda_allocator = has_cuda_lib
+        && inc_base.join("c10/cuda/CUDACachingAllocator.h").exists()
+        && has_cuda_headers
+        && (!is_windows || has_cuda_graph);
 
     let mut build = cc::Build::new();
     build
@@ -214,10 +222,7 @@ fn compile_libtorch_bridge() {
         .include(&inc_base)
         .include(&inc_api)
         .define("JANRI_TORCH_LIB_DIR", lib_dir_define.as_str());
-    if has_cuda_allocator {
-        build.define("JANRI_HAS_CUDA_ALLOCATOR", "1");
-    }
-    if has_cuda_graph {
+    if has_cuda_allocator || has_cuda_graph {
         if let Some(ref cinc) = cuda_rt_inc {
             build.include(cinc);
         }
@@ -226,6 +231,11 @@ fn compile_libtorch_bridge() {
         {
             build.include(crt_inc);
         }
+    }
+    if has_cuda_allocator {
+        build.define("JANRI_HAS_CUDA_ALLOCATOR", "1");
+    }
+    if has_cuda_graph {
         build.define("JANRI_HAS_CUDA_GRAPH", "1");
     }
     build.std("c++20");
