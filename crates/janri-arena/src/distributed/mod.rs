@@ -1,16 +1,20 @@
 //! Native multi-node distributed self-play and duplicate evaluation protocol.
 
+mod coord_dup;
+mod coord_v1_sp;
+mod coord_v2_sp;
 mod coordinator;
 mod crypto_delta;
 mod wire;
 mod worker;
 
-pub use coordinator::{
-    WorkerCoordinator, WorkerCoordinatorConfig, evaluate_duplicate_4seat_distributed,
-    evaluate_duplicate_4seat_distributed_sharded, run_self_play_games_distributed,
+pub use coord_dup::{evaluate_duplicate_4seat_distributed, evaluate_duplicate_4seat_distributed_sharded};
+pub use coord_v1_sp::run_self_play_games_distributed;
+pub use coord_v2_sp::{
     run_v2_self_play_compact_hanchans_distributed,
     run_v2_self_play_compact_hanchans_distributed_sharded,
 };
+pub use coordinator::{WorkerCoordinator, WorkerCoordinatorConfig};
 pub use crypto_delta::{
     decode_safetensors_xor_delta_gz, encode_safetensors_xor_delta_gz, hash_janri_weights,
     sha256_hex, split_safetensors_header_and_data,

@@ -22,7 +22,7 @@ fn brute_force_normal_shanten(counts: &[u8; 34], num_melds: usize) -> i8 {
             return;
         }
         if idx >= 34 {
-            // Remaining mentsu cost 3 each, pair costs 2, ONLY if enough 0-cap slots exist
+            // Remaining mentsu cost 3 each, pair costs 2, only if enough 0-cap slots exist
             // (always possible across 34 tiles when total <= 14).
             return;
         }
@@ -30,9 +30,7 @@ fn brute_force_normal_shanten(counts: &[u8; 34], num_melds: usize) -> i8 {
         // Option 0: move to next tile index
         dfs(c, idx + 1, rem_m, need_pair, cur_cost, best);
 
-        // Option 1: form pair at `idx` (up to 4-tile cap: cannot combine with koutsu at `idx` if total > 4,
-        // tracked by subtracting actual used target tiles via `avail` cap!).
-        // Better: track target usage `used[34]` <= 4 directly!
+        // Option 1: form pair at `idx`; handled in `dfs_target` which tracks `used[34] <= 4` directly.
         let _ = c;
     }
 
@@ -111,12 +109,12 @@ fn brute_force_normal_shanten(counts: &[u8; 34], num_melds: usize) -> i8 {
 
 #[test]
 fn test_tricky_shanten_edge_cases() {
-    // 1. 4-of-a-kind tanki trap: 111m 222p 333s 4444z -> MUST be 1-shanten, NOT tenpai (0)!
+    // 1. 4-of-a-kind tanki trap: 111m 222p 333s 4444z -> must be 1-shanten, not tenpai (0)
     let h1 = HandCounts::from_tenhou_str("111m222p333s4444z").unwrap();
     assert_eq!(compute_shanten(&h1.counts, 0), 1);
 
     // 2. Chiitoitsu 4-of-a-kind trap: 1111m 223344556m -> 5 distinct pairs + 1 singleton, 6 kinds -> 2-shanten;
-    //    1111m 2233445566m (14 tiles) -> 6 distinct pairs, 6 kinds -> 1-shanten (NOT agari -1 and NOT tenpai 0!)
+    //    1111m 2233445566m (14 tiles) -> 6 distinct pairs, 6 kinds -> 1-shanten (not agari -1 and not tenpai 0)
     let h2 = HandCounts::from_tenhou_str("11112233445566m").unwrap();
     assert_eq!(chiitoitsu_shanten(&h2.counts), 1);
 
@@ -124,7 +122,7 @@ fn test_tricky_shanten_edge_cases() {
     let h3 = HandCounts::from_tenhou_str("1112345678999m").unwrap();
     let su3 = compute_shanten_and_ukeire(&h3.counts, 0);
     assert_eq!(su3.shanten, 0);
-    assert_eq!(su3.ukeire_mask, 0b1_1111_1111); // all 1m..9m!
+    assert_eq!(su3.ukeire_mask, 0b1_1111_1111); // All 1m..9m
 
     // 4. Kokushi 13-way wait tenpai
     let h4 = HandCounts::from_tenhou_str("19m19p19s1234567z").unwrap();
@@ -139,7 +137,7 @@ fn test_randomized_oracle_equivalence_and_ukeire() {
     let mut deck: Vec<u8> = (0..136).collect();
 
     // Cross-check 2,000 random hands (across 0..=4 melds) against independent brute-force target solver
-    // AND verify `compute_shanten_and_ukeire` bitmask matches explicit 34-tile trial additions 100%!
+    // AND verify `compute_shanten_and_ukeire` bitmask matches explicit 34-tile trial additions 100%.
     for iter in 0..2_000 {
         deck.shuffle(&mut rng);
         let num_melds = iter % 5;
@@ -184,7 +182,7 @@ fn test_randomized_oracle_equivalence_and_ukeire() {
 #[test]
 fn test_takane_dori_ryanpeikou_vs_chiitoitsu_and_sanankou() {
     // 1. 223344m 556677p 88s (Ron 8s): Ryanpeikou (3) + Tanyao (1) = 4 han 30 fu (7700)
-    //    vs Chiitoitsu (2) + Tanyao (1) = 3 han 25 fu (3200). Takane-dori MUST pick Ryanpeikou!
+    //    vs Chiitoitsu (2) + Tanyao (1) = 3 han 25 fu (3200). Takane-dori must pick Ryanpeikou
     let h = HandCounts::from_tenhou_str("223344m556677p88s").unwrap();
     let ctx = AgariContext {
         closed_counts: &h.counts,
@@ -211,11 +209,11 @@ fn test_takane_dori_ryanpeikou_vs_chiitoitsu_and_sanankou() {
     let res = score_agari(&ctx).unwrap();
     assert!(res.yaku.contains(&(Yaku::Ryanpeikou, 3)));
     assert_eq!(res.total_han, 4);
-    assert_eq!(res.fu, 40); // Menzen Ron (30) + Tanki 8s (2) = 32 -> 40 fu => 4 han 40 fu = Mangan 8000!
+    assert_eq!(res.fu, 40); // Menzen Ron (30) + Tanki 8s (2) = 32 -> 40 fu => 4 han 40 fu = Mangan 8000.
     assert_eq!(res.hand_points, 8000);
 
     // 2. 222234m 333p 444s 77z (14 tiles incl. Ron on 2m):
-    //    Interpreting 2m as completing 234m keeps 222m as Ankou -> Sanankou (2 han)!
+    //    Interpreting 2m as completing 234m keeps 222m as Ankou -> Sanankou (2 han).
     let h2 = HandCounts::from_tenhou_str("222234m333p444s77z").unwrap();
     let ctx2 = AgariContext {
         closed_counts: &h2.counts,
@@ -246,7 +244,7 @@ fn test_takane_dori_ryanpeikou_vs_chiitoitsu_and_sanankou() {
     //    East seat in East round, open Chi 234m, closed 345p 678s 234s + EE jantou, Ron on 2p (Penchan? No, 123p Ron 3p Penchan = +2 fu -> 20 + 4 + 2 = 26 -> 30 fu;
     //    what if 222p minkou (+2 fu) + EE jantou (+4 fu) + 3p Kanchan (+2 fu) + Tsumo (+2 fu)? 20+2+4+2+2 = 30 vs with 45p Kanchan Ron + 111z ankou:
     //    Open Chi 234m, closed 456p (Kanchan 5p = +2 fu), 678s, 222s (Ankou = +4 fu), EE jantou (+4 fu), Ron 5p:
-    //    20 + 2(wait) + 4(ankou) + 4(double-wind jantou) = 30 -> 30 fu; add Tsumo (+2 fu) = 32 -> 40 fu! (If EE were only 2 fu, 20+2+4+2+2 = 30 fu!))
+    //    20 + 2(wait) + 4(ankou) + 4(double-wind jantou) = 30 -> 30 fu; add Tsumo (+2 fu) = 32 -> 40 fu! (If EE were only 2 fu, 20+2+4+2+2 = 30 fu))
     let h3 = HandCounts::from_tenhou_str("456p222678s11z").unwrap();
     let chi_m = [MeldInfo {
         kind: MeldKind::Chi,
@@ -262,7 +260,7 @@ fn test_takane_dori_ryanpeikou_vs_chiitoitsu_and_sanankou() {
         win_tile: Tile34(13), // 5p Kanchan
         is_tsumo: true,
         seat_wind: 0,  // East
-        round_wind: 0, // East (Double-East jantou = 4 fu!)
+        round_wind: 0, // East (Double-East jantou = 4 fu)
         is_riichi: false,
         is_double_riichi: false,
         is_ippatsu: false,
@@ -272,19 +270,19 @@ fn test_takane_dori_ryanpeikou_vs_chiitoitsu_and_sanankou() {
         is_houtei: false,
         is_tenhou: false,
         is_chiihou: false,
-        total_aka_count: 1, // 5pr for dora, need 1 yaku -> Tsumo? Open hand has no Tsumo yaku, give Hatsu ankou instead of 222s!
+        total_aka_count: 1, // 5pr dora; Hatsu ankou supplies the yaku for the open hand.
         kita_count: 0,
         dora_indicators: &[],
         ura_dora_indicators: &[],
         rules: ScoringRules::tenhou(),
     };
     let _ = ctx3;
-    let h3b = HandCounts::from_tenhou_str("456p678s11666z").unwrap(); // 6z = F (Hatsu ankou = +8 fu!)
-    // Wait: 20 + 8(F ankou) + 4(EE double-wind jantou) = 32 -> 40 fu on Ryanmen Ron! (If EE were 2 fu: 20+8+2 = 30 fu!)
+    let h3b = HandCounts::from_tenhou_str("456p678s11666z").unwrap(); // 6z = F (Hatsu ankou, +8 fu)
+    // 20 + 8 (F ankou) + 4 (EE double-wind pair) = 32 -> 40 fu on Ryanmen Ron.
     let ctx3b = AgariContext {
         closed_counts: &h3b.counts,
         melds: &chi_m,
-        win_tile: Tile34(12), // 4p Ryanmen on 56p (0 wait fu!)
+        win_tile: Tile34(12), // 4p Ryanmen on 56p (0 wait fu)
         is_tsumo: false,
         seat_wind: 0,
         round_wind: 0,
@@ -304,7 +302,7 @@ fn test_takane_dori_ryanpeikou_vs_chiitoitsu_and_sanankou() {
         rules: ScoringRules::tenhou(),
     };
     let res3b = score_agari(&ctx3b).unwrap();
-    assert_eq!(res3b.fu, 40); // Proves 20 + 8 + 4 = 32 -> 40 fu!
+    assert_eq!(res3b.fu, 40); // Proves 20 + 8 + 4 = 32 -> 40 fu
 }
 
 #[test]
@@ -431,7 +429,7 @@ fn test_full_yaku_catalog_and_ruleset_caps() {
         is_houtei: false,
         is_tenhou: false,
         is_chiihou: false,
-        total_aka_count: 3, // +3 aka -> 4 han 30 fu!
+        total_aka_count: 3, // +3 aka -> 4 han 30 fu
         kita_count: 0,
         dora_indicators: &[],
         ura_dora_indicators: &[],
@@ -444,7 +442,7 @@ fn test_full_yaku_catalog_and_ruleset_caps() {
 
     ctx_open.rules = ScoringRules::m_league();
     let s_open_ml = score_agari(&ctx_open).unwrap();
-    assert_eq!(s_open_ml.hand_points, 8000); // M-League: 4 han 30 fu = Kiriage Mangan 8000!
+    assert_eq!(s_open_ml.hand_points, 8000); // M-League: 4 han 30 fu = Kiriage Mangan 8000.
 
     // 3. Ryuuiisou (223344666888s + FF)
     let h_green = HandCounts::from_tenhou_str("223344666888s66z").unwrap();
@@ -483,7 +481,7 @@ fn test_sanma_shanten_dp_dora_jump_kita_stacking_and_tsumo_loss() {
     assert_eq!(Tile34(8).dora_from_indicator_for_players(3), Tile34(0));
     assert_eq!(Tile34::W.dora_from_indicator_for_players(3), Tile34::N);
 
-    // 2. Sanma Manzu shanten & ukeire: 2m..8m strictly excluded from ukeire/waits!
+    // 2. Sanma Manzu shanten & ukeire: 2m..8m strictly excluded from ukeire/waits
     let h_sanma = HandCounts::from_tenhou_str("19m234567p234s11z").unwrap();
     let res3 = compute_shanten_and_ukeire_for_players(&h_sanma.counts, 0, 3);
     assert_eq!(res3.shanten, 1);
@@ -525,7 +523,7 @@ fn test_sanma_shanten_dp_dora_jump_kita_stacking_and_tsumo_loss() {
     // 4. `3z` (West) dora & ura-dora indicator stacking on extracted `Kita` (`4z`)
     // Hand: Riichi + Menzen Tsumo on `11m 234567p 234567s` (win_tile = 7s, Pinfu + Tsumo + Riichi = 3 han)
     // With `kita_count = 3`, `dora_indicators = [3z]`, `ura_dora_indicators = [3z]`:
-    // Each extracted North yields 1 (Kita) + 1 (Dora) + 1 (Ura) = 3 han -> 9 bonus han -> 12 han Sanbaiman!
+    // Each extracted North yields 1 (Kita) + 1 (Dora) + 1 (Ura) = 3 han -> 9 bonus han -> 12 han Sanbaiman.
     let h_win = HandCounts::from_tenhou_str("11m234567p234567s").unwrap();
     let dora_ind = [Tile34::W];
     let ura_ind = [Tile34::W];
@@ -557,14 +555,14 @@ fn test_sanma_shanten_dp_dora_jump_kita_stacking_and_tsumo_loss() {
     assert_eq!(s_tsumo_loss.ura_han, 3);
     assert_eq!(s_tsumo_loss.total_han, 12); // 3 yaku + 9 dora/kita/ura = Sanbaiman (base 6000)
     // Non-dealer Sanbaiman Tsumo:
-    // Under Tsumo-Loss (`tsumo_loss = true`): dealer pays 12,000 + other ko pays 6,000 = 18,000!
+    // Under Tsumo-Loss (`tsumo_loss = true`): dealer pays 12,000 + other ko pays 6,000 = 18,000.
     assert_eq!(s_tsumo_loss.hand_points, 18_000);
     let deltas_loss = settle_hora_deltas_for_table(
         &s_tsumo_loss,
         0, // dealer = 0
         1, // winner = 1 (non-dealer)
         1, // tsumo
-        2, // 2 honba (200 pts/honba -> +200 from each of 2 opponents = +400 total!)
+        2, // 2 honba (200 pts/honba -> +200 from each of 2 opponents = +400 total)
         1, // 1 kyotaku (+1000)
         None,
         3,    // 3 players
@@ -573,8 +571,7 @@ fn test_sanma_shanten_dp_dora_jump_kita_stacking_and_tsumo_loss() {
     );
     assert_eq!(deltas_loss, [-12_200, 19_400, -6_200, 0]);
 
-    // Under Marudori (`tsumo_loss = false`): full 4P total 24,000 split evenly in non-dealer Tsumo?
-    // Wait: in Marudori non-dealer Tsumo, missing ko's 6,000 is split 3,000 each -> dealer pays 15,000, ko pays 9,000 = 24,000!
+    // Under Marudori (`tsumo_loss = false`): missing ko's 6,000 is split 3,000 each -> dealer 15,000, ko 9,000 = 24,000.
     ctx_kita.rules.tsumo_loss = false;
     let s_marudori = score_agari(&ctx_kita).unwrap();
     assert_eq!(s_marudori.hand_points, 24_000);
@@ -594,7 +591,7 @@ fn test_sanma_shanten_dp_dora_jump_kita_stacking_and_tsumo_loss() {
 fn test_audit_tanyao_physical_4copy_cap_monotonicity_and_sanma_pao_tsumo_loss() {
     // 1. `[MED-10.2]` Tanyao DP 4-copy physical cap monotonicity:
     //    Hand `22225m 456p 456s 68s` holds all 4 copies of `2m`. Revealing `1m` (`dead[0] = 1`)
-    //    must NEVER cause Tanyao DP distance (`family = 2`) to jump upward (+1)!
+    //    Must never cause Tanyao DP distance (`family = 2`) to jump upward (+1).
     let h_tanyao = HandCounts::from_tenhou_str("22225m456p45668s").unwrap();
     let dead_before = [0u8; 34];
     let mut dead_after_1m = [0u8; 34];
@@ -618,7 +615,7 @@ fn test_audit_tanyao_physical_4copy_cap_monotonicity_and_sanma_pao_tsumo_loss() 
     // 2. `[MED-05.1]` 3P Sanma (`tsumo_loss = true`) Daisangen Pao Tsumo:
     //    Under Tenhou `00b9` Tsumo-Loss, non-dealer Yakuman Tsumo is `24,000` (`16,000 + 8,000`)
     //    and dealer Yakuman Tsumo is `32,000` (`16,000 * 2`), paid 100% by the Pao-liable player
-    //    (plus full table Tsumo honba `2 * 200 * honba`), NOT 4P Ron `32,000 / 48,000`!
+    //    (plus full table Tsumo honba `2 * 200 * honba`), not 4P Ron `32,000 / 48,000`
     let closed_daisangen = HandCounts::from_tenhou_str("11m234p").unwrap();
     let melds_daisangen = [
         MeldInfo {

@@ -43,7 +43,7 @@ pub fn parse_tenhou_filename(path: &Path) -> Option<TenhouFileMeta> {
     let is_hanchan = (flags & 0x0008) != 0;
     let has_aka = (flags & 0x0002) == 0;
     let has_kuitan = (flags & 0x0004) == 0;
-    // Tenhou table tier: bit 5 (0x20) + bit 7 (0x80) == 0xa0 denotes Phoenix (鳳凰卓)!
+    // Tenhou table tier: bit 5 (0x20) + bit 7 (0x80) == 0xa0 denotes Phoenix (鳳凰卓).
     let is_phoenix = (flags & 0x00a0) == 0x00a0;
 
     Some(TenhouFileMeta {
@@ -58,7 +58,7 @@ pub fn parse_tenhou_filename(path: &Path) -> Option<TenhouFileMeta> {
 }
 
 /// Open an `mjai` JSONL file (`.mjson`, `.jsonl`, `.json.gz`), inspecting the **first 2 magic bytes**
-/// (`0x1f 0x8b` -> streaming `MultiGzDecoder`) regardless of file extension!
+/// (`0x1f 0x8b` -> streaming `MultiGzDecoder`) regardless of file extension.
 pub fn open_mjai_reader(path: &Path) -> Result<Box<dyn BufRead + Send>> {
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
@@ -211,7 +211,7 @@ pub fn verify_mjai_stream<R: BufRead>(reader: R, rules: RulesetConfig) -> Result
                 let ks = current_kyoku
                     .as_mut()
                     .context("tsumo outside active kyoku")?;
-                // If previous phase was Claim (all claimants passed!), close Claim window with PASS!
+                // If previous phase was Claim (all claimants passed), close Claim window with PASS.
                 if matches!(ks.phase, DecisionPhase::Claim { .. }) {
                     pass_all_pending_claims(ks, &mut decisions_checked)?;
                 }
@@ -298,7 +298,7 @@ pub fn verify_mjai_stream<R: BufRead>(reader: R, rules: RulesetConfig) -> Result
                     .context("reach_accepted outside active kyoku")?;
                 // Note: if Claim window auto-closed (no opponent had any legal claims), `pending_reach_actor`
                 // was already accepted inside `try_resolve_claims()`; if Claim window is still open (e.g. Pon/Chi
-                // follows `reach_accepted`), accept it here now that Ron has passed!
+                // follows `reach_accepted`), accept it here now that Ron has passed
                 if ks.pending_reach_actor == Some(actor) {
                     ks.scores[actor as usize] -= 1000;
                     ks.kyotaku += 1;
@@ -567,7 +567,7 @@ fn verify_and_apply_self_kan(
     *decisions_checked += 1;
     ks.apply_action(actor, Action::KAN);
 
-    // Exercise the two-step `DecisionPhase::KanSelect` path whenever >= 2 candidates existed!
+    // Exercise the two-step `DecisionPhase::KanSelect` path whenever >= 2 candidates existed.
     if ks.phase == (DecisionPhase::KanSelect { actor }) {
         let sel_act = Action::from_kan_tile(kan_tile);
         let sel_legal = ks.legal_actions(actor);
@@ -614,7 +614,7 @@ fn apply_and_verify_horas(
             }
         }
     } else {
-        // Single or Multi-Ron (including Chankan & Robbing Kita!)
+        // Single or Multi-Ron (including Chankan & Robbing Kita)
         let DecisionPhase::Claim {
             discarder,
             tile,
@@ -718,7 +718,7 @@ fn apply_and_verify_ryukyoku(
     }
 
     if ks.phase != DecisionPhase::Finished {
-        // E.g. if stream didn't auto-close on Sanchahou when live_remaining == 0 on Houtei triple-ron!
+        // E.g. if stream didn't auto-close on Sanchahou when live_remaining == 0 on Houtei triple-ron.
         ks.finish_abortive_draw(DrawReason::Sanchahou);
     }
 

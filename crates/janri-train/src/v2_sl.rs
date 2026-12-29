@@ -5,11 +5,10 @@
 //! - Trains the full 6-layer `$S_3$`-equivariant `FTT` (`W = 128`), `684`-action policy readout,
 //!   `pub_value`, `TableValueHead`, `AuxHidden`, and live-policy-centered Dueling `Q_oracle`
 //!   simultaneously via `Muon + AdamW` + Per-Block Gradient Checkpointing + `BF16`;
-//! - Supports native multi-GPU Data-Parallel execution (`--cuda-devices 0,1`, near-2.0× linear
-//!   speedup across Dual `RTX 5090`s) and automatic Two-Phase Curriculum (`Phase 1` broad weighted
-//!   Phoenix foundation -> `Phase 2` `70%` modern high-EV `2019+` `eb_pt >= +1.0` + `30%` broad
-//!   cosine annealing), selecting the lowest `2026` held-out validation CE `EMA` checkpoint for
-//!   0%-anchor pure self-play `Soft-VRPO` (`train-v2-vrpo --init-weights`).
+//! - Supports native multi-GPU data-parallel execution (`--cuda-devices 0,1`) and a two-phase
+//!   curriculum (`Phase 1` broad weighted Phoenix foundation, then `Phase 2` `70%` modern high-EV
+//!   `2019+` `eb_pt >= +1.0` + `30%` broad cosine annealing), selecting the lowest `2026` held-out
+//!   validation CE `EMA` checkpoint for `train-v2-vrpo --init-weights`.
 
 use crate::checkpoint::{save_step_checkpoint, try_load_step_checkpoint};
 use crate::optim::CosineLrSchedule;
@@ -36,7 +35,7 @@ use std::time::Instant;
 
 /// Precompute exact global denominators `(W_active, N_valid_critic, N_valid_pub_aux, B_table_samples)`
 /// across a slice of [`V2SeqTrainMicroBatch`]es on CPU so micro-batch splitting of arbitrary lengths
-/// produces bit-equivalent gradients and un-skewed metrics (`Section 2.4.1`).
+/// produces equivalent gradients and unbiased metrics regardless of micro-batch boundaries.
 pub fn compute_v2_microbatches_global_denoms(mbs: &[V2SeqTrainMicroBatch]) -> V2GlobalDenoms {
     let mut w_active = 0.0f64;
     let mut n_valid = 0.0f64;
@@ -227,14 +226,14 @@ pub struct V2SlConfig {
     pub resume: bool,
     pub save_dir: Option<PathBuf>,
     pub use_cuda: bool,
-    /// CUDA device indices (`vec![0, 1]` runs 2-GPU Data-Parallel across both `RTX 5090`s!).
+    /// CUDA device indices (e.g. `vec![0, 1]` for 2-GPU data-parallel execution).
     pub cuda_devices: Vec<usize>,
     pub use_bf16: bool,
     pub allow_pure_cpu_smoke: bool,
     pub rules: RulesetConfig,
     pub seed: u64,
     pub output_dtype: SafetensorsDtype,
-    /// Keep `has_oracle_critic = true` (`false` strip default) so `Q_oracle` transfers into `train-v2-vrpo`!
+    /// Keep `has_oracle_critic = true` (`false` strip default) so `Q_oracle` transfers into `train-v2-vrpo`.
     pub strip_oracle_critic_on_output: bool,
     pub output_path: PathBuf,
 }
@@ -510,7 +509,7 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
         cfg.seed ^ ((start_step as u64) * 0x9E37_79B9),
     )?;
 
-    // Pre-pack deterministic `2026` validation micro-batches once (`< 150 MB` RAM) for instant low-variance CE checks!
+    // Pre-pack deterministic `2026` validation micro-batches once (`< 150 MB` RAM) for instant low-variance CE checks.
     let val_mbs: Vec<V2SeqTrainMicroBatch> =
         if !cfg.val_shard_paths.is_empty() && cfg.max_val_kyokus > 0 {
             let val_samples = load_fixed_v2_validation_kyokus(
@@ -666,7 +665,7 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
 
         let mut macro_items = sampler.next_macro_batch()?;
         // Sort by `frames.len()` so each micro-batch packs tight `T_pad` sequences, then stripe
-        // round-robin across GPUs so every GPU gets an equal mix of short & long kyokus!
+        // round-robin across GPUs so every GPU gets an equal mix of short & long kyokus
         macro_items.sort_by_key(|it| it.record.frames.len());
         let item_refs: Vec<&SampledV2SlKyoku> = macro_items.iter().collect();
         let mb_ranges = crate::v2_vrpo::bounded_seq_microbatch_ranges(
@@ -791,7 +790,7 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
         }
         final_metrics = step_m;
 
-        // Periodic held-out `2026` validation evaluation on EMA weights!
+        // Periodic held-out `2026` validation evaluation on EMA weights.
         let should_val = !val_mbs.is_empty()
             && (step == 1
                 || (cfg.val_interval > 0 && step.is_multiple_of(cfg.val_interval))
@@ -964,7 +963,7 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
         }
     }
 
-    // Export best-validation EMA checkpoint (from disk or in-memory cache) or final EMA weights to `output_path`!
+    // Export best-validation EMA checkpoint (from disk or in-memory cache) or final EMA weights to `output_path`.
     let final_export = if let Some(ref bp) = best_val_path
         && bp.is_file()
     {

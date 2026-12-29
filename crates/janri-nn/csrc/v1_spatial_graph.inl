@@ -309,7 +309,7 @@ float TorchEngineImpl::step_adamw(double base_lr, double max_grad_norm, double e
 
         double grad_norm = 0.0;
         if (!active_grads.empty()) {
-            // Multi-tensor fused L2 norm across all active gradient tensors (single D2H sync!)
+            // Multi-tensor fused L2 norm across all active gradient tensors (single D2H sync)
             auto per_norms = torch::_foreach_norm(active_grads, 2.0);
             double total_sq_norm = torch::stack(per_norms).pow(2).sum().item<double>();
             grad_norm = std::sqrt(total_sq_norm);
@@ -391,7 +391,7 @@ float TorchEngineImpl::step_adamw(double base_lr, double max_grad_norm, double e
             } else {
                 // Group LLRD parameters by `(lr_i, wd_i, step_i)` (~15-18 depth buckets instead of ~360
                 // single-tensor launches) so multi-tensor `torch::_foreach_*` eliminates ~1,400 WDDM
-                // kernel launch thunks on every RL update step!
+                // kernel launch thunks on every RL update step
                 struct LLRDAdamwGroup {
                     double lr_i;
                     double wd_i;
@@ -844,7 +844,7 @@ void janri_torch_train_sl_step(
             }
 
             // Warmup on capture stream to allocate persistent `.grad()` buffers & cuBLAS/cuDNN handles,
-            // then release temporary activation cache before capturing the graph's private memory pool!
+            // then release temporary activation cache before capturing the graph's private memory pool
             for (int w = 0; w < 2; ++w) {
                 for (auto& p : eng->master_params) {
                     if (p.grad().defined()) {
@@ -890,7 +890,7 @@ void janri_torch_train_sl_step(
             return;
         }
 
-        // Fast steady-state CUDA Graph replay (`1` WDDM driver launch for all ~1,700 fwd+bwd kernels!)
+        // Fast steady-state CUDA Graph replay (`1` WDDM driver launch for all ~1,700 fwd+bwd kernels)
         at::cuda::CUDAStreamGuard guard(gs.stream.value());
         gs.g_sp.copy_(torch::from_blob(const_cast<float*>(pub_sp), {B, 96, 34}, torch::kFloat32));
         gs.g_gl.copy_(torch::from_blob(const_cast<float*>(pub_gl), {B, 64}, torch::kFloat32));

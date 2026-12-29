@@ -165,7 +165,7 @@ impl V2RingHistory {
         self.total_steps == 0
     }
 
-    /// Create a zero-copy read-only speculative branch (`probe`) borrowing `self` as parent!
+    /// Create a zero-copy read-only speculative branch (`probe`) borrowing `self` as parent.
     /// Zero heap allocations occur until speculative frames are pushed onto the probe overlay.
     #[inline]
     pub const fn probe(&self) -> V2RingProbe<'_> {
@@ -206,7 +206,7 @@ impl V2RingHistory {
 }
 
 /// Zero-copy read-only speculative overlay over a parent [`V2RingHistory`] (used by `janri-search`
-/// 136-tile posterior rollout trees so branching never copies the 15 MB parent KV ring!).
+/// 136-tile posterior rollout trees so branching never copies the 15 MB parent KV ring).
 #[derive(Clone, Debug)]
 pub struct V2RingProbe<'a> {
     pub parent: &'a V2RingHistory,
@@ -856,8 +856,8 @@ impl PureCpuEngine {
                     raw[c] += proj[c];
                 }
                 let rel = k - 34;
-                // Add bias-free `ora_seat_proj` ONLY on active opponent seats `rel in 1..P`
-                // (`rel == 0` hero gets 0; Sanma dummy seat `rel >= 3` / entity `37` is strictly masked to 0!).
+                // Add bias-free `ora_seat_proj` Only on active opponent seats `rel in 1..P`
+                // (`rel == 0` hero gets 0; Sanma dummy seat `rel >= 3` / entity `37` is strictly masked to 0).
                 if rel >= 1 && rel < p_cnt {
                     let opp = rel - 1;
                     let seat_ora = &ora.global[opp * 24..(opp + 1) * 24];
@@ -1073,7 +1073,7 @@ impl PureCpuEngine {
 
         let (masked_log_probs, probs) = compute_v2_masked_log_softmax(&policy_logits, legal_mask);
 
-        // 2. 4-seat shared `pub_value`: hero ranks [0..4] 1D-centered ONLY; score col [4] double-masked across 0..P!
+        // 2. 4-seat shared `pub_value`: hero ranks [0..4] 1D-centered only; score col [4] double-masked across 0..P
         let cd = cfg.cond_dim;
         let pv_w1 = self.p("ftt.pub_value.fc1.weight");
         let pv_b1 = self.p("ftt.pub_value.fc1.bias");
@@ -1570,7 +1570,7 @@ impl PureCpuEngine {
             center_rel_v5(&mut a_raw[a], p_cnt);
         }
 
-        // Policy-independent Uniform-Legal-Mean Dueling (matches `libtorch_bridge.cpp`)!
+        // Policy-independent Uniform-Legal-Mean Dueling (matches `libtorch_bridge.cpp`).
         let mut a_mean = [[0.0f32; 5]; 4];
         let mut legal_cnt = 0usize;
         for act in legal_mask.iter() {

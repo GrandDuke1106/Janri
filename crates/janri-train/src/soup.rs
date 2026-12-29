@@ -308,7 +308,7 @@ fn evaluate_weights_multi_ruleset(
 /// Evaluate candidate `.safetensors` checkpoints on 4-seat symmetric duplicate walls across `cfg.eval_rulesets`
 /// with constant `O(1)` host RAM (streaming 1 candidate from disk at a time), sort descending by mean multi-ruleset
 /// utility, greedily accumulate checkpoints in exact `FP64` whenever utility improves by `> cfg.min_improvement`,
-/// and export the final soup checkpoint (optionally stripping `v2.oracle_critic.*`).
+/// and export the final soup checkpoint (optionally stripping `ftt.q_oracle.*`).
 pub fn run_greedy_model_soup(cfg: &SoupConfig) -> Result<SoupReport> {
     let all_discovered = discover_soup_candidates(&cfg.candidates_dir, &cfg.pattern)?;
     if all_discovered.is_empty() {
@@ -361,7 +361,7 @@ pub fn run_greedy_model_soup(cfg: &SoupConfig) -> Result<SoupReport> {
     let mut indiv_scores: Vec<(f64, Vec<f64>)> = Vec::with_capacity(cand_paths.len());
     for (idx, p) in cand_paths.iter().enumerate() {
         let score = if cfg.anchor_path.is_none() && idx == 0 {
-            // Exact N-seat duplicate self-symmetry property: anchor vs itself has 0.0 utility on every ruleset!
+            // Exact N-seat duplicate self-symmetry property: anchor vs itself has 0.0 utility on every ruleset.
             let n_rs = cfg.eval_rulesets.len().max(1);
             (0.0, vec![0.0; n_rs])
         } else {

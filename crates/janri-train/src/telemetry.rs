@@ -16,12 +16,9 @@ const MAX_SNAPSHOT_TRAIN_POINTS: usize = 4_000;
 
 /// Compute Tenhou Phoenix estimated stable Dan (`7.0` = 7-dan neutral baseline at `[0.25; 4]`).
 ///
-/// Official Tenhou Phoenix point balance at Dan rank `D` (`7-dan` has `pt4 = -135`, `+15` penalty per Dan above 7):
-/// `90 * p1 + 45 * p2 - (135 + 15 * (D - 7)) * p4 = 0`
-/// `=> D = 7.0 + (90 * p1 + 45 * p2 - 135 * p4) / (15 * p4) = (6 * p1 + 3 * p2) / p4 - 2.0`?
-/// Let's verify at `p1 = p2 = p3 = p4 = 0.25`:
-/// `(6 * 0.25 + 3 * 0.25) / 0.25 - 2.0 = (1.5 + 0.75) / 0.25 - 2.0 = 9.0 - 2.0 = 7.0` (exact 7-dan!).
-/// And at 10-dan (`pt4 = -180`, e.g. `p1=0.28, p2=0.26, p4=0.205`): `(1.68+0.78)/0.205 - 2.0 = 10.0` (exact 10-dan!).
+/// Official Tenhou 4-player Phoenix rank-balance equation (`pt4 = -135 - 15 * (D - 7)`):
+/// `90 * p1 + 45 * p2 - (135 + 15 * (D - 7)) * p4 = 0`, which gives `(6 * p1 + 3 * p2) / p4 - 2.0`
+/// (`7.0` at `[0.25; 4]`).
 #[inline]
 pub fn estimate_tenhou_phoenix_stable_dan(rank_rates: [f64; 4]) -> f64 {
     let p1 = rank_rates[0].clamp(0.0, 1.0);
@@ -32,9 +29,8 @@ pub fn estimate_tenhou_phoenix_stable_dan(rank_rates: [f64; 4]) -> f64 {
 
 /// Compute Tenhou 3-player Sanma Phoenix estimated stable Dan (`7.0` = 7-dan neutral baseline at `[1/3, 1/3, 1/3, 0.0]`).
 ///
-/// Using the zero-sum 7-dan balance `90 * p1 + 22.5 * p2 - (112.5 + 15 * (D - 7)) * p3 = 0`:
-/// `D = 7.0 + (90 * p1 + 22.5 * p2 - 112.5 * p3) / (15 * p3) = (6 * p1 + 1.5 * p2) / p3 - 0.5`.
-/// At `p1 = p2 = p3 = 1/3`: `(2.0 + 0.5) / (1/3) - 0.5 = 7.5 - 0.5 = 7.0` (exact 7-dan!).
+/// Zero-sum 7-dan balance `90 * p1 + 22.5 * p2 - (112.5 + 15 * (D - 7)) * p3 = 0` gives
+/// `(6 * p1 + 1.5 * p2) / p3 - 0.5` (`7.0` at `[1/3, 1/3, 1/3, 0.0]`).
 #[inline]
 pub fn estimate_tenhou_sanma_phoenix_stable_dan(rank_rates: [f64; 4]) -> f64 {
     let p1 = rank_rates[0].clamp(0.0, 1.0);

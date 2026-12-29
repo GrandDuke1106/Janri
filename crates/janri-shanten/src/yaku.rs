@@ -179,9 +179,9 @@ pub struct AgariContext<'a> {
     pub is_ippatsu: bool,
     pub is_rinshan: bool,
     pub is_chankan: bool,
-    /// True iff `is_tsumo`, last live-wall draw, and NOT `is_rinshan`.
+    /// True iff `is_tsumo`, last live-wall draw, and not `is_rinshan`.
     pub is_haitei: bool,
-    /// True iff `!is_tsumo`, last discard of kyoku, and NOT `is_chankan`.
+    /// True iff `!is_tsumo`, last discard of kyoku, and not `is_chankan`.
     pub is_houtei: bool,
     pub is_tenhou: bool,
     pub is_chiihou: bool,
@@ -495,7 +495,7 @@ pub fn evaluate_interpretation(
                 }
             }
 
-            // Yakuhai (Seat wind, Round wind, Dragons — note Double Wind pushes both!)
+            // Yakuhai (Seat wind, Round wind, Dragons — note Double Wind pushes both)
             for m in mentsu {
                 if let Some(t) = m.koutsu_or_kantsu_tile() {
                     if t == seat_wind_tile {
@@ -618,12 +618,12 @@ pub fn evaluate_interpretation(
 
     let yaku_han: u8 = yaku.iter().map(|&(_, h)| h).sum();
 
-    // Dora / Aka / Ura / Kita apply ONLY if yaku_han >= 1.
+    // Dora / Aka / Ura / Kita apply only if yaku_han >= 1.
     // In 3-player Sanma:
     // - `1m` indicator jumps to `9m`;
     // - Each extracted North (`ctx.kita_count`) scores `1` han of `kita_han`, AND when `3z` (West)
     //   is an omote/kan dora indicator or (on Riichi wins) ura-dora indicator making `4z` (North) a dora,
-    //   every extracted North ALSO stacks the corresponding `4z` dora / ura-dora han!
+    //   every extracted North also stacks the corresponding `4z` dora / ura-dora han
     let (dora_han, aka_han, ura_han, kita_han) = if yaku_han > 0 {
         let num_p = if ctx.rules.is_sanma { 3 } else { 4 };
         let kita_extra = if ctx.rules.is_sanma {
@@ -678,7 +678,7 @@ fn compute_jantou_fu(
     if jantou.is_dragon() {
         return 2;
     }
-    // Note: Double-wind pair (連風牌雀頭) scores 2 + 2 = 4 fu in Tenhou, Majsoul, and M-League!
+    // Note: Double-wind pair (連風牌雀頭) scores 2 + 2 = 4 fu in Tenhou, Majsoul, and M-League.
     let mut fu = 0u8;
     if jantou == seat_wind {
         fu += 2;

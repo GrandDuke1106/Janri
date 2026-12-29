@@ -577,7 +577,7 @@ fn discover_zip_archives(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
         if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
             zips.push(p.clone());
         } else if p.is_dir() {
-            // Check top-level `.zip` archives first!
+            // Check top-level `.zip` archives first.
             for entry in std::fs::read_dir(p)
                 .with_context(|| format!("failed listing {}", p.display()))?
                 .flatten()
@@ -893,7 +893,7 @@ pub fn parse_and_verify_mjson_for_v2(
             wall_bytes[i] = c.0;
         }
 
-        // 2. Step `KyokuState::new_with_wall` + `V2TableStepper` against `slice[1..end]`!
+        // 2. Step `KyokuState::new_with_wall` + `V2TableStepper` against `slice[1..end]`
         let pre_hist = table_history;
         let wall = Wall::from_tiles_for_players(tiles136, p_u8);
         let mut ks =
@@ -1073,7 +1073,7 @@ pub fn parse_and_verify_mjson_for_v2(
             return Ok(None);
         };
 
-        // Verify post-kyoku scores against any authoritative `scores` / `deltas` reported in `Hora` / `Ryukyoku`!
+        // Verify post-kyoku scores against any authoritative `scores` / `deltas` reported in `Hora` / `Ryukyoku`.
         let mut log_expected_scores: Option<[i32; 4]> = None;
         let mut running_sc = ks.scores;
         let _ = &mut running_sc;
@@ -1130,7 +1130,7 @@ pub fn parse_and_verify_mjson_for_v2(
         });
     }
 
-    // Reject mid-match disconnects where `EndGame` arrived before natural rule termination!
+    // Reject mid-match disconnects where `EndGame` arrived before natural rule termination.
     if matches!(expected_next, Some(Some(_))) {
         return Ok(None);
     }
@@ -1473,7 +1473,7 @@ pub fn player_eb_skill_weight(eb_pt_7d: f32) -> f32 {
 }
 
 /// Compute Tenhou final placements (`0..num_players`) using Tenhou `InitialSeatOrder` tie-breaking,
-/// strictly excluding dummy seat `3` in 3-player Sanma (`ranks[3] = 3`).
+/// Strictly excluding dummy seat `3` in 3-player Sanma (`ranks[3] = 3`).
 #[inline]
 pub fn compute_tenhou_final_ranks_for_players(
     final_scores: [i32; 4],
@@ -1533,7 +1533,7 @@ pub fn pack_tenhou_to_v2_shards(cfg: &V2ShardPackConfig) -> Result<V2ShardPackRe
             "[make-v2-shards] discovered {} .zip archives; scanning & verifying via Rayon...",
             zip_files.len()
         );
-        // Process newest `.zip` archives first when `max_games > 0` so modern games are prioritized!
+        // Process newest `.zip` archives first when `max_games > 0` so modern games are prioritized.
         let mut ordered_zips = zip_files;
         ordered_zips.sort_by(|a, b| b.cmp(a));
 
@@ -1672,7 +1672,7 @@ pub fn pack_tenhou_to_v2_shards(cfg: &V2ShardPackConfig) -> Result<V2ShardPackRe
         val_raw = train_raw.split_off(split_at);
     }
 
-    // Accumulate Empirical-Bayes player 7-dan net points strictly on `train_raw` (zero val leakage!).
+    // Accumulate Empirical-Bayes player 7-dan net points strictly on `train_raw` (zero val leakage).
     let pt_table = if is_sanma {
         &TENHOU_SANMA_7DAN_PTS
     } else {
@@ -1748,7 +1748,7 @@ pub fn pack_tenhou_to_v2_shards(cfg: &V2ShardPackConfig) -> Result<V2ShardPackRe
         single_afk_masked += ug.afk_kyokus_masked;
         val_kyokus += ug.game.kyokus.len();
         for s in 0..p_cnt {
-            // Validation uses uniform weight `1.0` on all valid non-AFK seats for unbiased `2026` CE evaluation!
+            // Validation uses uniform weight `1.0` on all valid non-AFK seats for unbiased `2026` CE evaluation.
             let (ebc, _) = lookup_eb_and_w(&ug.player_names[s], ug.game.year);
             ug.game.seat_eb_pt_centi[s] = ebc;
             ug.game.seat_w_sl_milli[s] = 1000;
@@ -1863,7 +1863,7 @@ pub fn permute_v2_legal_mask_s3(
 }
 
 /// Reconstruct one `(V2KyokuRecord, w_sl)` for `hero_seat` in `O(1)` directly from `game.kyokus[kyoku_i]`
-/// (encoding `V2EntityObs` ONLY on frames emitted to `hero_seat`, then applying `suit_perm` in O(1)).
+/// (encoding `V2EntityObs` Only on frames emitted to `hero_seat`, then applying `suit_perm` in O(1)).
 pub fn replay_v2_compact_kyoku_for_seat(
     game: &V2CompactGame,
     kyoku_i: usize,
@@ -2109,7 +2109,7 @@ pub struct SampledV2SlKyoku {
 }
 
 /// Dynamic regime controller shared with the background prefetcher thread so Phase 1 -> Phase 2
-/// (`70%` modern high-EV `2019+` `eb_pt >= +1.0` + `30%` broad anti-forgetting) switches seamlessly!
+/// (`70%` modern high-EV `2019+` `eb_pt >= +1.0` + `30%` broad anti-forgetting) switches seamlessly.
 pub struct V2SlStreamControl {
     elite_mix_milli: AtomicUsize,
     stop_flag: AtomicBool,
@@ -2191,7 +2191,7 @@ impl StreamingV2KyokuSampler {
                     let elite_prob = ctrl_bg.elite_mix().clamp(0.0, 1.0);
                     let min_elite_needed = if elite_prob > 0.0 { batch_n + 8 } else { 0 };
                     let mut waves_loaded = 0usize;
-                    // Refill disjoint `elite_pool` and non-elite `broad_pool` in parallel 4-shard waves!
+                    // Refill disjoint `elite_pool` and non-elite `broad_pool` in parallel 4-shard waves.
                     // If a full pass across `file_order` yielded `< min_elite_needed` elite tasks (e.g. pre-2019
                     // or unrated custom corpus), suppress forced elite-hunting waves once total pool >= `pool_target`
                     // to prevent O(all_shards) disk rescans on every Phase 2 step.
@@ -2230,7 +2230,7 @@ impl StreamingV2KyokuSampler {
                                 let arc_g = Arc::new(g);
                                 let uid = next_uid;
                                 next_uid = next_uid.wrapping_add(1);
-                                // Pick AT MOST 1 valid random seat per kyoku (Horvitz-Thompson anti-memorization!)
+                                // Pick AT MOST 1 valid random seat per kyoku (Horvitz-Thompson anti-memorization)
                                 let p_u8 = rules.active_players() as u8;
                                 for k_i in 0..arc_g.kyokus.len() {
                                     let mut valid_seats: [u8; 4] = [0; 4];
@@ -2257,7 +2257,7 @@ impl StreamingV2KyokuSampler {
                                         is_modern_elite: is_el,
                                         game_uid: uid,
                                     };
-                                    // Strictly disjoint partition: never push an elite kyoku into both pools!
+                                    // Strictly disjoint partition: never push an elite kyoku into both pools.
                                     if is_el {
                                         new_elite.push(task);
                                     } else {
@@ -2307,7 +2307,7 @@ impl StreamingV2KyokuSampler {
                         }
                         let take_elite = if elite_prob <= 0.0 {
                             // Phase 1 (`elite_mix == 0`): uniform draw across `elite_pool ⊔ broad_pool`
-                            // preserves exact natural corpus proportion AND continuously refreshes both pools!
+                            // preserves exact natural corpus proportion AND continuously refreshes both pools
                             rng.random_range(0..total_rem) < elite_pool.len()
                         } else if i < batch_n {
                             // Phase 2 (`elite_mix > 0`): exact `n_elite_want : (batch_n - n_elite_want)` ratio
@@ -2405,7 +2405,7 @@ impl Drop for StreamingV2KyokuSampler {
 
 /// Deterministically load a fixed validation set of `(V2KyokuRecord, w_sl = 1.0)` from `val_shard_paths`
 /// (up to `max_val_kyokus`, `1` seat per kyoku, fixed `alpha = 0.003`, identity suit permutation)
-/// for low-variance `2026` held-out CE & Top-1 tracking!
+/// for low-variance `2026` held-out CE & Top-1 tracking.
 pub fn load_fixed_v2_validation_kyokus(
     val_shard_paths: &[PathBuf],
     max_val_kyokus: usize,

@@ -113,7 +113,7 @@ pub fn classify_v2_kyoku_ending(outcome: &KyokuOutcome, hero_seat: u8) -> u8 {
 }
 
 /// Compute `AuxHidden` per-frame ground-truth targets `(wait[3][34], own[3][34], danger[3][34])`
-/// strictly from the active opponents' current closed hands & furiten status (zero future wall spoiler).
+/// Strictly from the active opponents' current closed hands & furiten status (zero future wall spoiler).
 /// In 3-player Sanma, only `rel = 0, 1` (`(hero + 1) % 3` and `(hero + 2) % 3`) are populated while
 /// dummy opponent `rel = 2` remains strictly all `0.0`.
 pub fn extract_v2_aux_targets(
@@ -315,7 +315,7 @@ impl V2KyokuRecord {
 /// **Never** transmits expanded frame observation tensors over the network: carries only the
 /// deterministic seed/ruleset/`table_alpha` metadata, executed non-forced `u16` action ID stream,
 /// and V2 behavior `log_softmax` log-probabilities (`beh_log_probs`) so Master multi-core Rayon CPU
-/// reconstructs every `V2EntityObs` and `V2OracleObs` deterministically!
+/// reconstructs every `V2EntityObs` and `V2OracleObs` deterministically.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompactV2SelfPlayGame {
     pub job_id: u64,
@@ -424,7 +424,7 @@ impl CompactV2SelfPlayGame {
 ///
 /// **Every occurred table kyoku `m` (`0..M`) is unconditionally retained** (even when idle non-dealer
 /// seats have `seat_frame_counts[s] == 0` on Turn-1 Tenhou / Kyuushu / Turn-1 Ron), ensuring:
-/// 1. `kyokus[m + 1].start_table_obs_4seat` always equals the exact post-kyoku scoreboard $S_{m+1}$;
+/// 1. `kyokus[m + 1].start_table_obs_4seat` Always equals the exact post-kyoku scoreboard $S_{m+1}$;
 /// 2. Dealer / declarer frames in `m` participate normally in whole-table backward Q-boosting;
 /// 3. All $P$ active seats of kyoku `m` supervise `TableValueHead`.
 #[derive(Clone, Debug, PartialEq)]
@@ -838,7 +838,7 @@ impl V2CompactHanchanReplay {
             let wanted_v2 = pending_v2 & active_mask;
 
             // Compute `public_dead_counts` once and `compute_private_distances_public_capped`
-            // strictly AT MOST ONCE per active seat `s in 0..p_cnt` needed on this tick!
+            // Strictly AT MOST ONCE per active seat `s in 0..p_cnt` needed on this tick.
             let mut pub_dead = [0u8; NUM_TILE_TOKENS];
             let mut seat_dps: [Option<PrivateDistanceResult>; 4] = [None, None, None, None];
             if wanted_v2 != 0 {
@@ -1187,7 +1187,7 @@ pub fn apply_stepper_tick_actions(
         }
     }
 
-    // Pass 2: active / remaining V2 actions from this tick ONLY (`rem_v2[s].take()`)
+    // Pass 2: active / remaining V2 actions from this tick only (`rem_v2[s].take()`)
     for seat in 0..4u8 {
         let s = seat as usize;
         if (initial_v2_pending & (1u8 << seat)) != 0
@@ -1203,7 +1203,7 @@ pub fn apply_stepper_tick_actions(
         }
     }
 
-    // Pass 3: V1 actions from this tick ONLY (on cross-generation tables)
+    // Pass 3: V1 actions from this tick only (on cross-generation tables)
     for seat in 0..4u8 {
         let s = seat as usize;
         if (initial_v1_pending & (1u8 << seat)) != 0
@@ -1426,7 +1426,7 @@ pub(crate) fn replay_compact_v2_self_play_game_hanchan(
             }
         });
 
-        // Unconditionally retain EVERY occurred table kyoku `m` (even with `0`-frame idle seats)!
+        // Unconditionally retain EVERY occurred table kyoku `m` (even with `0`-frame idle seats).
         table_kyokus.push(V2CompactTableKyoku {
             kyoku_seq: finished_kyoku_seq,
             kyoku_counter: pre_kyoku_counter,

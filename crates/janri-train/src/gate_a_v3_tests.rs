@@ -1,5 +1,4 @@
-//! Spec §7 Gate A: 8 strict mathematical invariant & zero-OOD deadlock tests for
-//! `Janri v2-Apex` (`v2_arch_version = 3`).
+//! Mathematical invariant and zero-OOD verification tests for `Janri v2-Apex` (`v2_arch_version = 3`).
 //!
 //! No tolerances are relaxed anywhere in this module. Every test prints its exact
 //! measured error / calibration numbers to stderr when run with `--nocapture`.
@@ -63,10 +62,10 @@ fn hash_v2_actor_tensors(weights: &JanriWeights) -> String {
 }
 
 /// Build an exact un-upgraded zero-padded shape bridge around a raw `v2_arch_version = 2`
-/// checkpoint (`310` tensors -> `311` tensors) with ZERO bias absorption, ZERO cell cloning,
-/// ZERO column clearing, and ZERO random re-init.
+/// checkpoint (`310` tensors -> `311` tensors) with zero bias absorption, zero cell cloning,
+/// zero column clearing, and zero random re-init.
 /// At `cond_in = [0; 6]` and `obs_v2.cont[38][8] = sqrt(3.5)`, every output of `PureCpuEngine`
-/// on this bridge equals the original pre-upgrade `v2` forward pass bit-for-bit!
+/// on this bridge equals the original pre-upgrade `v2` forward pass bit-for-bit.
 fn raw_v2_to_shape_bridge(raw: &JanriWeights) -> JanriWeights {
     assert_eq!(raw.config.v2_arch_version, 2);
     let mut out = raw.clone();
@@ -219,7 +218,7 @@ fn sample_frames(
             if pending.is_empty() {
                 break;
             }
-            // Submit passive `NOOP_ONLY` seats BEFORE the acting seat (required by `V2TableStepper`).
+            // Submit passive `NOOP_ONLY` seats before the acting seat (required by `V2TableStepper`).
             pending.sort_by_key(|(_, m)| if m.is_noop_only() { 0u8 } else { 1u8 });
             let mut progressed = false;
             for (s, mask) in pending {
@@ -524,7 +523,7 @@ fn gate_a_1_tenhou_ep0_identity_lock() {
 
 #[test]
 fn gate_a_2_plus_100_untouched_slice_poisoning_zero_sensitivity_lock() {
-    // Structural sanity check on static closed tables (Spec §4.2)
+    // Structural sanity check on static closed tables.
     assert_eq!(V3_CELL_CLONE_PAIRS.len(), 87);
     assert_eq!(V3_CELL_ZERO_IDS.len(), 69);
     let dst_set: BTreeSet<usize> = V3_CELL_CLONE_PAIRS.iter().map(|&(d, _)| d).collect();
@@ -545,7 +544,7 @@ fn gate_a_2_plus_100_untouched_slice_poisoning_zero_sensitivity_lock() {
     let mut clean = JanriWeights::load_safetensors_raw_no_upgrade(&path).unwrap();
     let mut poison = clean.clone();
 
-    // Inject `+100.0` into every untouched slice listed in Spec §7.2
+    // Inject `+100.0` into every untouched slice to verify zero sensitivity on upgrade.
     for pfx in ["ftt.embed", "ftt.q_oracle.embed"] {
         {
             let cr = poison.get_mut(&format!("{pfx}.cont_reg.weight")).unwrap();
@@ -623,7 +622,7 @@ fn gate_a_2_plus_100_untouched_slice_poisoning_zero_sensitivity_lock() {
         }
     }
 
-    // Now test across all 5 ruleset scenarios, including M-League negative-score (< 0) riichi!
+    // Now test across all 5 ruleset scenarios, including M-League negative-score (< 0) riichi.
     let eng_c = PureCpuEngine::new(clean);
     let eng_p = PureCpuEngine::new(poison);
     let mut ml_neg = GameState::new(RulesetConfig::m_league(), 777);
@@ -705,7 +704,7 @@ fn gate_a_3_s3_all6_permutations_equivariance_and_pub_col4_zero_bias() {
     let rules = RulesetConfig::m_league();
     let cond = V2RewardCond::from_rules(&rules);
     let mut w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 314159);
-    // Ensure non-zero output readout weights & col-4 score head (plus large bias `+7.5` on pub_value[4]!)
+    // Ensure non-zero output readout weights & col-4 score head (plus large bias `+7.5` on pub_value[4])
     w.get_mut("ftt.readout.tile.weight")
         .unwrap()
         .data
@@ -719,12 +718,12 @@ fn gate_a_3_s3_all6_permutations_equivariance_and_pub_col4_zero_bias() {
         .enumerate()
         .for_each(|(i, v)| *v = ((i * 17) as f32 * 0.11).cos() * 0.15);
     seed_nonzero_v5_readouts(&mut w, 271828);
-    w.get_mut("ftt.pub_value.fc2.bias").unwrap().data[4] = 7.5; // large bias must cancel identically!
+    w.get_mut("ftt.pub_value.fc2.bias").unwrap().data[4] = 7.5; // large bias must cancel identically
 
     let eng = PureCpuEngine::new(w);
     let (base_d14, base_c13) = build_rich_s3_frames(rules, [0, 1, 2]);
 
-    // Sanity check that our 14-tile discard frame actually activates tc[16..24] features!
+    // Sanity check that our 14-tile discard frame actually activates tc[16..24] features.
     let has_tc16_21 = (0..27).any(|t| (16..22).any(|c| base_d14.0.cont[t][c].abs() > 1e-6));
     let has_tc22_23 = (0..27).any(|t| (22..24).any(|c| base_d14.0.cont[t][c].abs() > 1e-6));
     let c13_tc22_23_zero = (0..34).all(|t| base_c13.0.cont[t][22] == 0.0 && base_c13.0.cont[t][23] == 0.0);
@@ -806,7 +805,7 @@ fn gate_a_3_s3_all6_permutations_equivariance_and_pub_col4_zero_bias() {
     let mut sym_mask = V2LegalMask::EMPTY;
     sym_mask.set(V2Action::PASS);
     // Use an engine whose seat key embeddings are identical? Actually `pub_value` shares `fc1/fc2` bias across all 4 seats;
-    // compare `bias[4] = +7.5` vs `bias[4] = -12.3` on arbitrary frames: output must be invariant (< 1e-5)!
+    // compare `bias[4] = +7.5` vs `bias[4] = -12.3` on arbitrary frames: output must be invariant (< 1e-5)
     let mut w_b2 = eng.weights.clone();
     w_b2.get_mut("ftt.pub_value.fc2.bias").unwrap().data[4] = -12.3;
     let eng_b2 = PureCpuEngine::new(w_b2);
@@ -833,7 +832,7 @@ fn gate_a_4_uniform_dueling_policy_invariance_and_all_false_padding_nan_lock() {
     let mut w1 = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 40404);
     seed_nonzero_v5_readouts(&mut w1, 50505);
     let mut w2 = w1.clone();
-    // Strongly mutate Actor readout weights (`π_1 != π_2`) while keeping `Q_oracle` 100% identical!
+    // Strongly mutate Actor readout weights (`π_1 != π_2`) while keeping `Q_oracle` 100% identical.
     for wn in [
         "ftt.readout.tile.weight",
         "ftt.readout.tile.bias",
@@ -925,7 +924,7 @@ fn gate_a_4_uniform_dueling_policy_invariance_and_all_false_padding_nan_lock() {
         }
     }
 
-    // All-`false` padded frame (`mask == 0`, `valid_frame_mask == 0`, `actor_active_mask == 0`) NaN lock!
+    // All-`false` padded frame (`mask == 0`, `valid_frame_mask == 0`, `actor_active_mask == 0`) NaN lock.
     let c_stride = V2_NUM_ENTITIES * V2_MAX_SLOTS;
     let f_stride = V2_NUM_ENTITIES * V2_CONT_DIM;
     let a_stride = 3 * NUM_TILE_TOKENS;
@@ -934,7 +933,7 @@ fn gate_a_4_uniform_dueling_policy_invariance_and_all_false_padding_nan_lock() {
     cells_i16[0..c_stride].copy_from_slice(&eval_mb.cells_i16);
     cont_f32[0..f_stride].copy_from_slice(&eval_mb.cont_f32);
     let mut legal_masks_u64 = vec![0u64; 2 * 11];
-    legal_masks_u64[0..11].copy_from_slice(&mask.0); // frame 1 stays ALL ZERO (`mask == 0`)!
+    legal_masks_u64[0..11].copy_from_slice(&mask.0); // frame 1 stays all zero (`mask == 0`)
     let mut ora_sp = vec![0.0f32; 2 * V2_ORACLE_SPATIAL_FLOATS];
     let mut ora_gl = vec![0.0f32; 2 * V2_ORACLE_GLOBAL_DIM];
     ora_sp[0..V2_ORACLE_SPATIAL_FLOATS].copy_from_slice(&eval_mb.ora_sp);
@@ -1046,11 +1045,11 @@ fn gate_a_5_pearson_chi2_dr_zero_oracle_leakage_lock() {
     assert!(c_in <= 0.015 && c_in > 0.0, "c_in={c_in}");
     assert!(c_out > 0.015, "c_out={c_out}");
 
-    // True public Q(o, a) and hidden-hand oracle cheat term Δ_cheat(o, z, a) (0.0 vs +5.0!)
+    // True public Q(o, a) and hidden-hand oracle cheat term Δ_cheat(o, z, a) (0.0 vs +5.0)
     let q_true = [1.1, 0.4, -0.2, 0.8, -0.6, -1.0];
     let delta_cheat = [
         [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], // z = 0
-        [5.0, -5.0, 5.0, -5.0, 5.0, -5.0], // z = 1 (huge hidden-hand bias!)
+        [5.0, -5.0, 5.0, -5.0, 5.0, -5.0], // z = 1 (huge hidden-hand bias)
     ];
     let v_true = |p: &[f64; K]| -> f64 { (0..K).map(|i| p[i] * q_true[i]).sum() };
     let v_in = v_true(&p_in);
@@ -1061,7 +1060,7 @@ fn gate_a_5_pearson_chi2_dr_zero_oracle_leakage_lock() {
     // DR gradient wrt logits for sample (z, a_sampled ~ p_old) given cheat amplitude `amp`:
     let dr_grad = |p: &[f64; K], z_idx: usize, a: usize, amp: f64| -> [f64; K] {
         if chi2(p, &p_old) > 0.015 {
-            // Out of gate: `0.25 * CE(p_old || p)` -> strictly independent of Q/z/amp!
+            // Out of gate: `0.25 * CE(p_old || p)` -> strictly independent of Q/z/amp.
             return std::array::from_fn(|j| 0.25 * (p[j] - p_old[j]));
         }
         let rho = (p[a].ln() - p_old[a].ln()).clamp(-20.0, 8.0).exp();
@@ -1079,7 +1078,7 @@ fn gate_a_5_pearson_chi2_dr_zero_oracle_leakage_lock() {
         g
     };
 
-    // 1. Exact analytical expectation difference between `amp = 0.0` and `amp = 1.0` (`±5.0` cheat!)
+    // 1. Exact analytical expectation difference between `amp = 0.0` and `amp = 1.0` (`±5.0` cheat)
     let mut max_ana_leak = 0.0f64;
     for (p, z_idx) in [(p_in, 1usize), (p_out, 1usize)] {
         let mut e0 = [0.0f64; K];
@@ -1120,7 +1119,7 @@ fn gate_a_5_pearson_chi2_dr_zero_oracle_leakage_lock() {
             }
         }
         let g_dr = dr_grad(&p_in, 1, a, 1.0);
-        // Leak vector = gradient difference induced solely by `amp=1.0` vs `amp=0.0`!
+        // Leak vector = gradient difference induced solely by `amp=1.0` vs `amp=0.0`.
         let g_dr0 = dr_grad(&p_in, 1, a, 0.0);
         let d_vec: [f64; K] = std::array::from_fn(|j| g_dr[j] - g_dr0[j]);
         let cheat_ref: [f64; K] = std::array::from_fn(|j| -p_in[j] * delta_cheat[1][j]);
@@ -1213,7 +1212,7 @@ fn gate_a_6_torch_cpp_vs_pure_cpu_and_sanma_mask_lock() {
         let mut mc = ModelConfig::tiny_smoke(ModelGeneration::V2);
         mc.num_players = p_cnt as u8;
         let mut w = JanriWeights::init(mc, if is_sanma { 6060 } else { 6061 });
-        // Randomize readout & row-4 weights so every single output channel is nonzero!
+        // Randomize readout & row-4 weights so every single output channel is nonzero.
         w.get_mut("ftt.readout.tile.weight")
             .unwrap()
             .data
@@ -1355,7 +1354,7 @@ fn gate_a_6_torch_cpp_vs_pure_cpu_and_sanma_mask_lock() {
             terminal_v5: term_v5.to_vec(),
         };
         let denoms = V2GlobalDenoms::from_single_microbatch(&train_mb);
-        let reg_alpha_test = 0.0012f32; // strictly != alpha_obs (0.003)!
+        let reg_alpha_test = 0.0012f32; // Strictly != alpha_obs (0.003)
         let mut cpu_losses = Vec::new();
         for mode in [
             V2TrainMode::JointSl,
@@ -1516,13 +1515,13 @@ fn gate_a_7_freeze_isolation_sha256_and_two_step_grad_connectivity_on_real_v2_sl
     assert_eq!(w.config.v2_arch_version, 3);
     assert_eq!(w.tensors.len(), 311);
 
-    let rules = RulesetConfig::m_league(); // tilde_kappa = 0.29471 > 0!
+    let rules = RulesetConfig::m_league(); // tilde_kappa = 0.29471 > 0
     let cond = V2RewardCond::from_rules(&rules);
     let c6 = cond.cond_in6(4);
     assert!(c6[5] > 0.2, "cond_in6[5] must be nonzero on M-League");
 
     let (d14, mut c13) = build_rich_s3_frames(rules, [0, 1, 2]);
-    // Guarantee PASS (680) is legal on frame 1!
+    // Guarantee PASS (680) is legal on frame 1.
     c13.2.set(V2Action::PASS);
     let frames = [d14, c13];
     let t_len = frames.len();
@@ -1687,7 +1686,7 @@ fn gate_a_7_freeze_isolation_sha256_and_two_step_grad_connectivity_on_real_v2_sl
     assert!(a_ct > 0.0 && a_cs > 0.0 && a_cr > 0.0, "Actor cont[16..24] zero grad!");
     assert!(out_gb_n > 0.0 && blk0_gb_n > 0.0, "Actor cond_gb zero grad at Step 1!");
 
-    // Step 2 backward: `ftt.cond.fc1.weight[:, 5]` must wake up!
+    // Step 2 backward: `ftt.cond.fc1.weight[:, 5]` Must wake up.
     eng_a.v2_zero_grad();
     let _ = eng_a.v2_accum_seq_microbatch(&mb, V2TrainMode::ActorOnly, denoms, 0.003, 1.0, 0.25);
     let ga2 = eng_a.v2_export_grads();
@@ -1729,7 +1728,7 @@ fn gate_a_8_four_ruleset_settlement_identity_and_rms_total_std_calibration() {
             let kyotaku = if g % 7 == 0 { 1u8 } else { 0u8 };
             let target_sum = 4 * rules.start_score - (kyotaku as i32) * 1000;
             let raw_scores: [i32; 4] = if g % 10 == 0 {
-                // Deliberate ties (2-way / 3-way) to test both InitialSeatOrder and SplitRankWeights!
+                // Deliberate ties (2-way / 3-way) to test both InitialSeatOrder and SplitRankWeights.
                 let base = (target_sum / 400) * 100;
                 let rem = target_sum - base * 4;
                 if g % 20 == 0 {
@@ -1738,7 +1737,7 @@ fn gate_a_8_four_ruleset_settlement_identity_and_rms_total_std_calibration() {
                     [base + 12_000 + rem, base + 12_000, base - 12_000, base - 12_000]
                 }
             } else {
-                // Zero-sum Gaussian with std = 12,000 / sqrt(3/4) => per-player std = 12,000!
+                // Zero-sum Gaussian with std = 12,000 / sqrt(3/4) => per-player std = 12,000.
                 let z: [f64; 4] = std::array::from_fn(|_| normal_approx(&mut rng));
                 let zm = z.iter().sum::<f64>() * 0.25;
                 let scale = 12_000.0 / (0.75_f64).sqrt();

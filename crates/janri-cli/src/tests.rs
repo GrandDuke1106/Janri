@@ -99,7 +99,7 @@
         );
         assert!(parse_ruleset_name("unknown-rule").is_err());
 
-        // 3. Parse every documented subcommand invocation from README.md & reproduction-guide.md!
+        // 3. Parse every documented subcommand invocation from README.md & reproduction-guide.md
         let cases: &[&[&str]] = &[
             &[
                 "janri",
@@ -416,10 +416,10 @@
 
     #[test]
     fn test_live_mjai_session_partial_info_two_step_reach_and_multi_kan_select() {
-        // Part A: Partial-information `"?"` live stream + two-step `Reach -> ReachDiscard`!
+        // Part A: Partial-information `"?"` live stream + two-step `Reach -> ReachDiscard`.
         let mut w_reach = make_tiny_test_weights(101);
         if let Some(sp) = w_reach.get_mut("policy.special_fc2.bias") {
-            sp.data[0] = 25.0; // Strongly prefer `37: Action::REACH` when legal!
+            sp.data[0] = 25.0; // Strongly prefer `37: Action::REACH` when legal.
         }
         let eng_reach = InferenceEngine::new_pure_cpu(w_reach);
 
@@ -431,7 +431,7 @@
             None,
         );
 
-        // `start_game` dynamically sets `hero_seat = 1`!
+        // `start_game` dynamically sets `hero_seat = 1`
         session
             .ingest_event(&MjaiEvent::StartGame {
                 names: vec!["Opp0".into(), "Hero1".into(), "Opp2".into(), "Opp3".into()],
@@ -475,7 +475,7 @@
             MjaiEvent::None
         );
 
-        // Opponent 0 draws `"?"` and discards `"N"` (Hero cannot claim `"N"` -> must emit `None`, NOT premature discard!).
+        // Opponent 0 draws `"?"` and discards `"N"` (Hero cannot claim `"N"` -> must emit `None`, not premature discard).
         session
             .ingest_event(&MjaiEvent::Tsumo {
                 actor: 0,
@@ -498,7 +498,7 @@
             MjaiEvent::None
         );
 
-        // Hero (seat 1) draws `"9p"` (non-winning tile; discarding `"9p"` preserves `1p/4p` tenpai!).
+        // Hero (seat 1) draws `"9p"` (non-winning tile; discarding `"9p"` preserves `1p/4p` tenpai).
         session
             .ingest_event(&MjaiEvent::Tsumo {
                 actor: 1,
@@ -512,7 +512,7 @@
             "Step 1 of Riichi must emit {{\"type\":\"reach\",\"actor\":1}}"
         );
 
-        // Server echoes `{"type":"reach","actor":1}` back to request the Reach declaration discard!
+        // Server echoes `{"type":"reach","actor":1}` back to request the Reach declaration discard.
         session
             .ingest_event(&MjaiEvent::Reach { actor: 1 })
             .unwrap();
@@ -536,7 +536,7 @@
             other => panic!("expected ReachDiscard Dahai from seat 1, got {other:?}"),
         }
 
-        // Server echoes `Dahai` + `ReachAccepted`, and Opponent 2 `"?"` Chis from Opponent 1!
+        // Server echoes `Dahai` + `ReachAccepted`, and Opponent 2 `"?"` Chis from Opponent 1.
         session.ingest_event(&step2_ev).unwrap();
         assert_eq!(
             session.decide_response(&eng_reach).unwrap(),
@@ -568,10 +568,10 @@
             MjaiEvent::None
         );
 
-        // Part B: Two-Step `Kan -> KanSelect` internal micro-state resolution (`>= 2` Ankan quads)!
+        // Part B: Two-Step `Kan -> KanSelect` internal micro-state resolution (`>= 2` Ankan quads).
         let mut w_kan = make_tiny_test_weights(202);
         if let Some(sp) = w_kan.get_mut("policy.special_fc2.bias") {
-            sp.data[5] = 30.0; // `37 + 5 = 42` (`Action::KAN`) strongly preferred!
+            sp.data[5] = 30.0; // `37 + 5 = 42` (`Action::KAN`) strongly preferred
         }
         let eng_kan = InferenceEngine::new_pure_cpu(w_kan);
 
@@ -619,8 +619,8 @@
             2
         );
 
-        // A single `decide_response` call MUST chain `SelfTurn (Action::KAN)` -> `KanSelect`
-        // and emit a single `MjaiEvent::Ankan`!
+        // A single `decide_response` call must chain `SelfTurn (Action::KAN)` -> `KanSelect`
+        // and emit a single `MjaiEvent::Ankan`
         let kan_resp = kan_session.decide_response(&eng_kan).unwrap();
         match &kan_resp {
             MjaiEvent::Ankan { actor: 0, consumed } => {
@@ -632,7 +632,7 @@
             other => panic!("expected single resolved MjaiEvent::Ankan, got {other:?}"),
         }
 
-        // Echoed `Ankan` + `Dora` MUST yield `MjaiEvent::None` until Rinshan `Tsumo` arrives!
+        // Echoed `Ankan` + `Dora` Must yield `MjaiEvent::None` until Rinshan `Tsumo` arrives.
         kan_session.ingest_event(&kan_resp).unwrap();
         assert_eq!(
             kan_session.decide_response(&eng_kan).unwrap(),
@@ -648,7 +648,7 @@
             MjaiEvent::None
         );
 
-        // Also test `mjsonp` `hello -> join` + `serve_mjai_stream` over a local TCP socket!
+        // Also test `mjsonp` `hello -> join` + `serve_mjai_stream` over a local TCP socket.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server_thread = thread::spawn(move || {
@@ -773,11 +773,11 @@
             })
             .unwrap();
 
-        // 3a. `tsumogiri` boolean auto-alignment on `"dahai"` + single-layer top-level `"request_id"` check!
+        // 3a. `tsumogiri` boolean auto-alignment on `"dahai"` + single-layer top-level `"request_id"` check
         let cand_dahai = MjaiEvent::Dahai {
             actor: 1,
             pai: "S".into(),
-            tsumogiri: false, // Local candidate says false, server's `possible_actions` requires true!
+            tsumogiri: false, // Local candidate says false, server's `possible_actions` requires true.
         };
         let allowed_dahai = vec![json!({
             "type": "dahai",
@@ -801,7 +801,7 @@
         assert!(aligned_dahai.get("action").is_none());
         assert!(aligned_dahai.get("data").is_none());
 
-        // 3b. `consumed` aka & ordering alignment on `"pon"`!
+        // 3b. `consumed` aka & ordering alignment on `"pon"`
         let cand_pon = MjaiEvent::Pon {
             actor: 1,
             target: 0,
@@ -831,7 +831,7 @@
         assert_eq!(aligned_pon["consumed"], json!(["5p", "5pr"]));
         assert_eq!(aligned_pon["request_id"], "req_pon_aka_02");
 
-        // 3c. Zero-forfeit neural fallback when primary candidate (`Cut 1m`) is absent from `possible_actions`!
+        // 3c. Zero-forfeit neural fallback when primary candidate (`Cut 1m`) is absent from `possible_actions`
         let cand_missing = MjaiEvent::Dahai {
             actor: 1,
             pai: "1m".into(),
@@ -1068,7 +1068,7 @@
                     .into(),
             ))
             .unwrap();
-            // Tied top score `[31400, 31400, 19600, 17600]`: Seat 0 gets Rank 1, Seat 1 (Hero) MUST get Rank 2!
+            // Tied top score `[31400, 31400, 19600, 17600]`: Seat 0 gets Rank 1, Seat 1 (Hero) must get Rank 2.
             ws2.send(Message::Text(
                 json!({
                     "type": "end_game",
@@ -1104,11 +1104,11 @@
         run_riichi_dev_daemon(eng, cfg).unwrap();
         server_handle.join().unwrap();
 
-        // Verify `<state_dir>/bot_e2e_77.validated` marker exists!
+        // Verify `<state_dir>/bot_e2e_77.validated` marker exists.
         let marker_file = state_dir.join("bot_e2e_77.validated");
         assert!(marker_file.is_file(), "validation marker was not written");
 
-        // Verify `matches.jsonl` record!
+        // Verify `matches.jsonl` record
         let log_content = fs::read_to_string(&matches_log).unwrap();
         let lines: Vec<&str> = log_content.lines().collect();
         assert_eq!(lines.len(), 1);
@@ -1125,7 +1125,7 @@
 
     #[test]
     fn test_review_tenhou_xml_16bit_melds_and_text_json_html_reports() {
-        // 1. Unit-test Tenhou 16-bit `<N m="..."/>` bitfield decoder across Chi, Pon, Kakan, Ankan, Daiminkan!
+        // 1. Unit-test Tenhou 16-bit `<N m="..."/>` bitfield decoder across Chi, Pon, Kakan, Ankan, Daiminkan
         // 1a) Chi by Seat 0 from Seat 3 (`from_rel = 3`): calling `5mr` (`id=16`, pos `r=1`) with `4m` (`id=13`, c0=1) and `6m` (`id=22`, c2=2):
         //     `suit=0, base_rank0=3 -> t_seq=3 -> t = 3*3 + 1 = 10`.
         let m_chi: u16 = 3 | (1 << 2) | (1 << 3) | (2 << 7) | (10 << 10);
@@ -1191,7 +1191,7 @@
         );
 
         // 2. Full Tenhou `<mjloggm>` XML game with `<INIT>`, `<T../>`, `<D../>`, `<N m="..."/>`,
-        //    `<REACH step="1|2"/>`, `<DORA/>`, and `<AGARI/>` -> gzipped `.xml.gz` -> `evaluate_game_review`!
+        //    `<REACH step="1|2"/>`, `<DORA/>`, and `<AGARI/>` -> gzipped `.xml.gz` -> `evaluate_game_review`
         //
         // Seat 0 haipai: `1m(0),2m(4),3m(8), 4p(48),5pr(52),6p(56), 7s(96),8s(100),9s(104), 2p(40),3p(44), E(108),E(109)`
         // Seat 1 haipai: `1m(1),9m(32), 1p(36),9p(68), 1s(72),9s(105), E(110),S(112),W(116),N(120),P(124),F(128),C(132)`
@@ -1204,7 +1204,7 @@
         //   and discards `2m(5)` (`<F5/>`)
         // - Seat 3 draws `5mr(16)` (`<W16/>`), discards `5mr(16)` (`<G16/>`)
         // - Seat 0 draws `C(133)` (`<T133/>`), declares Reach (`<REACH who="0" step="1"/>`), discards `C(133)` (`<D133/>`), `<REACH who="0" step="2" ten="240,250,250,250"/>`
-        // - Seat 1 draws `N(121)` (`<U121/>`), discards `1p(36)` (`<E36/>`) -> Seat 0 Rons `1p(36)` (`<AGARI .../>`)!
+        // - Seat 1 draws `N(121)` (`<U121/>`), discards `1p(36)` (`<E36/>`) -> Seat 0 Rons `1p(36)` (`<AGARI .../>`)
         let m_seat2_pon: u16 = 2 | (1 << 3) | (41 << 9);
         let sample_xml = format!(
             r#"<mjloggm ver="2.3">
@@ -1288,7 +1288,7 @@
             }
         }
 
-        // Verify all 3 report formats (`Text`, `Json`, `Html`)!
+        // Verify all 3 report formats (`Text`, `Json`, `Html`).
         let txt_out = render_review_report(&report_seat0, ReviewFormat::Text).unwrap();
         assert!(txt_out.contains("Janri Game Review Report"));
         assert!(txt_out.contains("tenhou-xml"));
@@ -1305,7 +1305,7 @@
         assert!(html_out.contains("Opponent Wait %"));
         assert!(html_out.contains("filterKyoku"));
 
-        // Also test `tenhou.net/6` / Mahjong Soul simplified `{"title":..., "log": [...]}` JSON auto-detection!
+        // Also test `tenhou.net/6` / Mahjong Soul simplified `{"title":..., "log": [...]}` JSON auto-detection.
         let majsoul_json = json!({
             "title": ["Mahjong Soul Jade Room", "2026-12-11"],
             "name": ["Soul0", "Soul1", "Soul2", "Soul3"],
@@ -1338,7 +1338,7 @@
             &ms_events,
             RulesetConfig::mahjong_soul_hanchan(),
             "mahjong-soul",
-            None, // Omitted `--seat` reviews all 4 seats!
+            None, // Omitted `--seat` reviews all 4 seats.
             &eng,
             InferenceGatingConfig::default(),
             None,
@@ -1346,7 +1346,7 @@
         .unwrap();
         assert!(ms_rep.summary.total_decisions >= 2);
 
-        // 3. End-to-end `execute_cli` subcommands (`init-weights`, `bench`, `eval-duplicate`, `review --output`)!
+        // 3. End-to-end `execute_cli` subcommands (`init-weights`, `bench`, `eval-duplicate`, `review --output`)
         let weights_path = tmp.join("smoke_v2.safetensors");
         execute_cli(
             Cli::try_parse_from([
@@ -1421,7 +1421,7 @@
         .unwrap();
         assert!(html_report_path.is_file());
 
-        // Verify `train-v2-rnad` and `soup` CLI strip `v2.oracle_critic.*` by default unless `--keep-oracle-critic` is passed!
+        // Verify `train-v2-vrpo` and `soup` CLI strip `ftt.q_oracle.*` by default unless `--keep-oracle-critic` is passed.
         let parsed_soup_default = Cli::try_parse_from([
             "janri",
             "soup",
@@ -1458,10 +1458,10 @@
         use crate::riichi_dev::decode_observation_bundle;
 
         // 1. `"hora"` (without `"pai"` on server) and `"ryukyoku"` (with custom server `"reason"`)
-        //    MUST match directly by `"type"` / `"actor"` and NEVER fall back to raw policy probs!
+        //    Must match directly by `"type"` / `"actor"` and never fall back to raw policy probs.
         let mut w_pass_biased = make_tiny_test_weights(909);
         if let Some(sp) = w_pass_biased.get_mut("policy.special_fc2.bias") {
-            sp.data[8] = 50.0; // Raw policy strongly prefers `PASS` over `HORA`, simulating a search override to `HORA`!
+            sp.data[8] = 50.0; // Raw policy strongly prefers `PASS` over `HORA`, simulating a search override to `HORA`.
         }
         let eng = InferenceEngine::new_pure_cpu(w_pass_biased);
         let session = LiveMjaiSession::new(
@@ -1521,7 +1521,7 @@
         assert_eq!(resp_ryu["type"], "ryukyoku");
         assert_eq!(resp_ryu["reason"], "nine_terminals");
 
-        // 2. Tolerant unknown extension event skipping + `riichienv` Tile136 (`16/52/88` red-five) embedded legal_actions!
+        // 2. Tolerant unknown extension event skipping + `riichienv` Tile136 (`16/52/88` red-five) embedded legal_actions
         let obs_with_ext = json!({
             "player_id": 3,
             "events": [
@@ -1544,7 +1544,7 @@
         assert_eq!(emb[1]["pai"], "5pr");
         assert_eq!(emb[2]["pai"], "5sr");
 
-        // Incomplete/unrecognized embedded `legal_actions` MUST be rejected (`None`), never treated as complete!
+        // Incomplete/unrecognized embedded `legal_actions` Must be rejected (`None`), never treated as complete.
         let obs_partial = json!({
             "player_id": 3,
             "events": [],
@@ -1560,7 +1560,7 @@
             "partially unrecognized embedded legal_actions must never be treated as complete"
         );
 
-        // 3. Verify `--bf16` keeps `--save-bf16 = false` (lossless FP32 default), `train-v2` / `train-v2-rnad` aliases parse, and `make-shards` alias parses!
+        // 3. Verify `--bf16` keeps `--save-bf16 = false` (lossless FP32 default), `train-v2` / `train-v2-rnad` aliases parse, and `make-shards` alias parses
         let parsed_vrpo = Cli::try_parse_from([
             "janri",
             "train-v2-rnad",
@@ -1642,7 +1642,7 @@
             _ => panic!("expected EvalDuplicate"),
         }
 
-        // 4. Verify `--strip-oracle-critic` conflicts with `--keep-oracle-critic`, and new `train-v1-ppo` / `soup` / search tuning flags parse!
+        // 4. Verify `--strip-oracle-critic` conflicts with `--keep-oracle-critic`, and new `train-v1-ppo` / `soup` / search tuning flags parse
         assert!(
             Cli::try_parse_from([
                 "janri",
@@ -1807,7 +1807,7 @@
         assert_eq!(m1.lines.len(), 2);
         assert!(m1.next_offset > 0);
 
-        // 4. Simulate a concurrent mid-flush partial line (no trailing `\n` yet) — MUST NOT be returned!
+        // 4. Simulate a concurrent mid-flush partial line (no trailing `\n` yet) — must not be returned
         {
             let mut f = fs::OpenOptions::new()
                 .append(true)
@@ -1824,7 +1824,7 @@
         assert!(m_partial.lines.is_empty());
         assert_eq!(m_partial.next_offset, m1.next_offset);
 
-        // Complete the trailing line and verify exact incremental pickup!
+        // Complete the trailing line and verify exact incremental pickup.
         {
             let mut f = fs::OpenOptions::new()
                 .append(true)
@@ -1894,12 +1894,12 @@
             .unwrap();
 
         // 1) `LiveMjaiSession` (`janri bot`) driving a `ModelGeneration::V2` (`684`-action FTT + `RingHistory`) engine:
-        //    Verify atomic V2 `Riichi*` (`families 4..=7`) -> two-step `mjai` `Reach` + echoed `Reach` -> cached `Dahai`!
+        //    Verify atomic V2 `Riichi*` (`families 4..=7`) -> two-step `mjai` `Reach` + echoed `Reach` -> cached `Dahai`.
         let mut w_v2_reach = make_tiny_v2_ftt_weights(88).strip_oracle_critic();
         let tb = w_v2_reach
             .get_mut("ftt.readout.tile.bias")
             .expect("ftt.readout.tile.bias exists");
-        // Bias families 4..=7 (`RiichiTedashi..RiichiTsumogiriRed`) high so V2 selects atomic Riichi when legal!
+        // Bias families 4..=7 (`RiichiTedashi..RiichiTsumogiriRed`) high so V2 selects atomic Riichi when legal.
         for slot in &mut tb.data[4..=7] {
             *slot = 25.0;
         }
@@ -1973,7 +1973,7 @@
             other => panic!("expected cached V2 atomic Riichi Dahai('9p'), got {other:?}"),
         }
 
-        // 2) `riichi.dev` zero-forfeit fallback on `ModelGeneration::V2` (`V2RingHistory::probe` custom mask)!
+        // 2) `riichi.dev` zero-forfeit fallback on `ModelGeneration::V2` (`V2RingHistory::probe` custom mask)
         let allowed_subset = vec![
             json!({"type": "dahai", "actor": 1, "pai": "E", "tsumogiri": false}),
             json!({"type": "dahai", "actor": 1, "pai": "2p", "tsumogiri": false}),
@@ -1995,7 +1995,7 @@
         assert_eq!(fb["request_id"], "req_v2_fb");
         assert!(fb["pai"] == "E" || fb["pai"] == "2p");
 
-        // 3) Cross-generation `eval-duplicate` CLI (`V2` challenger vs `V1` anchor)!
+        // 3) Cross-generation `eval-duplicate` CLI (`V2` challenger vs `V1` anchor)
         let dup_out = tmp.join("crossgen_dup.json");
         execute_cli(
             Cli::try_parse_from([
@@ -2055,7 +2055,7 @@
 
         let tmp = unique_cli_test_dir("sanma_v2_cli_e2e");
 
-        // 2) `init-weights --generation v1 --sanma` MUST fail (V1 is 4P-only); V2 4P & V2 3P succeed!
+        // 2) `init-weights --generation v1 --sanma` Must fail (V1 is 4P-only); V2 4P & V2 3P succeed
         let bad_v1_sanma = execute_cli(
             Cli::try_parse_from([
                 "janri",
@@ -2112,7 +2112,7 @@
         .unwrap();
         let mut w_sanma_kita = JanriWeights::load_safetensors(&sanma_init_v2).unwrap();
         assert_eq!(w_sanma_kita.config.num_players, 3);
-        // Bias global slot 2 (`682: KITA`) strongly positive to verify live bot `{"type":"kita"}` emission!
+        // Bias global slot 2 (`682: KITA`) strongly positive to verify live bot `{"type":"kita"}` emission.
         w_sanma_kita
             .get_mut("ftt.readout.global.bias")
             .expect("ftt.readout.global.bias")
@@ -2121,7 +2121,7 @@
             .save_safetensors(&sanma_init_v2, SafetensorsDtype::F32, true)
             .unwrap();
 
-        // 3) Live 3-player Sanma `mjai` bot session (`"nuki"` ingestion + `"kita"` emission + `riichi.dev` alignment)!
+        // 3) Live 3-player Sanma `mjai` bot session (`"nuki"` ingestion + `"kita"` emission + `riichi.dev` alignment)
         let eng_sanma = InferenceEngine::load_safetensors(&sanma_init_v2, false, false).unwrap();
         let mut sanma_sess = LiveMjaiSession::new(
             1,
@@ -2164,7 +2164,7 @@
         assert_eq!(kita_json["actor"], 1);
         assert_eq!(kita_json["pai"], "N");
 
-        // Verify `riichi.dev` zero-forfeit alignment between `"kita"` and server `"nuki"` + `V2RingHistory::probe` fallback!
+        // Verify `riichi.dev` zero-forfeit alignment between `"kita"` and server `"nuki"` + `V2RingHistory::probe` fallback.
         let allowed_nuki = vec![
             json!({"type": "nuki", "actor": 1}),
             json!({"type": "dahai", "actor": 1, "pai": "N", "tsumogiri": true}),
@@ -2203,7 +2203,7 @@
         assert_eq!(fb_kita["type"], "kita");
         assert_eq!(fb_kita["request_id"], "req_sanma_fb");
 
-        // 4) Full CLI `train-v2-vrpo --sanma --init-weights <4p_v2>` -> auto-detected `eval-duplicate` -> `soup` -> `review` -> `bench`!
+        // 4) Full CLI `train-v2-vrpo --sanma --init-weights <4p_v2>` -> auto-detected `eval-duplicate` -> `soup` -> `review` -> `bench`
         let ckpt_dir = tmp.join("vrpo_sanma_ckpt");
         let vrpo_3p_out = tmp.join("vrpo_sanma_out.safetensors");
         execute_cli(
@@ -2246,7 +2246,7 @@
             3
         );
 
-        // Evaluating a 3P Challenger on an explicit 4P `--ruleset` MUST be rejected!
+        // Evaluating a 3P Challenger on an explicit 4P `--ruleset` Must be rejected.
         assert!(
             execute_cli(
                 Cli::try_parse_from([
@@ -2266,7 +2266,7 @@
             .is_err()
         );
 
-        // Omitting `--ruleset` and `--sanma` auto-detects 3-seat cyclic duplicate (`1 seed * 3 seats = 3 games`)!
+        // Omitting `--ruleset` and `--sanma` auto-detects 3-seat cyclic duplicate (`1 seed * 3 seats = 3 games`).
         let dup_json = tmp.join("sanma_dup.json");
         let dup_md = tmp.join("sanma_dup.md");
         execute_cli(
@@ -2292,7 +2292,7 @@
         let dup_md_text = fs::read_to_string(&dup_md).unwrap();
         assert!(dup_md_text.contains("三顺位分布") && dup_md_text.contains("x2"));
 
-        // `soup` auto-detects 3P Sanma from `ckpt_dir` tail checkpoints without `--sanma`!
+        // `soup` auto-detects 3P Sanma from `ckpt_dir` tail checkpoints without `--sanma`
         let soup_3p = tmp.join("soup_sanma.safetensors");
         execute_cli(
             Cli::try_parse_from([
@@ -2316,7 +2316,7 @@
             3
         );
 
-        // `review` auto-detects 3P Sanma `.mjson` with `"kita"` + `--search-worlds 2`!
+        // `review` auto-detects 3P Sanma `.mjson` with `"kita"` + `--search-worlds 2`
         let sanma_mjson = tmp.join("sample_sanma_review.mjson");
         let sample_sanma_lines = [
             r#"{"type":"start_game","names":["Alice","Bob","Carol"]}"#,
@@ -2354,7 +2354,7 @@
         let html_str = fs::read_to_string(&review_html).unwrap();
         assert!(html_str.contains("Kita(N)"));
 
-        // `bench --weights <soup_3p>` auto-detects 3P Sanma!
+        // `bench --weights <soup_3p>` auto-detects 3P Sanma
         execute_cli(
             Cli::try_parse_from([
                 "janri",
@@ -2371,13 +2371,13 @@
         .unwrap();
 
         // 1. Tenhou 3-player Sanma XML (`<GO type="185"/>`) with `who=0` Pon from Kamicha `seat 2` (`from_rel = 3`)
-        //    AND `who=2` Pon from Shimocha `seat 0` (`from_rel = 1`) + Kita (`bit 5 = 1`): must never produce `target = 3`!
+        //    AND `who=2` Pon from Shimocha `seat 0` (`from_rel = 1`) + Kita (`bit 5 = 1`): must never produce `target = 3`.
         let make_pon_m = |tile34: u16, called_pos: u16, unused_copy: u16, from_rel: u16| -> u16 {
             ((tile34 * 3 + called_pos) << 9) | (unused_copy << 5) | (1 << 3) | (from_rel & 3)
         };
         let m_kita_120: u16 = (120u16 << 8) | (1 << 5); // Tile136(120) = 4z (`N`)
-        let m_pon_0_from_2 = make_pon_m(27, 0, 3, 3); // East (`27`), who=0 calling from Kamicha (`from_rel=3` -> seat 2!)
-        let m_pon_2_from_0 = make_pon_m(28, 0, 3, 1); // South (`28`), who=2 calling from Shimocha (`from_rel=1` -> seat 0!)
+        let m_pon_0_from_2 = make_pon_m(27, 0, 3, 3); // East (`27`), who=0 calling from Kamicha (`from_rel=3` -> seat 2)
+        let m_pon_2_from_0 = make_pon_m(28, 0, 3, 1); // South (`28`), who=2 calling from Shimocha (`from_rel=1` -> seat 0)
         let sanma_xml = format!(
             concat!(
                 r#"<mjloggm ver="2.3"><GO type="185"/><UN n0="A" n1="B" n2="C" n3=""/>"#,
@@ -2417,7 +2417,7 @@
         .unwrap();
 
         // 2. 3-player Sanma `tenhou.net/6` JSON (`14`-element round array with `"n44"` Kita + cross-seat Pon)
-        //    AND 3-player Majsoul `RecordNewRound` JSON (`3` accounts -> 3-player `StartGame`)!
+        //    AND 3-player Majsoul `RecordNewRound` JSON (`3` accounts -> 3-player `StartGame`).
         let sanma_net6 = serde_json::json!({
             "name": ["Alice", "Bob", "Carol"],
             "log": [[
@@ -2501,8 +2501,8 @@
         ));
 
         // 3. Omniscient `LiveMjaiSession` V2 frame timing: Seat 0 in Riichi (`is_ippatsu = true`),
-        //    Seat 1 declares un-robbed `Kita` -> Seat 0's captured `Claim/NOOP` frame MUST preserve `is_ippatsu == 1`,
-        //    and `is_ippatsu` clears to `false` immediately after `ingest_event` resolves!
+        //    Seat 1 declares un-robbed `Kita` -> Seat 0's captured `Claim/NOOP` frame must preserve `is_ippatsu == 1`,
+        //    and `is_ippatsu` clears to `false` immediately after `ingest_event` resolves
         let mut omni_sess = LiveMjaiSession::new(
             0,
             RulesetConfig::tenhou_sanma_hanchan(),
@@ -2529,18 +2529,18 @@
         let captured = omni_sess.debug_v2_pending_frames();
         let (last_obs, last_mask) = captured.last().unwrap();
         assert_eq!(*last_mask, janri_core::V2LegalMask::NOOP_ONLY);
-        // Seat 0 (`entity 34`), slot 6 (`is_ippatsu`) must be `1` during the Kita claim frame!
+        // Seat 0 (`entity 34`), slot 6 (`is_ippatsu`) must be `1` during the Kita claim frame.
         assert_eq!(last_obs.cells[34][6], janri_obs::V2_SEAT_OFFSETS[6] + 1);
-        // And after `ingest_event` resolved the unclaimable Kita, `is_ippatsu` is cleared immediately!
+        // And after `ingest_event` resolved the unclaimable Kita, `is_ippatsu` is cleared immediately.
         assert!(!omni_sess.kyoku.as_ref().unwrap().players[0].is_ippatsu);
 
         // 4. `select_v2_greedy_with_gating` All-Last `--minogashi-gate`:
-        //    - Last-place Dealer (`oya == hero_seat`) winning a cheap Ron triggers Renchan -> MUST NOT suppress Ron!
-        //    - Last-place Non-Dealer winning a cheap Ron that terminates game in 3rd -> MUST suppress Ron to `PASS`!
+        //    - Last-place Dealer (`oya == hero_seat`) winning a cheap Ron triggers Renchan -> must not suppress Ron
+        //    - Last-place Non-Dealer winning a cheap Ron that terminates game in 3rd -> must suppress Ron to `PASS`
         let build_south3_claim_ks =
             |oya: u8, scores: [i32; 4], hero: u8| -> janri_core::KyokuState {
                 let mut pls: [janri_core::PlayerState; 4] = Default::default();
-                // Hero holds `234p 567p 234s 67s 11z` (Tanyao if `67s` wins on `5s`, wait: `11z` blocks Tanyao! Use `22s` pair -> Tanyao 1-han 30-fu = 1000/1500!)
+                // Hero holds `234p 567p 234s 67s 11z` (Tanyao if `67s` wins on `5s`, wait: `11z` blocks Tanyao. Use `22s` pair -> Tanyao 1-han 30-fu = 1000/1500)
                 pls[hero as usize].hand =
                     janri_shanten::HandCounts::from_tenhou_str("234567p2223467s").unwrap();
                 for (s, pl) in pls.iter_mut().enumerate().take(3) {
@@ -2566,7 +2566,7 @@
                     .add(janri_shanten::Tile34(22), false);
                 ks.execute_discard_without_auto_resolve(
                     discarder,
-                    janri_shanten::Tile34(22), // 5s (ordinary) -> 1-han Tanyao 1000/1500 pts!
+                    janri_shanten::Tile34(22), // 5s (ordinary) -> 1-han Tanyao 1000/1500 pts
                     false,
                     false,
                     Some(false),
@@ -2595,7 +2595,7 @@
             deal_in_risk_penalty: 0.0,
             enable_all_last_minogashi_gate: true,
         };
-        // Case A: Hero is `seat 2` = `oya` (last-place dealer with `20,000` vs `45,000 / 40,000`) -> Renchan, keep Ron!
+        // Case A: Hero is `seat 2` = `oya` (last-place dealer with `20,000` vs `45,000 / 40,000`) -> Renchan, keep Ron.
         let ks_dealer_last = build_south3_claim_ks(2, [45_000, 40_000, 20_000, 0], 2);
         let mask_dl = ks_dealer_last.legal_v2_actions(2);
         assert!(mask_dl.contains(ron_5s) && mask_dl.contains(janri_core::V2Action::PASS));
@@ -2609,7 +2609,7 @@
             ),
             ron_5s
         );
-        // Case B: Hero is `seat 1` != `oya` (`oya = 2`), scores `[45_000, 20_000, 40_000, 0]` (game terminates & locks 3rd!) -> PASS!
+        // Case B: Hero is `seat 1` != `oya` (`oya = 2`), scores `[45_000, 20_000, 40_000, 0]` (game terminates & locks 3rd) -> PASS.
         let ks_nondealer_lock3 = build_south3_claim_ks(2, [45_000, 20_000, 40_000, 0], 1);
         let mask_nd = ks_nondealer_lock3.legal_v2_actions(1);
         assert!(mask_nd.contains(ron_5s) && mask_nd.contains(janri_core::V2Action::PASS));
@@ -2623,7 +2623,7 @@
             ),
             janri_core::V2Action::PASS
         );
-        // Case C: Hero is `seat 1` != `oya` (`oya = 2`), scores `[36_000, 33_000, 36_000, 0]` (`max < 40,000` -> enters West-1!) -> keep Ron!
+        // Case C: Hero is `seat 1` != `oya` (`oya = 2`), scores `[36_000, 33_000, 36_000, 0]` (`max < 40,000` -> enters West-1) -> keep Ron.
         let ks_west_ext = build_south3_claim_ks(2, [36_000, 33_000, 36_000, 0], 1);
         let mask_we = ks_west_ext.legal_v2_actions(1);
         assert_eq!(
@@ -2648,7 +2648,7 @@
         //    - Seat 1 (hidden hand `"?"`) declares `Reach` -> `Dahai` -> `ReachAccepted` (`is_ippatsu == true`).
         //    - Seat 2 (hidden hand `"?"`) declares red-five `Ankan` (`["5mr", "5m", "5m", "5m"]`).
         //    - Verify the `V2EntityObs` frame captured for `hero_seat = 0` preserves Seat 1's `is_ippatsu == 1`,
-        //      pre-resolution `total_kans == 0`, AND Seat 2's red-five `Ankan` identically to `V2TableStepper`!
+        //      pre-resolution `total_kans == 0`, AND Seat 2's red-five `Ankan` identically to `V2TableStepper`
         let mut session = bot::LiveMjaiSession::new(
             0,
             RulesetConfig::tenhou_hanchan(),
@@ -2674,7 +2674,7 @@
         let frames = session.debug_v2_pending_frames();
         let (ankan_obs, ankan_mask) = frames.last().expect("Ankan must emit a V2 frame for hero");
         assert_eq!(*ankan_mask, janri_core::V2LegalMask::NOOP_ONLY);
-        // Entity `35` (`rel = 1` = Seat 1), slot `6` (`is_ippatsu`) MUST be `1` (`V2_SEAT_OFFSETS[6] + 1`)!
+        // Entity `35` (`rel = 1` = Seat 1), slot `6` (`is_ippatsu`) must be `1` (`V2_SEAT_OFFSETS[6] + 1`).
         assert_eq!(ankan_obs.cells[35][6], janri_obs::V2_SEAT_OFFSETS[6] + 1);
         let mut ref_ks = session.kyoku.as_ref().unwrap().clone();
         assert!(
@@ -2699,7 +2699,7 @@
         assert_eq!(ankan_obs.cells, ref_obs.cells);
         assert_eq!(ankan_obs.cont, ref_obs.cont);
 
-        // Once `Dora` arrives, the un-robbed Ankan resolves (`is_ippatsu` clears and `total_kans` becomes `1`)!
+        // Once `Dora` arrives, the un-robbed Ankan resolves (`is_ippatsu` clears and `total_kans` becomes `1`).
         let dora_ev: MjaiEvent =
             serde_json::from_str(r#"{"type":"dora","dora_marker":"2z"}"#).unwrap();
         session.ingest_event(&dora_ev).unwrap();
@@ -2757,8 +2757,8 @@
         }
 
         // 3. Anti-spoiler `janri review --search` hard invariant (even when checkpoint has `has_oracle_critic = true`!):
-        //    Two `.mjson` logs identical in ALL public events and Hero (`seat = 0`) draws/discards,
-        //    differing ONLY in opponents' hidden `tehais`, MUST produce 0-ULP identical review decisions!
+        //    Two `.mjson` logs identical in all public events and Hero (`seat = 0`) draws/discards,
+        //    differing only in opponents' hidden `tehais`, must produce 0-ULP identical review decisions
         let mut cfg4_ora = ModelConfig::tiny_smoke(ModelGeneration::V2);
         cfg4_ora.num_players = 4;
         cfg4_ora.has_oracle_critic = true;
@@ -2870,7 +2870,7 @@
         use serde_json::json;
 
         // 1. `[HIGH-07]` Dangerous legacy CLI aliases `--kyoku-bootstrap-mix` & `--critic-replay-kyokus`
-        //    MUST be rejected, while documented production `train-v2-sl` & `train-v2-vrpo` commands parse cleanly!
+        //    Must be rejected, while documented production `train-v2-sl` & `train-v2-vrpo` commands parse cleanly.
         assert!(
             Cli::try_parse_from([
                 "janri",
@@ -3023,9 +3023,9 @@
             "Post-Kan cumulative Majsoul doras=['1z','2z'] across 3 RecordDealTile events MUST emit 'S' (2z) ONCE!"
         );
 
-        // `[NEW-LOW-03]` `--omniscient-oracle` exists ONLY on `janri review` (rejected on `bot` / `riichi-dev`),
+        // `[NEW-LOW-03]` `--omniscient-oracle` exists only on `janri review` (rejected on `bot` / `riichi-dev`),
         // and raw `liqi.proto` Majsoul JSON omitting `RecordDealTile.doras` still emits `Ankan` (`RecordAnGangAddGang.doras`)
-        // and delayed `Daiminkan` (`RecordDiscardTile.doras`) Kan-dora indicators accurately!
+        // and delayed `Daiminkan` (`RecordDiscardTile.doras`) Kan-dora indicators accurately
         assert!(Cli::try_parse_from(["janri", "bot", "--omniscient-oracle"]).is_err());
         assert!(Cli::try_parse_from(["janri", "riichi-dev", "--omniscient-oracle"]).is_err());
         assert!(
@@ -3112,7 +3112,7 @@
         );
 
         // 3. `[HIGH-08.2]` Single-pass `evaluate_game_review` (`search_cfg = None`) on an unstripped
-        //    `has_oracle_critic = true` V2 model MUST be 100% blind by default (0-ULP invariant to opponents' hidden hands)!
+        //    `has_oracle_critic = true` V2 model must be 100% blind by default (0-ULP invariant to opponents' hidden hands)
         let mut cfg4_ora = ModelConfig::tiny_smoke(ModelGeneration::V2);
         cfg4_ora.num_players = 4;
         cfg4_ora.has_oracle_critic = true;
@@ -3175,7 +3175,7 @@
 
         // 4. `[MED-06]` `riichi.dev` `"reach"` action mapping includes red-five Riichi families (5 & 7),
         //    `evaluate_v2_custom_mask` reuses `v2_last_output` without re-probing `v2_ring`, and
-        //    fallback away from `"reach"` clears `v2_pending_riichi_dahai`!
+        //    fallback away from `"reach"` clears `v2_pending_riichi_dahai`
         let reach_acts = riichi_dev::mjai_value_to_v2_actions(&json!({"type": "reach"}), None, 0);
         assert!(reach_acts.contains(&V2Action::from_tile_family(
             Tile34(4),
@@ -3203,7 +3203,7 @@
         }
         let _ = sess.decide_response(&eng4_ora).unwrap();
         // Force a simulated pending Riichi discard, then trigger `build_riichi_dev_response_json_value`
-        // fallback where `possible_actions` only permits `"dahai"` (no `"reach"`):
+        // fallback where `possible_actions` Only permits `"dahai"` (no `"reach"`):
         let ring_steps_before = sess.debug_v2_ring_steps();
         *sess.v2_pending_riichi_dahai.borrow_mut() = Some(MjaiEvent::Dahai {
             actor: 0,

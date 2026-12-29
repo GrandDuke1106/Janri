@@ -544,8 +544,8 @@ void janri_torch_v2_zero_grad(void* handle) {
     JANRI_FFI_CATCH_VOID("janri_torch_v2_zero_grad")
 }
 
-// Whole-kyoku sequence forward + loss + 4-mode (`JointSl / ActorOnly / CriticWithPubAux / CriticOnlyNoAux`)
-// Reverse-Mode Per-Block Gradient Checkpointing backward accumulation with decoupled `b_tbl` and global denominators!
+// Whole-kyoku sequence forward, loss, and 4-mode (`JointSl / ActorOnly / CriticWithPubAux / CriticOnlyNoAux`)
+// per-block gradient-checkpointed backward accumulation with decoupled `b_tbl` and global denominators.
 void janri_torch_v2_accum_seq_microbatch(
     void* handle,
     int64_t B,
@@ -627,7 +627,7 @@ void janri_torch_v2_accum_seq_microbatch(
     torch::Tensor clip_frac = zero_f32;
     torch::Tensor top1_acc = zero_f32;
 
-    // Decoupled Scoreboard `TableValueHead` — full autograd through `ftt.critic_cond.fc1.weight` (NO NoGradGuard!)
+    // Decoupled scoreboard `TableValueHead` with autograd through `ftt.critic_cond.fc1.weight`.
     if (train_critic && has_tbl) {
         auto t_tbl = torch::from_blob(const_cast<float*>(table_obs_f32_nullable), {b_tbl, 48}, torch::kFloat32).to(dev);
         auto t_tbl_c6 = torch::from_blob(const_cast<float*>(table_cond6_f32_nullable), {b_tbl, kV2CondInDim}, torch::kFloat32).to(dev);
@@ -679,7 +679,7 @@ void janri_torch_v2_accum_seq_microbatch(
         if (run_actor_fwd) {
             torch::Tensor cur;
             if (!train_actor) {
-                // `CriticWithPubAux` (`train_mode == 2`): run Actor 6-layer backbone strictly under `NoGradGuard`!
+                // `CriticWithPubAux` (`train_mode == 2`): run Actor backbone under `NoGradGuard`.
                 torch::NoGradGuard ng;
                 e_cond_0 = eng->ftt_compute_e_cond(t_c6);
                 cur = eng->ftt_embed_frames(t_cells, t_cont, t_alpha).view({B, T, kV2Entities, D});
@@ -714,7 +714,7 @@ void janri_torch_v2_accum_seq_microbatch(
             auto e_cond_bt = e_cond_top.unsqueeze(1).expand({B, T, eng->cond_dim}).reshape({BT, eng->cond_dim});
             torch::Tensor critic_ec_bt;
             if (train_pub_aux) {
-                // Always compute `critic_e_cond` OUTSIDE any `NoGradGuard` with full autograd!
+                // Compute `critic_e_cond` outside any `NoGradGuard` so it receives gradients.
                 auto critic_ec_0 = eng->ftt_compute_critic_e_cond(t_c6);
                 critic_ec_bt = critic_ec_0.unsqueeze(1).expand({B, T, eng->cond_dim}).reshape({BT, eng->cond_dim});
             }
@@ -725,7 +725,7 @@ void janri_torch_v2_accum_seq_microbatch(
             pol_entropy = (ent_per_frame * t_active).sum() / w_act_den;
 
             if (train_mode == 1) {
-                // §5.2 Pearson chi^2 Public Trust-Region All-Action Doubly-Robust QRE-PG!
+                // Pearson chi^2 public trust-region all-action doubly-robust QRE-PG.
                 TORCH_CHECK(
                     old_probs_nullable != nullptr
                         && old_log_probs_nullable != nullptr
@@ -742,7 +742,7 @@ void janri_torch_v2_accum_seq_microbatch(
 
                 auto diff_p = torch::where(t_mask, ro.probs32 - t_old_p, torch::zeros_like(ro.probs32));
                 auto denom_p = t_old_p.clamp_min(1e-8f);
-                auto chi2_vec = (diff_p.pow(2) / denom_p).sum(-1); // 100% public obs o_t only!
+                auto chi2_vec = (diff_p.pow(2) / denom_p).sum(-1); // 100% public obs o_t only
                 auto g_tr_bool = (chi2_vec <= 0.015f);
                 auto g_tr = g_tr_bool.to(torch::kFloat32);
 
@@ -778,7 +778,7 @@ void janri_torch_v2_accum_seq_microbatch(
             }
 
             if (train_pub_aux && t_g20.defined()) {
-                // Hero rank [0..P] + ALL active seats [0..P] centered score col [4] (full t_valid == 1.0!)
+                // Hero rank [0..P] + all active seats [0..P] centered score col [4] (full t_valid == 1.0)
                 auto err_rank0 = ro.pub_v_dp32.slice(-1, 0, P) - t_g20.select(1, 0).slice(-1, 0, P);
                 auto err_score_all = ro.pub_s_centered4.slice(-1, 0, P) - t_g20.slice(1, 0, P).select(2, 4);
                 auto pv_frame = 0.5f * (err_rank0.pow(2).sum(-1) + (0.25f / static_cast<float>(P)) * err_score_all.pow(2).sum(-1));
@@ -817,7 +817,7 @@ void janri_torch_v2_accum_seq_microbatch(
             }
         }
 
-        // Independent 6-layer Whole-Table `Q_oracle` Forward + Per-Block Checkpointing + Unified w_score=0.25 L2!
+        // Independent 6-layer Whole-Table `Q_oracle` Forward + Per-Block Checkpointing + Unified w_score=0.25 L2.
         if (train_critic
             && eng->has_oracle_critic
             && ora_sp_nullable != nullptr

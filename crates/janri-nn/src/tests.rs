@@ -176,7 +176,7 @@ fn test_v1_param_count_and_real_v1_ppo_checkpoint_compat() {
         "kan_select_head must route 0..=33 independently when at_kan_select == true"
     );
 
-    // Verify real `models/janri_v1_ppo.safetensors` & `models/janri_v1_offline.safetensors` load cleanly!
+    // Verify real `models/janri_v1_ppo.safetensors` & `models/janri_v1_offline.safetensors` load cleanly.
     for rel in [
         "../../models/janri_v1_ppo.safetensors",
         "../../models/janri_v1_offline.safetensors",
@@ -670,8 +670,8 @@ fn test_v2_ftt_param_count_muon_partition_and_safetensors_strip() {
         "unexpected production V3 FTT + 6-layer OD=512 Q_oracle param count: {total_p}"
     );
 
-    // Verify strict `Muon` vs `AdamW` parameter partition!
-    // Stripped deployment checkpoint retains exact `198` tensors and `48,167,795` parameters!
+    // Verify strict `Muon` vs `AdamW` parameter partition.
+    // Stripped deployment checkpoint retains exact `198` tensors and `48,167,795` parameters.
     let stripped_v2 = full_v2.strip_oracle_critic();
     assert_eq!(stripped_v2.tensors.len(), 198);
     assert_eq!(
@@ -715,7 +715,7 @@ fn test_v2_ftt_param_count_muon_partition_and_safetensors_strip() {
                 }
             }
         } else {
-            // Embeddings, 1D norms/biases, conditioning/stems, and ALL readout/value/aux heads MUST be in AdamW!
+            // Embeddings, 1D norms/biases, conditioning/stems, and all readout/value/aux heads must be in AdamW.
             if pt.name.starts_with("ftt.embed.")
                 || pt.name.starts_with("ftt.readout.")
                 || pt.name.starts_with("ftt.q_oracle.embed.")
@@ -734,7 +734,7 @@ fn test_v2_ftt_param_count_muon_partition_and_safetensors_strip() {
     assert_eq!(critic_muon_count, 6 * 6);
     assert_eq!(qkv_chunk_count, 6 * 3 + 6 * 2);
 
-    // Verify `.safetensors` F32 & BF16 save/load + `strip_oracle_critic` (`ftt.q_oracle.*` stripped!)
+    // Verify `.safetensors` F32 & BF16 save/load + `strip_oracle_critic` (`ftt.q_oracle.*` stripped)
     let tiny_v2 = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 777);
     assert_eq!(tiny_v2.config.v2_arch_version, 3);
     assert!(tiny_v2.config.has_oracle_critic);
@@ -763,7 +763,7 @@ fn test_v2_ftt_param_count_muon_partition_and_safetensors_strip() {
     assert_eq!(reloaded_deploy.tensors.len(), tiny_v2.tensors.len());
 
     // Gate 1: Hard-reject legacy V2 `.safetensors` (`v2_arch_version == 0`), INCLUDING 198-tensor
-    // stripped deployment weights that share identical Actor tensor shapes!
+    // stripped deployment weights that share identical Actor tensor shapes
     {
         let mut legacy_full = tiny_v2.clone();
         legacy_full.config.v2_arch_version = 0;
@@ -838,7 +838,7 @@ fn test_gate2_v2_ftt_s3_hard_equivariance_multi_step_ring_and_anti_spoiler() {
     };
 
     // Construct a 4-frame multi-step kyoku sequence with negative scores, flush discards,
-    // opponent history profiles, red-five claim decision, and non-default `alpha` + `RankWeights`!
+    // opponent history profiles, red-five claim decision, and non-default `alpha` + `RankWeights`
     let mut base_ks = KyokuState::new_from_stream(
         RulesetConfig::riichi_dev_openskill(),
         1, // South wind
@@ -870,7 +870,7 @@ fn test_gate2_v2_ftt_s3_hard_equivariance_multi_step_ring_and_anti_spoiler() {
     base_ks.phase = DecisionPhase::SelfTurn { actor: 0 };
     seq_states.push(base_ks.clone());
 
-    // Frame 1: opponent 1 discards non-Manzu tiles (creating an S_3-equivariant Manzu flush cue!)
+    // Frame 1: opponent 1 discards non-Manzu tiles (creating an S_3-equivariant Manzu flush cue)
     let mut ks1 = base_ks.clone();
     ks1.players[0].hand.remove(Tile34(29), false); // seat 0 discarded 3z
     ks1.players[0].last_drawn = None;
@@ -896,7 +896,7 @@ fn test_gate2_v2_ftt_s3_hard_equivariance_multi_step_ring_and_anti_spoiler() {
     };
     seq_states.push(ks1.clone());
 
-    // Frame 2: Kamicha (seat 3) discards red 5m (`Tile34(4)`), giving seat 0 rich Chi/Pass/Noop options!
+    // Frame 2: Kamicha (seat 3) discards red 5m (`Tile34(4)`), giving seat 0 rich Chi/Pass/Noop options.
     let mut ks2 = ks1.clone();
     ks2.players[3].discards.push(DiscardRecord {
         tile: Tile34(4),
@@ -939,7 +939,7 @@ fn test_gate2_v2_ftt_s3_hard_equivariance_multi_step_ring_and_anti_spoiler() {
         let out = engine.v2_forward_with_ring(&mut ring_ref, &obs, Some(&ora), mask, rw, true);
 
         // Gate 2 invariant check on every step:
-        // 1) `sum(v_dp[0..4]) == 0` & `[4_rel, 4_rank]` doubly-zero-sum + `col 4` seat-mean zero-sum!
+        // 1) `sum(v_dp[0..4]) == 0` & `[4_rel, 4_rank]` doubly-zero-sum + `col 4` seat-mean zero-sum
         assert!(out.v_dp[0..4].iter().sum::<f32>().abs() < 1e-5);
         let oq = out.oracle_q.as_ref().unwrap();
         for rel in 0..4 {
@@ -959,7 +959,7 @@ fn test_gate2_v2_ftt_s3_hard_equivariance_multi_step_ring_and_anti_spoiler() {
                 assert!(col_sum.abs() < 1e-5);
             }
         }
-        // 2) Exact uniform-legal-mean Dueling centering: `mean_{a in legal} Q(s, a)[rel][c] == V_base(s)[rel][c]`!
+        // 2) Exact uniform-legal-mean Dueling centering: `mean_{a in legal} Q(s, a)[rel][c] == V_base(s)[rel][c]`
         let legal_cnt = mask.count().max(1) as f32;
         for rel in 0..4 {
             for r in 0..5 {
@@ -992,7 +992,7 @@ fn test_gate2_v2_ftt_s3_hard_equivariance_multi_step_ring_and_anti_spoiler() {
 
     // Anti-wall-spoiler check: two `KyokuState`s with identical 4-seat hands/discards/dora
     // but completely different hidden `Wall`s (live draws, dead wall, unseen ura indicators)
-    // MUST produce 100% bit-identical `V2OracleObs` and `Q_oracle`!
+    // Must produce 100% bit-identical `V2OracleObs` and `Q_oracle`.
     {
         let mut ks_wall_a = KyokuState::new_with_wall(
             RulesetConfig::riichi_dev_openskill(),
@@ -1027,7 +1027,7 @@ fn test_gate2_v2_ftt_s3_hard_equivariance_multi_step_ring_and_anti_spoiler() {
 
     let tbl_ref = engine.forward_table_values(&[table_obs_of(&ks3, 0)], &[rw])[0];
 
-    // Test ALL 6 permutations `\sigma \in S_3`!
+    // Test all 6 permutations `\sigma \in S_3`.
     let all_s3_perms: [[usize; 3]; 6] = [
         [0, 1, 2],
         [0, 2, 1],
@@ -1048,7 +1048,7 @@ fn test_gate2_v2_ftt_s3_hard_equivariance_multi_step_ring_and_anti_spoiler() {
             );
             let obs_p = V2EntityObs::encode(&ks_p, 0, rw, alpha, false);
             let ora_p = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks_p, 0));
-            // Encoding-level exact S_3 equivariance check!
+            // Encoding-level exact S_3 equivariance check.
             assert_eq!(
                 ora_p,
                 permute_v2_oracle_obs_s3(&ref_oras[step_idx], perm),
@@ -1121,7 +1121,7 @@ fn test_gate2_v2_ftt_s3_hard_equivariance_multi_step_ring_and_anti_spoiler() {
             }
         }
 
-        // Also verify S_3 equivariance on step 3 via `V2RingHistory::probe` AND `TableValueHead`!
+        // Also verify S_3 equivariance on step 3 via `V2RingHistory::probe` AND `TableValueHead`.
         let ks3_p = permute_kyoku_state_s3(&ks3, perm);
         let mask3_p = ks3_p.legal_v2_actions(0);
         let obs3_p = V2EntityObs::encode(&ks3_p, 0, rw, alpha, false);
@@ -1146,7 +1146,7 @@ fn test_sanma_v2_ftt_s2_hard_equivariance_under_1e_5_and_4p_to_3p_transfer() {
     use janri_obs::S2_SANMA_PERMUTATIONS;
     use janri_shanten::MeldKind;
 
-    // 1. Legacy 4P ModelConfig JSON (without `"num_players"`) MUST default to `num_players == 4`
+    // 1. Legacy 4P ModelConfig JSON (without `"num_players"`) must default to `num_players == 4`
     let legacy_json = r#"{
         "generation":"V2","is_ftt_v2":true,"d_model":64,"num_layers":2,"num_heads":4,"ffn_dim":192,
         "cond_dim":16,"oracle_dim":32,"rms_eps":1e-6,"wait_pos_weight":6.0,"has_oracle_critic":true
@@ -1159,7 +1159,7 @@ fn test_sanma_v2_ftt_s2_hard_equivariance_under_1e_5_and_4p_to_3p_transfer() {
     //    - Every tensor except `ftt.readout.global.{weight,bias}` and `ftt.q_oracle.a_global.{weight,bias}` is 100% bit-identical;
     //    - Row 2 (`682: KITA`) of `ftt.readout.global.weight` is zeroed and `bias[2] == +2.5`;
     //    - Rows `8..12` of `ftt.q_oracle.a_global.{weight,bias}` are zeroed;
-    //    - Re-running `adapt_4p_to_3p_sanma()` on an already-3P checkpoint returns `Ok(false)` without clobbering trained weights!
+    //    - Re-running `adapt_4p_to_3p_sanma()` on an already-3P checkpoint returns `Ok(false)` without clobbering trained weights
     let w_4p = make_nonzero_v2_test_weights(2026333);
     assert_eq!(w_4p.config.num_players, 4);
     let mut w_3p = w_4p.clone();
@@ -1233,12 +1233,12 @@ fn test_sanma_v2_ftt_s2_hard_equivariance_under_1e_5_and_4p_to_3p_transfer() {
             ),
         }
     }
-    // Mutate KITA bias to 3.25 and verify second call is a no-op (`Ok(false)`)!
+    // Mutate KITA bias to 3.25 and verify second call is a no-op (`Ok(false)`).
     w_3p.get_mut("ftt.readout.global.bias").unwrap().data[2] = 3.25;
     assert!(!w_3p.adapt_4p_to_3p_sanma().unwrap());
     assert_eq!(w_3p.get("ftt.readout.global.bias").unwrap().data[2], 3.25);
     w_3p.get_mut("ftt.readout.global.bias").unwrap().data[2] = 2.5;
-    // Re-populate non-zero `cond_gb` weights on the 3P model so Section 3 exercises active `AdaRMSNorm(Δw)` S_2 equivariance too!
+    // Re-populate non-zero `cond_gb` weights on the 3P model to exercise `AdaRMSNorm(Δw)` S_2 equivariance.
     for (t4, t3) in w_4p.tensors.iter().zip(w_3p.tensors.iter_mut()) {
         if t3.name.contains("cond_gb.") {
             t3.data.copy_from_slice(&t4.data);
@@ -1246,8 +1246,8 @@ fn test_sanma_v2_ftt_s2_hard_equivariance_under_1e_5_and_4p_to_3p_transfer() {
     }
 
     // 3. End-to-end `$S_2$` (`perm = [0, 2, 1]`, Manzu fixed, Pinzu <-> Souzu) hard equivariance (`< 1e-5`)
-    //    across multi-step `V2RingHistory`, `V2RingProbe`, `684` actions (including `682: KITA` and Robbing Kita!),
-    //    `Q_oracle[684][4]`, `TableValueHead[4]`, and `AuxHidden`!
+    //    across multi-step `V2RingHistory`, `V2RingProbe`, `684` actions (including `682: KITA` and Robbing Kita),
+    //    `Q_oracle[684][4]`, `TableValueHead[4]`, and `AuxHidden`
     let engine = PureCpuEngine::new(w_3p);
     let mut p0 = PlayerState {
         hand: HandCounts::from_tenhou_str("19m23406p4567s114z").unwrap(),
@@ -1297,7 +1297,7 @@ fn test_sanma_v2_ftt_s2_hard_equivariance_under_1e_5_and_4p_to_3p_transfer() {
     ks0.live_remaining = 38;
     ks0.phase = DecisionPhase::SelfTurn { actor: 0 };
 
-    // Step 1: opponent 2 declares `Kita` (`is_kita: true` claim window for seat 0!)
+    // Step 1: opponent 2 declares `Kita` (`is_kita: true` claim window for seat 0)
     let mut ks1 = ks0.clone();
     ks1.players[0].hand.remove(Tile34(0), false);
     ks1.players[0].last_drawn = None;
@@ -1326,7 +1326,7 @@ fn test_sanma_v2_ftt_s2_hard_equivariance_under_1e_5_and_4p_to_3p_transfer() {
         let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(ks, 0));
         let out = engine.v2_forward_with_ring(&mut ring_ref, &obs, Some(&ora), mask, rw, true);
 
-        // Gate 2 Sanma active-[0..3] zero-sum and `rank = 3` / `rel = 3` strict 0.0 assertions (col 4 active!)
+        // Gate 2 Sanma active-[0..3] zero-sum and `rank = 3` / `rel = 3` strict 0.0 assertions (col 4 active)
         assert_eq!(
             out.v_dp[3], 0.0,
             "Sanma pub_value rank=3 must be strictly 0.0"
@@ -1354,7 +1354,7 @@ fn test_sanma_v2_ftt_s2_hard_equivariance_under_1e_5_and_4p_to_3p_transfer() {
         ref_outs.push((mask, out));
     }
 
-    // Verify `ora_seat_proj(bias=false)` dummy seat `rel = 3` (`ora.global[48..72]`) strict zero leak!
+    // Verify `ora_seat_proj(bias=false)` dummy seat `rel = 3` (`ora.global[48..72]`) strict zero leak.
     {
         let mask0 = ks0.legal_v2_actions(0);
         let obs0 = V2EntityObs::encode(&ks0, 0, rw, alpha, false);
@@ -1378,7 +1378,7 @@ fn test_sanma_v2_ftt_s2_hard_equivariance_under_1e_5_and_4p_to_3p_transfer() {
         );
     }
 
-    // Verify `682: KITA` raw policy logit on Step 0 equals `+2.5` (from `adapt_4p_to_3p_sanma`)!
+    // Verify `682: KITA` raw policy logit on Step 0 equals `+2.5` (from `adapt_4p_to_3p_sanma`).
     assert!(ref_outs[0].0.contains(V2Action::KITA));
     assert!(
         (ref_outs[0].1.policy_logits[V2Action::KITA.index()] - 2.5).abs() < 1e-5,
@@ -1606,7 +1606,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
             let o_batch = [oras_a[step].clone(), oras_b[step].clone()];
             let m_batch = [masks_a[step], masks_b[step]];
 
-            // Verify `commit = false` peek matches `commit = true` and leaves state unmutated!
+            // Verify `commit = false` peek matches `commit = true` and leaves state unmutated.
             let peek_out = t_eng.v2_pool_forward_batch(
                 &[0, 1],
                 false,
@@ -1708,13 +1708,13 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
     }
 
     // Gate 1 (part B): Whole-kyoku causal sequence `[B=2, T_pad=3]` `v2_eval_sequences_no_grad`
-    // (with seq 0 length 3 and seq 1 length 2 padded!) must match incremental `RingHistory` `< 1e-4`!
+    // (with seq 0 length 3 and seq 1 length 2 padded) must match incremental `RingHistory` `< 1e-4`
     let use_cuda = TorchEngine::cuda_is_available();
     let train_eng = TrainEngine::new(
         &v2_w,
         OptimGroupConfig::online_rl(),
         use_cuda,
-        false, // exact FP32 first for `< 1e-4` parity & Muon exactness!
+        false, // exact FP32 first for `< 1e-4` parity & Muon exactness
         false,
     )
     .unwrap();
@@ -1779,7 +1779,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
     }
 
     // Gate 2.3: Super-window `ftt_window = 16, T = 40` causal band-mask parity `< 1e-5`
-    // between incremental `V2RingHistory` and C++ `v2_eval_sequences_no_grad` (covering both Actor & 6-layer `Q_oracle`)!
+    // between incremental `V2RingHistory` and C++ `v2_eval_sequences_no_grad` (covering both Actor & 6-layer `Q_oracle`)
     {
         let mut sw_cfg = ModelConfig::tiny_smoke(ModelGeneration::V2);
         sw_cfg.ftt_window = 16;
@@ -1902,7 +1902,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
     let denoms = V2GlobalDenoms::from_single_microbatch(&train_mb);
 
     // (3A) Critic Warmup (`CriticWithPubAux` + `v2_update_ema(0.990, false)`):
-    // Actor Master + Actor EMA frozen 100% bit-identically, Critic Muon + Critic AdamW update!
+    // Actor Master + Actor EMA frozen 100% bit-identically, Critic Muon + Critic AdamW update.
     let pre_critic_w = train_eng.export_weights();
     let pre_critic_ema = train_eng.export_ema_weights();
     train_eng.v2_zero_grad();
@@ -1971,7 +1971,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
     assert!(cw0.q_oracle_loss.is_finite());
 
     // (3B) Exact `Muon` Q/K/V Chunked FP32 (`match_rms_adamw`) Newton-Schulz Verification
-    // + Gate 4 Per-Block Gradient Checkpointing (`use_checkpointing = true` vs `false`) All-200+-Tensor Parity!
+    // + Gate 4 Per-Block Gradient Checkpointing (`use_checkpointing = true` vs `false`) All-200+-Tensor Parity
     {
         let ckpt_eng =
             TrainEngine::new(&v2_w, OptimGroupConfig::online_rl(), use_cuda, false, false)
@@ -2064,7 +2064,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
         let wb = &w_before.tensors[idx_p];
         let wa = &w_after.tensors[idx_p];
         // Step 1 momentum `exp_avg` equals `0.95 * 0 + (1 - 0.95) * g = 0.05 * g`,
-        // and Nesterov `g.lerp(mom, 0.95) = 0.0975 * g`!
+        // and Nesterov `g.lerp(mom, 0.95) = 0.0975 * g`
         let mom_recorded = &optim_st.exp_avg.tensors[idx_p].data;
         let d_in = v2_w.config.d_model;
         let t_q = v2_w.config.temporal_q_dim();
@@ -2088,15 +2088,15 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
         }
     }
 
-    // (3C) `JointSl` + `+200.0` illegal logit NaN-immunity + `100x` Critic loss Actor step invariance + Optimizer State Resume Parity!
+    // (3C) `JointSl` + `+200.0` illegal logit NaN-immunity + `100x` Critic loss Actor step invariance + Optimizer State Resume Parity
     {
         let mut spike_w = train_eng.export_weights();
-        spike_w.get_mut("ftt.readout.global.bias").unwrap().data[2] = 200.0; // KITA (682) is illegal in 4P!
+        spike_w.get_mut("ftt.readout.global.bias").unwrap().data[2] = 200.0; // KITA (682) is illegal in 4P
         train_eng.import_weights(&spike_w).unwrap();
 
         let sl_cfg = V2MuonAdamwConfig::stage1_sl(1.5e-3);
 
-        // Verify Gate 4: scaling Critic loss by `100x` in `JointSl` leaves Actor weights 100% bit-identical!
+        // Verify Gate 4: scaling Critic loss by `100x` in `JointSl` leaves Actor weights 100% bit-identical.
         {
             let eng_1x = TrainEngine::new(
                 &spike_w,
@@ -2191,7 +2191,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
         assert!(dm_last.q_oracle_loss < dm0.q_oracle_loss);
         assert!(dm_last.table_value_loss < dm0.table_value_loss);
 
-        // Verify `export_optimizer_state` + `import_optimizer_state` bit-identical resume for Muon + AdamW!
+        // Verify `export_optimizer_state` + `import_optimizer_state` bit-identical resume for Muon + AdamW.
         let live_snap = train_eng.export_weights();
         let ema_snap = train_eng.export_ema_weights();
         let opt_snap = train_eng.export_optimizer_state();
@@ -2281,7 +2281,7 @@ fn test_hotfix_p0_1_dueling_q_oracle_active_off_policy_unbiased_fixed_point() {
     // - `t = 0`: ACTIVE 2-action state (`A_legal = {0, 1}`).
     //   Behavior policy took action `0` (reward `+0.30`) on sample `b = 0` and blunder action `1`
     //   (reward `-0.30`) on sample `b = 1` (`50% / 50%` behavior mix, empirical mean `0.0`),
-    //   while current evaluation policy `pi_eval` puts `100%` mass (`[1.0, 0.0]`) on action `0`!
+    //   while current evaluation policy `pi_eval` puts `100%` mass (`[1.0, 0.0]`) on action `0`
     // - `t = 1`: PASSIVE forced single-action state (`A_legal = {NOOP}`, `actor_active_mask = 0.0`)
     //   with deterministic target `+0.15`.
     let b = 2usize;
@@ -2446,7 +2446,7 @@ fn test_hotfix_p0_3_cuda_bf16_fp32_6layer_residual_relu2_and_ring_pool_parity() 
         return;
     }
 
-    // Full 6-layer depth (`36` sublayers across Actor + 6-layer `Q_oracle`) with `d = 128` for fast CI execution!
+    // Full 6-layer depth (`36` sublayers across Actor + 6-layer `Q_oracle`) with `d = 128` for fast CI execution.
     let mut cfg = ModelConfig::tiny_smoke(ModelGeneration::V2);
     cfg.num_layers = 6;
     cfg.oracle_layers = 6;
@@ -2693,7 +2693,7 @@ fn test_hotfix_m2_sanma_spatial_ghost_entities_zero_leak_and_s2_equivariance() {
     );
     let clean_ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&gs.kyoku, 0));
 
-    // Poison ALL 8 dead ghost entities in 3P Sanma: `1..=7` (`2m..8m`) AND `37` (dummy 4th seat)!
+    // Poison all 8 dead ghost entities in 3P Sanma: `1..=7` (`2m..8m`) AND `37` (dummy 4th seat).
     let mut poisoned_obs = clean_obs;
     for dead_ent in [1usize, 2, 3, 4, 5, 6, 7, 37] {
         poisoned_obs.cont[dead_ent] = [999.0f32; 24];
@@ -2706,7 +2706,7 @@ fn test_hotfix_m2_sanma_spatial_ghost_entities_zero_leak_and_s2_equivariance() {
         }
     }
 
-    // 1. PureCpuEngine: exact 0-ULP ghost-column isolation + `< 1e-5` `$S_2$` equivariance!
+    // 1. PureCpuEngine: exact 0-ULP ghost-column isolation + `< 1e-5` `$S_2$` equivariance
     let cpu_eng = InferenceEngine::new_pure_cpu(weights.clone());
     let mut r_clean = cpu_eng.v2_new_ring();
     let mut r_poison = cpu_eng.v2_new_ring();
@@ -2750,7 +2750,7 @@ fn test_hotfix_m2_sanma_spatial_ghost_entities_zero_leak_and_s2_equivariance() {
     assert_eq!(rp[3], 0.0);
     assert!((rp[0] + rp[1] + rp[2] - 1.0).abs() < 1e-6);
 
-    // Verify `$S_2$` Pinzu <-> Souzu (`[0, 2, 1]`) equivariance under the new Sanma spatial mask!
+    // Verify `$S_2$` Pinzu <-> Souzu (`[0, 2, 1]`) equivariance under the new Sanma spatial mask.
     let perm = [0usize, 2, 1];
     let mut perm_obs = clean_obs;
     for t in 0..27 {
@@ -2805,7 +2805,7 @@ fn test_hotfix_m2_sanma_spatial_ghost_entities_zero_leak_and_s2_equivariance() {
         );
     }
 
-    // 2. TorchEngine (CUDA FP32 if available, else CPU): verify both `RingHistory` AND sequence `v2_eval_sequences_no_grad`!
+    // 2. TorchEngine (CUDA FP32 if available, else CPU): verify both `RingHistory` AND sequence `v2_eval_sequences_no_grad`
     #[cfg(feature = "libtorch")]
     {
         let use_cuda = TorchEngine::cuda_is_available();
@@ -2891,7 +2891,7 @@ fn test_audit_v2_exact_param_counts_3p_cond_zeroing_1d_fp32_bf16_rmsnorm_and_ffi
     assert_eq!(w_full.total_parameters(), 69_914_616);
     assert_eq!(w_stripped.total_parameters(), 48_167_795);
 
-    // 2. `[MED-08]` `adapt_4p_to_3p_sanma` MUST zero all trained `AdaRMSNorm(Δw)` gates
+    // 2. `[MED-08]` `adapt_4p_to_3p_sanma` Must zero all trained `AdaRMSNorm(Δw)` gates
     //    (`*.cond_gb.*`, `*.output_cond_gb.*`, `*.out_cond_gb.*`) to prevent 2x OOD extrapolation:
     let mut w_4p = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 777);
     let mut touched_gates = 0usize;
@@ -2917,7 +2917,7 @@ fn test_audit_v2_exact_param_counts_3p_cond_zeroing_1d_fp32_bf16_rmsnorm_and_ffi
     //    vectors AND V2 `pf(...)` 2D readout/embed/cond_gb/rel_bias matrices in lossless `FP32`
     //    while compressing backbone `pc(...)` FFN/QKV matrices to `BF16`:
     let mut w_1d = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 888);
-    let exact_sub_bf16_val = 1.000_123_4_f32; // differs from 1.0 by 1.2e-4 << BF16 step 7.8e-3!
+    let exact_sub_bf16_val = 1.000_123_4_f32; // differs from 1.0 by 1.2e-4 << BF16 step 7.8e-3
     for exact_name in [
         "ftt.blocks.0.pre_spatial.q_norm.weight",
         "ftt.readout.tile.weight",
@@ -2965,7 +2965,7 @@ fn test_audit_v2_exact_param_counts_3p_cond_zeroing_1d_fp32_bf16_rmsnorm_and_ffi
 
     // 3b. `[NEW-LOW-01]` `V2RingHistory` independent `ora_total_steps` guard:
     //     Advancing 1 committed step with `ora_obs = None` and then passing `ora_obs = Some`
-    //     mid-kyoku MUST fail with explicit desynchronization assertion on BOTH PureCpu & LibTorch!
+    //     mid-kyoku must fail with explicit desynchronization assertion on BOTH PureCpu & LibTorch
     {
         use janri_core::{GameState, RulesetConfig, V2Action, V2LegalMask};
         use janri_obs::V2OracleHandsView;
@@ -3064,7 +3064,7 @@ fn test_audit_v2_exact_param_counts_3p_cond_zeroing_1d_fp32_bf16_rmsnorm_and_ffi
         mask.set(V2Action(0));
         mask.set(V2Action(20));
 
-        // 4a. `[MED-10.1]` Sub-BF16 perturbation (`+0.002`) in `q_norm.weight` MUST change BF16 forward logits!
+        // 4a. `[MED-10.1]` Sub-BF16 perturbation (`+0.002`) in `q_norm.weight` Must change BF16 forward logits
         let w_base = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 901)
             .strip_oracle_critic();
         let mut w_pert = w_base.clone();
@@ -3073,7 +3073,7 @@ fn test_audit_v2_exact_param_counts_3p_cond_zeroing_1d_fp32_bf16_rmsnorm_and_ffi
             .unwrap()
             .data
         {
-            *v += 0.002; // 1.000 vs 1.002 both round to 1.0 in BF16 if weight_fp32 were cast to BF16 first!
+            *v += 0.002; // 1.000 vs 1.002 both round to 1.0 in BF16 if weight_fp32 were cast to BF16 first
         }
         let eng_a = InferenceEngine::from_weights(w_base.clone(), use_cuda, true).unwrap();
         let eng_b = InferenceEngine::from_weights(w_pert.clone(), use_cuda, true).unwrap();
@@ -3103,7 +3103,7 @@ fn test_audit_v2_exact_param_counts_3p_cond_zeroing_1d_fp32_bf16_rmsnorm_and_ffi
             "rmsnorm_fp32 in BF16 mode quantized weight_fp32 before multiplication (max_diff={max_diff})"
         );
 
-        // 4b. `[MED-01]` `TorchEngine::v2_sync_weights_from` MUST refresh `bf16_infer_params`!
+        // 4b. `[MED-01]` `TorchEngine::v2_sync_weights_from` Must refresh `bf16_infer_params`
         let dst_te = TorchEngine::new_infer(&w_base, use_cuda, true).unwrap();
         let mut w_big = w_base.clone();
         for v in &mut w_big
@@ -3138,7 +3138,7 @@ fn test_audit_v2_exact_param_counts_3p_cond_zeroing_1d_fp32_bf16_rmsnorm_and_ffi
         );
 
         // 4c. `[HIGH-05]` & `[LOW-03]` C++ `TORCH_CHECK` on duplicate `slot_ids` with `commit = true`
-        //     MUST be caught at the `extern "C"` boundary and converted into a catchable Rust panic!
+        //     Must be caught at the `extern "C"` boundary and converted into a catchable Rust panic.
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = dst_te.v2_pool_forward_batch(
                 &[0, 0],
@@ -3163,8 +3163,8 @@ fn test_audit_v2_exact_param_counts_3p_cond_zeroing_1d_fp32_bf16_rmsnorm_and_ffi
             "expected caught C++ FFI error mentioning 'duplicate slot_id', got: {msg}"
         );
 
-        // 5. `[Fix #5.3]` 3-player Sanma `AuxHidden` loss & gradients MUST strictly mask out
-        //    dummy `opp == 2` (`rel = 3`) and absent `2m..8m` (`tiles 1..=7`)!
+        // 5. `[Fix #5.3]` 3-player Sanma `AuxHidden` loss & gradients must strictly mask out
+        //    dummy `opp == 2` (`rel = 3`) and absent `2m..8m` (`tiles 1..=7`)
         let mut cfg_3p = ModelConfig::tiny_smoke(ModelGeneration::V2);
         cfg_3p.num_players = 3;
         let w_3p = JanriWeights::init(cfg_3p, 95_301);
@@ -3201,8 +3201,8 @@ fn test_audit_v2_exact_param_counts_3p_cond_zeroing_1d_fp32_bf16_rmsnorm_and_ffi
             let mut wait_t = vec![0.0f32; 3 * 34];
             let mut own_t = vec![0.0f32; 3 * 34];
             let mut danger_t = vec![0.0f32; 3 * 34];
-            wait_t[0] = 1.0; // 1m on opp 0 (valid!)
-            own_t[34 + 8] = 1.0; // 9m on opp 1 (valid!)
+            wait_t[0] = 1.0; // 1m on opp 0 (valid)
+            own_t[34 + 8] = 1.0; // 9m on opp 1 (valid)
             if poison_sanma_dead {
                 for opp in 0..3 {
                     for t in 0..34 {

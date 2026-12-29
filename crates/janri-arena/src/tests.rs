@@ -21,7 +21,7 @@ fn make_tiny_v2_engine(seed: u64) -> Arc<InferenceEngine> {
         }
     }
     // Wire neuron 0 along the residual path to avoid breaking pairs/triplets (`spatial` ch 1)
-    // so closed hands rapidly reach tenpai (`Reach` -> forced tsumogiri) in tiny smoke games!
+    // so closed hands rapidly reach tenpai (`Reach` -> forced tsumogiri) in tiny smoke games
     if let Some(sp_proj) = weights.get_mut("stem.spatial_proj.weight") {
         sp_proj.data[1] = -4.0;
         sp_proj.data[89] = 2.0;
@@ -259,7 +259,7 @@ fn test_self_play_table_coherence_flags_anchor_and_ring_buffer() {
                 assert!(step.behavior_log_prob <= 1e-5 && step.behavior_log_prob.is_finite());
                 if anchor_spot_checks < 32 {
                     anchor_spot_checks += 1;
-                    // Verify `ref_log_probs` matches `anchor_client` rather than `learner_client`!
+                    // Verify `ref_log_probs` matches `anchor_client` rather than `learner_client`.
                     let anchor_out = anchor_client.infer(
                         &step.pub_obs,
                         None,
@@ -344,13 +344,13 @@ fn test_opponent_league_pfsp_eviction_and_elo_updates() {
         },
     );
 
-    // Empty league -> all 4 seats MUST be learner.
+    // Empty league -> all 4 seats must be learner.
     let mut rng = ChaCha8Rng::seed_from_u64(123);
     let (empty_opps, empty_lrn) = league.sample_table_opponents(&mut rng);
     assert_eq!(empty_opps, [None; 4]);
     assert_eq!(empty_lrn, [true; 4]);
 
-    // Pin `snap_0`, add `snap_1`, then `snap_2` -> `snap_1` evicted while pinned `snap_0` survives!
+    // Pin `snap_0`, add `snap_1`, then `snap_2` -> `snap_1` evicted while pinned `snap_0` survives.
     league.add_pinned_snapshot("snap_0", Arc::clone(&e0));
     league.add_snapshot("snap_1", Arc::clone(&e1));
     league.add_snapshot("snap_2", Arc::clone(&e2));
@@ -483,7 +483,7 @@ fn test_duplicate_4seat_exact_zero_bias_self_symmetry() {
 
         // In exact 4-seat self-symmetry (`candidate == baseline`), Anchor (`x3` seats = 24 seat-games)
         // sees every single seat trajectory identically 3 times as Challenger (`x1` seat = 8 seat-games),
-        // so all tactical rates and averages MUST match to floating-point precision!
+        // so all tactical rates and averages must match to floating-point precision
         let cs = &report.challenger_stats;
         let as_ = &report.anchor_stats;
         assert_eq!(cs.games, 8);
@@ -522,7 +522,7 @@ fn test_duplicate_4seat_exact_zero_bias_self_symmetry() {
     );
     assert!((rep1.rank_rates.iter().sum::<f64>() - 1.0).abs() < 1e-9);
 
-    // Verify `challenger_search` (`search_trigger_rate > 0`) and `anchor_zero_cond = true` modes!
+    // Verify `challenger_search` (`search_trigger_rate > 0`) and `anchor_zero_cond = true` modes.
     let search_cfg = janri_search::SearchConfig {
         sampler: janri_search::BeliefSamplerConfig {
             num_worlds: 4,
@@ -580,29 +580,29 @@ fn test_multi_model_batch_queue_and_dynamic_examiner_floor() {
     }
     assert!(league.entries().iter().all(|e| e.client.is_queued()));
 
-    // Push learner's win rate against `offline_examiner` to 0.98 (natural PFSP weight = 0.0025!).
+    // Push learner's win rate against `offline_examiner` to 0.98 (natural PFSP weight = 0.0025).
     league.restore_entry_stats("offline_examiner", 500, 0.98, 1380.0);
 
     let mut rng = ChaCha8Rng::seed_from_u64(999);
     league.refresh_epoch_cohort(&mut rng);
     let probs = league.sampling_probabilities();
     assert!((probs.iter().sum::<f64>() - 1.0).abs() < 1e-9);
-    // Examiner (`idx 0`) MUST receive >= 0.40 floor despite `win_score_ema = 0.98`!
+    // Examiner (`idx 0`) must receive >= 0.40 floor despite `win_score_ema = 0.98`.
     assert!(
         probs[0] >= 0.40 - 1e-9,
         "examiner_floor_prob=0.40 violated: got {}",
         probs[0]
     );
-    // Pinned `rnad_init_0` (`idx 1`) + exactly `active_cohort_size = 3` non-pinned snapshots must be active!
+    // Pinned `rnad_init_0` (`idx 1`) + exactly `active_cohort_size = 3` non-pinned snapshots must be active.
     let active_non_pinned = probs[2..].iter().filter(|&&p| p > 0.0).count();
     assert_eq!(active_non_pinned, 3);
 
-    // Dynamically adjust `examiner_floor_prob` to `0.15` -> floor updates immediately!
+    // Dynamically adjust `examiner_floor_prob` to `0.15` -> floor updates immediately.
     league.set_examiner_floor_prob(0.15);
     let probs_15 = league.sampling_probabilities();
     assert!((probs_15[0] - 0.15).abs() < 1e-9);
 
-    // Concurrent requests across multiple models on the single `MultiModelBatchQueue` coalesce!
+    // Concurrent requests across multiple models on the single `MultiModelBatchQueue` coalesce.
     let c0 = league.entries()[0].client.clone();
     let c1 = league.entries()[1].client.clone();
     let game = GameState::new(RulesetConfig::tenhou_hanchan(), 555);
@@ -668,7 +668,7 @@ fn test_sha256_nist_vectors_and_compact_self_play_worker_bit_parity() {
     let cache_dir = unique_arena_test_dir("worker_parity_cache");
 
     // 2. Bind pure-Worker Coordinator (`master_participates: false`, lossless `FP32` wire dtype)
-    //    so 100% of games execute on the remote WebSocket Worker and reconstruct via `CompactSelfPlayGame`!
+    //    so 100% of games execute on the remote WebSocket Worker and reconstruct via `CompactSelfPlayGame`
     let coord = WorkerCoordinator::bind(WorkerCoordinatorConfig {
         listen_addr: "127.0.0.1:0".to_string(),
         auth_token: Some("parity_secret_token".to_string()),
@@ -771,7 +771,7 @@ fn test_sha256_nist_vectors_and_compact_self_play_worker_bit_parity() {
     let _ = worker_handle.join();
 
     // Verify disk cache populated immutable snapshots (`magnet`, `init_exam`, `hist_1` = 3 files)
-    // and did NOT persist transient `learner` weights to disk!
+    // and did not persist transient `learner` weights to disk
     let cached_files: Vec<_> = std::fs::read_dir(cache_dir.join("good"))
         .unwrap()
         .flatten()
@@ -922,7 +922,7 @@ fn test_distributed_hot_plug_mid_run_unplug_and_duplicate_parity() {
     };
 
     // Spawn a background orchestrator that hot-plugs Worker A mid-run, abruptly unplugs Worker A
-    // mid-flight so its active leases must be requeued, and hot-plugs Worker B to finish all 6 wall sets!
+    // mid-flight so its active leases must be requeued, and hot-plugs Worker B to finish all 6 wall sets
     let coord_for_orch = Arc::clone(&coord);
     let url_a = ws_url.clone();
     let url_b = ws_url.clone();
@@ -930,7 +930,7 @@ fn test_distributed_hot_plug_mid_run_unplug_and_duplicate_parity() {
     let cache_b = cache_dir.join("worker_b");
 
     let orch = thread::spawn(move || {
-        // Delay 35ms so `evaluate_duplicate_4seat_distributed` starts with 0 connected Workers (hot-plug!)
+        // Delay 35ms so `evaluate_duplicate_4seat_distributed` starts with 0 connected Workers (hot-plug)
         thread::sleep(std::time::Duration::from_millis(35));
         let stop_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_a_cl = Arc::clone(&stop_a);
@@ -946,7 +946,7 @@ fn test_distributed_hot_plug_mid_run_unplug_and_duplicate_parity() {
             });
         });
 
-        // Wait until Worker A connects, then abruptly hot-unplug it mid-job!
+        // Wait until Worker A connects, then abruptly hot-unplug it mid-job.
         let t0 = std::time::Instant::now();
         while coord_for_orch.connected_workers() == 0
             && t0.elapsed() < std::time::Duration::from_secs(5)
@@ -957,7 +957,7 @@ fn test_distributed_hot_plug_mid_run_unplug_and_duplicate_parity() {
         stop_a.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = h_a.join();
 
-        // Hot-plug Worker B to pick up all remaining & requeued wall-set leases!
+        // Hot-plug Worker B to pick up all remaining & requeued wall-set leases.
         let stop_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_b_cl = Arc::clone(&stop_b);
         let h_b = thread::spawn(move || {
@@ -978,7 +978,7 @@ fn test_distributed_hot_plug_mid_run_unplug_and_duplicate_parity() {
         evaluate_duplicate_4seat_distributed(&cand_cli, &base_cli, &dup_cfg, Some(&coord));
     let (stop_b, h_b) = orch.join().unwrap();
 
-    // Also test multi-epoch self-play across a generation bump (`generation_id = 1 -> 2`) on live Worker B!
+    // Also test multi-epoch self-play across a generation bump (`generation_id = 1 -> 2`) on live Worker B.
     let sp_cfg = SelfPlayConfig {
         num_games: 3,
         temperature: 1.0,
@@ -1032,7 +1032,7 @@ fn test_distributed_hot_plug_mid_run_unplug_and_duplicate_parity() {
     )
     .unwrap();
     assert_eq!(sp_ep3.games_completed, 3);
-    // Every episode returned after `generation_id = 2` bump MUST originate strictly from `epoch_rev == 3` (`88_300..88_400`, zero `88_1xx` or `88_2xx` leaks)!
+    // Every episode returned after `generation_id = 2` bump must originate strictly from `epoch_rev == 3` (`88_300..88_400`, zero `88_1xx` or `88_2xx` leaks).
     for ep in &eps3 {
         assert!(
             (88_300..88_400).contains(&ep.game_id),
@@ -1045,7 +1045,7 @@ fn test_distributed_hot_plug_mid_run_unplug_and_duplicate_parity() {
     drop(coord);
     let _ = h_b.join();
 
-    // Compare `dist_rep` against single-node `evaluate_duplicate_4seat` -> MUST be 100% identical!
+    // Compare `dist_rep` against single-node `evaluate_duplicate_4seat` -> must be 100% identical.
     let local_rep = evaluate_duplicate_4seat(&cand_cli, &base_cli, &dup_cfg);
     assert_eq!(dist_rep.total_games, 24);
     assert_eq!(
@@ -1111,7 +1111,7 @@ fn test_bf16_xor_byte_plane_delta_lossless_with_shuffled_header_and_compression(
     assert_eq!(base_data.len(), next_data.len());
 
     let orig_json = std::str::from_utf8(&orig_base_hdr[8..]).unwrap();
-    // Pad valid JSON header with extra trailing spaces (changing header byte length & bytes!)
+    // Pad valid JSON header with extra trailing spaces (changing header byte length & bytes)
     let padded_json = format!("{orig_json}        ");
     let mut shuffled_hdr_base_bytes =
         Vec::with_capacity(8 + padded_json.len() + base_data.len());
@@ -1153,10 +1153,10 @@ fn test_bf16_xor_byte_plane_delta_lossless_with_shuffled_header_and_compression(
     assert_eq!(reconstructed, next_bytes);
     assert_eq!(sha256_hex(&reconstructed), sha256_hex(&next_bytes));
 
-    // Missing base key MUST return a clean error rather than corrupt bytes.
+    // Missing base key must return a clean error rather than corrupt bytes.
     assert!(decode_safetensors_xor_delta_gz(&delta_gz, |_| None).is_err());
 
-    // Verify `rustls 0.23` (`ring` CryptoProvider) builds outbound `wss://` TLS ClientConfig out of the box!
+    // Verify `rustls 0.23` (`ring` CryptoProvider) builds outbound `wss://` TLS ClientConfig out of the box.
     let _tls_cfg = rustls::ClientConfig::builder()
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
@@ -1246,7 +1246,7 @@ fn test_distributed_worker_sync_every_3_xor_delta_and_generation_force_sync() {
 
     // Epoch 1 (`gen = 1`): initial cold connect -> `will_sync_on_epoch(1, 1) == true`.
     // Sequential model fetch streams 1 full `has_oracle=true` learner + 1 full `has_oracle=false`
-    // stripped league snapshot (`exam_0`), and ALREADY uses XOR-delta for `hist_1`!
+    // stripped league snapshot (`exam_0`), and ALREADY uses XOR-delta for `hist_1`
     assert!(coord.will_sync_on_epoch(1, 1));
     league.refresh_epoch_cohort(&mut rng);
     let (_, st1) = run_v2_self_play_compact_hanchans_distributed(
@@ -1270,7 +1270,7 @@ fn test_distributed_worker_sync_every_3_xor_delta_and_generation_force_sync() {
     );
 
     // Epochs 2 & 3 (`gen = 1`): learner mutates on Master, but `worker_sync_every = 3`
-    // skips publishing to remote Workers -> 0 full and 0 delta transfers!
+    // skips publishing to remote Workers -> 0 full and 0 delta transfers
     for ep_rev in [2u64, 3u64] {
         perturb_engine(&learner_eng, ep_rev as f32);
         assert!(
@@ -1299,7 +1299,7 @@ fn test_distributed_worker_sync_every_3_xor_delta_and_generation_force_sync() {
         "intermediate epochs 2 & 3 must incur 0 model transfers"
     );
 
-    // Epoch 4 (`gen = 1`, `1 + 3 == 4`): scheduled sync epoch!
+    // Epoch 4 (`gen = 1`, `1 + 3 == 4`): scheduled sync epoch.
     perturb_engine(&learner_eng, 4.0);
     assert!(coord.will_sync_on_epoch(4, 1));
     league.refresh_epoch_cohort(&mut rng);
@@ -1328,7 +1328,7 @@ fn test_distributed_worker_sync_every_3_xor_delta_and_generation_force_sync() {
     );
 
     // Epoch 5 (`gen = 2`, Warmup Unfreeze 1 epoch after sync):
-    // `generation_id` bump MUST immediately force sync via XOR delta AND drop stale gen=1 rollovers!
+    // `generation_id` bump must immediately force sync via XOR delta AND drop stale gen=1 rollovers
     perturb_engine(&learner_eng, 5.0);
     let new_learner_key =
         hash_janri_weights(&learner_eng.export_weights(), SafetensorsDtype::BF16);
@@ -1373,7 +1373,7 @@ fn test_table_obs_pre_kyoku_invariance_and_4seat_doubly_zero_sum() {
     use janri_core::GameState;
     use janri_obs::{PublicObs, encode_table_obs};
 
-    // 1. Verify `PublicObs.table_obs` remains strictly invariant across mid-kyoku `-1000` Riichi stick deductions!
+    // 1. Verify `PublicObs.table_obs` remains strictly invariant across mid-kyoku `-1000` Riichi stick deductions
     let rules = RulesetConfig::tenhou_hanchan();
     let mut game = GameState::new(rules, 77_777);
     let pre_obs_0 = PublicObs::encode(&game.kyoku, 0);
@@ -1396,7 +1396,7 @@ fn test_table_obs_pre_kyoku_invariance_and_4seat_doubly_zero_sum() {
     assert_ne!(pre_obs_0.global, post_obs_0.global);
 
     // 2. Verify `eval_centered_table_values_4seat` enforces exact row AND column zero-sum (`sum_r == 0` AND `sum_s == 0`)
-    //    plus exact 4-seat scalar utility zero-sum across all 4 supported rulesets!
+    //    plus exact 4-seat scalar utility zero-sum across all 4 supported rulesets
     let mut v2_w = make_tiny_ftt_v2_engine(8801).export_weights();
     for t_name in ["v2.table_value.fc3.bias", "v2.table_value.fc2.bias"] {
         if let Some(b) = v2_w.get_mut(t_name) {
@@ -1469,7 +1469,7 @@ fn test_hybrid_master_rollover_cache_upgrade_zigzag_carry_and_smooth_cohort() {
     let mut next_w = base_w.clone();
     for pt in &mut next_w.tensors {
         for (i, v) in pt.data.iter_mut().enumerate() {
-            // Alternate `+1 ULP` (`0x3F40`, crosses 6-bit carry!) and `-1 ULP` (`0x3F3E`)
+            // Alternate `+1 ULP` (`0x3F40`, crosses 6-bit carry) and `-1 ULP` (`0x3F3E`)
             *v = if i % 2 == 0 {
                 f32::from_bits(0x3F40_0000)
             } else {
@@ -1485,7 +1485,7 @@ fn test_hybrid_master_rollover_cache_upgrade_zigzag_carry_and_smooth_cohort() {
         .unwrap();
     let zz_gz = encode_safetensors_xor_delta_gz("carry_base", &b_st, &n_st).unwrap();
     // Because every parameter changed by identically +1 or -1 ULP (`zz = 2` or `1`, `hi = 0`),
-    // `ZigZag-u16` compresses the entire carry-crossing tensor update down to < 10% of raw size!
+    // `ZigZag-u16` compresses the entire carry-crossing tensor update down to < 10% of raw size
     assert!(
         zz_gz.len() * 5 < n_st.len(),
         "ZigZag-u16 carry delta ({} B) should be < 20% of raw safetensors ({} B)",
@@ -1534,7 +1534,7 @@ fn test_hybrid_master_rollover_cache_upgrade_zigzag_carry_and_smooth_cohort() {
     );
 
     // 3. Verify Hybrid Master (`master_participates: true`, `allow_rollover_overshoot: true`) + Worker
-    //    AND `cache_on_disk` upgrade when an evaluated `challenger` joins `OpponentLeague`!
+    //    AND `cache_on_disk` upgrade when an evaluated `challenger` joins `OpponentLeague`.
     let cache_dir = unique_arena_test_dir("hybrid_rollover_cache_upgrade");
     let coord = WorkerCoordinator::bind(WorkerCoordinatorConfig {
         listen_addr: "127.0.0.1:0".to_string(),
@@ -1599,8 +1599,8 @@ fn test_hybrid_master_rollover_cache_upgrade_zigzag_carry_and_smooth_cohort() {
     );
     assert_eq!(dup_rep.total_games, 8);
 
-    // Step B: Promote that exact `cand_stripped` into `OpponentLeague` (`cache_on_disk` MUST upgrade to `true`
-    // AND Worker MUST promote its in-RAM copy to `.safetensors.gz` on disk with 0 re-download!).
+    // Step B: Promote that exact `cand_stripped` into `OpponentLeague` (`cache_on_disk` Must upgrade to `true`
+    // AND Worker must promote its in-RAM copy to `.safetensors.gz` on disk with 0 re-download).
     let mut hybrid_lg = OpponentLeague::new(4, SeatAssignmentConfig::default());
     hybrid_lg.add_snapshot("ep_600_promoted", Arc::clone(&cand_stripped));
 
@@ -1626,7 +1626,7 @@ fn test_hybrid_master_rollover_cache_upgrade_zigzag_carry_and_smooth_cohort() {
         assert!(!eps.is_empty());
     }
 
-    // Verify `cand_hash` was promoted onto Worker disk cache `.janri_worker_cache/<hash>.safetensors.gz`!
+    // Verify `cand_hash` was promoted onto Worker disk cache `.janri_worker_cache/<hash>.safetensors.gz`.
     let promoted_path = w_cache_check.join(format!("{cand_hash}.safetensors.gz"));
     assert!(
         promoted_path.is_file(),
@@ -1651,7 +1651,7 @@ fn test_distributed_hybrid_master_rollover_drain_and_unique_games() {
         auth_token: None,
         wire_bf16: true,
         heartbeat_timeout: std::time::Duration::from_secs(10),
-        master_participates: true, // Hybrid Master + Remote Worker active together!
+        master_participates: true, // Hybrid Master + Remote Worker active together.
         allow_rollover_overshoot: true,
         worker_sync_every: 3,
     })
@@ -1694,7 +1694,7 @@ fn test_distributed_hybrid_master_rollover_drain_and_unique_games() {
 
     for ep_rev in 1..=6u64 {
         // Pause briefly on ep 2..6 to let remote worker pre-fill rollover inbox while Master
-        // still drains any leftover local slots cleanly without duplicate `game_id`s!
+        // still drains any leftover local slots cleanly without duplicate `game_id`s
         if ep_rev >= 2 {
             thread::sleep(std::time::Duration::from_millis(40));
         }
@@ -1734,7 +1734,7 @@ fn test_distributed_hybrid_master_rollover_drain_and_unique_games() {
 fn test_v2_compact_distributed_self_play_distillation_and_crossgen_duplicate_aivat() {
     // 1. Verify CompactV2SelfPlayGame wire packet size (< 12 KB/game) & lossless binary round-trip,
     //    plus 100% bit-exact Remote WebSocket Worker vs Local Master trajectory replay parity
-    //    across a mixed V2 + V1 PFSP OpponentLeague!
+    //    across a mixed V2 + V1 PFSP OpponentLeague
     let cache_dir = unique_arena_test_dir("v2_ftt_worker_parity");
     let coord = WorkerCoordinator::bind(WorkerCoordinatorConfig {
         listen_addr: "127.0.0.1:0".to_string(),
@@ -1867,7 +1867,7 @@ fn test_v2_compact_distributed_self_play_distillation_and_crossgen_duplicate_aiv
     }
 
     assert_eq!(DISTRIBUTED_PROTOCOL_VERSION, 3);
-    // Verify legacy protocol_version = 1 Worker handshake is deterministically rejected!
+    // Verify legacy protocol_version = 1 Worker handshake is deterministically rejected.
     {
         let (mut legacy_ws, _) = tungstenite::connect(&ws_url).expect("connect legacy ws");
         legacy_ws
@@ -1884,7 +1884,7 @@ fn test_v2_compact_distributed_self_play_distillation_and_crossgen_duplicate_aiv
         );
     }
 
-    // Verify CompactV2SelfPlayGame wire packet size is strictly < 12 KB even on long Hanchans!
+    // Verify CompactV2SelfPlayGame wire packet size is strictly < 12 KB even on long Hanchans.
     let sample_pkt = CompactV2SelfPlayGame {
         job_id: 1,
         epoch_rev: 1,
@@ -1906,7 +1906,7 @@ fn test_v2_compact_distributed_self_play_distillation_and_crossgen_duplicate_aiv
     );
 
     // 2. Verify V2 vs V2 exact zero-bias self-symmetry AND Cross-Generation V2 vs V1 AIVAT
-    //    (both local and distributed over WebSocket Worker)!
+    //    (both local and distributed over WebSocket Worker)
     let v2_cli = BatchClient::direct(Arc::clone(&v2_snap));
     let v1_cli = BatchClient::direct(Arc::clone(&v1_snap));
     let sym_cfg = DuplicateConfig {
@@ -1944,7 +1944,7 @@ fn test_v2_compact_distributed_self_play_distillation_and_crossgen_duplicate_aiv
 
 #[test]
 fn test_sanma_3seat_duplicate_zero_bias_aivat_and_v2_self_play_league() {
-    // 1. Verify `compute_terminal_v_dp` never ranks dummy `abs_seat = 3` (`0` score) even when an active seat busts negative!
+    // 1. Verify `compute_terminal_v_dp` Never ranks dummy `abs_seat = 3` (`0` score) even when an active seat busts negative
     let sanma_rules = RulesetConfig::tenhou_sanma_hanchan();
     let term_v = compute_terminal_v_dp(&sanma_rules, [-4_200, 44_200, 65_000, 0], 1);
     assert_eq!(term_v[3], [0.0; 4]);
@@ -1956,12 +1956,12 @@ fn test_sanma_3seat_duplicate_zero_bias_aivat_and_v2_self_play_league() {
             "Sanma terminal_v_dp[{s}] must be 4D zero-sum, got {sum4}"
         );
     }
-    // Seat 2 (65k) = 1st (`+2/3`), Seat 1 (44.2k) = 2nd, Seat 0 (-4.2k) = 3rd (NOT 4th!)
+    // Seat 2 (65k) = 1st (`+2/3`), Seat 1 (44.2k) = 2nd, Seat 0 (-4.2k) = 3rd (not 4th)
     assert!((term_v[2][0] - 2.0 / 3.0).abs() < 1e-6);
     assert!((term_v[1][1] - 2.0 / 3.0).abs() < 1e-6);
     assert!((term_v[0][2] - 2.0 / 3.0).abs() < 1e-6);
 
-    // 2. Build two 3P Sanma V2 engines (via `adapt_4p_to_3p_sanma()` from 4P tiny weights!)
+    // 2. Build two 3P Sanma V2 engines (via `adapt_4p_to_3p_sanma()` from 4P tiny weights)
     let mut w_a = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 301);
     assert!(w_a.adapt_4p_to_3p_sanma().unwrap());
     let eng_a = Arc::new(InferenceEngine::new_pure_cpu(w_a));
@@ -2022,7 +2022,7 @@ fn test_sanma_3seat_duplicate_zero_bias_aivat_and_v2_self_play_league() {
                     continue;
                 }
                 assert_eq!(ky.terminal_v5[3], 0.0);
-                // Verify S2 Pin<->Sou permutation `[0, 2, 1]` preserves action legality & dummy opp slot 2 stays all 0.0!
+                // Verify S2 Pin<->Sou permutation `[0, 2, 1]` preserves action legality & dummy opp slot 2 stays all 0.0.
                 let ky_s2 = ky.permute_s3(&[0, 2, 1]);
                 for (f, fs2) in ky.frames.iter().zip(ky_s2.frames.iter()) {
                     assert!(fs2.legal_mask.contains(fs2.executed_action));
@@ -2034,7 +2034,7 @@ fn test_sanma_3seat_duplicate_zero_bias_aivat_and_v2_self_play_league() {
         }
     }
 
-    // 4. Verify 3-seat cyclic symmetric `evaluate_duplicate_4seat` (`candidate == baseline` exact zero-bias AIVAT!)
+    // 4. Verify 3-seat cyclic symmetric `evaluate_duplicate_4seat` (`candidate == baseline` exact zero-bias AIVAT)
     let cli_a = BatchClient::direct(Arc::clone(&eng_a));
     let cli_b = BatchClient::direct(Arc::clone(&eng_b));
     let dup_cfg = DuplicateConfig {
@@ -2102,7 +2102,7 @@ fn test_v2_duplicate_gpu_resident_challenger_search_parallel_determinism() {
     let cli_base = BatchClient::direct(Arc::clone(&base_eng));
 
     // Trigger selectively on high-entropy / close-race decisions across 8 concurrent Hanchans
-    // (`2` wall sets × `4` seats) sharing the exact same GPU-resident `RingPool`!
+    // (`2` wall sets × `4` seats) sharing the exact same GPU-resident `RingPool`
     let dup_cfg = DuplicateConfig {
         num_wall_sets: 2,
         ruleset: RulesetConfig::tenhou_tonpu(),
@@ -2184,7 +2184,7 @@ fn test_audit_compact_replay_mixed_gen_read_and_1d_fp32_bf16_xor_delta_hash() {
     let decoded = V2CompactHanchanReplay::read_binary(&mut slice).unwrap();
     assert_eq!(decoded, mixed_game);
 
-    // And `beh_log_probs.len() > non_forced_actions.len()` MUST still be rejected:
+    // And `beh_log_probs.len() > non_forced_actions.len()` Must still be rejected:
     let mut corrupt_game = (*games[0]).clone();
     corrupt_game.beh_log_probs =
         vec![-0.5f32; corrupt_game.non_forced_actions.len() + 2].into_boxed_slice();
@@ -2226,7 +2226,7 @@ fn test_v2_zero_overshoot_ws_reconnect_no_deadlock_and_bf16_pf_readout_parity() 
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    // 1. Sub-BF16 (`1e-5`) updates to V2 `pf(...)` 2D readout/embed/cond_gb matrices MUST
+    // 1. Sub-BF16 (`1e-5`) updates to V2 `pf(...)` 2D readout/embed/cond_gb matrices must
     //    alter `hash_janri_weights(..., BF16)` and round-trip losslessly via `ZZ16` XOR delta:
     let w0 = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 9411);
     for pf_name in [
@@ -2258,7 +2258,7 @@ fn test_v2_zero_overshoot_ws_reconnect_no_deadlock_and_bf16_pf_readout_parity() 
 
     // 2. Zero-overshoot (`allow_rollover_overshoot: false`, `master_participates: false`)
     //    same-instance Worker WebSocket drop mid-epoch (after prefetching all `num_games = 6`
-    //    seeds into `v2_sp_seed_queue` with `num_envs = 2`) MUST NOT deadlock on reconnect!
+    //    seeds into `v2_sp_seed_queue` with `num_envs = 2`) must not deadlock on reconnect
     let cache_dir = unique_arena_test_dir("v2_zero_overshoot_reconnect");
     let coord = WorkerCoordinator::bind(WorkerCoordinatorConfig {
         listen_addr: "127.0.0.1:0".to_string(),
@@ -2301,7 +2301,7 @@ fn test_v2_zero_overshoot_ws_reconnect_no_deadlock_and_bf16_pf_readout_parity() 
                         let srv_kill = srv.try_clone().unwrap();
                         let df = Arc::clone(&drop_flag);
                         thread::spawn(move || {
-                            // Wait until initial weight upload + lease grant finishes, then cut TCP!
+                            // Wait until initial weight upload + lease grant finishes, then cut TCP.
                             thread::sleep(std::time::Duration::from_millis(120));
                             df.store(true, Ordering::SeqCst);
                             let _ = cli_kill.shutdown(Shutdown::Both);
@@ -2363,9 +2363,9 @@ fn test_v2_zero_overshoot_ws_reconnect_no_deadlock_and_bf16_pf_readout_parity() 
             use_cuda: false,
             cuda_device: 0,
             use_bf16: true,
-            num_envs: 2, // prefetches `2 * 2 = 4` seeds -> 2 in slots, 2 queued in `v2_sp_seed_queue`!
+            num_envs: 2, // prefetches `2 * 2 = 4` seeds -> 2 in slots, 2 queued in `v2_sp_seed_queue`
             cache_dir: w_cache,
-            max_sessions: None, // Persistent multi-session worker with fixed `worker_instance_id`!
+            max_sessions: None, // Persistent multi-session worker with fixed `worker_instance_id`.
             stop_flag: w_stop_cl,
         });
     });

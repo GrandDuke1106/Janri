@@ -769,7 +769,7 @@ impl OpponentLeague {
                     .win_score_ema
                     .total_cmp(&self.entries[b].win_score_ema)
                     .then_with(|| {
-                        // Prefer evicting older `snapshot_seq` when `win_score_ema` ties!
+                        // Prefer evicting older `snapshot_seq` when `win_score_ema` ties.
                         self.entries[b]
                             .snapshot_seq
                             .cmp(&self.entries[a].snapshot_seq)

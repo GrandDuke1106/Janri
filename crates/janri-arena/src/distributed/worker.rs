@@ -61,7 +61,7 @@ use tungstenite::http::{HeaderValue, StatusCode};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Error as WsError, Message, WebSocket};
 
-use super::coordinator::flush_dist_dup_aivat;
+use super::coord_dup::flush_dist_dup_aivat;
 use super::crypto_delta::*;
 use super::wire::*;
 use super::{DISTRIBUTED_PROTOCOL_VERSION, FatalWorkerAuthError, GOLDEN_GAMMA, WORKER_THREAD_STACK_BYTES};
@@ -289,7 +289,7 @@ impl WorkerModelCache {
 
     /// Promote an already-resident RAM/VRAM model (such as a `challenger` just evaluated in `DuplicateEval`
     /// that subsequently entered `OpponentLeague` or became `Magnet`) to disk-backed immutable status
-    /// so `retain_active_and_cap_ram` never evicts it without a `.safetensors.gz` disk backup.
+    /// so `retain_active_and_cap_ram` Never evicts it without a `.safetensors.gz` disk backup.
     fn promote_immutable_to_disk(&mut self, model_key: &str) {
         let needs_disk_write = match self.engines.get_mut(model_key) {
             Some((_, disk_cached)) if !*disk_cached => {
@@ -580,7 +580,7 @@ pub fn run_worker(cfg: WorkerClientConfig) -> Result<()> {
     let worker_num_envs = cfg.num_envs.max(1);
 
     // Persistent GPU/CPU rollout thread survives transient WebSocket / tunnel reconnects so
-    // in-flight Hanchan tables keep advancing on GPU with 0 lost compute!
+    // in-flight Hanchan tables keep advancing on GPU with 0 lost compute
     let compute_thread = thread::Builder::new()
         .name("janri-worker-compute".to_string())
         .stack_size(WORKER_THREAD_STACK_BYTES)
@@ -807,7 +807,7 @@ fn run_single_worker_session(
             return Ok(());
         }
 
-        // All required models for `job` are loaded in RAM/VRAM! Activate immediately on compute thread!
+        // All required models for `job` are loaded in RAM/VRAM. Activate immediately on compute thread.
         let job_owned = pending_job.take().unwrap();
         let mut keep_set: HashSet<String> = prev_retain
             .iter()
@@ -1493,7 +1493,7 @@ fn run_worker_compute_loop(
                     if !same_sp_job {
                         sp_seed_queue.clear();
                     }
-                    // Enforce `max_lag <= new_spec.max_epoch_lag` AND generation boundary (`Warmup Unfreeze` / `Magnet Promotion`)!
+                    // Enforce `max_lag <= new_spec.max_epoch_lag` AND generation boundary (`Warmup Unfreeze` / `Magnet Promotion`).
                     let allowed_lag = new_spec.max_epoch_lag.max(1);
                     for slot_opt in &mut sp_slots {
                         let keep = slot_opt.as_ref().is_some_and(|sl| {
@@ -1785,7 +1785,7 @@ fn run_worker_compute_loop(
                     > = (0..p_len).map(|_| None).collect();
 
                     // Group pending decisions by `(Arc::as_ptr(model_eng), has_ora, Option<Arc::as_ptr(ref_eng)>)`
-                    // so draining `lag=1` tables and current-epoch tables each coalesce into single large GPU batches!
+                    // so draining `lag=1` tables and current-epoch tables each coalesce into single large GPU batches
                     #[allow(clippy::type_complexity)]
                     let mut groups: HashMap<
                         (usize, bool, usize),

@@ -21,7 +21,7 @@ fn test_v2_oracle_dp_monotonicity_karaten_filter_wall_non_spoiler_and_shared_dp(
 
     // Seat 1 (`opp_idx = 0`): 14-tile `MeldDiscard` hand after Chi `123m` (`11` closed + 1 Chi = `3k+2`!):
     // `23p 456s 789s 55z 6z` -> discarding `6z` (`Tile34(32)`) reaches Tenpai (`d = 10`, `prox = 8/9`),
-    // AND Chiitoitsu (`family 1`) after open Chi is physically unreachable (`d = 18`, `prox = 0.0`)!
+    // AND Chiitoitsu (`family 1`) after open Chi is physically unreachable (`d = 18`, `prox = 0.0`).
     let mut p1 = PlayerState {
         hand: HandCounts::from_tenhou_str("23p456789s556z").unwrap(),
         ..Default::default()
@@ -29,16 +29,15 @@ fn test_v2_oracle_dp_monotonicity_karaten_filter_wall_non_spoiler_and_shared_dp(
     p1.melds
         .push(meld::make_meld(MeldKind::Chi, Tile34(0), 0, Some(0)));
 
-    // Seat 2 (`opp_idx = 1`): 13-tile Tenpai hand `23m 234p 345s 22233z` waiting on `1m` & `4m`!
-    // We will put ALL 4 copies of `1m` dead on the table (`1` in p1's Chi + `3` uncalled discards by p3),
-    // making `1m` a 0-copy karaten wait while `4m` is live!
+    // Seat 2 (`opp_idx = 1`): 13-tile Tenpai hand `23m 234p 345s 22233z` waiting on `1m` & `4m`.
+    // We will put all 4 copies of `1m` dead on the table (`1` in p1's Chi + `3` uncalled discards by p3),
+    // making `1m` a 0-copy karaten wait while `4m` is live
     let p2 = PlayerState {
         hand: HandCounts::from_tenhou_str("23m234p345s22233z").unwrap(),
         ..Default::default()
     };
 
-    // Seat 3 (`opp_idx = 2`): 13-tile 1-shanten hand `123m 45p 78s 44467z` (Wait: `45p 78s 67z` has no pair & 2 incomplete -> 2-shanten!
-    // Let's check: `123m 444z` = 2 sets; `45p 78s 66z` = 2 taatsu + 1 pair = 1-shanten!; `45p 79s 6z 7z` = 2-shanten!).
+    // Seat 3 (`opp_idx = 2`): 13-tile 1-shanten hand (`567m 444z` sets, `45p 78s` taatsu, `66z` pair).
     let p3_1sh = PlayerState {
         hand: HandCounts::from_tenhou_str("567m45p78s444667z").unwrap(),
         ..Default::default()
@@ -46,7 +45,7 @@ fn test_v2_oracle_dp_monotonicity_karaten_filter_wall_non_spoiler_and_shared_dp(
     let mut p3_with_dead_1m = p3_1sh;
     for turn in 0..3u8 {
         p3_with_dead_1m.discards.push(DiscardRecord {
-            tile: Tile34(0), // 3 dead `1m`s + 1 `1m` in p1's Chi = 4 public dead `1m`s!
+            tile: Tile34(0), // 3 dead `1m`s + 1 `1m` in p1's Chi = 4 public dead `1m`s
             is_aka: false,
             tsumogiri: false,
             is_riichi_declare: false,
@@ -71,7 +70,7 @@ fn test_v2_oracle_dp_monotonicity_karaten_filter_wall_non_spoiler_and_shared_dp(
     let dead = compute_public_dead_counts(&ks);
     assert_eq!(dead[0], 4, "all 4 copies of 1m must be publicly dead");
 
-    // Verify shared-DP whole-table deduplication is 100% bit-identical to standalone encoders!
+    // Verify shared-DP whole-table deduplication is 100% bit-identical to standalone encoders.
     let dists: [PrivateDistanceResult; 4] = std::array::from_fn(|s| {
         compute_private_distances_public_capped(
             &ks.players[s].hand.counts,
@@ -118,8 +117,8 @@ fn test_v2_oracle_dp_monotonicity_karaten_filter_wall_non_spoiler_and_shared_dp(
 
     // Check DP raw codes & monotonic proximity chain from Hero = Seat 0's perspective:
     // - `opp_idx = 0` is Seat 1 (14-tile `MeldDiscard` after Chi):
-    //   Chiitoitsu (`family 1`) MUST have `d == 18` (`prox == 0.0`)!
-    //   Discarding `6z` (`t = 32`) into Tenpai MUST have `d == 10` (`prox == 8/9`), `seat_yaku[0]` has `d == 10` (`prox == 8/9`).
+    //   Chiitoitsu (`family 1`) must have `d == 18` (`prox == 0.0`).
+    //   Discarding `6z` (`t = 32`) into Tenpai must have `d == 10` (`prox == 8/9`), `seat_yaku[0]` has `d == 10` (`prox == 8/9`).
     assert_eq!(dists[1].seat_yaku[1], DISTANCE_UNREACHABLE);
     assert_eq!(dists[1].tile_struct[32][0], 10);
     assert_eq!(dists[1].seat_yaku[0], 10);
@@ -183,8 +182,8 @@ fn test_v2_oracle_dp_monotonicity_karaten_filter_wall_non_spoiler_and_shared_dp(
     assert_eq!(sy_chi_chiitoi, 0.0);
 
     // Karaten filter check on Seat 2 (`opp_idx = 1`):
-    // `1m` (`t = 0`, 4 copies publicly dead!) must have `0.0` live wait and `0.0` deal-in danger even though Hero holds `1m` (hypothetical) & `4m`;
-    // `4m` (`t = 3`, live!) has `> 0.0` live wait and `1.0` direct deal-in danger!
+    // `1m` (`t = 0`, 4 copies publicly dead) must have `0.0` live wait and `0.0` deal-in danger even though Hero holds `1m` (hypothetical) & `4m`;
+    // `4m` (`t = 3`, live) has `> 0.0` live wait and `1.0` direct deal-in danger
     assert_eq!(
         get_sp(&ora0, 1, 6, 0),
         0.0,
@@ -202,8 +201,8 @@ fn test_v2_oracle_dp_monotonicity_karaten_filter_wall_non_spoiler_and_shared_dp(
         "live 4m held by hero must be 1.0 danger"
     );
 
-    // Now mark Seat 2 as having previously discarded `1m` (karaten discard-furiten!):
-    // Even though `1m` is 4-dead, official rules make Seat 2 furiten, locking out Ron danger on live `4m`!
+    // Now mark Seat 2 as having previously discarded `1m` (karaten discard-furiten):
+    // Even though `1m` is 4-dead, official rules make Seat 2 furiten, locking out Ron danger on live `4m`.
     let mut ks_karaten_fur = ks.clone();
     ks_karaten_fur.players[2]
         .furiten
@@ -220,7 +219,7 @@ fn test_v2_oracle_dp_monotonicity_karaten_filter_wall_non_spoiler_and_shared_dp(
         "karaten furiten must zero out direct Ron danger on live 4m"
     );
 
-    // 2. Non-spoiler `Wall` invariance: scrambling future unseen wall tiles produces 100% bit-identical `V2OracleObs`!
+    // 2. Non-spoiler `Wall` invariance: scrambling future unseen wall tiles produces 100% bit-identical `V2OracleObs`
     let g1 = GameState::new(RulesetConfig::tenhou_hanchan(), 20261222);
     let mut g2 = GameState::new(RulesetConfig::tenhou_hanchan(), 987654321);
     g2.kyoku.players = g1.kyoku.players.clone();
@@ -322,7 +321,7 @@ fn test_v2_oracle_obs_s3_4p_and_s2_3p_sanma_equivariance() {
         }
     }
 
-    // 3P Sanma: `$S_2$` equivariance + dummy `opp_idx = 2` (`48..72`) & `2m..8m` (`1..=7`) strictly `0.0`!
+    // 3P Sanma: `$S_2$` equivariance + dummy `opp_idx = 2` (`48..72`) & `2m..8m` (`1..=7`) strictly `0.0`
     let mut sp0 = PlayerState {
         hand: HandCounts::from_tenhou_str("19m23406p4567s11z").unwrap(),
         kita_count: 1,
@@ -364,10 +363,10 @@ fn test_v2_oracle_obs_s3_4p_and_s2_3p_sanma_equivariance() {
                 "3P Sanma V2OracleObs failed S_2 equivariance for perm={perm:?} hero={hero}"
             );
 
-            // Dummy 3rd opponent (`opp_idx = 2`, channels `48..72` and globals `48..72`) strictly `0.0`!
+            // Dummy 3rd opponent (`opp_idx = 2`, channels `48..72` and globals `48..72`) strictly `0.0`.
             assert!(oa.spatial[48 * 34..72 * 34].iter().all(|&v| v == 0.0));
             assert!(oa.global[48..72].iter().all(|&v| v == 0.0));
-            // Sanma absent tiles `2m..8m` (`1..=7`) strictly `0.0` across all 72 channels!
+            // Sanma absent tiles `2m..8m` (`1..=7`) strictly `0.0` across all 72 channels.
             for ch in 0..V2_ORACLE_SPATIAL_CHANNELS {
                 for t in 1..=7 {
                     assert_eq!(oa.spatial[ch * 34 + t], 0.0);

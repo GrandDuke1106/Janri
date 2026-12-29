@@ -48,10 +48,10 @@ fn mk_discard(
 fn test_136_tile_exact_physical_conservation_and_riichi_constraints() {
     // Construct a rich mid-game KyokuState with:
     // - Melds: Chi [4m, 5mr, 6m] on Seat 0, Pon [S, S, S] on Seat 2, Ankan [C, C, C, C] on Seat 3 (total_kans = 1)
-    // - Called discards (`was_called == true`, must NOT be double-subtracted!) and uncalled discards (incl. `5pr`)
+    // - Called discards (`was_called == true`, must not be double-subtracted) and uncalled discards (incl. `5pr`)
     // - Red five `5sr` in Seat 0's closed hand
     // - 2 revealed dora indicators (`1m`, `1s`)
-    // - Seat 1 in Riichi (`is_riichi = true`), requiring tenpai (`shanten <= 0`) and non-furiten waits!
+    // - Seat 1 in Riichi (`is_riichi = true`), requiring tenpai (`shanten <= 0`) and non-furiten waits
     let mut p0 = PlayerState {
         hand: HandCounts::from_tenhou_str("23m345p2340s11z").unwrap(), // 11 closed tiles (incl. 5sr)
         last_drawn: Some((Tile34(1), false)),
@@ -76,7 +76,7 @@ fn test_136_tile_exact_physical_conservation_and_riichi_constraints() {
     };
     p1.discards = smallvec![
         mk_discard(Tile34(8), false, false, false, 1), // 9m (uncalled)
-        mk_discard(Tile34::S, false, true, false, 3),  // S (called by Seat 2 Pon!)
+        mk_discard(Tile34::S, false, true, false, 3),  // S (called by Seat 2 Pon)
         mk_discard(Tile34(13), true, false, true, 6),  // 5pr (uncalled, riichi declare)
     ];
     for d in &p1.discards {
@@ -118,7 +118,7 @@ fn test_136_tile_exact_physical_conservation_and_riichi_constraints() {
         called_is_aka: false,
     });
     p3.discards = smallvec![
-        mk_discard(Tile34(3), false, true, false, 0), // 4m (called by Seat 0 Chi!)
+        mk_discard(Tile34(3), false, true, false, 0), // 4m (called by Seat 0 Chi)
         mk_discard(Tile34::W, false, false, false, 4), // W (uncalled)
     ];
 
@@ -127,7 +127,7 @@ fn test_136_tile_exact_physical_conservation_and_riichi_constraints() {
     // Melds: 3 (Chi) + 3 (Pon) + 4 (Ankan) = 10
     // Uncalled discards: 2 (p1) + 2 (p2) + 1 (p3) = 5
     // Dead wall: 14 (2 revealed dora + 12 unrevealed)
-    // Remaining live wall: 136 - (44 + 10 + 5 + 14) = 63!
+    // Remaining live wall: 136 - (44 + 10 + 5 + 14) = 63.
     let mut ks = KyokuState::new_from_stream(
         RulesetConfig::tenhou_hanchan(),
         0,
@@ -212,7 +212,7 @@ fn test_136_tile_exact_physical_conservation_and_riichi_constraints() {
         assert_eq!(audit.live_cursor, 121 - 63);
 
         // 5. Exact 136-tile union conservation across:
-        //    4 closed hands (44) + all melds (10) + uncalled discards (5) + live wall (63) + 14-tile dead wall (14) = 136!
+        //    4 closed hands (44) + all melds (10) + uncalled discards (5) + live wall (63) + 14-tile dead wall (14) = 136
         let mut tile34_totals = [0u8; 34];
         let mut aka_totals = [0u8; 3];
 
@@ -245,7 +245,7 @@ fn test_136_tile_exact_physical_conservation_and_riichi_constraints() {
             }
         }
 
-        // 5c) Uncalled discards ONLY (`!d.was_called`)
+        // 5c) Uncalled discards only (`!d.was_called`)
         for pl in &ks.players {
             for d in &pl.discards {
                 if !d.was_called {
@@ -279,7 +279,7 @@ fn test_136_tile_exact_physical_conservation_and_riichi_constraints() {
             }
         }
 
-        // 5e) 14-tile dead wall (`live_end..122` [1 shifted] + `122..132` [5 dora + 5 ura] + `133..136` [3 remaining rinshan] = 14!)
+        // 5e) 14-tile dead wall (`live_end..122` [1 shifted] + `122..132` [5 dora + 5 ura] + `133..136` [3 remaining rinshan] = 14)
         let mut dead_wall_cards: Vec<Tile136> = Vec::with_capacity(14);
         dead_wall_cards.extend_from_slice(&audit.tiles[audit.live_end..122]);
         dead_wall_cards.extend_from_slice(&audit.tiles[122..132]);
@@ -305,7 +305,7 @@ fn test_136_tile_exact_physical_conservation_and_riichi_constraints() {
             "world {w_idx} violated red-five (5mr, 5pr, 5sr) conservation: {aka_totals:?}"
         );
 
-        // Also confirm the full 136-element `Wall` array is an exact permutation of `Tile136(0..136)`!
+        // Also confirm the full 136-element `Wall` array is an exact permutation of `Tile136(0..136)`.
         let mut seen_136 = [0u8; 136];
         for &c in &audit.tiles {
             seen_136[c.0 as usize] += 1;
@@ -316,10 +316,10 @@ fn test_136_tile_exact_physical_conservation_and_riichi_constraints() {
 
 #[test]
 fn test_strict_non_cheating_blind_rollout_invariance() {
-    // Construct THREE KyokuStates (`ks_a`, `ks_b`, `ks_partial`) with IDENTICAL public state and
+    // Construct THREE KyokuStates (`ks_a`, `ks_b`, `ks_partial`) with identical public state and
     // `observer_seat = 0` hand, but completely DIFFERENT opponent hidden hands, walls, furiten flags,
     // and pre-populated `claim_responses`. Both `sample_consistent_worlds` and `search_or_greedy`
-    // MUST produce 100% BIT-IDENTICAL outputs!
+    // Must produce 100% BIT-identical outputs.
     let engine = make_smoke_engine(777);
     let rules = RulesetConfig::tenhou_hanchan();
 
@@ -371,7 +371,7 @@ fn test_strict_non_cheating_blind_rollout_invariance() {
 
         p3.has_discarded = true;
         p3.discards
-            .push(mk_discard(Tile34(4), false, false, false, 3)); // 5m active claim discard!
+            .push(mk_discard(Tile34(4), false, false, false, 3)); // 5m active claim discard
         p3.furiten.record_own_discard(Tile34(4));
 
         let mut ks = KyokuState::new_from_stream(
@@ -402,7 +402,7 @@ fn test_strict_non_cheating_blind_rollout_invariance() {
 
     let ks_a = mk_common_state(
         Some([
-            HandCounts::from_tenhou_str("55m123p456s22334z").unwrap(), // Seat 1 could Pon 5m in true world A!
+            HandCounts::from_tenhou_str("55m123p456s22334z").unwrap(), // Seat 1 could Pon 5m in true world A.
             HandCounts::from_tenhou_str("112233m4455p667z").unwrap(),
             HandCounts::from_tenhou_str("667788m1122s335z").unwrap(),
         ]),
@@ -412,7 +412,7 @@ fn test_strict_non_cheating_blind_rollout_invariance() {
     );
     let ks_b = mk_common_state(
         Some([
-            HandCounts::from_tenhou_str("123789m789p4455z").unwrap(), // Completely different hidden hands in world B!
+            HandCounts::from_tenhou_str("123789m789p4455z").unwrap(), // Completely different hidden hands in world B.
             HandCounts::from_tenhou_str("456m123s5566777z").unwrap(),
             HandCounts::from_tenhou_str("147m258p369s2346z").unwrap(),
         ]),
@@ -489,12 +489,12 @@ fn test_strict_non_cheating_blind_rollout_invariance() {
 fn test_all_last_exact_terminal_minogashi_and_point_threshold() {
     // South 4 (All-Last, `round_wind = 1, kyoku_idx = 3, oya = 3`) under Tenhou Hanchan rules (`[2, 1, 0, -3]`):
     // Seat 1 (`observer_seat = 1`, non-dealer) holds an open Tanyao tenpai (`Chi 234m` + `23p 678p 345s 66s`)
-    // worth EXACTLY 1,000 points (1 han 30 fu) on Seat 2's discarded `4p` (`Tile34(12)`).
+    // worth exactly 1,000 points (1 han 30 fu) on Seat 2's discarded `4p` (`Tile34(12)`).
     let engine = make_smoke_engine(31415);
 
     let build_all_last_claim = |scores: [i32; 4]| -> KyokuState {
         let mut p1 = PlayerState {
-            hand: HandCounts::from_tenhou_str("23678p34566s").unwrap(), // 10 tiles, tenpai on 1p/4p (only 4p has Tanyao!)
+            hand: HandCounts::from_tenhou_str("23678p34566s").unwrap(), // 10 tiles, tenpai on 1p/4p (only 4p has Tanyao)
             has_discarded: true,
             ..Default::default()
         };
@@ -566,10 +566,10 @@ fn test_all_last_exact_terminal_minogashi_and_point_threshold() {
         ..Default::default()
     };
 
-    // Case A (Minogashi MUST reject locked-4th-place 1,000-pt Ron):
+    // Case A (Minogashi must reject locked-4th-place 1,000-pt Ron):
     // Scores `[36_000, 17_000, 23_000, 24_000]`:
     // Winning 1,000 pts off Seat 2 yields `[36_000, 18_000, 22_000, 24_000]` -> Game Over (`36,000 >= 30,000`, non-oya win),
-    // locking Seat 1 in 4th place (`-3.0` exact Tenhou utility)!
+    // locking Seat 1 in 4th place (`-3.0` exact Tenhou utility)
     let ks_locked_4th = build_all_last_claim([36_000, 17_000, 23_000, 24_000]);
     let mask_4th = ks_locked_4th.legal_actions(1);
     assert!(mask_4th.contains(Action::HORA));
@@ -617,9 +617,9 @@ fn test_all_last_exact_terminal_minogashi_and_point_threshold() {
         "Search must pass (Minogashi) a cheap Ron that locks 4th place!"
     );
 
-    // Case B (Contrast: 1,000-pt Ron overtakes 1st place and clears 30,000 return_score!):
+    // Case B (Contrast: 1,000-pt Ron overtakes 1st place and clears 30,000 return_score):
     // Scores `[30_500, 29_800, 20_000, 19_700]`:
-    // Winning 1,000 pts off Seat 2 yields `[30_500, 30_800, 19_000, 19_700]` -> Game Over in 1st place (`+2.0` utility)!
+    // Winning 1,000 pts off Seat 2 yields `[30_500, 30_800, 19_000, 19_700]` -> Game Over in 1st place (`+2.0` utility).
     let ks_clinch_1st = build_all_last_claim([30_500, 29_800, 20_000, 19_700]);
     let res_clinch = PosteriorSearchEngine::search_or_greedy(
         &engine,
@@ -709,7 +709,7 @@ fn test_trigger_reasons_and_posterior_ownership_shift() {
 
     let trig_cfg = SearchTriggerConfig::default();
 
-    // Low entropy (0.168 nats < 0.55) and wide gap (0.92 > 0.22) in East 1 -> does NOT trigger!
+    // Low entropy (0.168 nats < 0.55) and wide gap (0.92 > 0.22) in East 1 -> does not trigger.
     assert_eq!(
         should_trigger_search(&ks, 0, mask, &sharp_out, &trig_cfg),
         None
@@ -733,7 +733,7 @@ fn test_trigger_reasons_and_posterior_ownership_shift() {
         should_trigger_search(&ks, 0, mask, &margin_out, &trig_cfg),
         Some(TriggerReason::CloseTop2Margin)
     );
-    // With lowered min_entropy_nats (0.55), 0.68 nats triggers HighPolicyEntropy!
+    // With lowered min_entropy_nats (0.55), 0.68 nats triggers HighPolicyEntropy.
     let low_ent_cfg = SearchTriggerConfig {
         min_entropy_nats: 0.55,
         ..trig_cfg
@@ -744,8 +744,8 @@ fn test_trigger_reasons_and_posterior_ownership_shift() {
     );
 
     // In South 4 close race (`[28_000, 26_000, 24_000, 22_000]`):
-    // - Ultra-sharp policy (`top1 = 0.96 >= 0.85`) is skipped by `max_skip_top1_prob = 0.85` fast-path!
-    // - Moderately confident policy (`top1 = 0.78 < 0.85`, gap `0.56 > 0.22`, ent `0.53 < 0.85`) triggers `AllLastRankBoundary`!
+    // - Ultra-sharp policy (`top1 = 0.96 >= 0.85`) is skipped by `max_skip_top1_prob = 0.85` fast-path
+    // - Moderately confident policy (`top1 = 0.78 < 0.85`, gap `0.56 > 0.22`, ent `0.53 < 0.85`) triggers `AllLastRankBoundary`
     ks.round_wind = 1;
     ks.kyoku_idx = 3;
     ks.scores = [28_000, 26_000, 24_000, 22_000];
@@ -763,10 +763,10 @@ fn test_trigger_reasons_and_posterior_ownership_shift() {
         Some(TriggerReason::AllLastRankBoundary)
     );
 
-    // 2. Verify AuxHiddenHead ownership posterior strongly shifts opponent tile sampling toward high-prob tiles!
+    // 2. Verify AuxHiddenHead ownership posterior strongly shifts opponent tile sampling toward high-prob tiles
     let mut biased_out = sharp_out;
     biased_out.opp_owns_probs = [[0.02; 34]; 3];
-    biased_out.opp_owns_probs[0][Tile34::P.index()] = 0.98; // Shimocha (Seat 1) strongly predicted to hold Haku (P)!
+    biased_out.opp_owns_probs[0][Tile34::P.index()] = 0.98; // Shimocha (Seat 1) strongly predicted to hold Haku (P).
 
     let mut rng = ChaCha8Rng::seed_from_u64(12345);
     let worlds = sample_consistent_worlds(
@@ -863,7 +863,7 @@ fn test_live_self_play_midgame_snapshots_conservation_and_search() {
                 );
                 assert_eq!(res.num_worlds_evaluated, 6);
 
-                // Also audit 136-card conservation at this organic mid-game snapshot!
+                // Also audit 136-card conservation at this organic mid-game snapshot.
                 let (_, audits) = sample_consistent_worlds_with_audit(
                     &game.kyoku,
                     seat,
@@ -902,10 +902,10 @@ fn test_v2_ring_probe_search_non_cheating_parent_invariance_and_minogashi() {
     // 1. Pre-warm a parent V2RingHistory with 2 historical frames, then verify:
     //    (a) `search_v2_with_ring` commits exactly 1 frame (+1 step) to `parent_ring` without
     //        corrupting `parent_ring`'s historical KV slots from speculative `V2RingProbe` branches;
-    //    (b) `search_v2_with_ring` produces 100% BIT-IDENTICAL outputs across worlds with different
+    //    (b) `search_v2_with_ring` produces 100% BIT-identical outputs across worlds with different
     //        hidden opponent hands / walls / furiten flags;
     //    (c) All-Last Minogashi rejects a locked-4th-place 1,000-pt Ron (`-3.0`) in favor of `PASS`,
-    //        and clinches 1st place (`+2.0`) when 1,000-pt Ron overtakes the leader!
+    //        and clinches 1st place (`+2.0`) when 1,000-pt Ron overtakes the leader
     let build_all_last_claim = |scores: [i32; 4], hidden_wall_seed: u64| -> KyokuState {
         let mut p1 = PlayerState {
             hand: HandCounts::from_tenhou_str("23678p34566s").unwrap(),
@@ -1046,7 +1046,7 @@ fn test_v2_ring_probe_search_non_cheating_parent_invariance_and_minogashi() {
         );
     }
 
-    // Verify `ring_a` after 8x2 speculative `V2RingProbe` branches matches `ring_ref` with 0 probes!
+    // Verify `ring_a` after 8x2 speculative `V2RingProbe` branches matches `ring_ref` with 0 probes.
     let root_obs = V2EntityObs::encode(
         &ks_4th_a,
         1,
@@ -1086,7 +1086,7 @@ fn test_v2_ring_probe_search_non_cheating_parent_invariance_and_minogashi() {
         );
     }
 
-    // Contrast: 1,000-pt Ron clinching 1st place (`+2.0` utility) MUST select `ron_4p`!
+    // Contrast: 1,000-pt Ron clinching 1st place (`+2.0` utility) must select `ron_4p`.
     let ks_clinch = build_all_last_claim([30_500, 29_800, 20_000, 19_700], 222);
     let mut ring_clinch = prep_ring();
     let res_clinch = PosteriorSearchEngine::search_v2_with_ring(
@@ -1358,11 +1358,11 @@ fn test_hotfix_e1_v2_search_batched_ring_pool_riichi_candidate_opp_context_and_n
     let engine = InferenceEngine::from_weights(weights, true, true).unwrap();
 
     // Pre-allocate and populate user pool slot `0` (simulating `eval-duplicate` active table slots)
-    // to prove `search_v2_with_context`'s ephemeral lease never overwrites user slots!
+    // to prove `search_v2_with_context`'s ephemeral lease never overwrites user slots
     engine.v2_pool_init(4);
     let gs = GameState::new(RulesetConfig::tenhou_hanchan(), 31415);
     let mut ks = gs.kyoku.clone();
-    // Give seat 0 a 14-tile tenpai hand (`123m 456p 789s 23p 55z` + `9m` drawn) so `Riichi*` is legal!
+    // Give seat 0 a 14-tile tenpai hand (`123m 456p 789s 23p 55z` + `9m` drawn) so `Riichi*` is legal.
     ks.players[0].hand = HandCounts::from_tenhou_str("1239m23456p789s55z").unwrap();
     ks.players[0].last_drawn = Some((Tile34(8), false));
     ks.phase = DecisionPhase::SelfTurn { actor: 0 };
@@ -1442,7 +1442,7 @@ fn test_hotfix_e1_v2_search_batched_ring_pool_riichi_candidate_opp_context_and_n
     );
 
     // Verify 0-ULP parity between `search_v2_with_gating` (host `V2RingHistory`) and
-    // `search_v2_from_committed_pool_slot` (on-GPU committed user pool slot `0`, zero PCIe KV copy)!
+    // `search_v2_from_committed_pool_slot` (on-GPU committed user pool slot `0`, zero PCIe KV copy)
     let mut slot0_ring = engine.v2_new_ring();
     let slot0_base_out = engine.v2_forward_with_ring(
         &mut slot0_ring,
@@ -1489,7 +1489,7 @@ fn test_hotfix_e1_v2_search_batched_ring_pool_riichi_candidate_opp_context_and_n
         res.base_output.expected_utility.to_bits()
     );
 
-    // Verify user slot `0` was 100% untouched by ephemeral search slots!
+    // Verify user slot `0` was 100% untouched by ephemeral search slots.
     let after_peek = engine.v2_pool_forward_batch(
         &[0],
         false,
@@ -1523,8 +1523,8 @@ fn test_v2_search_hard_invariants_concurrency_bit_parity_and_anti_spoiler_blindn
 
     // ---- Invariant A: Anti-spoiler blindness invariance ----
     // Two `KyokuState`s with 100% identical public state & hero hand (`seat = 0`), but completely
-    // different hidden opponent closed hands & unseen wall order, MUST produce 0-ULP identical
-    // `chosen_action`, `base_output`, and per-candidate rollout scores!
+    // different hidden opponent closed hands & unseen wall order, must produce 0-ULP identical
+    // `chosen_action`, `base_output`, and per-candidate rollout scores
     let gs = GameState::new(RulesetConfig::tenhou_hanchan(), 77_889);
     let mut ks_a = gs.kyoku.clone();
     ks_a.players[0].hand = HandCounts::from_tenhou_str("1237m23456p678s55z").unwrap();
@@ -1533,7 +1533,7 @@ fn test_v2_search_hard_invariants_concurrency_bit_parity_and_anti_spoiler_blindn
 
     let mut ks_b = ks_a.clone();
     // Replace opponent closed hands (`seats 1..=3`) with completely different hidden tiles
-    // (tenpai pinfu hands vs honor/terminal hands) without altering any public discard or meld!
+    // (tenpai pinfu hands vs honor/terminal hands) without altering any public discard or meld
     ks_a.players[1].hand = HandCounts::from_tenhou_str("234m345p234s2234z").unwrap();
     ks_a.players[2].hand = HandCounts::from_tenhou_str("567m678p345s6677z").unwrap();
     ks_a.players[3].hand = HandCounts::from_tenhou_str("789m112p789s1144z").unwrap();
@@ -1605,7 +1605,7 @@ fn test_v2_search_hard_invariants_concurrency_bit_parity_and_anti_spoiler_blindn
         );
     }
 
-    // Verify `v2_gated_action_score` explicitly penalizes dangerous tiles at root candidate selection!
+    // Verify `v2_gated_action_score` explicitly penalizes dangerous tiles at root candidate selection.
     let mut synth_out = *res_a.base_output.clone();
     let act_7m = V2Action::from_tile_family(Tile34(6), V2TileFamily::Tsumogiri);
     let act_1m = V2Action::from_tile_family(Tile34(0), V2TileFamily::Tedashi);
@@ -1613,7 +1613,7 @@ fn test_v2_search_hard_invariants_concurrency_bit_parity_and_anti_spoiler_blindn
     synth_out.masked_log_probs[act_7m.index()] = -0.50;
     synth_out.masked_log_probs[act_1m.index()] = -0.80;
     synth_out.opp_danger_probs = [[0.0; 34]; 3];
-    synth_out.opp_danger_probs[0][6] = 0.90; // `7m` has 90% deal-in danger!
+    synth_out.opp_danger_probs[0][6] = 0.90; // `7m` has 90% deal-in danger
     let g_7m = v2_gated_action_score(
         &ks_a,
         0,
@@ -1803,7 +1803,7 @@ fn test_v2_search_hard_invariants_concurrency_bit_parity_and_anti_spoiler_blindn
     }
 
     // `[NEW-LOW-02]` External caller invoking `search_v2_from_committed_pool_slot` on slot `5`
-    // WITHOUT calling `v2_pool_init` beforehand MUST have slot `5` auto-protected from ephemeral slots!
+    // without calling `v2_pool_init` beforehand must have slot `5` auto-protected from ephemeral slots
     let (ref ks, seat, mask, ref root_obs) = job_states[0];
     let w_clone = engine.export_weights();
     let fresh_eng = InferenceEngine::from_weights(w_clone.clone(), true, false).unwrap();
@@ -1900,17 +1900,17 @@ fn test_sanma_kyoku_transition_and_v2_quiet_horizon_hero_sync() {
     use janri_obs::PublicObs;
     use janri_shanten::{HandCounts, Tile34};
 
-    // 1. `[Fix #4]` 3-player Sanma South-2 (`round_wind = 1, kyoku_idx = 1` -> `round_num = 4`, NOT `5`!):
+    // 1. `[Fix #4]` 3-player Sanma South-2 (`round_wind = 1, kyoku_idx = 1` -> `round_num = 4`, not `5`!):
     //    Seat 2 (`observer_seat = 2`, West / non-dealer) holds a 1,000-pt Tsumo (`HORA`) vs discard.
     //    Under Sanma Hanchan (`last_round = 5`), winning South-2 advances to `nr = 5` (South-3, `1, 2`),
-    //    NOT Game Over! Test both V1 (`build_next_kyoku_public_obs`) and V2 (`encode_table_obs`) leaf paths!
+    //    Not Game Over. Test both V1 (`build_next_kyoku_public_obs`) and V2 (`encode_table_obs`) leaf paths.
     let rules_3p = RulesetConfig::tenhou_sanma_hanchan();
     let mut s0 = PlayerState::default();
     s0.unknown_tiles = 13;
     let mut s1 = PlayerState::default();
     s1.unknown_tiles = 13;
     let mut s2 = PlayerState::default();
-    s2.hand = HandCounts::from_tenhou_str("234p234567s33344z").unwrap(); // West (`3z`) triplet -> Tsumo legal!
+    s2.hand = HandCounts::from_tenhou_str("234p234567s33344z").unwrap(); // West (`3z`) triplet -> Tsumo legal
     s2.last_drawn = Some((Tile34(30), false)); // 4z
     let mut ks_3p = KyokuState::new_from_stream(
         rules_3p,
@@ -1981,7 +1981,7 @@ fn test_sanma_kyoku_transition_and_v2_quiet_horizon_hero_sync() {
 
     // 2. `[Fix #5.1]` 4-player V2 Search with `horizon_decisions = 2` on a quiet no-claim hand:
     //    Verify post-horizon hero leaf synchronization advances until `observer_seat` receives a
-    //    genuine post-root pending frame rather than collapsing all quiet discards onto `base_out.expected_utility`!
+    //    genuine post-root pending frame rather than collapsing all quiet discards onto `base_out.expected_utility`
     let mut cfg_v2 = ModelConfig::tiny_smoke(ModelGeneration::V2);
     cfg_v2.has_oracle_critic = false;
     let w_v2 = JanriWeights::init(cfg_v2, 202607);

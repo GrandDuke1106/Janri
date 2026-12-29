@@ -1,7 +1,7 @@
 //! Deterministic 136-tile (4P) and 108-tile (3P Sanma) shuffled wall (`yama` + 14-tile `wanpai` dead wall)
 //! for self-play & duplicate evaluation.
 //!
-//! Strictly encapsulated so `HandsOnlyOracleObs` never holds a reference to [`Wall`].
+//! Strictly encapsulated so `HandsOnlyOracleObs` Never holds a reference to [`Wall`].
 
 use janri_shanten::{Tile34, Tile136};
 use rand::prelude::*;
@@ -30,14 +30,14 @@ pub const SANMA_INITIAL_LIVE_TILES: usize =
 ///   - Draws `4..8` come from those absorbed dead-wall slots `tiles[93 - (k - 4)]` (`93, 92, 91, 90`), each
 ///     shifting `live_end -= 1` (`90 -> 86`).
 /// - At exhaustive draw (`live_cursor == live_end`), **exactly `14` un-drawn dead-wall tiles remain** for every
-///   possible `rinshan_drawn in 0..=8`, with zero card overlap across dealt, live, rinshan, and indicators!
+///   possible `rinshan_drawn in 0..=8`, with zero card overlap across dealt, live, rinshan, and indicators.
 #[derive(Clone, Debug)]
 pub struct Wall {
     tiles: [Tile136; 136],
     num_players: u8,
     /// Index of next live draw (`52..live_end` in 4P; `39..live_end` in 3P).
     live_cursor: usize,
-    /// End boundary of live wall (`122 - rinshan_drawn` in 4P; `94 - rinshan_drawn` in 3P, preserving 14 dead-wall tiles!).
+    /// End boundary of live wall (`122 - rinshan_drawn` in 4P; `94 - rinshan_drawn` in 3P, preserving 14 dead-wall tiles).
     live_end: usize,
     /// Number of rinshan tiles drawn so far (`0..=4` in 4P; `0..=8` in 3P).
     rinshan_drawn: usize,

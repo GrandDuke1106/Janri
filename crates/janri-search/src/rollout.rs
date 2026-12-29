@@ -123,7 +123,7 @@ pub struct V2SearchResult {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PosteriorSearchEngine;
 
-/// Derive a 64-bit PRNG seed strictly from `base_seed` and public table scalars (zero hidden state!).
+/// Derive a 64-bit PRNG seed strictly from `base_seed` and public table scalars (zero hidden state).
 #[inline]
 fn derive_public_rng_seed(base_seed: u64, kyoku: &KyokuState, observer_seat: u8) -> u64 {
     let mut h = base_seed ^ 0x9E37_79B9_7F4A_7C15;
@@ -490,7 +490,7 @@ impl PosteriorSearchEngine {
 
         // 1. Initialize all `(a_root, world)` trajectories, resolving intra-turn root micro-steps
         //    (`Reach -> ReachDiscard`, multi-kan `Kan -> KanSelect`) once on public state so two-step
-        //    root actions receive the full `horizon_decisions` opponent-response depth!
+        //    root actions receive the full `horizon_decisions` opponent-response depth
         let mut sims: Vec<KyokuState> = Vec::with_capacity(total_trajs);
         for &a_root in &root_actions {
             let mut micro_followup_act: Option<Action> = None;
@@ -528,7 +528,7 @@ impl PosteriorSearchEngine {
         }
 
         // 2. Lockstep batched blind `PublicObs` rollout up to `cfg.horizon_decisions` non-terminal steps.
-        //    CRITICAL ANTI-FUSION INVARIANT: `ora_obs` is ALWAYS `None`; every acting seat `s` only
+        //    critical ANTI-FUSION INVARIANT: `ora_obs` is always `None`; every acting seat `s` only
         //    ever sees its own `PublicObs::encode(&sim, s)`.
         let mut step_pending: Vec<(usize, u8, LegalActionMask)> = Vec::with_capacity(total_trajs);
         let mut step_obs: Vec<PublicObs> = Vec::with_capacity(total_trajs);
@@ -589,7 +589,7 @@ impl PosteriorSearchEngine {
         }
 
         // 3. Leaf Utility Evaluation for `observer_seat`:
-        //    - Terminal Game Over (`compute_next_kyoku_params == None`): exact `settle_final_game` utility!
+        //    - Terminal Game Over (`compute_next_kyoku_params == None`): exact `settle_final_game` utility
         //    - Terminal Kyoku continuing to next hand (`Some((nr, nh, nk, next_scores))`):
         //      on `Janri v2`, directly evaluates hand-free `TableValueHead` (`V_table(s_{table, j+1}, Δw)`);
         //      on `Janri v1`, falls back to `ValueHead` on neutral next-kyoku `PublicObs`.
@@ -1088,7 +1088,7 @@ impl PosteriorSearchEngine {
         let mut last_hero_utility = vec![base_out.expected_utility; total_trajs];
         let mut hero_refreshed = vec![false; total_trajs];
 
-        // 2. Lockstep Batched Blind V2 Rollout (`ora_obs = None` everywhere!).
+        // 2. Lockstep Batched Blind V2 Rollout (`ora_obs = None` everywhere).
         let mut batch_slots: Vec<u32> = Vec::with_capacity(total_trajs * 3);
         let mut batch_frames: Vec<V2EntityObs> = Vec::with_capacity(total_trajs * 3);
         let mut batch_masks: Vec<V2LegalMask> = Vec::with_capacity(total_trajs * 3);
@@ -1261,10 +1261,10 @@ impl PosteriorSearchEngine {
         }
 
         // 3. Leaf Utility Evaluation for `observer_seat`:
-        //    - Game Over (`None`): exact `settle_final_game` utility!
-        //    - Kyoku boundary (`Some(...)`): active-seat doubly-zero-sum `TableValueHead`!
-        //    - Mid-kyoku cutoff with genuine pending hero frame: batched `commit = false` peek!
-        //    - Mid-kyoku cutoff during opponent hidden `SelfTurn`: `last_hero_utility` (zero OOD frame)!
+        //    - Game Over (`None`): exact `settle_final_game` utility
+        //    - Kyoku boundary (`Some(...)`): active-seat doubly-zero-sum `TableValueHead`
+        //    - Mid-kyoku cutoff with genuine pending hero frame: batched `commit = false` peek
+        //    - Mid-kyoku cutoff during opponent hidden `SelfTurn`: `last_hero_utility` (zero OOD frame)
         let mut traj_utilities = vec![0.0f32; total_trajs];
         let mut table_leaf_indices: Vec<usize> = Vec::new();
         let mut table_leaf_obs: Vec<[f32; TABLE_OBS_DIM]> = Vec::new();

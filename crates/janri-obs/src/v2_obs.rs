@@ -119,7 +119,7 @@ pub const V2_CELL_VOCAB: usize = VOCAB_META.3;
 /// - `rel_target`: `0` = Shimocha (`+1`), `1` = Toimen (`+2`), `2` = Kamicha (`+3`)
 /// - `route`: `0` = Direct Ron off `target`, `1` = Side Ron off a third player, `2` = Tsumo
 /// - Returns: `0` if `seat` is already ahead of `target`, `1..=15` for minimum base-point tier, or `-1` if impossible.
-/// - Fully supports negative (`< 0`) raw point `scores` with zero clamping!
+/// - Fully supports negative (`< 0`) raw point `scores` with zero clamping.
 pub fn compute_reversal_classes(
     scores: &[i32; 4],
     oya: u8,
@@ -543,7 +543,7 @@ pub fn encode_v2_entity_obs_with_dp_into(
                     && d.turn_idx >= rt
                 {
                     // Note: in `after_riichi`, the declaration tile itself (`d.turn_idx == rt && other == s`)
-                    // and all subsequent discards by anyone are safe against `other`'s riichi!
+                    // and all subsequent discards by anyone are safe against `other`'s riichi
                     if other == s || d.turn_idx > rt {
                         after_riichi[other][tt] = true;
                     }
@@ -759,7 +759,7 @@ pub fn encode_v2_entity_obs_with_dp_into(
             let struct_after = dist.raw_waits_after_discard[t] & valid_wait_domain;
             let df = (struct_after & (viewer_seen_bits | (1u64 << t))) != 0;
             // On `v_kind == 1` (`SelfTurn` / `MeldDiscard`), `viewer_furiten[t]` encodes post-discard
-            // furiten AFTER discarding `t`; own discard always clears non-riichi `temp_furiten`.
+            // furiten after discarding `t`; own discard always clears non-riichi `temp_furiten`.
             let fur = if v_kind == 0 {
                 pre_draw_furiten || pass_fur
             } else {
@@ -769,7 +769,7 @@ pub fn encode_v2_entity_obs_with_dp_into(
         }
     }
 
-    // 4. Per-seat meld statistics & S3-equivariant flush cues (NEVER storing suit 0/1/2 on seat rows!).
+    // 4. Per-seat meld statistics & S3-equivariant flush cues (never storing suit 0/1/2 on seat rows).
     let mut seat_has_suit = [[false; 3]; 4];
     let mut seat_has_honors = [false; 4];
     let mut seat_all_simples = [true; 4];
@@ -906,7 +906,7 @@ pub fn encode_v2_entity_obs_with_dp_into(
     }
     let (kabe_nc, kabe_oc) = compute_kabe_barriers(&visible_all);
 
-    // Precompute places, tie-split weights, and reversal table BEFORE tile continuous features (`tc[22..24]`).
+    // Precompute places, tie-split weights, and reversal table before tile continuous features (`tc[22..24]`).
     let mut places = [0i32; 4];
     let mut tie_mean_w = [0.0f32; 4];
     match kyoku.rules.tie_break {
@@ -1141,7 +1141,7 @@ pub fn encode_v2_entity_obs_with_dp_into(
             });
         }
         // Slots `53..57` (`revealed_at_end`, capacity 9 each):
-        // - 4P: strictly `0` during active play (100% bit-identical!);
+        // - 4P: strictly `0` during active play (100% bit-identical);
         // - 3P Sanma: on `4z` (`t == 30`), stores per-relative-seat `kita_count` (`0..=4`) for `rel in 0..3` and `-1` for `rel == 3`.
         for rel in 0..4 {
             if is_sanma {
@@ -1184,7 +1184,7 @@ pub fn encode_v2_entity_obs_with_dp_into(
                 -1
             });
         }
-        // Slots `72..76`: per-relative-seat suit-equivariant flush/suit-meld projection!
+        // Slots `72..76`: per-relative-seat suit-equivariant flush/suit-meld projection.
         for rel in 0..4 {
             if rel < p_cnt {
                 let s = rel_seat(rel);
@@ -1409,7 +1409,7 @@ pub fn encode_v2_entity_obs_with_dp_into(
         w((pl.discards.len() / 3).min(8) as i32);
         w(i32::from(turn_phase && s == focus_seat));
 
-        // `$S_3$`-invariant meld summaries (ZERO suit ID 0/1/2!)
+        // `$S_3$`-invariant meld summaries (zero suit ID 0/1/2)
         w(seat_suit_pattern[s]);
         w(i32::from(seat_all_simples[s]));
         w(i32::from(seat_all_pungs[s]));
@@ -1438,7 +1438,7 @@ pub fn encode_v2_entity_obs_with_dp_into(
         }
         debug_assert_eq!(col, V2_SEAT_SLOTS);
 
-        // Lossless Continuous Seat Features `[0..16]` (full negative `< 0` score precision + cross-kyoku style profile!):
+        // Lossless Continuous Seat Features `[0..16]` (full negative `< 0` score precision + cross-kyoku style profile):
         let sc = kyoku.scores[s] as f32;
         let diff = sc - viewer_score;
         let tie_val = if rel == 0 {
@@ -1583,7 +1583,7 @@ pub fn encode_v2_entity_obs_with_dp_into(
 }
 
 /// Permute a [`V2EntityObs`] under an `$S_3$` suit permutation `suit_perm` (`new_suit = suit_perm[old_suit]`).
-/// Tile rows `0..27` permute by `permute_tile34`; honor rows `27..34`, seat rows `34..38`, and register `38` are fixed points!
+/// Tile rows `0..27` permute by `permute_tile34`; honor rows `27..34`, seat rows `34..38`, and register `38` are fixed points.
 pub fn permute_v2_entity_obs(obs: &V2EntityObs, suit_perm: [usize; 3]) -> V2EntityObs {
     let mut out = *obs;
     for old_t in 0..27 {

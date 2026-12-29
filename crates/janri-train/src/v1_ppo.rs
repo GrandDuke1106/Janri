@@ -513,7 +513,7 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
     let use_queues = cfg.use_cuda || cfg.games_per_epoch > 4;
     let queue_max_b = if cfg.use_cuda { 256 } else { 128 };
 
-    // Rolling or fixed offline checkpoint KL anchor `ref_anchor` (micro-batched across 32 Rayon threads!)
+    // Rolling or fixed offline checkpoint KL anchor `ref_anchor` (micro-batched across 32 Rayon threads)
     let ref_anchor_init = loaded_resume
         .as_ref()
         .map(|c| c.magnet_weights.clone())
@@ -545,7 +545,7 @@ pub fn run_v1_ppo(cfg: &V1PpoConfig) -> Result<V1PpoReport> {
         None => BatchClient::direct(Arc::clone(&learner_eng)),
     };
 
-    // Frozen `t=0` baseline engine for periodic duplicate evaluation (unaffected by rolling `ref_anchor_eng` updates!)
+    // Frozen `t=0` baseline engine for periodic duplicate evaluation (unaffected by rolling `ref_anchor_eng` updates)
     let fixed_eval_anchor_eng = if cfg.eval_interval > 0 && cfg.eval_wall_sets > 0 {
         match &cfg.eval_anchor_path {
             Some(p) => Some(Arc::new(InferenceEngine::load_safetensors_on_device(

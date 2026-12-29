@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub const NUM_ACTIONS: usize = 46;
 
 /// Canonical 46-action index (`0..=45`):
-/// - `0..=33`: Normal tile `Tile34(0..=33)` (discard in normal/reach/meld-discard phase; select quad tile in `KanSelect` phase!)
+/// - `0..=33`: Normal tile `Tile34(0..=33)` (discard in normal/reach/meld-discard phase; select quad tile in `KanSelect` phase)
 /// - `34..=36`: Discard red five (`34: 5mr`, `35: 5pr`, `36: 5sr`)
 /// - `37`: `Reach` (立直宣言)
 /// - `38`: `ChiLow` (`t` is lowest tile of `[t, t+1, t+2]`, consuming `(t+1, t+2)` from hand)
@@ -110,7 +110,7 @@ pub enum DecisionPhase {
     /// Micro-followup (`is_micro_followup = true`) after `37: Reach`: actor must discard a tenpai-preserving tile.
     ReachDiscard { actor: u8 },
     /// Micro-followup (`is_micro_followup = true`) after `42: Kan` when `>= 2` Ankan/Kakan candidates exist.
-    /// `PolicyHead` routes `0..=33` through dedicated `kan_select_head` when this phase is active!
+    /// `PolicyHead` routes `0..=33` through dedicated `kan_select_head` when this phase is active.
     KanSelect { actor: u8 },
     /// Simultaneous reaction window after `discarder` discarded `(tile, is_aka)` or declared `Kakan`/`Ankan`/`Kita`.
     Claim {

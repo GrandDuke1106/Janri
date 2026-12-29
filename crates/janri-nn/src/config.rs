@@ -464,7 +464,7 @@ impl InferenceOutput {
     /// zero-sum mean-centered `v_dp`:
     /// - 4-player Mahjong (`num_players != 3`): uniform baseline `1/4` across `0..4`;
     /// - 3-player Sanma (`num_players == 3`): uniform baseline `1/3` across active ranks `0..3`,
-    ///   with dummy 4th rank `p[3]` strictly `0.0`.
+    ///   with dummy 4th rank `p[3]` Strictly `0.0`.
     pub fn rank_probabilities_for_players(&self, num_players: u8) -> [f32; 4] {
         if num_players == 3 {
             let base = 1.0f32 / 3.0f32;
@@ -566,7 +566,7 @@ impl V2InferenceOutput {
     /// zero-sum mean-centered `v_dp`:
     /// - 4-player Mahjong (`num_players != 3`): uniform baseline `1/4` across `0..4`;
     /// - 3-player Sanma (`num_players == 3`): uniform baseline `1/3` across active ranks `0..3`,
-    ///   with dummy 4th rank `p[3]` strictly `0.0`.
+    ///   with dummy 4th rank `p[3]` Strictly `0.0`.
     pub fn rank_probabilities_for_players(&self, num_players: u8) -> [f32; 4] {
         if num_players == 3 {
             let base = 1.0f32 / 3.0f32;
@@ -652,8 +652,8 @@ pub fn v2_gated_action_score(
             if is_all_last && (hero_seat as usize) < p_cnt {
                 let (cur_ranks, _) = ks.rules.settle_final_game(ks.scores, ks.kyotaku);
                 if cur_ranks[hero_seat as usize] == p_u8 - 1 {
-                    // All-Last last-place Minogashi safety gate: ONLY suppress Ron if winning actually
-                    // terminates the game (non-renchan & no West extension) AND locks `hero_seat` in last place!
+                    // All-Last last-place Minogashi safety gate: only suppress Ron if winning actually
+                    // terminates the game (non-renchan & no West extension) AND locks `hero_seat` in last place
                     let mut sim = ks.clone();
                     for opp in 0..p_u8 {
                         if opp != hero_seat && sim.claim_responses[opp as usize].is_none() {

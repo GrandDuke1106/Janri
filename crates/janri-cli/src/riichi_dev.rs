@@ -229,7 +229,7 @@ fn decode_riichienv_tile(v: &Value) -> Option<String> {
     if let Some(id64) = v.as_u64() {
         let id = u8::try_from(id64).ok()?;
         let card = Tile136::new(id)?;
-        // Exact Tile136 red-five mapping: 16 -> 5mr, 52 -> 5pr, 88 -> 5sr!
+        // Exact Tile136 red-five mapping: 16 -> 5mr, 52 -> 5pr, 88 -> 5sr.
         return Some(card.tile34().to_mjai_str(card.is_aka()).to_string());
     }
     if let Some(s) = v.as_str() {
@@ -406,7 +406,7 @@ fn decode_embedded_legal_actions(obs_val: &Value, actor: u8) -> Option<Vec<Value
     }
     let mut out = Vec::with_capacity(arr.len());
     for elem in arr {
-        // Require 100% unambiguous decoding of every single candidate; never treat a partial list as complete!
+        // Require 100% unambiguous decoding of every single candidate; never treat a partial list as complete.
         out.push(decode_single_embedded_action(elem, actor)?);
     }
     Some(out)
@@ -615,7 +615,7 @@ fn match_chosen_against_allowed(chosen_val: &Value, allowed: &[Value]) -> Option
 
     // 1b. `"hora" | "reach" | "ryukyoku" | "none"`: match by `"type"` (and `"actor"` if present on both),
     //     because `riichi.dev` server `"hora"` omits `"pai"` and `"ryukyoku"` uses server-specific `"reason"`.
-    //     Guarantees `janri-search` `Hora`/`Pass`/`Reach` decisions are NEVER overridden by raw-policy fallback!
+    //     Guarantees `janri-search` `Hora`/`Pass`/`Reach` decisions are never overridden by raw-policy fallback.
     if matches!(chosen_type, "kita" | "nuki") {
         let c_actor = chosen_clean.get("actor").and_then(Value::as_u64);
         for cand in allowed {
@@ -827,7 +827,7 @@ fn select_best_allowed_fallback(
             }
             if let Some(idx) = best_idx {
                 // If fallback chose `Action::KAN` among >= 2 distinct `"ankan"`/`"kakan"` candidates,
-                // disambiguate via `kan_select_head` (`evaluate_kan_select_mask`)!
+                // disambiguate via `kan_select_head` (`evaluate_kan_select_mask`)
                 if allowed[idx]
                     .get("type")
                     .and_then(Value::as_str)
@@ -1149,7 +1149,7 @@ fn select_best_allowed_fallback_v2(
 }
 
 /// Compute hero's 1-based finish rank (`1..=num_players`) from final `scores`, breaking ties
-/// strictly by initial seat order and excluding dummy seat `3` in 3-player Sanma.
+/// Strictly by initial seat order and excluding dummy seat `3` in 3-player Sanma.
 pub fn compute_hero_final_rank_for_players(scores: [i32; 4], hero_seat: u8, num_players: u8) -> u8 {
     if num_players == 3 {
         let mut order: [usize; 3] = [0, 1, 2];
@@ -1607,7 +1607,7 @@ fn handle_downlink_json_frame(
         }
         _ => {
             // Backward/forward compatibility: if a server frame lacks `"type": "request_action"`
-            // yet carries `"request_id"` and `"observation"`, process it identically as `"request_action"`!
+            // yet carries `"request_id"` and `"observation"`, process it identically as `"request_action"`
             if val
                 .get("request_id")
                 .is_some_and(|v| v.is_string() || v.is_number())

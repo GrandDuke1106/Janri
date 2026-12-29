@@ -188,8 +188,8 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         all_train_engines.push(rep);
     }
 
-    // `rollout_engines` load strictly `Q_oracle`-stripped weights across every local GPU shard
-    // (`Section 4.1.3`: saves ~22M Critic params on rollout/workers while keeping `TableValueHead`)!
+    // `rollout_engines` load `Q_oracle`-stripped weights across every local GPU shard
+    // to save Critic parameters on rollout/workers while keeping `TableValueHead`.
     let stripped_init = init_weights.strip_oracle_critic();
     let mut rollout_engines: Vec<Arc<InferenceEngine>> = Vec::with_capacity(gpu_ids.len());
     for &dev_id in &gpu_ids {
@@ -245,7 +245,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     drop(eval_anchor_weights);
     drop(init_weights);
 
-    // Distributed WebSocket Coordinator with STRICT zero-lag (`allow_rollover_overshoot = false`, `Section 4.1.3`)!
+    // Distributed WebSocket coordinator with zero-lag rollover (`allow_rollover_overshoot = false`).
     let coordinator = match &cfg.worker_listen {
         Some(addr) => Some(WorkerCoordinator::bind(WorkerCoordinatorConfig {
             listen_addr: addr.clone(),
@@ -466,7 +466,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         };
         let cur_actor_lr = cfg.actor_lr * f_anneal;
         let cur_critic_lr = cfg.critic_lr * f_anneal.sqrt();
-        // Spec §6.3: fixed `alpha_obs ≡ 0.003`; anneal `reg_alpha` only after `stage_c_idx > T_stable`.
+        // Keep `alpha_obs` fixed at `0.003`; anneal `reg_alpha` Only after `stage_c_idx > T_stable`.
         let cur_reg_alpha = if is_critic_warmup || stage_c_idx <= t_stable_n {
             0.003f32
         } else {
@@ -478,7 +478,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
 
         let cur_metrics: V2TrainMetrics = {
             // =========================================================================
-            // Step 0: Pure 4v0 in Stage B; 80/20 V2 League Mix in Stage C (auto-seeded!)
+            // Step 0: Pure 4v0 in Stage B; 80/20 V2 League Mix in Stage C (auto-seeded)
             // =========================================================================
             let use_active_league = use_league && !is_critic_warmup;
             let mut rollout_shards: Vec<V2RolloutDeviceShard> =
@@ -678,7 +678,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             }
 
             // =========================================================================
-            // Step 2: Update Critic + Aux SECOND (SAMPLE replay BEFORE pushing fresh games!)
+            // Step 2: Update Critic + Aux SECOND (SAMPLE replay before pushing fresh games)
             // =========================================================================
             let n_c_passes = cfg.critic_passes;
             let replay_hanchans: Vec<Arc<V2CompactHanchanReplay>> =
@@ -810,7 +810,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 eng.v2_pool_clear();
             }
 
-            // Push fresh epoch Hanchans AFTER sampling replay so `c_pass == 1` only draws historical games!
+            // Push fresh epoch Hanchans after sampling replay so `c_pass == 1` Only draws historical games.
             if cfg.critic_replay_games > 0 {
                 for hc in &epoch_hanchans {
                     if critic_replay_buf.len() >= cfg.critic_replay_games {
@@ -874,7 +874,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         }
         final_metrics = cur_metrics;
 
-        // Optional historical EMA snapshot into `OpponentLeague` only if PFSP league is enabled
+        // Optional historical EMA snapshot into `OpponentLeague` Only if PFSP league is enabled
         if use_league
             && !is_critic_warmup
             && cfg.league_snapshot_interval > 0

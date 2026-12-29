@@ -435,7 +435,7 @@ impl KyokuState {
 
     /// Write-only injection of sampled opponent hands and a consistent unseen `Wall` onto a cloned
     /// `KyokuState` for inference-time posterior search (`janri-search`).
-    /// Deliberately provides NO getter for `wall`, preserving compile-time non-spoiler guarantees.
+    /// Deliberately provides no getter for `wall`, preserving compile-time non-spoiler guarantees.
     pub fn install_sampled_wall_for_search(
         &mut self,
         observer_seat: u8,
@@ -453,7 +453,7 @@ impl KyokuState {
         self.wall = Some(sampled_wall);
     }
 
-    /// Attach a sampled consistent `Wall` to a partial-information `KyokuState` for `janri-search` blind rollouts!
+    /// Attach a sampled consistent `Wall` to a partial-information `KyokuState` for `janri-search` blind rollouts.
     pub fn attach_search_wall(&mut self, wall: Wall) {
         self.wall = Some(wall);
     }
@@ -579,7 +579,7 @@ impl KyokuState {
                 if d.tsumogiri {
                     h.tsumogiri_discards = h.tsumogiri_discards.saturating_add(1);
                 }
-                // Only count while seat `s` has NOT yet declared riichi before `d.turn_idx`.
+                // Only count while seat `s` has not yet declared riichi before `d.turn_idx`.
                 let self_already_riichi = riichi_turn[s].is_some_and(|rt| rt < d.turn_idx);
                 if !self_already_riichi && !d.is_riichi_declare {
                     let mut any_opp_riichi = false;
@@ -596,7 +596,7 @@ impl KyokuState {
                         }
                         any_opp_riichi = true;
                         let dt = d.tile;
-                        // Check if `dt` was already Genbutsu against opponent `o` strictly before `d.turn_idx`.
+                        // Check if `dt` was already Genbutsu against opponent `o` Strictly before `d.turn_idx`.
                         let mut is_gen = self.players[o]
                             .discards
                             .iter()
@@ -670,8 +670,8 @@ impl KyokuState {
         }
         let mut mask = 0u64;
         if p.is_riichi {
-            // In Riichi: ONLY the just-drawn tile can be Ankan'd (Okurikan forbidden),
-            // and ONLY if waits & mentsu decompositions remain strictly invariant!
+            // In Riichi: only the just-drawn tile can be Ankan'd (Okurikan forbidden),
+            // and only if waits & mentsu decompositions remain strictly invariant
             if let Some((drawn_t, _)) = p.last_drawn
                 && (!is_sanma || drawn_t.is_sanma_tile())
                 && p.hand.counts[drawn_t.index()] == 4
@@ -725,7 +725,7 @@ impl KyokuState {
 
         if self.rules.strict_riichi_ankan_mentsu {
             // Mahjong Soul / M-League stricter check: in EVERY valid winning interpretation of `h13 + {w}`,
-            // `kan_tile` must appear strictly as a closed `Koutsu(kan_tile)`.
+            // `kan_tile` Must appear strictly as a closed `Koutsu(kan_tile)`.
             for w in 0..34u8 {
                 if (waits_before & (1u64 << w)) == 0 {
                     continue;
@@ -800,7 +800,7 @@ impl KyokuState {
 
                 // 4. Discards & Riichi
                 if p.is_riichi {
-                    // Must tsumogiri the just-drawn tile!
+                    // Must tsumogiri the just-drawn tile
                     if let Some((dt, d_aka)) = p.last_drawn {
                         mask.set(Action::from_discard(dt, d_aka));
                     }
@@ -855,7 +855,7 @@ impl KyokuState {
                     mask.set(Action::HORA);
                 }
 
-                // Normal discard claims (Pon / Daiminkan / Chi) — NOT allowed on Kakan/Ankan/Kita or in Riichi or on Houtei (`live_remaining == 0`)!
+                // Normal discard claims (Pon / Daiminkan / Chi) — not allowed on Kakan/Ankan/Kita or in Riichi or on Houtei (`live_remaining == 0`).
                 if !is_kakan && !is_ankan && !is_kita && !p.is_riichi && self.live_remaining > 0 {
                     if can_pon(&p.hand, tile) {
                         mask.set(Action::PON);
@@ -863,7 +863,7 @@ impl KyokuState {
                     if p.hand.counts[tile.index()] == 3 && self.total_kans < 4 {
                         mask.set(Action::KAN);
                     }
-                    // Chi is 4-player ONLY, strictly from Kamicha (`(discarder + 1) % 4 == seat`)
+                    // Chi is 4-player only, strictly from Kamicha (`(discarder + 1) % 4 == seat`)
                     if !self.rules.is_sanma() && (discarder + 1) % 4 == seat {
                         for &chi_act in &[Action::CHI_LOW, Action::CHI_MID, Action::CHI_HIGH] {
                             if can_chi(&p.hand, chi_act, tile) {
@@ -1003,7 +1003,7 @@ impl KyokuState {
 
         let mut c = p.hand.counts;
         c[tile.index()] += 1;
-        // CRITICAL SANMA RULE: Robbing an opponent's `Kita` (`is_kita == true`) NEVER grants the 1-han `Chankan` yaku!
+        // critical SANMA RULE: Robbing an opponent's `Kita` (`is_kita == true`) never grants the 1-han `Chankan` yaku
         let ctx = AgariContext {
             closed_counts: &c,
             melds: &p.melds,
@@ -1156,7 +1156,7 @@ impl KyokuState {
         explicit_tsumogiri: Option<bool>,
     ) {
         let s = seat as usize;
-        // If player in Riichi passed Tsumo on a winning tile, record permanent riichi furiten!
+        // If player in Riichi passed Tsumo on a winning tile, record permanent riichi furiten.
         if self.players[s].unknown_tiles == 0
             && self.players[s].is_riichi
             && let Some((drawn_t, _)) = self.players[s].last_drawn
@@ -1276,7 +1276,7 @@ impl KyokuState {
     /// active opponents receive their public `Claim` / `NOOP` frame before the Rinshan draw occurs).
     pub fn execute_kita_without_auto_resolve(&mut self, seat: u8) {
         let s = seat as usize;
-        // If player in Riichi passed Tsumo on `4z` to extract Kita instead, record permanent riichi furiten!
+        // If player in Riichi passed Tsumo on `4z` to extract Kita instead, record permanent riichi furiten.
         if self.players[s].unknown_tiles == 0
             && self.players[s].is_riichi
             && let Some((drawn_t, _)) = self.players[s].last_drawn
@@ -1349,7 +1349,7 @@ impl KyokuState {
         explicit_ankan_and_aka: Option<(bool, bool)>,
     ) -> (bool, bool) {
         let s = seat as usize;
-        // Note: `is_ippatsu` is NOT cleared yet because an opponent's `Chankan` on this Kakan/Ankan
+        // Note: `is_ippatsu` is not cleared yet because an opponent's `Chankan` on this Kakan/Ankan
         // legally combines with `Ippatsu` (`一発槍槓`)! `is_ippatsu` clears in `complete_self_kan_after_chankan`.
         self.any_call_or_kan = true;
         self.players[s].pao_rinshan = None;
@@ -1440,7 +1440,7 @@ impl KyokuState {
             let l = self.legal_actions(opp);
             if l.is_empty() {
                 // Passing an opponent's discard, Kakan, or Kita sets temp/riichi furiten if `tile` is in waits_mask.
-                // NOTE: An opponent's closed `Ankan` NEVER induces furiten on non-Kokushi hands!
+                // NOTE: An opponent's closed `Ankan` Never induces furiten on non-Kokushi hands.
                 if !is_ankan {
                     let waits = self.players[opp as usize]
                         .current_waits_mask_for_players(self.rules.num_players);
@@ -1482,8 +1482,8 @@ impl KyokuState {
             return;
         }
 
-        // Update furiten for any active player who had `tile` in waits_mask and did NOT claim `Action::HORA`
-        // (For `is_ankan`, only a player who actually could Kokushi-Chankan and passed becomes furiten!)
+        // Update furiten for any active player who had `tile` in waits_mask and did not claim `Action::HORA`
+        // (For `is_ankan`, only a player who actually could Kokushi-Chankan and passed becomes furiten)
         for opp in 0..p_u8 {
             if opp == discarder {
                 continue;
@@ -1533,19 +1533,19 @@ impl KyokuState {
             return;
         }
 
-        // If this was a Sanma `Kita` claim window and nobody robbed it: complete Kita Rinshan draw!
+        // If this was a Sanma `Kita` claim window and nobody robbed it: complete Kita Rinshan draw.
         if is_kita {
             self.complete_kita_after_claim(discarder);
             return;
         }
 
-        // If this was a Kakan / Ankan Chankan window and nobody Ron'd: complete the Kan!
+        // If this was a Kakan / Ankan Chankan window and nobody Ron'd: complete the Kan.
         if is_kakan || is_ankan {
             self.complete_self_kan_after_chankan(discarder, is_ankan);
             return;
         }
 
-        // Nobody Ron'd `dahai`: finalize any pending Reach acceptance (`-1000` pts, `kyotaku += 1`)!
+        // Nobody Ron'd `dahai`: finalize any pending Reach acceptance (`-1000` pts, `kyotaku += 1`).
         if let Some(r_actor) = self.pending_reach_actor.take() {
             self.scores[r_actor as usize] -= 1000;
             self.kyotaku += 1;
@@ -1553,7 +1553,7 @@ impl KyokuState {
             self.players[r_actor as usize].is_ippatsu = true;
         }
 
-        // Reveal any pending Kan-Dora from a prior Daiminkan/Kakan now that the discard passed Ron!
+        // Reveal any pending Kan-Dora from a prior Daiminkan/Kakan now that the discard passed Ron.
         self.flush_pending_kan_dora();
 
         if self.rules.abortive_draws {
@@ -1561,7 +1561,7 @@ impl KyokuState {
                 self.finish_abortive_draw(DrawReason::Suukantsu);
                 return;
             }
-            // Note: 3-player Sanma disables 3-player Riichi abort and 3-wind / 4-wind abort!
+            // Note: 3-player Sanma disables 3-player Riichi abort and 3-wind / 4-wind abort.
             if !self.rules.is_sanma() {
                 if self.players.iter().all(|pl| pl.is_riichi) {
                     self.finish_abortive_draw(DrawReason::SuuchaRiichi);
@@ -1605,7 +1605,7 @@ impl KyokuState {
             }
         }
 
-        // 4. Nobody claimed: advance to next player's `tsumo` or Exhaustive Draw!
+        // 4. Nobody claimed: advance to next player's `tsumo` or Exhaustive Draw
         self.advance_to_next_draw_or_exhaustive();
     }
 
@@ -1636,7 +1636,7 @@ impl KyokuState {
     }
 
     pub fn complete_kita_after_claim(&mut self, actor: u8) {
-        // Un-robbed Kita breaks all players' `is_ippatsu` AND breaks `first_turn_uninterrupted` (`any_call_or_kan`)!
+        // Un-robbed Kita breaks all players' `is_ippatsu` AND breaks `first_turn_uninterrupted` (`any_call_or_kan`).
         for pl in &mut self.players {
             pl.is_ippatsu = false;
         }
@@ -1656,14 +1656,14 @@ impl KyokuState {
     }
 
     pub fn complete_self_kan_after_chankan(&mut self, actor: u8, is_ankan: bool) {
-        // Now that Chankan has passed, clear all players' `is_ippatsu`!
+        // Now that Chankan has passed, clear all players' `is_ippatsu`.
         for pl in &mut self.players {
             pl.is_ippatsu = false;
         }
         self.total_kans += 1;
         self.kan_owners_mask |= 1u8 << actor;
 
-        // Flush any previously pending kan dora (chained kan!), and for Ankan immediately flip new dora too!
+        // Flush any previously pending kan dora (chained kan), and for Ankan immediately flip new dora too.
         self.flush_pending_kan_dora();
         let rules = self.rules;
         if is_ankan {
@@ -1730,7 +1730,7 @@ impl KyokuState {
             .is_some_and(|slot| self.players[c].hand.aka[slot]);
         let consume_aka = match explicit_consumed_aka {
             Some(k) => k > 0,
-            None => hand_has_aka && !called_aka, // Prefer locking red-5 into the Pon meld!
+            None => hand_has_aka && !called_aka, // Prefer locking red-5 into the Pon meld.
         };
 
         if self.players[c].hand.counts[tile.index()] > 0 {
@@ -1885,7 +1885,7 @@ impl KyokuState {
                 aka_cnt = 1;
             } else if !called_aka && self.players[c].unknown_tiles > 0 && self.rules.aka_fives[slot]
             {
-                // All 4 copies of an aka-enabled 5-tile include the single red five!
+                // All 4 copies of an aka-enabled 5-tile include the single red five.
                 aka_cnt = 1;
             }
         }
@@ -2280,7 +2280,7 @@ impl GameState {
         let oya = round_number % p_u8;
         let is_all_last_or_later = round_number + 1 >= rules.base_rounds;
 
-        // Helper: is `oya` strictly 1st place (with initial-seat tie-break) and `>= return_score`?
+        // Helper: is `oya` Strictly 1st place (with initial-seat tie-break) and `>= return_score`?
         let oya_is_top_and_above_return = || -> bool {
             let os = scores[oya as usize];
             if os < rules.return_score {
@@ -2330,7 +2330,7 @@ impl GameState {
                 return None;
             }
             // Entering or continuing West extension (`base_rounds .. base_rounds + P`):
-            // ends if any active player `>= return_score` OR if all `P` West rounds completed!
+            // ends if any active player `>= return_score` OR if all `P` West rounds completed
             if scores[..p_cnt].iter().any(|&s| s >= rules.return_score)
                 || next_round >= rules.base_rounds + p_u8
             {

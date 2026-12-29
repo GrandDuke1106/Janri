@@ -85,7 +85,7 @@ pub const fn event_self_rel_id(ti: usize, tj: usize) -> u8 {
         let ri = ti % 9;
         let rj = tj % 9;
         if si == sj {
-            // Signed rank difference `ri - rj` in `-8..=+8` mapped to `0..=16`!
+            // Signed rank difference `ri - rj` in `-8..=+8` mapped to `0..=16`.
             ((ri as i32) - (rj as i32) + 8) as u8
         } else if ri == rj {
             17
@@ -151,7 +151,7 @@ const fn build_event_cross_rel_matrix() -> [[u8; NUM_TILE_TOKENS]; NUM_SEQ_TOKEN
 }
 
 /// Suit-equivariant tile role index (`0..16`):
-/// - `0..9`: Numbered tile rank `0..9` (`1..=9`, shared identically across Manzu, Pinzu, Souzu!)
+/// - `0..9`: Numbered tile rank `0..9` (`1..=9`, shared identically across Manzu, Pinzu, Souzu)
 /// - `9..16`: Honors `E, S, W, N, P, F, C` (`27..34` -> `9..16`).
 #[inline]
 pub const fn tile_role_index(tile_idx: usize) -> usize {
@@ -193,7 +193,7 @@ pub const NUM_V2_SPATIAL_RELATIONS: usize = 70;
 
 /// Precomputed `[39][39]` `$S_3$`-invariant directed relation matrix for `Janri v2` FTT & `Q_oracle` spatial attention:
 /// - `0..=16`: same-suit directed rank difference `(rj - ri + 8)` (`-8..=+8`, `8` = self)
-/// - `17`: cross-suit same-rank (Sanshoku!)
+/// - `17`: cross-suit same-rank (Sanshoku)
 /// - `18`: cross-suit different-rank
 /// - `19`: same honor (`i == j` in `27..34`)
 /// - `20`: distinct wind-to-wind (`27..31`)

@@ -6,11 +6,11 @@ use janri_shanten::{HandCounts, MeldInfo};
 
 #[test]
 fn test_v2_entity_obs_s3_equivariance_negative_scores_and_flush_projection() {
-    // Test ALL 6 permutations of S_3, INCLUDING:
-    // - Negative `< 0` scores (`-4800`, `-1200`) verifying lossless negative score precision & reversal table!
-    // - Single-suit open flush melds (Seat 1 has Honitsu in Manzu; Seat 2 has Chinitsu in Pinzu!)
-    // - All-Green tiles (`2233446688s66z`) verifying Ryuuiisou omission preserves 100% S_3 equivariance!
-    // - Cross-kyoku `SeatGameHistory` opponent profiles & M-League `RankWeights`!
+    // Test all 6 permutations of S_3, INCLUDING:
+    // - Negative `< 0` scores (`-4800`, `-1200`) verifying lossless negative score precision & reversal table
+    // - Single-suit open flush melds (Seat 1 has Honitsu in Manzu; Seat 2 has Chinitsu in Pinzu)
+    // - All-Green tiles (`2233446688s66z`) verifying Ryuuiisou omission preserves 100% S_3 equivariance
+    // - Cross-kyoku `SeatGameHistory` opponent profiles & M-League `RankWeights`
     let perm = [2usize, 0, 1]; // Man(0)->Sou(2), Pin(1)->Man(0), Sou(2)->Pin(1)
 
     let perm_tile = |t: Tile34| -> Tile34 { Tile34(permute_tile34(t.index(), perm) as u8) };
@@ -101,7 +101,7 @@ fn test_v2_entity_obs_s3_equivariance_negative_scores_and_flush_projection() {
     let p2_b = clone_permuted_player(&p2_a);
     let p3_b = clone_permuted_player(&p3_a);
 
-    // Include negative `< 0` scores (`-4800`, `-1200`)!
+    // Include negative `< 0` scores (`-4800`, `-1200`).
     let scores = [-4800, 46_000, -1200, 60_000];
     let hist = [
         SeatGameHistory {
@@ -179,10 +179,10 @@ fn test_v2_entity_obs_s3_equivariance_negative_scores_and_flush_projection() {
         "All 39x24 continuous entity features must commute 100% with S_3!"
     );
 
-    // Verify negative score `-4800` vs `-1200` is NOT clamped to 0:
-    assert!(obs_a.cont[34][0] < obs_a.cont[36][0]); // -4800 < -1200 preserved!
-    assert_eq!(obs_a.cont[34][3], 1.0); // negative score flag = 1.0!
-    // And seat 0 (`-4800`) needs 3600 gap against seat 2 (`-1200`), NOT `0` ahead (which clamping both to 0 would falsely claim!):
+    // Verify negative score `-4800` vs `-1200` is not clamped to 0:
+    assert!(obs_a.cont[34][0] < obs_a.cont[36][0]); // -4800 < -1200 preserved
+    assert_eq!(obs_a.cont[34][3], 1.0); // negative score flag = 1.0
+    // And seat 0 (`-4800`) needs 3600 gap against seat 2 (`-1200`), not `0` ahead (which clamping both to 0 would falsely claim):
     let rev = compute_reversal_classes(&scores, 2, 2, 2, 1, TieBreakPolicy::InitialSeatOrder);
     assert!(
         rev[0][1][0] > 0,
@@ -388,7 +388,7 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
         };
         assert_eq!(rc, 0);
 
-        // Wait masks MUST match 100% identically!
+        // Wait masks must match 100% identically.
         assert_eq!(
             janri_r.waits_current, m_waits[34],
             "waits_current mismatch at iter {iter}"
@@ -399,8 +399,8 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
             "waits_after_discard mismatch at iter {iter}"
         );
 
-        // Families 0, 1, 3..15 MUST match 100% identically; family 2 (Tanyao) enforces exact
-        // 4-copy physical caps `[0,4,4,4,4,4,4,4,0]` even without exposed melds (`janri >= mikiri`)!
+        // Families 0, 1, 3..15 must match 100% identically; family 2 (Tanyao) enforces exact
+        // 4-copy physical caps `[0,4,4,4,4,4,4,4,0]` even without exposed melds (`janri >= mikiri`)
         for f in 0..15 {
             if f == 2 {
                 assert!(
@@ -436,9 +436,9 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
         }
 
         // Family 15 (Yakuman): whenever hand+melds contain zero green tiles (guaranteed non-Ryuuiisou
-        // or non-green), OR whenever Janri's non-green yakuman <= Mikiri's yakuman, they MUST match 100%!
+        // or non-green), OR whenever Janri's non-green yakuman <= Mikiri's yakuman, they must match 100%
         // Note: even without green melds, a random hand with many green tiles can have Ryuuiisou < other yakuman in Mikiri,
-        // so `janri >= mikiri` ALWAYS holds, and when `green_count <= 2` (non-green hands) `janri == mikiri`!
+        // so `janri >= mikiri` Always holds, and when `green_count <= 2` (non-green hands) `janri == mikiri`
         let green_count: u8 = [19usize, 20, 21, 23, 25, 32]
             .iter()
             .map(|&gt| hand[gt] + used_counts[gt])
@@ -459,14 +459,14 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
     }
     assert!(non_green_yakuman_checked > 200);
 
-    // ---- Part B: 25 Full Random Hanchans (~12,000+ frames!) 684 Legal Mask & 15-Tier Reversal Parity ----
+    // ---- Part B: 25 Full Random Hanchans (~12,000+ frames) 684 Legal Mask & 15-Tier Reversal Parity ----
     let bot_c = CString::new("B").unwrap();
     let mut total_frames_verified = 0usize;
     let mut reversal_checks = 0usize;
 
     // Mikiri's 4P seat slot offsets for reversal classes (`slots 21..30` inside Mikiri's 39x72 cell matrix):
     // Tile sum = sum(TILE_SIZES_4P[0..72]) = 713; SEAT_SIZES_4P[0..21] = [4,4,2, 16,10,10, 4,3,2,2,2,5,5,9,2, 9,2,2,6,24,2] -> sum = 125;
-    // so seat slot 21 starts at `713 + 125 = 838`, and each of the 9 reversal slots has size `16`!
+    // so seat slot 21 starts at `713 + 125 = 838`, and each of the 9 reversal slots has size `16`
     const MIKIRI_REV_BASE_OFF: i16 = 713 + 125;
 
     for g in 0..25u64 {
@@ -521,7 +521,7 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
         }
 
         while !game.is_game_over {
-            // Build StartKyoku + Dealer's 14th-tile Tsumo for each seat's private perspective!
+            // Build StartKyoku + Dealer's 14th-tile Tsumo for each seat's private perspective.
             let oya = game.kyoku.oya;
             let (first_dt, first_aka) = game.kyoku.players[oya as usize]
                 .last_drawn
@@ -601,7 +601,7 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
                 let pend = stepper.pending_v2_frames_mask();
                 assert!(pend != 0);
 
-                // Cross-check EVERY seat that Janri's Frame Emission Contract emits right now!
+                // Cross-check EVERY seat that Janri's Frame Emission Contract emits right now.
                 let janri_rev = compute_reversal_classes(
                     &game.kyoku.scores,
                     game.kyoku.oya,
@@ -622,7 +622,7 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
                     let janri_mask = stepper.pending_v2_legal_mask(&game.kyoku, s);
                     let janri_arr = janri_mask.to_u8_array();
 
-                    // 1. Exact 684-bit legal mask parity against Mikiri!
+                    // 1. Exact 684-bit legal mask parity against Mikiri
                     if janri_arr != mikiri_last_masks[su] {
                         let mut diffs = Vec::new();
                         for a in 0..NUM_V2_ACTIONS {
@@ -642,7 +642,7 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
                     }
                     total_frames_verified += 1;
 
-                    // 2. Exact 15-tier reversal table parity against Mikiri's seat cells!
+                    // 2. Exact 15-tier reversal table parity against Mikiri's seat cells
                     if !stepper.is_awaiting_daiminkan_noop() {
                         for rel in 0..4usize {
                             let abs_seat = (su + rel) % 4;
@@ -680,7 +680,7 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
                     }
                 }
 
-                // Snapshot pre-step state so we can emit exact MJAI events to Mikiri projectors after stepping!
+                // Snapshot pre-step state so we can emit exact MJAI events to Mikiri projectors after stepping.
                 let pre_phase = game.kyoku.phase;
                 let pre_dora_len = game.kyoku.dora_indicators.len();
                 let pre_pending_reach = game.kyoku.pending_reach_actor;
@@ -736,7 +736,7 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
                     assert!(stepper.submit_v2_action(&mut game.kyoku, s, a));
                 }
 
-                // Now synchronize Mikiri's 4 projectors with the exact MJAI event(s) that just occurred!
+                // Now synchronize Mikiri's 4 projectors with the exact MJAI event(s) that just occurred.
                 let broadcast =
                     |ev: &MjaiEvent, lc: &mut [[i16; 39 * 72]; 4], lm: &mut [[u8; 684]; 4]| {
                         for viewer in 0..4 {
@@ -788,7 +788,7 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
                     };
 
                 if pre_awaiting_dmk {
-                    // Daiminkan rinshan tile was just drawn!
+                    // Daiminkan rinshan tile was just drawn.
                     if let DecisionPhase::SelfTurn { actor } = game.kyoku.phase {
                         let (dt, da) = game.kyoku.players[actor as usize].last_drawn.unwrap();
                         broadcast_tsumo(
@@ -815,7 +815,7 @@ fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
                     if game.kyoku.phase == DecisionPhase::Finished {
                         // Hand ended via Ron or post-discard abortive draw
                     } else if is_kakan || is_ankan {
-                        // Chankan passed -> new Ankan/chained dora + rinshan tsumo!
+                        // Chankan passed -> new Ankan/chained dora + rinshan tsumo.
                         flush_new_doras(
                             &game.kyoku,
                             pre_dora_len,

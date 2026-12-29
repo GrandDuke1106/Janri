@@ -230,7 +230,7 @@ pub struct RulesetConfig {
     pub abortive_draws: bool,
     pub nagashi_mangan: bool,
     pub multi_ron: MultiRonPolicy,
-    /// When Double/Triple Ron occurs, if `true` only the head-bump closest winner receives `honba_points*honba` (Tenhou).
+    /// When Double/Triple Ron occurs, if `true` Only the head-bump closest winner receives `honba_points*honba` (Tenhou).
     /// If `false`, every winner receives `honba_points*honba` from the discarder (Mahjong Soul).
     pub double_ron_honba_atamahane: bool,
     pub allow_kokushi_ankan_chankan: bool,
@@ -502,7 +502,7 @@ impl RulesetConfig {
         let p_cnt = self.active_players();
         let mut final_scores = raw_scores;
 
-        // Sort ONLY active seats `0..p_cnt` by `(score DESC, initial_seat ASC)`!
+        // Sort only active seats `0..p_cnt` by `(score DESC, initial_seat ASC)`.
         let mut order: [usize; 4] = [0, 1, 2, 3];
         order[..p_cnt].sort_by(|&a, &b| {
             final_scores[b]
@@ -556,7 +556,7 @@ impl RulesetConfig {
                 }
             }
             TieBreakPolicy::SplitRankWeights => {
-                // Group strictly by pre-remainder `raw_scores` over `0..p_cnt`!
+                // Group strictly by pre-remainder `raw_scores` over `0..p_cnt`.
                 let mut i = 0usize;
                 while i < p_cnt {
                     let mut j = i + 1;

@@ -17,7 +17,7 @@ pub const S3_SUIT_PERMUTATIONS: [[usize; 3]; 6] = [
     [2, 1, 0],
 ];
 
-/// All 2 suit permutations (`$S_2$`: Manzu fixed at `0`, only Pinzu `1` `<->` Souzu `2`) valid in 3-player Sanma!
+/// All 2 suit permutations (`$S_2$`: Manzu fixed at `0`, only Pinzu `1` `<->` Souzu `2`) valid in 3-player Sanma.
 pub const S2_SANMA_PERMUTATIONS: [[usize; 3]; 2] = [[0, 1, 2], [0, 2, 1]];
 
 /// Return the valid suit symmetry group (`$S_2$` for `num_players == 3`, `$S_3$` otherwise).
@@ -93,7 +93,7 @@ pub fn permute_public_obs(obs: &PublicObs, suit_perm: [usize; 3]) -> PublicObs {
 
 /// Apply suit permutation `suit_perm` (`old_suit -> new_suit`) to a 46-dimensional action vector (`0..46`).
 /// Permutes `0..27` suited discards (or `KanSelect` choices) AND `34..37` red-five discards (`5mr, 5pr, 5sr`),
-/// keeping honors `27..34` and action slots `37..46` in place!
+/// keeping honors `27..34` and action slots `37..46` in place.
 #[allow(clippy::needless_range_loop)]
 pub fn permute_action_logits(
     logits: &[f32; NUM_ACTIONS],

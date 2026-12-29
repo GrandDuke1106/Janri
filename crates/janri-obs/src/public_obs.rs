@@ -27,7 +27,7 @@ pub struct PublicObs {
     pub events: [u32; MAX_PUBLIC_EVENTS],
     /// Number of active public atomic events in `events[0..event_len]`.
     pub event_len: u8,
-    /// `Janri v2` strictly hand-free, wall-free, dora-free pure scoreboard vector (`[48]`) for `TableValueHead`.
+    /// `Janri v2` Strictly hand-free, wall-free, dora-free pure scoreboard vector (`[48]`) for `TableValueHead`.
     pub table_obs: [f32; TABLE_OBS_DIM],
 }
 
@@ -273,7 +273,7 @@ pub fn encode_public_obs_into(
         }
     }
 
-    // Add dora indicators to `visible_counts` (unless already counted via kakan/river? Dead wall tiles are disjoint!)
+    // Add dora indicators to `visible_counts` (unless already counted via kakan/river? Dead wall tiles are disjoint)
     let mut dora_mult = [0u8; 34];
     let mut ind_mult = [0u8; 34];
     for &ind in &kyoku.dora_indicators {
@@ -435,7 +435,7 @@ pub fn encode_public_obs_into(
         global[base_g + 2] = (diff / 20_000.0).tanh();
     }
 
-    // 39..43: Current table rank distribution (1-hot under InitialSeatOrder; uniform tie split under SplitRankWeights!)
+    // 39..43: Current table rank distribution (1-hot under InitialSeatOrder; uniform tie split under SplitRankWeights)
     let is_split = kyoku.rules.tie_break == TieBreakPolicy::SplitRankWeights;
     if is_split {
         let mut strictly_higher = 0usize;
@@ -677,7 +677,7 @@ pub fn encode_table_obs_into(
 }
 
 /// Zero-allocation encoder for `Janri v2` `V2ExtraStem` (`[24, 34]` + `[32]`), `128`-step `events`, and `table_obs`.
-/// Strictly preserves $S_3$ suit-permutation equivariance across Manzu, Pinzu, and Souzu!
+/// Strictly preserves $S_3$ suit-permutation equivariance across Manzu, Pinzu, and Souzu.
 #[allow(clippy::needless_range_loop)]
 pub fn encode_v2_extensions_into(
     kyoku: &KyokuState,
@@ -800,7 +800,7 @@ pub fn encode_v2_extensions_into(
         }
     }
 
-    // Channel 7: unseen red five still hidden in opponent hands / wall (placed at 4, 13, 22 for exact S_3 equivariance!)
+    // Channel 7: unseen red five still hidden in opponent hands / wall (placed at 4, 13, 22 for exact S_3 equivariance)
     let mut unseen_aka_cnt = 0u8;
     for s in 0..3usize {
         if !aka_seen[s] {

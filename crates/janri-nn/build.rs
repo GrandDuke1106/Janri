@@ -1,4 +1,4 @@
-//! Build script for `janri-nn`: compiles the C++20 `<torch/torch.h>` bridge ONLY when
+//! Build script for `janri-nn`: compiles the C++20 `<torch/torch.h>` bridge only when
 //! `--features libtorch` is enabled. Zero C++ compilation or `.so` dependency under `--features pure-cpu`.
 
 fn main() {

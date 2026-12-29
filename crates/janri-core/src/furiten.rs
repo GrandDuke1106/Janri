@@ -27,7 +27,7 @@ impl FuritenState {
     #[inline]
     pub const fn record_own_discard(&mut self, tile: Tile34) {
         self.discarded_mask |= 1u64 << tile.0;
-        // Own discard always clears same-turn `temp_furiten` (including on a Riichi declaration discard!);
+        // Own discard always clears same-turn `temp_furiten` (including on a Riichi declaration discard);
         // permanent `riichi_furiten` remains untouched if already set during Riichi.
         self.temp_furiten = false;
     }
@@ -49,7 +49,7 @@ impl FuritenState {
         waits_mask != 0 && (self.discarded_mask & waits_mask) != 0
     }
 
-    /// True iff Ron is prohibited by ANY of the three furiten conditions.
+    /// True iff Ron is prohibited by any of the three furiten conditions.
     #[inline]
     pub const fn is_any_furiten(&self, waits_mask: u64) -> bool {
         self.temp_furiten || self.riichi_furiten || self.is_discard_furiten(waits_mask)

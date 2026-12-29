@@ -1123,7 +1123,7 @@ std::unique_ptr<TorchEngineImpl> create_single_device_impl(
     }
 
     eng->bind_handles();
-    // Safe post-`bind_handles()` VRAM slimming (§6.1):
+    // Release unused optimizer/master buffers after `bind_handles()`.
     if (eng->is_v2) {
         if (eng->is_train && alloc_optim_ema) {
             for (size_t i = 0; i < eng->master_params.size(); ++i) {

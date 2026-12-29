@@ -342,7 +342,7 @@ impl LiveMjaiSession {
                     // (both in omniscient replay and in live non-omniscient online play) so
                     // `capture_v2_emitted_frame_if_needed` encodes the exact pre-resolution state
                     // (`is_ippatsu` preserved, `total_kans` pre-increment, `Kita` `any_call_or_kan`
-                    // pre-set, and red-five `Ankan` `has_aka` exact) matching `V2TableStepper` bit-for-bit!
+                    // pre-set, and red-five `Ankan` `has_aka` exact) matching `V2TableStepper` bit-for-bit
                     match ev {
                         MjaiEvent::Dahai {
                             actor,
@@ -648,7 +648,7 @@ impl LiveMjaiSession {
                 // In stream mode (`wall == None`), `KyokuState` enters `SelfTurn { actor }` after
                 // `StartKyoku`, a passed `Dahai`, or `Ankan/Kakan/Daiminkan` while waiting for the
                 // server's `Tsumo` event. Hero has drawn their 14th (or post-meld `3k + 2`) tile
-                // iff `hand.total_tiles() % 3 == 2`!
+                // iff `hand.total_tiles() % 3 == 2`
                 hero_player.hand.total_tiles() % 3 == 2
             }
             DecisionPhase::ReachDiscard { actor }
@@ -692,7 +692,7 @@ impl LiveMjaiSession {
         // When `Action::KAN` is chosen on a self turn with >= 2 distinct Ankan/Kakan candidates,
         // immediately transition a cloned `KyokuState` into `DecisionPhase::KanSelect { actor: hero_seat }`
         // (`at_kan_select == true`, routing through dedicated `kan_select_head`) to pick the exact quad tile
-        // and emit a single protocol-compliant `ankan` or `kakan` `MjaiEvent`!
+        // and emit a single protocol-compliant `ankan` or `kakan` `MjaiEvent`
         let mut resolved_kan_tile: Option<Tile34> = None;
         if chosen == Action::KAN
             && !matches!(ks.phase, DecisionPhase::Claim { .. })
@@ -761,8 +761,8 @@ impl LiveMjaiSession {
     }
 
     /// Re-mask the most recent committed V2 root [`V2InferenceOutput`] over `custom_mask` (zero
-    /// duplicate temporal `t + 1` forward pass!), falling back to a non-mutating [`V2RingHistory::probe`]
-    /// only when called before `decide_response` has evaluated the current prompt.
+    /// duplicate temporal `t + 1` forward pass), falling back to a non-mutating [`V2RingHistory::probe`]
+    /// Only when called before `decide_response` has evaluated the current prompt.
     pub fn evaluate_v2_custom_mask(
         &self,
         engine: &InferenceEngine,
@@ -860,7 +860,7 @@ impl LiveMjaiSession {
         };
 
         // Step 2 of an atomic V2 `Riichi*` action: reply immediately with the pre-selected `Dahai`
-        // without advancing `V2RingHistory` a second time!
+        // without advancing `V2RingHistory` a second time
         if !self.responded_current_prompt.get()
             && ks.phase
                 == (DecisionPhase::ReachDiscard {
@@ -894,7 +894,7 @@ impl LiveMjaiSession {
             return Ok(MjaiEvent::None);
         }
 
-        // Flush any strictly-preceding passive frames before Hero's active decision frame!
+        // Flush any strictly-preceding passive frames before Hero's active decision frame.
         let prior_count = pending.len().saturating_sub(1);
         for (f_obs, f_mask) in pending.iter().take(prior_count) {
             let _ =

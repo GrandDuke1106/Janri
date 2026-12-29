@@ -60,7 +60,7 @@ impl Default for SearchTriggerConfig {
 }
 
 /// Compute `observer_seat`'s current 0-based table rank (`0 = 1st .. 3 = 4th`) and point margins
-/// strictly from public `kyoku.scores` and ruleset tie-break rules.
+/// Strictly from public `kyoku.scores` and ruleset tie-break rules.
 #[inline]
 fn observer_rank_and_margins(kyoku: &KyokuState, observer_seat: u8) -> (usize, i32, i32) {
     let p_cnt = kyoku.rules.active_players();

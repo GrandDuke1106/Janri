@@ -101,7 +101,7 @@ fn mark_seen_tile(
 /// Compute exact required closed-hand tile counts for the active relative opponents (`0..num_opps`).
 /// In 3-player Sanma (`num_opps == 2`), `sizes[2]` is fixed to `0`.
 ///
-/// Strictly blind: NEVER inspects which tiles an opponent holds — reads only `unknown_tiles` and scalar `total_tiles()`.
+/// Strictly blind: never inspects which tiles an opponent holds — reads only `unknown_tiles` and scalar `total_tiles()`.
 fn compute_required_opponent_sizes(kyoku: &KyokuState, observer_seat: u8) -> [usize; 3] {
     let mut sizes = [0usize; 3];
     let p_cnt = kyoku.rules.active_players();
@@ -548,7 +548,7 @@ fn sample_worlds_internal(
     // ---- 1. Exact Physical Card Seen Accounting (`136` in 4P; `108` in 3P Sanma + `Kita`) ----
     let mut seen = [false; 136];
     if is_sanma {
-        // Pre-exclude `2m..8m` (`Tile34(1..=7)` -> `Tile136(4..32)`) from the physical universe!
+        // Pre-exclude `2m..8m` (`Tile34(1..=7)` -> `Tile136(4..32)`) from the physical universe.
         seen[4..32].fill(true);
     }
     let mut seen_non_dora_cards: Vec<Tile136> = Vec::with_capacity(96);
@@ -632,7 +632,7 @@ fn sample_worlds_internal(
         }
     }
 
-    // 1d) Revealed omote/kan-dora indicators in the dead wall (respecting recorded red-five dora indicator flags!)
+    // 1d) Revealed omote/kan-dora indicators in the dead wall (respecting recorded red-five dora indicator flags)
     let mut revealed_dora_cards: SmallVec<[Tile136; 5]> = SmallVec::new();
     for &ind in kyoku.dora_indicators.iter().take(5) {
         let want_aka = ind
@@ -928,7 +928,7 @@ fn sample_worlds_internal(
         //     - unrevealed kan-dora (`dora_base + 2*k` for `k in dora_revealed..5`)
         //     - unrevealed ura-dora (`dora_base + 1 + 2*k` for `k in 0..5`)
         //     - remaining `4` non-indicator dead-wall slots in `(live_end..dora_base) ∪ (dora_base+10..total_phys_tiles)`
-        //       not already consumed by `Wall::rinshan_slot_index(num_players, 0..rinshan_drawn)`.
+        //       Not already consumed by `Wall::rinshan_slot_index(num_players, 0..rinshan_drawn)`.
         for k in dora_revealed..5 {
             if let Some(c) = wall_pool.pop() {
                 tiles[dora_base + 2 * k] = c;
@@ -970,7 +970,7 @@ fn sample_worlds_internal(
 
         // 3d) Fill historical already-consumed prefix (`0..live_cursor` and the `rinshan_drawn` consumed rinshan slots)
         //     with any leftover unseen cards + `seen_non_dora_cards` + `opp_cards` so `tiles[0..total_phys_tiles]`
-        //     is an exact 136-card (4P) or 108-card (3P Sanma) permutation!
+        //     is an exact 136-card (4P) or 108-card (3P Sanma) permutation
         let mut hist_iter = wall_pool
             .into_iter()
             .chain(seen_non_dora_cards.iter().copied())

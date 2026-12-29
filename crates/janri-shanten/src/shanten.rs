@@ -70,7 +70,7 @@ fn sanma_man_cost(c0: u8, c8: u8) -> [u8; 10] {
         k0.min(k8),             // m=1, p=0
         (k0 + p8).min(p0 + k8), // m=1, p=1
         k0 + k8,                // m=2, p=0
-        INF_COST,               // m=2, p=1 (impossible: only 2 distinct Manzu tiles exist!)
+        INF_COST,               // m=2, p=1 (impossible: only 2 distinct Manzu tiles exist)
         INF_COST,               // m=3, p=0
         INF_COST,               // m=3, p=1
         INF_COST,               // m=4, p=0
@@ -190,7 +190,7 @@ pub fn compute_shanten_for_players(counts: &[u8; 34], num_melds: usize, num_play
 }
 
 /// Fast simultaneous computation of current shanten and exact 34-tile advancing ukeire/wait bitmask.
-/// When `shanten == 0` on a `(3M + 1)`-tile hand, `ukeire_mask` is the exact **Tenpai Winning Wait Mask**!
+/// When `shanten == 0` on a `(3M + 1)`-tile hand, `ukeire_mask` is the exact **Tenpai Winning Wait Mask**.
 pub fn compute_shanten_and_ukeire(counts: &[u8; 34], num_melds: usize) -> ShantenAndUkeire {
     compute_shanten_and_ukeire_for_players(counts, num_melds, 4)
 }

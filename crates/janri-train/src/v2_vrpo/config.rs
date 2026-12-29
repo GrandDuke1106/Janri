@@ -65,7 +65,7 @@ pub struct V2VrpoConfig {
     pub init_weights_path: Option<PathBuf>,
     /// Stage B frozen-Actor Critic warmup epochs (`48` default).
     pub warmup_critic_epochs: usize,
-    /// `FTT` Eq. (C.3) plateau length $T_{\text{stable}}$ (`500` default; $f(i) = \min(1, T_{\text{stable}} / i)$).
+    /// Plateau length $T_{\text{stable}}$ (`600` default; $f(i) = \min(1, T_{\text{stable}} / i)$).
     #[serde(default = "default_t_stable")]
     pub t_stable: usize,
     /// Total training epochs (`1000` default).
@@ -81,21 +81,21 @@ pub struct V2VrpoConfig {
     /// Number of globally shuffled Critic macro-steps per pass (`16` default in v3).
     #[serde(default = "default_critic_macro_steps")]
     pub critic_macro_steps: usize,
-    /// Number of seat-kyoku sequences packed per GPU micro-batch (`16` default on 24GB 3090 Ti).
+    /// Number of seat-kyoku sequences packed per GPU micro-batch (`16` default).
     pub microbatch_kyokus: usize,
     /// Actor optimization passes over Step 1 on-policy advantages (`1` default per `FTT` Appendix C).
     pub ppo_epochs_per_rollout: usize,
     /// Critic optimization passes in Step 2 (`2` default: Pass 1 `CriticWithPubAux`, Pass 2 `CriticOnlyNoAux`).
     #[serde(default = "default_critic_passes")]
     pub critic_passes: usize,
-    /// Host-RAM `V2CompactHanchanReplay` buffer capacity in full Hanchans (`8192` default, `< 100 MB` RAM).
+    /// Host-RAM `V2CompactHanchanReplay` buffer capacity in full Hanchans (`1024` default).
     #[serde(default = "default_critic_replay_games")]
     pub critic_replay_games: usize,
-    /// Minimum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.0024` default).
+    /// Minimum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.003` default).
     pub alpha_min: f32,
-    /// Maximum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.0038` default).
+    /// Maximum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.003` default).
     pub alpha_max: f32,
-    /// Fixed cross-kyoku scoreboard bootstrap parameter $\lambda_{\text{kyoku}}$ (`0.25` default, never annealed to `1.0`).
+    /// Cross-kyoku scoreboard bootstrap parameter $\lambda_{\text{kyoku}}$ (`1.0` default).
     #[serde(default = "default_lambda_kyoku")]
     pub lambda_kyoku: f32,
     pub gamma: f32,
@@ -118,13 +118,13 @@ pub struct V2VrpoConfig {
     pub muon_wd: f32,
     #[serde(default = "default_max_grad_norm")]
     pub max_grad_norm: f32,
-    /// Per-epoch fixed EMA decay during $i \le T_{\text{stable}}$ (`0.990` default).
+    /// Per-epoch fixed EMA decay during $i \le T_{\text{stable}}$ (`0.996` default).
     #[serde(default = "default_ema_decay")]
     pub ema_decay: f32,
-    /// Per-epoch fixed EMA decay during $i > T_{\text{stable}}$ annealing tail (`0.997` default).
+    /// Per-epoch fixed EMA decay during $i > T_{\text{stable}}$ annealing tail (`0.9985` default).
     #[serde(default = "default_tail_ema_decay")]
     pub tail_ema_decay: f32,
-    /// Epoch interval for exporting `tail_epoch_*.safetensors` when $i > T_{\text{stable}}$ (`10` default).
+    /// Epoch interval for exporting `tail_epoch_*.safetensors` when $i > T_{\text{stable}}$ (`20` default).
     #[serde(default = "default_tail_save_interval")]
     pub tail_save_interval: usize,
     pub ruleset_mix: RulesetMixConfig,
@@ -158,7 +158,7 @@ pub struct V2VrpoConfig {
     pub output_dtype: SafetensorsDtype,
     pub strip_oracle_critic_on_output: bool,
     pub output_path: PathBuf,
-    /// Optional Gate 4 state-lock verification toggle recording `Q_oracle` SHA-256 hashes before/after Step 1.
+    /// Optional state-lock verification recording non-Actor SHA-256 hashes before and after Step 1.
     #[serde(default)]
     pub verify_epoch_state_locks: bool,
     /// Max Hanchans per pass eligible for in-RAM learner-seat materialization cache (`0` = always stream).

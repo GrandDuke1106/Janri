@@ -5,7 +5,7 @@
 //! `janri-shanten::yaku` (`score_agari`) retains the full official `Ryuuiisou` (All Green) rule for
 //! actual game settlement and legal `Hora` checking, whereas this 16-family observation distance DP
 //! deliberately **omits the Souzu-asymmetric `Ryuuiisou` branch** from family `15 (yakuman)` so that
-//! all 16 distance families commute 100% strictly with `$S_3$` Manzu/Pinzu/Souzu permutations.
+//! All 16 distance families commute 100% strictly with `$S_3$` Manzu/Pinzu/Souzu permutations.
 
 #![allow(clippy::needless_range_loop)]
 
@@ -683,9 +683,9 @@ pub fn compute_private_distances_meld_only_for_players(
     compute_private_distances_public_capped(hand34, melds, &self_exposed, seat_wind, round_wind)
 }
 
-/// Compute 16-family `$S_3$`-equivariant yaku/yakuman distances with full public dead-tile capacity awareness!
+/// Compute 16-family `$S_3$`-equivariant yaku/yakuman distances with full public dead-tile capacity awareness.
 ///
-/// `dead_outside_hand[t]` (`0..=4`) is the total count of tile `t` NOT in the viewer's closed hand and NOT
+/// `dead_outside_hand[t]` (`0..=4`) is the total count of tile `t` Not in the viewer's closed hand and not
 /// available in the unseen wall/opponent hands (i.e., `viewer_melds + opponent_melds + uncalled_rivers + revealed_dora_indicators`),
 /// so `capacity[t] = 4 - dead_outside_hand[t]` is the exact maximum copies of `t` the viewer's closed hand can ever reach.
 #[allow(clippy::too_many_lines)]
@@ -1361,7 +1361,7 @@ pub fn compute_private_distances_public_capped(
             }
         }
 
-        // 15. Unified `$S_3$`-Equivariant Yakuman (8 structural yakuman; Ryuuiisou deliberately omitted!).
+        // 15. Unified `$S_3$`-Equivariant Yakuman (8 structural yakuman; Ryuuiisou deliberately omitted).
         {
             let mut yk = DIST_INF;
 
@@ -1484,7 +1484,7 @@ pub fn compute_private_distances_public_capped(
                 yk = yk.min(pung_pair_cost_masked(&h, &capacity, &mask_term, num_sets));
             }
 
-            // (15.7 Ryuuiisou intentionally omitted for strict `$S_3$` suit equivariance!)
+            // (15.7 Ryuuiisou intentionally omitted for strict `$S_3$` suit equivariance)
 
             // 15.8 Chuuren poutou
             if meld_count == 0 {
@@ -1613,10 +1613,10 @@ mod tests {
 
     #[test]
     fn test_16_family_dp_s3_equivariance_even_on_all_green_tiles() {
-        // Construct a green-heavy hand `2233446688s + 66z + 2s` (1-away from Ryuuiisou in Souzu!)
+        // Construct a green-heavy hand `2233446688s + 66z + 2s` (1-away from Ryuuiisou in Souzu)
         // and its Manzu-swapped counterpart `2233446688m + 66z + 2m`.
         // Because Ryuuiisou is omitted from the 16-family observation DP while retained in `yaku.rs`,
-        // `seat_yaku` MUST be 100% identical and `tile_struct` MUST commute strictly with Manzu <-> Souzu!
+        // `seat_yaku` Must be 100% identical and `tile_struct` Must commute strictly with Manzu <-> Souzu
         let h_sou = HandCounts::from_tenhou_str("22233446688s66z").unwrap();
         let h_man = HandCounts::from_tenhou_str("22233446688m66z").unwrap();
 
@@ -1638,17 +1638,17 @@ mod tests {
 
         // Also verify public dead-tile capacity awareness:
         // If 2 copies of `7z` (Chun) are dead in rivers (`dead_outside_hand[33] = 2 -> capacity = 2 < 3`),
-        // Daisangen (`15.3`) and Chun Yakuhai become impossible if Chun is needed as a triplet!
+        // Daisangen (`15.3`) and Chun Yakuhai become impossible if Chun is needed as a triplet.
         let h_drg = HandCounts::from_tenhou_str("123m456p5556667z").unwrap();
         let mut dead = [0u8; 34];
         let d_alive = compute_private_distances_public_capped(&h_drg.counts, &[], &dead, 1, 0);
-        dead[Tile34::C.index()] = 2; // only 1 Chun left in wall -> max Chun count is 1+1=2 < 3!
+        dead[Tile34::C.index()] = 2; // Only 1 Chun left in wall -> max Chun count is 1+1=2 < 3.
         let d_dead = compute_private_distances_public_capped(&h_drg.counts, &[], &dead, 1, 0);
         // With Chun alive, Daisangen needs 2 Chuns + 1 non-dragon pair tile = 3 missing (`kind=0 -> cat=3`);
-        // with 2 Chuns dead, Daisangen is unreachable (only Suuankou = 5 missing remains)!
+        // with 2 Chuns dead, Daisangen is unreachable (only Suuankou = 5 missing remains)
         assert_eq!(d_alive.seat_yaku[15], 3);
         assert!(d_dead.seat_yaku[15] > d_alive.seat_yaku[15]);
-        // While Shousangen (123m + 456p + 555z + 666z + 77z pair!) only needs 2 Chuns (`capacity == 2`), so Shousangen stays 1 missing!
+        // While Shousangen (123m + 456p + 555z + 666z + 77z pair) only needs 2 Chuns (`capacity == 2`), so Shousangen stays 1 missing.
         assert_eq!(d_alive.seat_yaku[14], 1);
         assert_eq!(d_dead.seat_yaku[14], 1);
     }

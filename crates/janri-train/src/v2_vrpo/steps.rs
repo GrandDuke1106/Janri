@@ -149,7 +149,7 @@ fn pack_v2_actor_only_microbatch(
 }
 
 /// Pack a Step 2 Critic micro-batch (`CriticWithPubAux` or `CriticOnlyNoAux`) with decoupled
-/// `table_samples` and zero `old_probs` allocation (uniform-legal-mean Dueling!).
+/// `table_samples` and zero `old_probs` allocation (uniform-legal-mean Dueling).
 fn pack_v2_critic_microbatch(
     items: &[(&V2KyokuRecord, &FlatCriticSeatTargets)],
     table_samples: &[TableScoreboardSample],
@@ -679,7 +679,7 @@ pub(super) fn run_step1_actor_macro_steps(
 
 /// Run one Step 2 Critic pass (`CriticWithPubAux` on Pass 0, `CriticOnlyNoAux` on Pass 1),
 /// globally shuffling sequences AND $P$-seat scoreboard samples upfront on the main thread
-/// before double-buffered CPU packing / GPU backward overlap!
+/// before double-buffered CPU packing / GPU backward overlap.
 pub(super) fn run_step2_critic_macro_steps(
     hanchans: &[Arc<V2CompactHanchanReplay>],
     opt_cache: Option<&MaterializedHanchanCache>,

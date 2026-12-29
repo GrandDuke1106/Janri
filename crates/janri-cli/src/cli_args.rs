@@ -725,7 +725,7 @@ pub struct TrainV1PpoArgs {
 
 #[derive(Clone, Debug, Args)]
 pub struct TrainPackV2ShardsArgs {
-    /// Input `.zip` archives, `.mjson(.gz)` files, or directories (e.g. `/mnt/d/develop/project/majsoul/tenhou`).
+    /// Input `.zip` archives, `.mjson(.gz)` files, or directories (e.g. `data/tenhou_logs`).
     #[arg(long, visible_alias = "input", required = true, num_args = 1..)]
     pub mjson_dir: Vec<PathBuf>,
     /// Root output directory (writes `<out_dir>/train/*.jv2shard`, `<out_dir>/val/*.jv2shard`, and `v2_cleaning_report.json`).
@@ -777,7 +777,7 @@ pub struct TrainV2SlArgs {
     /// Optional existing `Janri v2` `.safetensors` weights to initialize from.
     #[arg(long)]
     pub init_weights: Option<PathBuf>,
-    /// Whole-kyoku sequences per GPU micro-batch forward/backward (`16` default on Dual 5090; use `8` on 24GB 3090 Ti).
+    /// Whole-kyoku sequences per GPU micro-batch forward/backward (`16` default; lower if VRAM is tight).
     #[arg(long, default_value_t = 16)]
     pub microbatch_kyokus: usize,
     /// Micro-batches accumulated per GPU per optimizer step (`3` default => `96` kyokus/step across 2 GPUs; use `12` with `--microbatch-kyokus 8` on 1 GPU).
@@ -850,14 +850,14 @@ pub struct TrainV2SlArgs {
     pub cuda: bool,
     #[arg(long, default_value_t = 0)]
     pub cuda_device: usize,
-    /// Comma-separated CUDA device IDs (e.g. `0,1` for Dual `RTX 5090` data-parallel sequence SL).
+    /// Comma-separated CUDA device IDs (e.g. `0,1` for local multi-GPU data-parallel sequence SL).
     #[arg(long)]
     pub cuda_devices: Option<String>,
     #[arg(long)]
     pub bf16: bool,
     #[arg(long)]
     pub save_bf16: bool,
-    /// Strip `v2.oracle_critic.*` on exported output (leave false so `Q_oracle` transfers into `train-v2-vrpo`).
+    /// Strip `ftt.q_oracle.*` on exported output (leave false so `Q_oracle` transfers into `train-v2-vrpo`).
     #[arg(long)]
     pub strip_oracle_critic: bool,
     /// Train 3-player Sanma `Janri v2` (`$S_2$` Pin/Sou augmentation, `num_players = 3`).
@@ -883,7 +883,7 @@ pub struct TrainV2VrpoArgs {
     /// Optional existing `Janri v2` `.safetensors` checkpoint to initialize FTT weights directly.
     #[arg(long)]
     pub init_weights: Option<PathBuf>,
-    /// Number of Stage B frozen-Actor Critic warmup epochs (`12` default; `0` when `--tiny-smoke`).
+    /// Number of frozen-Actor Critic warmup epochs (`48` default; `0` when `--tiny-smoke`).
     #[arg(long)]
     pub warmup_critic_epochs: Option<usize>,
     /// `FTT` Eq. (C.3) plateau epochs `T_stable` (`600` default).
@@ -904,7 +904,7 @@ pub struct TrainV2VrpoArgs {
     /// Number of globally shuffled Critic macro-steps per pass (`16` default in v3).
     #[arg(long, default_value_t = 16)]
     pub critic_macro_steps: usize,
-    /// Number of whole-kyoku sequences packed per GPU micro-batch (`16` default on 3090 Ti).
+    /// Number of whole-kyoku sequences packed per GPU micro-batch (`16` default).
     #[arg(long, default_value_t = 16)]
     pub microbatch_kyokus: usize,
     /// Actor optimization passes over Step 1 on-policy advantages (`1` default per `FTT` Appendix C).
@@ -999,7 +999,7 @@ pub struct TrainV2VrpoArgs {
     /// Target CUDA device index (`0` default).
     #[arg(long, default_value_t = 0)]
     pub cuda_device: usize,
-    /// Comma-separated CUDA device IDs (e.g. `0,1` for Dual `RTX 5090` data-parallel VRPO Learner).
+    /// Comma-separated CUDA device IDs (e.g. `0,1` for local multi-GPU data-parallel VRPO).
     #[arg(long)]
     pub cuda_devices: Option<String>,
     /// Optional WebSocket listener (`<HOST:PORT>`) accepting hot-pluggable `janri worker` GPUs (compact `< 12 KB/game` wire protocol).
@@ -1014,10 +1014,10 @@ pub struct TrainV2VrpoArgs {
     pub tiny_smoke: bool,
     #[arg(long)]
     pub allow_pure_cpu_smoke: bool,
-    /// Strip training-only `v2.oracle_critic.*` tensors when exporting `--output` (enabled by default unless `--keep-oracle-critic` is passed).
+    /// Strip training-only `ftt.q_oracle.*` tensors when exporting `--output` (enabled by default unless `--keep-oracle-critic` is passed).
     #[arg(long, conflicts_with = "keep_oracle_critic")]
     pub strip_oracle_critic: bool,
-    /// Retain training-only `v2.oracle_critic.*` tensors in the final `--output` checkpoint.
+    /// Retain training-only `ftt.q_oracle.*` tensors in the final `--output` checkpoint.
     #[arg(long, conflicts_with = "strip_oracle_critic")]
     pub keep_oracle_critic: bool,
     /// Optional fixed `.safetensors` anchor (e.g. `models/janri_v1_ppo.safetensors`) for periodic cross-gen 4-seat duplicate AIVAT.
@@ -1094,10 +1094,10 @@ pub struct SoupArgs {
     /// Optional Rayon worker thread count.
     #[arg(long)]
     pub threads: Option<usize>,
-    /// Physically strip training-only `v2.oracle_critic.*` tensors from `--output` (enabled by default unless `--keep-oracle-critic` is passed).
+    /// Physically strip training-only `ftt.q_oracle.*` tensors from `--output` (enabled by default unless `--keep-oracle-critic` is passed).
     #[arg(long, conflicts_with = "keep_oracle_critic")]
     pub strip_oracle_critic: bool,
-    /// Retain training-only `v2.oracle_critic.*` tensors in `--output` instead of stripping them by default.
+    /// Retain training-only `ftt.q_oracle.*` tensors in `--output` instead of stripping them by default.
     #[arg(long, conflicts_with = "strip_oracle_critic")]
     pub keep_oracle_critic: bool,
     #[arg(long)]
@@ -1128,7 +1128,7 @@ pub struct InitWeightsArgs {
     /// Architecture generation (`v1` or `v2`).
     #[arg(long, default_value = "v2")]
     pub generation: String,
-    /// Initialize compact `tiny_smoke` architecture (`d_model=64, layers=2`) instead of full 12-layer production size.
+    /// Initialize compact `tiny_smoke` architecture (`d_model=64, layers=2`) instead of full production size.
     #[arg(long)]
     pub tiny_smoke: bool,
     #[arg(long, default_value_t = 42)]
@@ -1136,7 +1136,7 @@ pub struct InitWeightsArgs {
     /// Export tensors in `BF16` dtype instead of `F32`.
     #[arg(long)]
     pub bf16: bool,
-    /// Strip `V_oracle` critic tensors on export (`Janri v2` pure inference checkpoint).
+    /// Strip `Q_oracle` critic tensors on export (`Janri v2` pure inference checkpoint).
     #[arg(long)]
     pub strip_oracle_critic: bool,
     /// Initialize 3-player Sanma `Janri v2` metadata (`num_players = 3`).

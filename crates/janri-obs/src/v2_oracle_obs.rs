@@ -1,7 +1,7 @@
 //! Compile-time non-spoiler, public-dead-capacity-aware symmetric 16-family DP `V2OracleObs`
 //! (`[72, 34]` spatial + `[72]` global) encoder for `Janri v2` centralized `Q_oracle` Critic.
 //!
-//! **Anti-Spoiler Type Invariant**: [`V2OracleHandsView`] borrows ONLY the active opponents'
+//! **Anti-Spoiler Type Invariant**: [`V2OracleHandsView`] borrows only the active opponents'
 //! `(&HandCounts, &[MeldInfo], FuritenState, seat_wind)`, hero's held tile bitmask, round wind,
 //! and viewer-independent `public_dead_counts: [u8; 34]`. It physically cannot access `Wall`,
 //! `yama`, `rinshan`, or unflipped `dora` / `uradora` at compile time.
@@ -230,7 +230,7 @@ pub fn encode_v2_oracle_obs_with_dp_into(
             set_ora(spatial, base_ch + 4, 22, 1.0);
         }
 
-        // 2. Uncapped structural shanten/waits for official furiten rules (including 0-copy karaten furiten!),
+        // 2. Uncapped structural shanten/waits for official furiten rules (including 0-copy karaten furiten),
         //    paired with public-dead-capped live capacity for true wait & direct Ron danger channels.
         let su = compute_shanten_and_ukeire_for_players(
             &opp.hand.counts,

@@ -1638,7 +1638,7 @@ pub fn evaluate_duplicate_mixed(
         cand_cond
     };
 
-    // Select an unbiased 13-tile AIVAT value baseline engine whenever at least one native engine is available!
+    // Select an unbiased 13-tile AIVAT value baseline engine whenever at least one native engine is available.
     let aivat_eng: Option<Arc<InferenceEngine>> = explicit_aivat_engine
         .cloned()
         .or_else(|| anchor.native_engine().cloned())
@@ -1657,7 +1657,7 @@ pub fn evaluate_duplicate_mixed(
     // Fast barrier-free asynchronous multi-threaded path when no seat requires single-thread-owned
     // `V2MultiEngineRingPool` (e.g. `ExternalMjai` vs `Native(V1)` or `ExternalMjai` vs `ExternalMjai`):
     // every Rayon worker thread drives its own table end-to-end at 100% CPU utilization with zero
-    // cross-table tick barriers while `BatchClient::queued` dynamically coalesces GPU inferences!
+    // cross-table tick barriers while `BatchClient::queued` dynamically coalesces GPU inferences
     if !has_native_v2 && !aivat_is_v2 {
         return evaluate_duplicate_async_v1_or_external(
             challenger,
@@ -2510,7 +2510,7 @@ mod tests {
             "' {seat}"
         );
 
-        // 1. 4-player Riichi: External MJAI Challenger vs Native V1 Anchor (tests auto-resolved V1 claims + AIVAT + multi-game process reuse!)
+        // 1. 4-player Riichi: External MJAI Challenger vs Native V1 Anchor (tests auto-resolved V1 claims + AIVAT + multi-game process reuse)
         let v1_eng = Arc::new(
             InferenceEngine::from_weights(
                 JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V1), 20261224),
@@ -2521,7 +2521,7 @@ mod tests {
         );
         let pool4 = Arc::new(ExternalMjaiPool::new(py_bot).unwrap());
         let cfg4 = DuplicateConfig {
-            num_wall_sets: 2, // 8 games across 4 seats -> forces process reuse across games!
+            num_wall_sets: 2, // 8 games across 4 seats -> forces process reuse across games
             ruleset: RulesetConfig::tenhou_hanchan(),
             base_seed: 42,
             ..DuplicateConfig::default()
@@ -2539,7 +2539,7 @@ mod tests {
         assert_eq!(rep4.anchor_stats.games, 24);
         assert!(rep4.mean_rank >= 1.0 && rep4.mean_rank <= 4.0);
 
-        // 2. Self-play symmetry check (`External` vs identical `External` -> exact 0.0 utility & 2.5000 mean rank!)
+        // 2. Self-play symmetry check (`External` vs identical `External` -> exact 0.0 utility & 2.5000 mean rank)
         let rep_sym = evaluate_duplicate_mixed(
             &DuplicateParticipant::ExternalMjai(Arc::clone(&pool4)),
             &DuplicateParticipant::ExternalMjai(Arc::clone(&pool4)),

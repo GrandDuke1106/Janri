@@ -564,7 +564,7 @@ pub fn v2_meld_capped_waits_mask(counts: &[u8; 34], melds: &[janri_shanten::Meld
 /// Compute capacity-filtered 34-bit tenpai wait mask for `num_players` (`4` or `3`),
 /// excluding tiles where `closed_hand[w] + self_melds[w] >= 4`.
 /// Note: In Tenhou (`00b9`) and Mahjong Soul 3-player Sanma, self-extracted Norths (`Kita`) are
-/// NOT part of `closed_hand + self_melds`, so karaten North-tanki Riichi after 3 self-extracted
+/// Not part of `closed_hand + self_melds`, so karaten North-tanki Riichi after 3 self-extracted
 /// Norths remains legal (consistent with exhaustive-draw tenpai rules).
 #[inline]
 pub fn v2_meld_capped_waits_mask_for_players(
@@ -726,7 +726,7 @@ impl KyokuState {
                     }
                 }
 
-                // 4. Single-step Ankan / Kakan (`KAN` family 8, per tile!)
+                // 4. Single-step Ankan / Kakan (`KAN` family 8, per tile)
                 if !after_call {
                     let mut k_mask = self.kan_candidates_mask(seat);
                     while k_mask != 0 {
@@ -738,7 +738,7 @@ impl KyokuState {
 
                 // 5. 3-player Sanma `KITA` (`682`):
                 // Legal on own draw turn (`!after_call`), non-Haitei (`live_remaining > 0`), holding `4z` (`Tile34::N`);
-                // if already in Riichi, ONLY legal when the just-drawn tile is `4z` (pre-Riichi `4z` in closed hand is forbidden!).
+                // if already in Riichi, only legal when the just-drawn tile is `4z` (pre-Riichi `4z` in closed hand is forbidden).
                 if is_sanma
                     && !after_call
                     && self.live_remaining > 0
@@ -777,7 +777,7 @@ impl KyokuState {
                 }
                 let mut any_claim = false;
 
-                // 1. Ron / Chankan / Robbing Kita (`RON` family 10; note `is_kita` does NOT confer 1-han Chankan yaku)
+                // 1. Ron / Chankan / Robbing Kita (`RON` family 10; note `is_kita` does not confer 1-han Chankan yaku)
                 if self.can_ron_hora_ext(seat, tile, is_aka, is_kakan, is_ankan, is_kita) {
                     mask.set(V2Action::from_tile_family(tile, V2TileFamily::Ron));
                     any_claim = true;
@@ -821,7 +821,7 @@ impl KyokuState {
                         any_claim = true;
                     }
 
-                    // Chi (4-player ONLY, from Kamicha only, suited tiles only)
+                    // Chi (4-player only, from Kamicha only, suited tiles only)
                     if !is_sanma && (discarder + 1) % 4 == seat && tile.is_suited() {
                         for &(chi_v1, fam_plain, fam_red) in &[
                             (
@@ -1139,12 +1139,12 @@ pub fn classify_v2_mjai_frame_emission(hero_seat: u8, ev: &MjaiEvent) -> V2MjaiF
 ///
 /// Enforces the exact **Frame Emission Contract** in self-play, online distillation, search rollouts,
 /// and cross-generation `eval-duplicate` tables, guaranteeing 100% bit-identity with live `MjaiEvent` streams:
-/// 1. `SelfTurn { actor }`: emits 1 frame ONLY for `actor` (if `is_v2_seat[actor]`); opponents see 0 frames on hidden draws.
+/// 1. `SelfTurn { actor }`: emits 1 frame only for `actor` (if `is_v2_seat[actor]`); opponents see 0 frames on hidden draws.
 /// 2. `Claim { discarder, .. }` (after `Dahai`, `Ankan`, or `Kakan`): emits 1 frame for every `V2` seat `s != discarder`
 ///    (either `{claims..., PASS}` or `{NOOP}`), plus queries any `V1` seat `s != discarder` with non-empty `legal_actions`.
 /// 3. `MeldDiscard { actor: caller }` (after `Chi` or `Pon`): emits 1 `NOOP` frame for every `V2` seat `s != caller`
 ///    AND 1 active discard frame for `caller` (if `is_v2_seat[caller]`, else queries `V1` `caller`).
-/// 4. `Daiminkan` by `caller`: emits 1 `NOOP` frame for every `V2` seat `s != caller` BEFORE drawing `caller`'s rinshan tile,
+/// 4. `Daiminkan` by `caller`: emits 1 `NOOP` frame for every `V2` seat `s != caller` before drawing `caller`'s rinshan tile,
 ///    then draws `caller`'s rinshan tile and enters `SelfTurn { actor: caller }`.
 #[derive(Clone, Debug)]
 pub struct V2TableStepper {
@@ -1324,9 +1324,8 @@ impl V2TableStepper {
                 if actor == seat =>
             {
                 let after_call = matches!(kyoku.phase, DecisionPhase::MeldDiscard { .. });
-                // Wait: if `after_call`, ensure all `s != actor` passive NOOP frames either already ran
-                // or note: callers in lockstep evaluate all `pending_v2_frames_mask` seats on the SAME snapshot
-                // BEFORE calling `submit_v2_action`! Enforce that `pending_v2_frames_mask == 0` before mutating `kyoku`.
+                // For `MeldDiscard`, lockstep callers evaluate all `pending_v2_frames_mask` seats
+                // on the same snapshot before calling `submit_v2_action`. Ensure mask is drained first.
                 debug_assert_eq!(
                     self.pending_v2_frames_mask, 0,
                     "submit all passive NOOP frames in the tick before mutating MeldDiscard"
@@ -1582,7 +1581,7 @@ impl V2TableStepper {
             }
         }
 
-        // 0. Record pass-furiten for any active seat that did NOT claim `Action::HORA`.
+        // 0. Record pass-furiten for any active seat that did not claim `Action::HORA`.
         for opp in 0..p_u8 {
             if opp == discarder {
                 continue;
@@ -1633,7 +1632,7 @@ impl V2TableStepper {
             return;
         }
 
-        // Sanma `Kita` passed -> complete Kita Rinshan draw and enter `SelfTurn { actor: discarder }`!
+        // Sanma `Kita` passed -> complete Kita Rinshan draw and enter `SelfTurn { actor: discarder }`.
         if is_kita {
             kyoku.complete_kita_after_claim(discarder);
             self.schedule_phase_entry(kyoku, None);
@@ -1647,7 +1646,7 @@ impl V2TableStepper {
             return;
         }
 
-        // Finalize pending Riichi stick (`-1000`, `kyotaku += 1`) & pending Kan-Dora!
+        // Finalize pending Riichi stick (`-1000`, `kyotaku += 1`) & pending Kan-Dora.
         if let Some(r_actor) = kyoku.pending_reach_actor.take() {
             kyoku.scores[r_actor as usize] -= 1000;
             kyoku.kyotaku += 1;
@@ -1707,7 +1706,7 @@ impl V2TableStepper {
                 }
                 Some(Action::KAN) => {
                     // Declare Daiminkan FIRST so `s != caller` V2 seats observe the public Daiminkan frame
-                    // with exact pre-rinshan `live_remaining`, then draw rinshan!
+                    // with exact pre-rinshan `live_remaining`, then draw rinshan
                     let any_other_v2 =
                         (0..p_u8).any(|s| s != caller && self.is_v2_seat[s as usize]);
                     if any_other_v2 {
@@ -1761,7 +1760,7 @@ impl V2TableStepper {
             }
         }
 
-        // 4. Nobody claimed -> next live draw or exhaustive draw!
+        // 4. Nobody claimed -> next live draw or exhaustive draw
         kyoku.advance_to_next_draw_or_exhaustive();
         self.schedule_phase_entry(kyoku, None);
     }
@@ -1779,7 +1778,7 @@ mod tests {
     #[test]
     fn test_v2_684_tedashi_tsumogiri_atomic_riichi_and_red_calls() {
         // 1. Holding `5m + 5mr + 3m + 3m` and drawing ordinary `3m`:
-        // Both `TEDASHI(3m)` (karagiri!) and `TSUMOGIRI(3m)` must be simultaneously legal!
+        // Both `TEDASHI(3m)` (karagiri) and `TSUMOGIRI(3m)` Must be simultaneously legal.
         let p0 = PlayerState {
             hand: HandCounts::from_tenhou_str("3350m123p123789s2z").unwrap(),
             last_drawn: Some((Tile34(2), false)), // just drew ordinary `3m`
@@ -1804,13 +1803,13 @@ mod tests {
         ks.live_remaining = 69;
 
         let m = ks.legal_v2_actions(0);
-        // 3m (`Tile34(2)`): BOTH Tedashi and Tsumogiri legal!
+        // 3m (`Tile34(2)`): BOTH Tedashi and Tsumogiri legal
         assert!(m.contains(V2Action::from_tile_family(Tile34(2), V2TileFamily::Tedashi)));
         assert!(m.contains(V2Action::from_tile_family(
             Tile34(2),
             V2TileFamily::Tsumogiri
         )));
-        // 5m (`Tile34(4)`): BOTH Tedashi (ordinary) and TedashiRed legal, NO Tsumogiri!
+        // 5m (`Tile34(4)`): BOTH Tedashi (ordinary) and TedashiRed legal, no Tsumogiri
         assert!(m.contains(V2Action::from_tile_family(Tile34(4), V2TileFamily::Tedashi)));
         assert!(m.contains(V2Action::from_tile_family(
             Tile34(4),
@@ -1824,20 +1823,20 @@ mod tests {
             Tile34(4),
             V2TileFamily::TsumogiriRed
         )));
-        // Discarding `2z` (`Tile34(28)`) achieves shanpon tenpai (`33m + 50m`) -> `RIICHI_TEDASHI(2z)` legal!
+        // Discarding `2z` (`Tile34(28)`) achieves shanpon tenpai (`33m + 50m`) -> `RIICHI_TEDASHI(2z)` legal.
         assert!(m.contains(V2Action::from_tile_family(
             Tile34(28),
             V2TileFamily::RiichiTedashi
         )));
 
-        // 2. Red-five Pon/Chi semantics: `PON_RED` and `CHI_*_RED` strictly mean consuming OWN closed-hand red five!
+        // 2. Red-five Pon/Chi semantics: `PON_RED` and `CHI_*_RED` Strictly mean consuming OWN closed-hand red five
         // Opponent 0 discards `5mr` (`Tile34(4), is_aka = true`), while Seat 1 holds `[4m, 5m, 5m, 6m, ...]`:
         let p1 = PlayerState {
-            hand: HandCounts::from_tenhou_str("4556m123p123s112z").unwrap(), // NO red 5m in p1's hand!
+            hand: HandCounts::from_tenhou_str("4556m123p123s112z").unwrap(), // No red 5m in p1's hand
             ..Default::default()
         };
         let p2 = PlayerState {
-            hand: HandCounts::from_tenhou_str("50m123456p123s11z").unwrap(), // p2 holds 5m + 5mr!
+            hand: HandCounts::from_tenhou_str("50m123456p123s11z").unwrap(), // p2 holds 5m + 5mr
             ..Default::default()
         };
 
@@ -1853,7 +1852,7 @@ mod tests {
             [PlayerState::default(), p1, p2, PlayerState::default()],
         );
         ks_claim.live_remaining = 50;
-        // Case A: Opponent 0 discards `5mr` -> p1 has `ord=2, red=0` -> ONLY `PON` & `CHI_MID` (NO `*_RED`!)
+        // Case A: Opponent 0 discards `5mr` -> p1 has `ord=2, red=0` -> only `PON` & `CHI_MID` (NO `*_RED`!)
         ks_claim.phase = DecisionPhase::Claim {
             discarder: 0,
             tile: Tile34(4),
@@ -1871,7 +1870,7 @@ mod tests {
             V2TileFamily::ChiMidRed
         )));
 
-        // Case B: Opponent 0 discards ordinary `5m` (`is_aka = false`) -> p2 has `ord=1, red=1` -> ONLY `PON_RED` (NO plain `PON`)!
+        // Case B: Opponent 0 discards ordinary `5m` (`is_aka = false`) -> p2 has `ord=1, red=1` -> only `PON_RED` (no plain `PON`).
         ks_claim.phase = DecisionPhase::Claim {
             discarder: 0,
             tile: Tile34(4),

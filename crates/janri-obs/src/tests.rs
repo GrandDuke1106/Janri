@@ -5,7 +5,7 @@ use janri_shanten::{HandCounts, Tile34};
 #[test]
 fn test_suit_permutation_equivariance_of_public_and_oracle_obs() {
     // Construct a kyoku and permute Manzu <-> Pinzu (`[1, 0, 2]`) across all hands, dora, and discards,
-    // asserting that `encode_public_obs` and `encode_oracle_obs` commute 100% with `permute_spatial_tensor`!
+    // asserting that `encode_public_obs` and `encode_oracle_obs` commute 100% with `permute_spatial_tensor`
     let perm = [1usize, 0, 2]; // Swap Man (0) and Pin (1), keep Sou (2)
 
     let h0_a = HandCounts::from_tenhou_str("12340m67p234s1122z").unwrap();
@@ -95,12 +95,12 @@ fn test_suit_permutation_equivariance_of_public_and_oracle_obs() {
 
     // Check tie-break scalar `self_wins_tie[3]` at index 43..46:
     // Seat 0 beats Seat 1, 2, 3 on ties in Tenhou (`[1.0, 1.0, 1.0]`);
-    // Seat 2 beats Seat 3 (`1.0`), loses tie to Seat 3? No, for Seat 2: rel1=Seat3 (`2<3 -> 1.0`), rel2=Seat0 (`2>0 -> 0.0`), rel3=Seat1 (`2>1 -> 0.0`)!
+    // Seat 2 beats Seat 3 (`1.0`), loses tie to Seat 3? No, for Seat 2: rel1=Seat3 (`2<3 -> 1.0`), rel2=Seat0 (`2>0 -> 0.0`), rel3=Seat1 (`2>1 -> 0.0`).
     assert_eq!(&pub_a.global[43..46], &[1.0, 1.0, 1.0]);
     let pub_seat2 = PublicObs::encode(&ks_a, 2);
     assert_eq!(&pub_seat2.global[43..46], &[1.0, 0.0, 0.0]);
 
-    // Also check OracleHandsView suit equivariance & wall-independence!
+    // Also check OracleHandsView suit equivariance & wall-independence.
     let ora_a = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(&ks_a, 0));
     let ora_b = HandsOnlyOracleObs::encode(OracleHandsView::from_kyoku(&ks_b, 0));
     let permuted_ora_a = permute_spatial_tensor(&ora_a.spatial, ORACLE_SPATIAL_CHANNELS, perm);
@@ -110,8 +110,8 @@ fn test_suit_permutation_equivariance_of_public_and_oracle_obs() {
 
 #[test]
 fn test_oracle_wall_non_spoiler_invariance_and_kan_select_flag() {
-    // Two GameStates with IDENTICAL 4-player hands/rivers/dora, yet DIFFERENT future walls (`seed 1` vs `seed 2`
-    // after overwriting initial hands to match) MUST produce 100% bit-identical `HandsOnlyOracleObs`!
+    // Two GameStates with identical 4-player hands/rivers/dora, yet DIFFERENT future walls (`seed 1` vs `seed 2`
+    // after overwriting initial hands to match) must produce 100% bit-identical `HandsOnlyOracleObs`
     let g1 = GameState::new(RulesetConfig::m_league(), 101);
     let mut g2 = GameState::new(RulesetConfig::m_league(), 999_999);
     g2.kyoku.players = g1.kyoku.players.clone();
@@ -151,7 +151,7 @@ fn test_oracle_wall_non_spoiler_invariance_and_kan_select_flag() {
     ks.apply_action(0, Action::KAN);
     assert_eq!(ks.phase, DecisionPhase::KanSelect { actor: 0 });
     let obs_ks = PublicObs::encode(&ks, 0);
-    assert_eq!(obs_ks.global[62], 1.0); // at_kan_select!
+    assert_eq!(obs_ks.global[62], 1.0); // at_kan_select
     assert_eq!(obs_ks.spatial[94 * 34 + 1], 1.0); // 2m kan candidate highlighted
     assert_eq!(obs_ks.spatial[94 * 34 + 15], 1.0); // 7p kan candidate highlighted
 }
@@ -161,7 +161,7 @@ fn test_sanma_v2_obs_isomorphism_s2_equivariance_oracle_table_and_defense() {
     use janri_core::{DiscardRecord, RankWeights, meld};
     use janri_shanten::MeldKind;
 
-    // 1. Strict tensor-shape isomorphism assertions (zero vocab/slot/cont expansion!)
+    // 1. Strict tensor-shape isomorphism assertions (zero vocab/slot/cont expansion)
     assert_eq!(V2_NUM_ENTITIES, 39);
     assert_eq!(V2_MAX_SLOTS, 76);
     assert_eq!(V2_CONT_DIM, 24);
@@ -173,7 +173,7 @@ fn test_sanma_v2_obs_isomorphism_s2_equivariance_oracle_table_and_defense() {
     // 2. Construct a rich 3-player Sanma kyoku (`S3` All-Last, `round_wind = 1, kyoku_idx = 2, oya = 2`,
     //    Seat 1 in Riichi at turn 1, Seat 2 extracted 2 Kitas at turns 0 & 2 -> turn 2 > riichi_turn 1 makes `4z` Genbutsu against Seat 1!,
     //    `dora_indicator = 3z` West -> `4z` is Dora so Seat 2's 2 Kitas yield `2 * (1 + 1) = 4` public dora han!,
-    //    negative score `-1500` on Seat 1 while dummy `scores[3] == 0` must NEVER distort `min_score` or `places`!)
+    //    negative score `-1500` on Seat 1 while dummy `scores[3] == 0` Must never distort `min_score` or `places`!)
     let mk_sanma_state = |swap_pin_sou: bool| -> KyokuState {
         let perm = if swap_pin_sou { [0, 2, 1] } else { [0, 1, 2] };
         let pt = |t: Tile34| Tile34(permute_tile34(t.index(), perm) as u8);
@@ -223,7 +223,7 @@ fn test_sanma_v2_obs_isomorphism_s2_equivariance_oracle_table_and_defense() {
         });
         p1.furiten.record_own_discard(pt(Tile34(18 + 3)));
 
-        // Seat 2: open flush Pon in Pinzu (or Souzu), 2 Kitas (`turn_idx = 0, 2`, where `2 > 1` is after Seat 1's Riichi!)
+        // Seat 2: open flush Pon in Pinzu (or Souzu), 2 Kitas (`turn_idx = 0, 2`, where `2 > 1` is after Seat 1's Riichi)
         let mut p2 = PlayerState {
             hand: ph("1199p223355z"),
             kita_count: 2,
@@ -241,12 +241,12 @@ fn test_sanma_v2_obs_isomorphism_s2_equivariance_oracle_table_and_defense() {
         let mut ks = KyokuState::new_from_stream(
             RulesetConfig::tenhou_sanma_hanchan(),
             1, // South
-            2, // South-3 (All-Last in 6-round Sanma!)
+            2, // South-3 (All-Last in 6-round Sanma)
             2, // 2 honba (400 pts Ron / 200 each Tsumo)
             1, // 1 kyotaku
             2, // Oya = Seat 2
             [48_500, -1_500, 57_000, 0],
-            Tile34::W, // 3z indicator -> 4z (North) is Dora!
+            Tile34::W, // 3z indicator -> 4z (North) is Dora
             [p0, p1, p2, PlayerState::default()],
         );
         ks.global_turn_counter = 3;
@@ -257,7 +257,7 @@ fn test_sanma_v2_obs_isomorphism_s2_equivariance_oracle_table_and_defense() {
     let ks_a = mk_sanma_state(false);
     let ks_b = mk_sanma_state(true);
 
-    // Verify Defense: Seat 2's un-Ron'd Kita at turn 2 (> Seat 1's riichi_turn 1) makes `4z` (`Tile34(30)`) Genbutsu against Seat 1!
+    // Verify Defense: Seat 2's un-Ron'd Kita at turn 2 (> Seat 1's riichi_turn 1) makes `4z` (`Tile34(30)`) Genbutsu against Seat 1.
     let gm1 = defense::compute_genbutsu_mask(&ks_a, 1);
     assert_ne!(
         gm1 & (1u64 << 30),
@@ -285,7 +285,7 @@ fn test_sanma_v2_obs_isomorphism_s2_equivariance_oracle_table_and_defense() {
             }
         }
 
-        // Dummy 4th relative seat (`entity 37`) MUST be 100% absent `-1` and `0.0`!
+        // Dummy 4th relative seat (`entity 37`) must be 100% absent `-1` and `0.0`.
         assert_eq!(obs_a.cells[37], [V2_ABSENT_CELL; V2_MAX_SLOTS]);
         assert_eq!(obs_a.cont[37], [0.0; V2_CONT_DIM]);
 
@@ -305,10 +305,10 @@ fn test_sanma_v2_obs_isomorphism_s2_equivariance_oracle_table_and_defense() {
 
         // Global register `rc[15]`: `-1.0` for `tsumo_loss = true`
         assert_eq!(obs_a.cont[V2_REG_ENTITY][15], -1.0);
-        // Global register `rc[12]` (`min_score`): must reflect `-1_500` (`(-1500 - 35000)/25000 = -1.46`), NOT `0`!
+        // Global register `rc[12]` (`min_score`): must reflect `-1_500` (`(-1500 - 35000)/25000 = -1.46`), not `0`.
         assert!((obs_a.cont[V2_REG_ENTITY][12] - (-36_500.0 / 25_000.0)).abs() < 1e-6);
 
-        // Check `OracleHandsView` & `AuxHiddenTargets`: dummy `opp_idx = 2` (`ora_sp[16..24]`, `ora_gl[16..24]`, `aux[2]`) strictly `0.0`!
+        // Check `OracleHandsView` & `AuxHiddenTargets`: dummy `opp_idx = 2` (`ora_sp[16..24]`, `ora_gl[16..24]`, `aux[2]`) strictly `0.0`.
         let view_a = OracleHandsView::from_kyoku(&ks_a, viewer);
         let ora_a = HandsOnlyOracleObs::encode(view_a);
         let aux_a = AuxHiddenTargets::extract(view_a);
@@ -317,7 +317,7 @@ fn test_sanma_v2_obs_isomorphism_s2_equivariance_oracle_table_and_defense() {
         assert_eq!(aux_a.opp_owns_tile[2], [0.0; 34]);
         assert_eq!(aux_a.opp_active_wait[2], [0.0; 34]);
 
-        // Check `encode_table_obs` for `TableValueHead`: All-Last (`table_obs[42] == 1.0`), `min_sc` reflects `-1_500` (`-0.15`), 4th seat slots `0.0`!
+        // Check `encode_table_obs` for `TableValueHead`: All-Last (`table_obs[42] == 1.0`), `min_sc` reflects `-1_500` (`-0.15`), 4th seat slots `0.0`.
         let tbl = encode_table_obs(
             &ks_a.rules,
             ks_a.round_wind,
@@ -336,7 +336,7 @@ fn test_sanma_v2_obs_isomorphism_s2_equivariance_oracle_table_and_defense() {
         assert!((tbl[47] - (-0.15)).abs() < 1e-6);
     }
 
-    // Check `rc[15] == 0.0` for Marudori (`tsumo_loss = false`) and `rc[15] == 1.0` for 4P!
+    // Check `rc[15] == 0.0` for Marudori (`tsumo_loss = false`) and `rc[15] == 1.0` for 4P.
     let mut ks_marudori = ks_a.clone();
     ks_marudori.rules = RulesetConfig::mahjong_soul_sanma_marudori();
     let obs_maru = V2EntityObs::encode(
@@ -352,7 +352,7 @@ fn test_sanma_v2_obs_isomorphism_s2_equivariance_oracle_table_and_defense() {
     let obs_4p = V2EntityObs::encode(&g4.kyoku, 0, janri_core::V2RewardCond::TENHOU_ORIGIN, 0.01, false);
     assert_eq!(obs_4p.cont[V2_REG_ENTITY][15], 1.0);
 
-    // Check 0-aka Sanma (`with_red_fives(0)`): an Ankan on `5p` (`aka_count = 0`) adds 0 phantom red dora!
+    // Check 0-aka Sanma (`with_red_fives(0)`): an Ankan on `5p` (`aka_count = 0`) adds 0 phantom red dora.
     let rules_0aka = RulesetConfig::tenhou_sanma_hanchan().with_red_fives(0);
     let mut p_0aka: [PlayerState; 4] = Default::default();
     p_0aka[0].hand = HandCounts::from_tenhou_str("19m123p234s11z").unwrap();
@@ -374,7 +374,7 @@ fn test_sanma_v2_obs_isomorphism_s2_equivariance_oracle_table_and_defense() {
         0,
         0,
         [35_000, 35_000, 35_000, 0],
-        Tile34(0), // 1m indicator -> 9m dora (so 5p is NOT dora)
+        Tile34(0), // 1m indicator -> 9m dora (so 5p is not dora)
         p_0aka,
     );
     let obs_0aka = V2EntityObs::encode(&ks_0aka, 0, janri_core::V2RewardCond::new(RankWeights::TENHOU_SANMA, 0.0), 0.01, false);
@@ -392,7 +392,7 @@ fn janri_obs_seat_offset_16() -> i16 {
 fn test_audit_exhausted_wait_discard_furiten_dama_post_discard_furiten_and_4p_zero_aka() {
     use janri_core::DiscardRecord;
 
-    // 1. `[HIGH-01]` Exhausted 4th-copy wait in own river MUST still trigger discard furiten!
+    // 1. `[HIGH-01]` Exhausted 4th-copy wait in own river must still trigger discard furiten
     //    Viewer (Seat 0) holds `11123m 456p 789s 11z` (structural waits `1m` & `4m`), and previously
     //    discarded the 4th copy of `1m` (`0` remaining unseen copies of `1m`, so public-capped
     //    `dist.waits_current` has bit `0` cleared, while `dist.raw_waits_current` retains bit `0`!).
@@ -401,7 +401,7 @@ fn test_audit_exhausted_wait_discard_furiten_dama_post_discard_furiten_and_4p_ze
         ..Default::default()
     };
     p0.discards.push(DiscardRecord {
-        tile: Tile34(0), // 4th copy of `1m` in viewer's own river!
+        tile: Tile34(0), // 4th copy of `1m` in viewer's own river
         is_aka: false,
         tsumogiri: false,
         is_riichi_declare: false,
@@ -429,7 +429,7 @@ fn test_audit_exhausted_wait_discard_furiten_dama_post_discard_furiten_and_4p_ze
     );
     ks.phase = DecisionPhase::Claim {
         discarder: 1,
-        tile: Tile34(3), // 4m (viewer's live wait, Ron illegal due to 1m discard furiten!)
+        tile: Tile34(3), // 4m (viewer's live wait, Ron illegal due to 1m discard furiten)
         is_aka: false,
         is_kakan: false,
         is_ankan: false,
@@ -449,7 +449,7 @@ fn test_audit_exhausted_wait_discard_furiten_dama_post_discard_furiten_and_4p_ze
     );
 
     // Now give viewer a 14th tile `9p` (`SelfTurn`, `v_kind == 1`): discarding `9p` keeps hand
-    // `11123m 456p 789s 11z` which is STILL discard-furiten on `1m` -> `viewer_furiten[9p] == 3`!
+    // `11123m 456p 789s 11z` which is STILL discard-furiten on `1m` -> `viewer_furiten[9p] == 3`
     ks.players[0].hand.add(Tile34(17), false); // 9p
     ks.players[0].last_drawn = Some((Tile34(17), false));
     ks.phase = DecisionPhase::SelfTurn { actor: 0 };
@@ -460,11 +460,11 @@ fn test_audit_exhausted_wait_discard_furiten_dama_post_discard_furiten_and_4p_ze
         "14-tile post-discard viewer_furiten after discarding 9p MUST be 3 (furiten) due to exhausted 1m in river, got {vf_after_9p}"
     );
 
-    // 2. `[HIGH-02]` On `v_kind == 1` (`14` tiles), non-riichi `temp_furiten` MUST NOT poison
+    // 2. `[HIGH-02]` On `v_kind == 1` (`14` tiles), non-riichi `temp_furiten` Must not poison
     //    post-discard `viewer_furiten[t]` (`2` = non-furiten), whereas Riichi permanent furiten
-    //    encodes `3` (furiten)!
+    //    encodes `3` (furiten)
     let mut p0_dama = PlayerState {
-        hand: HandCounts::from_tenhou_str("123m4569p23789s33z").unwrap(), // 14 tiles, discarding 9p waits on 1s/4s (clean river!)
+        hand: HandCounts::from_tenhou_str("123m4569p23789s33z").unwrap(), // 14 tiles, discarding 9p waits on 1s/4s (clean river)
         last_drawn: Some((Tile34(17), false)),
         ..Default::default()
     };

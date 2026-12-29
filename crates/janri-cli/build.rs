@@ -1,4 +1,4 @@
-//! Propagates C++ `libtorch` rpath into the `janri` binary ONLY when `--features libtorch` is active.
+//! Propagates C++ `libtorch` rpath into the `janri` binary only when `--features libtorch` is active.
 //! Under default `--features pure-cpu`, `DEP_JANRI_TORCH_LIB_DIR` is unset and zero rpath/dylib flags are emitted.
 
 fn main() {

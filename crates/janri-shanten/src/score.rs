@@ -238,7 +238,7 @@ pub fn settle_hora_deltas_for_table(
         let rem_base = (score.base_points - pao_base).max(0);
 
         if is_tsumo {
-            // Pao seat pays 100% of the Tsumo hand total (respecting 3P Sanma `tsumo_loss`) + all honba!
+            // Pao seat pays 100% of the Tsumo hand total (respecting 3P Sanma `tsumo_loss`) + all honba.
             let pao_rules = ScoringRules {
                 is_sanma: p_cnt == 3,
                 tsumo_loss,

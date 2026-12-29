@@ -166,7 +166,7 @@ struct V2EngineSlotAllocator {
 }
 
 /// Lazy per-`InferenceEngine` `RingHistory` slot pool allocator:
-/// assigns GPU/CPU ring slots ONLY to seats actually controlled by a given V2 `InferenceEngine`,
+/// assigns GPU/CPU ring slots only to seats actually controlled by a given V2 `InferenceEngine`,
 /// keeping total KV-cache VRAM bounded by active seats (`<= 4 * num_active_tables`) even when
 /// multiple PFSP league opponents are resident, and immediately freeing GPU `RingPool` buffers
 /// via `v2_pool_clear()` as soon as an unpinned engine drains to `active_count == 0`.
@@ -411,7 +411,7 @@ impl ActiveV2RolloutSlot {
     }
 
     /// Settle any finished kyoku(s), resetting all V2 seats' `RingHistory` slots at kyoku boundaries.
-    /// Does NOT touch `self.rng` (keeping `table_alpha` fixed across the Hanchan and RNG stream strictly synchronized).
+    /// Does not touch `self.rng` (keeping `table_alpha` fixed across the Hanchan and RNG stream strictly synchronized).
     pub(crate) fn settle_kyoku_boundaries(&mut self) -> bool {
         while !self.game.is_game_over
             && self.game.kyoku.phase == DecisionPhase::Finished
@@ -463,7 +463,7 @@ impl ActiveV2RolloutSlot {
 
 /// Execute one lockstep neural tick across all occupied `ActiveV2RolloutSlot`s in `slots`,
 /// coalescing all pending `T = 1` V2 `RingHistory` frames per `InferenceEngine` (plus any V1
-/// league opponent decisions) into single batched GPU calls!
+/// league opponent decisions) into single batched GPU calls.
 #[allow(clippy::needless_range_loop)]
 pub(crate) fn step_active_v2_rollout_slots(
     slots: &mut [Option<ActiveV2RolloutSlot>],
@@ -501,7 +501,7 @@ pub(crate) fn step_active_v2_rollout_slots(
         }
     }
 
-    // Encode all pending V2 frames and V1 observations in parallel across Rayon threads!
+    // Encode all pending V2 frames and V1 observations in parallel across Rayon threads.
     let encoded_per_table: Vec<(
         usize,
         Vec<(usize, Arc<InferenceEngine>, PendingV2FrameReq)>,
@@ -634,7 +634,7 @@ pub(crate) fn step_active_v2_rollout_slots(
         }
     }
 
-    // Sample actions deterministically in ascending seat order `0..4` per table and advance `V2TableStepper`!
+    // Sample actions deterministically in ascending seat order `0..4` per table and advance `V2TableStepper`.
     slots
         .par_iter_mut()
         .zip(resolved_v2.into_par_iter().zip(resolved_v1.into_par_iter()))
@@ -672,7 +672,7 @@ pub(crate) fn step_active_v2_rollout_slots(
 /// Deterministically validate a `< 2 KB` [`CompactV2SelfPlayGame`] on CPU and build an
 /// [`Arc<V2CompactHanchanReplay>`] retaining **every occurred table kyoku `m in 0..M`**
 /// (including `0`-frame idle seats on Turn-1 Tenhou / Kyuushu / Turn-1 Ron) with zero eager
-/// observation tensor allocation!
+/// observation tensor allocation.
 #[allow(clippy::needless_range_loop)]
 
 pub fn aggregate_v2_compact_hanchans_stats(

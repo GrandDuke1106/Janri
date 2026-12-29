@@ -1,8 +1,8 @@
 //! Compile-time non-spoiler `HandsOnlyOracleObs` (`[24, 34]` spatial + `[24]` global) encoder.
 //!
-//! **Anti-Spoiler Type Invariant**: [`OracleHandsView`] borrows ONLY the 3 opponents' [`HandCounts`],
+//! **Anti-Spoiler Type Invariant**: [`OracleHandsView`] borrows only the 3 opponents' [`HandCounts`],
 //! meld counts, and [`FuritenState`]. It physically cannot access `Wall`, `yama`, `rinshan`, or unflipped
-//! `dora` / `uradora`, eliminating future-draw leakage and mod-4 call-shift Critic noise at compile time!
+//! `dora` / `uradora`, eliminating future-draw leakage and mod-4 call-shift Critic noise at compile time.
 
 use crate::spec::{
     NUM_TILE_TOKENS, ORACLE_GLOBAL_DIM, ORACLE_SPATIAL_CHANNELS, ORACLE_SPATIAL_FLOATS,

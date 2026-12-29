@@ -364,7 +364,7 @@ pub struct CompactLearnerStep {
     pub behavior_log_prob: f32,
     pub v_public_pred: [f32; 4],
     pub v_oracle_pred: Option<[f32; 4]>,
-    /// Reference/anchor policy `masked_log_probs` strictly for the `legal_mask.count()` legal actions
+    /// Reference/anchor policy `masked_log_probs` Strictly for the `legal_mask.count()` legal actions
     /// in ascending [`LegalActionMask::iter`] order (unpacked losslessly into `[f32; 46]`).
     pub legal_ref_log_probs: Vec<f32>,
 }
@@ -1035,7 +1035,7 @@ fn run_all_vectorized_games(
         let p_len = pending.len();
         let mut resolved: Vec<Option<ResolvedTableDecision>> = (0..p_len).map(|_| None).collect();
 
-        // 1. Coalesce all learner decisions (plus any fallback opponent decisions) into ONE large batch!
+        // 1. Coalesce all learner decisions (plus any fallback opponent decisions) into ONE large batch
         let mut lrn_indices = Vec::with_capacity(p_len);
         let mut lrn_pubs = Vec::with_capacity(p_len);
         let mut lrn_oras = cfg.collect_oracle_obs.then(|| Vec::with_capacity(p_len));
@@ -1096,7 +1096,7 @@ fn run_all_vectorized_games(
             }
         }
 
-        // 2. Coalesce each active historical opponent snapshot into ONE batched forward call!
+        // 2. Coalesce each active historical opponent snapshot into ONE batched forward call
         for (b_idx, bucket) in opp_buckets.into_iter().enumerate() {
             if bucket.is_empty() {
                 continue;
@@ -1187,7 +1187,7 @@ fn run_all_vectorized_games(
         })
         .collect();
 
-    // Batch-evaluate 4-seat doubly-zero-sum centered `TableValueHead` (`V_table(s_{table, j+1}, Δw)`) across all non-terminal kyoku boundaries!
+    // Batch-evaluate 4-seat doubly-zero-sum centered `TableValueHead` (`V_table(s_{table, j+1}, Δw)`) across all non-terminal kyoku boundaries.
     if learner_eng.config().generation == janri_nn::ModelGeneration::V2 {
         let total_boundaries: usize = tables.iter().map(|t| t.pending_table_queries.len()).sum();
         if total_boundaries > 0 {

@@ -42,7 +42,7 @@ pub const V3_CELL_CLONE_PAIRS: &[(usize, usize)] = &[
     (689, 688), (690, 688), (693, 692), (694, 692),
     (698, 697), (699, 697), (702, 701), (703, 701),
     (707, 706), (708, 706), (711, 710), (712, 710),
-    // 5. Sanma kita_count slots 53..56 (32; strictly excludes 4P active cat 0 IDs 595, 604, 613, 622!)
+    // 5. Sanma kita_count slots 53..56 (32; strictly excludes 4P active cat 0 IDs 595, 604, 613, 622)
     (596, 595), (597, 595), (598, 595), (599, 595), (600, 595), (601, 595), (602, 595), (603, 595),
     (605, 604), (606, 604), (607, 604), (608, 604), (609, 604), (610, 604), (611, 604), (612, 604),
     (614, 613), (615, 613), (616, 613), (617, 613), (618, 613), (619, 613), (620, 613), (621, 613),
@@ -172,13 +172,13 @@ pub enum ParamGroupKind {
 }
 
 /// Specification for a parameter updated by the `Muon` orthogonalized momentum optimizer
-/// (**strictly restricted** to internal 2D matrices inside FTT backbone blocks!).
+/// (**strictly restricted** to internal 2D matrices inside FTT backbone blocks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MuonParamKind {
     /// Single 2D matrix `[d_out, d_in]` orthogonalized as a whole (`output`, `up`, `down`).
     SingleMatrix,
     /// Fused `QKV` projection `[q_dim + k_dim + v_dim, d_in]` whose `Q`, `K`, and `V` slices
-    /// MUST be orthogonalized independently via 5-step Newton-Schulz!
+    /// Must be orthogonalized independently via 5-step Newton-Schulz.
     QkvChunks {
         q_rows: usize,
         k_rows: usize,
@@ -987,7 +987,7 @@ impl JanriWeights {
             vec![val_dim],
         ));
 
-        // Zero-init raw advantage readouts (`A_raw == 0` at step 0 => exact GAE equivalence!)
+        // Zero-init raw advantage readouts (`A_raw == 0` at step 0 => exact GAE equivalence)
         tensors.push(ParamTensor::zeros(
             "ftt.q_oracle.a_tile.weight",
             vec![V2_TILE_FAMILIES * per_action_q, od],
@@ -1056,7 +1056,7 @@ impl JanriWeights {
         let od = self.config.oracle_dim;
         let s = 3.5_f32.sqrt();
 
-        // §4.1 cont_reg bias absorption + clear {0..=8, 14} + pad 8 zero cols -> [rows, 24]
+        // Fold cont_reg bias into weights, clear legacy conditioning columns {0..=8, 14}, and pad to 24.
         for pfx in ["ftt.embed", "ftt.q_oracle.embed"] {
             let wn = format!("{pfx}.cont_reg.weight");
             let bn = format!("{pfx}.cont_reg.bias");
@@ -1217,7 +1217,7 @@ impl JanriWeights {
             expand_interleaved_q(self, "ftt.q_oracle.a_global.weight", "ftt.q_oracle.a_global.bias", V2_GLOBAL_ACTIONS)?;
         }
 
-        // §4.2 Static closed cell-embedding clone & zero tables (both actor and q_oracle!)
+        // Apply static cell-embedding clone and zero tables to both actor and q_oracle.
         for cell_name in ["ftt.embed.cell", "ftt.q_oracle.embed.cell"] {
             let Some(cell_t) = self.get_mut(cell_name) else {
                 continue;
@@ -1237,7 +1237,7 @@ impl JanriWeights {
             }
         }
 
-        // §4.3 Deterministic fixed-seed re-init of conditioning layers & 192-col value slices
+        // Deterministic fixed-seed re-init of conditioning layers and 192-col value slices.
         let mut rng = ChaCha8Rng::seed_from_u64(0x4A41_4E52_4956_3300);
         let draw_xavier = |len: usize, fan_in: usize, fan_out: usize, scale: f32, r: &mut ChaCha8Rng| -> Vec<f32> {
             use rand::Rng;
@@ -1452,7 +1452,7 @@ impl JanriWeights {
             q_gb.data[40..60].fill(0.0);
         }
 
-        // Absorb 4P constant `cont_reg[:, 15] * 1.0` into bias and zero `col 15` before switching to 3P Sanma!
+        // Absorb 4P constant `cont_reg[:, 15] * 1.0` into bias and zero `col 15` before switching to 3P Sanma.
         for pfx in ["ftt.embed", "ftt.q_oracle.embed"] {
             let wn = format!("{pfx}.cont_reg.weight");
             let bn = format!("{pfx}.cont_reg.bias");
@@ -1490,7 +1490,7 @@ impl JanriWeights {
 
     /// Identify whether a parameter belongs to the `Muon` group (strictly internal 2D FTT block matrices
     /// inside `ftt.blocks.*` for Actor or `ftt.q_oracle.blocks.*` for Temporal Mini-FTT Critic)
-    /// or `AdamW` (`None`: all embeddings, 1D norms/biases, conditioning/stem projections, and ALL output readout heads).
+    /// or `AdamW` (`None`: all embeddings, 1D norms/biases, conditioning/stem projections, and all output readout heads).
     pub fn muon_param_kind(name: &str, config: &ModelConfig) -> Option<MuonParamKind> {
         if config.generation != ModelGeneration::V2 {
             return None;
@@ -1605,8 +1605,8 @@ impl JanriWeights {
         Ok(())
     }
 
-    /// Uniform average across `K` isomorphic checkpoints (used by Greedy Model Soup!).
-    /// Automatically strips `v2.oracle_critic.*` if any input checkpoint was saved in deployment-stripped form.
+    /// Uniform average across `K` isomorphic checkpoints (used by Greedy Model Soup).
+    /// Strips `ftt.q_oracle.*` if any input checkpoint was saved in deployment-stripped form.
     pub fn average_soup(candidates: &[&Self]) -> Result<Self> {
         if candidates.is_empty() {
             bail!("cannot average empty checkpoint list");

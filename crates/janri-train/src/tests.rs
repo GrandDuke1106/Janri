@@ -119,7 +119,7 @@ fn generate_verified_complete_mjson_game(seed: u64, rules: RulesetConfig) -> Str
                 | DecisionPhase::MeldDiscard { actor }
                 | DecisionPhase::KanSelect { actor } => {
                     let mask = game.kyoku.legal_actions(actor);
-                    // Prefer Hora > Reach > Kan > random legal action so rich two-step states occur!
+                    // Prefer Hora > Reach > Kan > random legal action so rich two-step states occur.
                     let chosen = if mask.contains(Action::HORA) {
                         Action::HORA
                     } else if mask.contains(Action::REACH) && rng.random_bool(0.5) {
@@ -137,7 +137,7 @@ fn generate_verified_complete_mjson_game(seed: u64, rules: RulesetConfig) -> Str
                             if matches!(game.kyoku.phase, DecisionPhase::SelfTurn { .. })
                                 && game.kyoku.kan_candidates_mask(actor).count_ones() >= 2 =>
                         {
-                            // Defer MjaiEvent::Ankan/Kakan until second-step KanSelect picks the tile!
+                            // Defer MjaiEvent::Ankan/Kakan until second-step KanSelect picks the tile.
                             None
                         }
                         _ => Some(action_to_mjai_response(&game.kyoku, actor, chosen, None)),
@@ -186,7 +186,7 @@ fn generate_verified_complete_mjson_game(seed: u64, rules: RulesetConfig) -> Str
                         if game.kyoku.players[s].melds.len() > prev_melds[s]
                             && let Some(ev) = claim_ev_for_seat[s].take()
                         {
-                            // Note: if ReachAccepted & Dora also triggered before meld, emit ReachAccepted & Dora first!
+                            // Note: if ReachAccepted & Dora also triggered before meld, emit ReachAccepted & Dora first.
                             for r in 0..4 {
                                 if !prev_riichi[r] && game.kyoku.players[r].is_riichi {
                                     let mut d = [0i32; 4];
@@ -203,7 +203,7 @@ fn generate_verified_complete_mjson_game(seed: u64, rules: RulesetConfig) -> Str
                                 events.push(MjaiEvent::Dora { dora_marker: ind_c });
                             }
                             events.push(ev);
-                            // If Daiminkan immediately drew a rinshan tile into `SelfTurn`, emit `Tsumo`!
+                            // If Daiminkan immediately drew a rinshan tile into `SelfTurn`, emit `Tsumo`.
                             if game.kyoku.phase == (DecisionPhase::SelfTurn { actor: s as u8 })
                                 && let Some((dt, d_aka)) = game.kyoku.players[s].last_drawn
                             {
@@ -241,7 +241,7 @@ fn generate_verified_complete_mjson_game(seed: u64, rules: RulesetConfig) -> Str
                 events.push(MjaiEvent::Dora { dora_marker: ind_c });
             }
 
-            // If phase transitioned into a new `SelfTurn` (either normal live draw or rinshan draw), emit `Tsumo`!
+            // If phase transitioned into a new `SelfTurn` (either normal live draw or rinshan draw), emit `Tsumo`.
             if let DecisionPhase::SelfTurn { actor } = game.kyoku.phase
                 && let Some((dt, d_aka)) = game.kyoku.players[actor as usize].last_drawn
             {
@@ -298,7 +298,7 @@ fn generate_verified_complete_mjson_game(seed: u64, rules: RulesetConfig) -> Str
         out.push('\n');
     }
 
-    // Prove 100% protocol conformance against `janri_core::verify_mjai_stream`!
+    // Prove 100% protocol conformance against `janri_core::verify_mjai_stream`.
     let status = verify_mjai_stream(out.as_bytes(), rules)
         .expect("synthetic complete .mjson game must pass verify_mjai_stream with 0 errors");
     assert!(
@@ -347,7 +347,7 @@ fn test_1_jshard_pack_roundtrip_s3_augmentation_v1_sl_and_v1_mpo() {
     let p1 = raw_dir.join("2023061512gm-00a9-0000-11111111.mjson");
     std::fs::write(&p1, &game1_jsonl).unwrap();
 
-    // Game 2: gzipped `.mjson.gz` (testing magic-byte `0x1f 0x8b` auto-detection & chronological 2024 val split!)
+    // Game 2: gzipped `.mjson.gz` (testing magic-byte `0x1f 0x8b` auto-detection & chronological 2024 val split)
     let p2 = raw_dir.join("2024082018gm-00a9-0000-22222222.mjson.gz");
     {
         let f = std::fs::File::create(&p2).unwrap();
@@ -373,7 +373,7 @@ fn test_1_jshard_pack_roundtrip_s3_augmentation_v1_sl_and_v1_mpo() {
         require_tenhou_phoenix: true,
         min_year: Some(2023),
         max_year: Some(2024),
-        val_split_ratio: 0.34, // 3 accepted Phoenix files (2023 valid, 2023 incomplete, 2024 valid) -> tail 1 (2024) in val!
+        val_split_ratio: 0.34, // 3 accepted Phoenix files (2023 valid, 2023 incomplete, 2024 valid) -> tail 1 (2024) in val
         chronological: true,
         rules,
     };
@@ -402,7 +402,7 @@ fn test_1_jshard_pack_roundtrip_s3_augmentation_v1_sl_and_v1_mpo() {
         );
     }
 
-    // Verify $S_3$ `apply_suit_augmentation_to_record` commutes 100% with `Janri v1` forward pass!
+    // Verify $S_3$ `apply_suit_augmentation_to_record` commutes 100% with `Janri v1` forward pass.
     let v1_test_w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V1), 77);
     let cpu_v1 = PureCpuEngine::new(v1_test_w);
     let sample_rec = &loaded_train[0];
@@ -440,7 +440,7 @@ fn test_1_jshard_pack_roundtrip_s3_augmentation_v1_sl_and_v1_mpo() {
     }
 
     // Run Stage 2/3 Foundation SL (`run_v1_sl`) with small `stream_buffer_records = 16` (< total_records)
-    // to exercise multi-chunk streaming wrap-around & streaming validation!
+    // to exercise multi-chunk streaming wrap-around & streaming validation
     let sl_out_path = tmp.join("janri_v1_sl.safetensors");
     let sl_cfg = V1SlConfig {
         shard_paths: vec![train_shards_dir.clone()],
@@ -547,7 +547,7 @@ fn test_3_rnad_gae_micro_step_invariance_proof() {
         [0.25, 0.05, -0.10, -0.20],
     );
     // Second half of Turn 1 (`MeldDiscard`): `is_micro_followup = true` with LARGE non-zero KL (`-0.1` vs `-4.5`)
-    // and distinct intermediate value estimates (`v_pub`, `v_ora`)!
+    // and distinct intermediate value estimates (`v_pub`, `v_ora`)
     let s_turn1_meld_discard = mk_step(
         Action(12),
         true,
@@ -597,8 +597,8 @@ fn test_3_rnad_gae_micro_step_invariance_proof() {
     let (adv_one, tv_one) =
         compute_rnad_gae_episode(&ep_single_step, gamma, gae_lambda, oracle_alpha);
 
-    // Turn 0 (`idx 0`) and Turn 1 entry (`idx 1`) MUST telescope intermediate micro-state value estimates
-    // with 0.0 extra GAE discounting across the `is_micro_followup` `MeldDiscard` step!
+    // Turn 0 (`idx 0`) and Turn 1 entry (`idx 1`) must telescope intermediate micro-state value estimates
+    // with 0.0 extra GAE discounting across the `is_micro_followup` `MeldDiscard` step
     assert!(
         (adv_two[0] - adv_one[0]).abs() < 1e-6,
         "Turn 0 R-NaD GAE violated micro-step invariance: two_step={} vs single_step={}",
@@ -613,7 +613,7 @@ fn test_3_rnad_gae_micro_step_invariance_proof() {
     );
     assert!((adv_two[3] - adv_one[2]).abs() < 1e-6);
 
-    // Also verify 4-rank Critic targets `target_v_dps` are micro-step invariant AND strictly zero-sum!
+    // Also verify 4-rank Critic targets `target_v_dps` are micro-step invariant AND strictly zero-sum.
     for r in 0..4 {
         assert!((tv_two[0][r] - tv_one[0][r]).abs() < 1e-6);
         assert!((tv_two[1][r] - tv_one[1][r]).abs() < 1e-6);
@@ -623,7 +623,7 @@ fn test_3_rnad_gae_micro_step_invariance_proof() {
         assert!(s.abs() < 1e-6, "target_v_dp must be zero-sum, got {s}");
     }
 
-    // Counterfactual sanity check: if `is_micro_followup` were `false`, intermediate `v_mix` & discounting WOULD alter Turn 0!
+    // Counterfactual sanity check: if `is_micro_followup` were `false`, intermediate `v_mix` & discounting WOULD alter Turn 0.
     let mut ep_unmasked = ep_two_step.clone();
     ep_unmasked.steps[2].is_micro_followup = false;
     let (adv_unmasked, _) =
@@ -634,7 +634,7 @@ fn test_3_rnad_gae_micro_step_invariance_proof() {
     );
 
     // Also verify V1 local analytical magnet KL protection: every non-forced state (including `is_micro_followup`)
-    // receives local analytical KL (`is_kl_active = !st.is_forced`), while forced steps (`is_forced = true`) incur 0.0 KL!
+    // receives local analytical KL (`is_kl_active = !st.is_forced`), while forced steps (`is_forced = true`) incur 0.0 KL
     let test_w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V1), 31337);
     let tr_a = janri_nn::TrainEngine::new(
         &test_w,
@@ -699,7 +699,7 @@ fn test_gate3_whole_table_vrpo_exact_gae_degeneration_passive_telescoping_and_si
     trim_process_heap();
 
     // 1) Exact textbook multi-step GAE(gamma, lambda) degeneration when A_raw == 0 (Q_exec == V_base)
-    //    plus fixed cross-kyoku scoreboard bootstrap (\lambda_{kyoku} = 0.25) and Mikiri physical projection!
+    //    plus fixed cross-kyoku scoreboard bootstrap (\lambda_{kyoku} = 0.25) and Mikiri physical projection
     let rw = RankWeights::TENHOU;
     let cond = V2RewardCond::new(rw, 0.0);
     let gamma = 0.992f32;
@@ -809,7 +809,7 @@ fn test_gate3_whole_table_vrpo_exact_gae_degeneration_passive_telescoping_and_si
         false,
     );
     let v_end_s0: [f32; 5] = std::array::from_fn(|r| {
-        // `kyokus_eval[1]` has 1 passive tick (`M_k == 0`), so Spec §5.1 scales `g_after` by `gamma`.
+        // `kyokus_eval[1]` has 1 passive tick (`M_k == 0`), so `g_after` is scaled by `gamma`.
         (1.0 - lam_kyoku) * v_tbl_next[0][r] + lam_kyoku * (gamma * term_all[0][r])
     });
     let mut gae5 = [[0.0f32; 5]; 4];
@@ -842,14 +842,14 @@ fn test_gate3_whole_table_vrpo_exact_gae_degeneration_passive_telescoping_and_si
             );
         }
         let expected_mikiri = project_mikiri_scalar_advantage(cond, 4, &gae5[t]);
-        // Verify exact `1 unit = 40.0 pt_7d` identity on Tenhou `[+90, +45, 0, -135]`!
+        // Verify exact `1 unit = 40.0 pt_7d` identity on Tenhou `[+90, +45, 0, -135]`.
         let pt_7d = 90.0 * gae5[t][0] + 45.0 * gae5[t][1] - 135.0 * gae5[t][3];
         assert!((expected_mikiri - pt_7d / 40.0).abs() < 1e-6);
         assert!((out_deg[0].seat_raw_advantages[0][t] - expected_mikiri).abs() < 1e-6);
     }
 
     // 2) Exact Passive-Frame Telescoping (`M_k = \varnothing` forced Riichi TSUMOGIRI / NOOP ticks + passive `NOOP` seats):
-    //    Inserting arbitrary forced ticks with wild `v_base` / `q_exec` values leaves all active targets & advantages identical (< 1e-6)!
+    //    Inserting arbitrary forced ticks with wild `v_base` / `q_exec` values leaves all active targets & advantages identical (< 1e-6).
     let q_abs_seq: [[[f32; 5]; 4]; 4] = [
         [
             [0.18, 0.01, -0.07, -0.12, 0.0],
@@ -908,7 +908,7 @@ fn test_gate3_whole_table_vrpo_exact_gae_degeneration_passive_telescoping_and_si
     );
 
     // Expand ticks: [Active0, ForcedA, ForcedB, Active1, Active2, ForcedC, Active3, ForcedTail]
-    // plus Seat 1 holding passive NOOP frames across all 8 ticks!
+    // plus Seat 1 holding passive NOOP frames across all 8 ticks
     let exp_forced = [false, true, true, false, false, true, false, true];
     let wild_g20 = [
         [0.6, -0.2, -0.2, -0.2, 0.3],
@@ -981,7 +981,7 @@ fn test_gate3_whole_table_vrpo_exact_gae_degeneration_passive_telescoping_and_si
     let out_exp = compute_whole_table_vrpo_hanchan_targets(
         4, cond, term_all, [true; 4], &exp_eval, lam_kyoku, 1.0, lam, 4.0, false,
     );
-    // Also confirm under `gamma = 0.992` that wild vs zero forced/passive values leak identically zero!
+    // Also confirm under `gamma = 0.992` that wild vs zero forced/passive values leak identically zero.
     let zero_g20 = [[0.0f32; 5]; 4];
     let exp_v_s0_z: Vec<[[f32; 5]; 4]> = active_map
         .iter()
@@ -1050,7 +1050,7 @@ fn test_gate3_whole_table_vrpo_exact_gae_degeneration_passive_telescoping_and_si
                 );
             }
         }
-        // Seat 1's passive NOOP frame on an active tick `exp_i` receives `G_{before k}` rotated to Seat 1!
+        // Seat 1's passive NOOP frame on an active tick `exp_i` receives `G_{before k}` rotated to Seat 1.
         let s1_abs = rotate_rel_g20_to_abs(&out_exp[0].seat_target_g20[1][exp_i], 1, 4);
         let sum_r0: f32 = (0..4).map(|s| s1_abs[s][0]).sum();
         assert!(sum_r0.abs() < 1e-6);
@@ -1160,7 +1160,7 @@ fn test_4_end_to_end_v1_ppo_to_v2_vrpo_distill_resume_and_greedy_model_soup_depl
     assert!(rl_resume_meta_path(&v2_ckpt_dir).is_file());
     assert!(v2_ckpt_dir.join("latest_deploy_bf16.safetensors").is_file());
 
-    // 3) Resume from `<v2_ckpt_dir>/resume` extending `epochs = 4` (adding a second tail checkpoint!)
+    // 3) Resume from `<v2_ckpt_dir>/resume` extending `epochs = 4` (adding a second tail checkpoint)
     let vrpo_part2 = V2VrpoConfig {
         epochs: 4,
         resume: true,
@@ -1171,7 +1171,7 @@ fn test_4_end_to_end_v1_ppo_to_v2_vrpo_distill_resume_and_greedy_model_soup_depl
     assert_eq!(rep2.vrpo_rl_epochs_run, 1);
     assert_eq!(rep2.tail_checkpoints_saved.len(), 2);
 
-    // Verify `metrics.jsonl` preserved epochs 1..=3 and appended epoch 4 + cross-gen eval + events!
+    // Verify `metrics.jsonl` preserved epochs 1..=3 and appended epoch 4 + cross-gen eval + events.
     let jsonl_path = v2_ckpt_dir.join("metrics.jsonl");
     let html_path = v2_ckpt_dir.join("dashboard.html");
     assert!(jsonl_path.is_file());
@@ -1205,7 +1205,7 @@ fn test_4_end_to_end_v1_ppo_to_v2_vrpo_distill_resume_and_greedy_model_soup_depl
     let tail_w0 = JanriWeights::load_safetensors(&rep2.tail_checkpoints_saved[0]).unwrap();
     assert!(tail_w0.config.has_oracle_critic);
 
-    // 4) Run Greedy Model Soup across V2 FTT tail checkpoints anchored against V1 PPO!
+    // 4) Run Greedy Model Soup across V2 FTT tail checkpoints anchored against V1 PPO
     let soup_cfg = SoupConfig {
         candidates_dir: v2_ckpt_dir,
         pattern: "tail_*.safetensors".to_string(),
@@ -1242,7 +1242,7 @@ fn test_4_end_to_end_v1_ppo_to_v2_vrpo_distill_resume_and_greedy_model_soup_depl
 fn test_step_resume_shard_leakage_guard_and_soup_subsampling() {
     let tmp = unique_test_dir("audit_guards");
 
-    // 1) `discover_jshard_files` MUST reject parent directories containing both `train/` and `val/`
+    // 1) `discover_jshard_files` Must reject parent directories containing both `train/` and `val/`
     let root_shards = tmp.join("shards_root");
     let tr_dir = root_shards.join("train");
     let va_dir = root_shards.join("val");
@@ -1465,7 +1465,7 @@ fn test_v2_shard_pack_eb_ranking_and_sl_to_vrpo_handoff() {
     assert_eq!(pack_rep.val_games, 1);
     assert_eq!(pack_rep.unique_named_players, 4);
 
-    // Run 2 steps -> resume to 4 steps of `run_v2_sl` on tiny V2 smoke model!
+    // Run 2 steps -> resume to 4 steps of `run_v2_sl` on tiny V2 smoke model.
     let sl_save = tmp.join("v2_sl_ckpt");
     let sl_out = tmp.join("v2_sl_out.safetensors");
     let sl_cfg_1 = V2SlConfig {
@@ -1498,7 +1498,7 @@ fn test_v2_shard_pack_eb_ranking_and_sl_to_vrpo_handoff() {
     assert!(sl_out.is_file());
 
     // Verify `v2_sl_out.safetensors` retains `has_oracle_critic == true` and seamlessly seeds
-    // 0%-anchor pure self-play `run_v2_vrpo` (no human model pinned in league)!
+    // 0%-anchor pure self-play `run_v2_vrpo` (no human model pinned in league)
     let loaded_sl = JanriWeights::load_safetensors(&sl_out).unwrap();
     assert_eq!(loaded_sl.config.generation, ModelGeneration::V2);
     assert!(loaded_sl.config.has_oracle_critic);
@@ -1944,7 +1944,7 @@ fn extract_sanma_ura_strings(
 fn test_sanma_v2_shard_s2_sl_4p_to_3p_transfer_vrpo_and_soup() {
     use janri_core::{V2Action, V2DecodedAction};
 
-    // 1) Negative-score 3P ranking MUST exclude dummy seat 3 (`0` pts)!
+    // 1) Negative-score 3P ranking must exclude dummy seat 3 (`0` pts)
     let ranks_neg = compute_tenhou_final_ranks_for_players([-5_000, 75_000, 35_000, 0], 0, 3);
     assert_eq!(ranks_neg, [2, 0, 1, 3]);
     assert!(
@@ -1963,7 +1963,7 @@ fn test_sanma_v2_shard_s2_sl_4p_to_3p_transfer_vrpo_and_soup() {
     let sg2 = generate_verified_complete_sanma_mjson_game(802, sanma_rules);
     let fg_4p = generate_verified_complete_mjson_game(903, RulesetConfig::tenhou_hanchan());
 
-    // Authentic `00b9` (Sanma Phoenix Hanchan) plain & `.mjson.gz`, plus a `00a9` 4P file that MUST be filtered out!
+    // Authentic `00b9` (Sanma Phoenix Hanchan) plain & `.mjson.gz`, plus a `00a9` 4P file that must be filtered out.
     std::fs::write(
         raw_dir.join("2025050101gm-00b9-0000-11111111.mjson"),
         sg1.as_bytes(),
@@ -1982,7 +1982,7 @@ fn test_sanma_v2_shard_s2_sl_4p_to_3p_transfer_vrpo_and_soup() {
     )
     .unwrap();
 
-    // 2) Pack `.jv2shard` in 3P Sanma mode and verify 108-card bijective conservation + dummy seat 3 masking!
+    // 2) Pack `.jv2shard` in 3P Sanma mode and verify 108-card bijective conservation + dummy seat 3 masking
     let train_dir = tmp.join("shards_sanma/train");
     let val_dir = tmp.join("shards_sanma/val");
     let pack_rep = pack_tenhou_to_v2_shards(&V2ShardPackConfig {
@@ -2024,7 +2024,7 @@ fn test_sanma_v2_shard_s2_sl_4p_to_3p_transfer_vrpo_and_soup() {
         assert!(ky.wall_tiles[108..].iter().all(|&b| b == 0));
     }
 
-    // 3) Verify `StreamingV2KyokuSampler` samples strictly `$S_2$` (zero `2m..8m` leakage, seats `0..3`, 4-dim zero-sum `terminal_v_dp`)!
+    // 3) Verify `StreamingV2KyokuSampler` samples strictly `$S_2$` (zero `2m..8m` leakage, seats `0..3`, 4-dim zero-sum `terminal_v_dp`)
     let sampler = StreamingV2KyokuSampler::spawn(
         std::slice::from_ref(&train_dir),
         6,
@@ -2059,7 +2059,7 @@ fn test_sanma_v2_shard_s2_sl_4p_to_3p_transfer_vrpo_and_soup() {
     }
     drop(sampler);
 
-    // 4) Run `train-v2-sl --sanma` pure-CPU smoke on the packed 3P shards!
+    // 4) Run `train-v2-sl --sanma` pure-CPU smoke on the packed 3P shards
     let sl_out = tmp.join("sanma_v2_sl.safetensors");
     let sl_rep = run_v2_sl(&V2SlConfig {
         train_shard_paths: vec![train_dir],
@@ -2082,13 +2082,13 @@ fn test_sanma_v2_shard_s2_sl_4p_to_3p_transfer_vrpo_and_soup() {
     assert_eq!(sl_loaded.config.num_players, 3);
 
     // 5) Cross-Mode `4麻 -> 3麻` Weight Transfer (`--sanma --init-weights <4p_v2_stripped.safetensors>`)
-    //    into `run_v2_vrpo` (Stage B Critic + KITA Warmup -> Stage C Damped Soft-VRPO + 3-Seat Duplicate Eval + Tail Soup)!
+    //    into `run_v2_vrpo` (Stage B Critic + KITA Warmup -> Stage C Damped Soft-VRPO + 3-Seat Duplicate Eval + Tail Soup)
     let four_p_v2_path = tmp.join("four_p_v2_stripped.safetensors");
     let mut four_p_w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 99)
         .strip_oracle_critic();
     assert_eq!(four_p_w.config.num_players, 4);
     assert!(!four_p_w.config.has_oracle_critic);
-    // Set negative dummy bias on global slot 2 (`682`) before saving 4P weights to verify `+2.5` KITA reset!
+    // Set negative dummy bias on global slot 2 (`682`) before saving 4P weights to verify `+2.5` KITA reset.
     if let Some(gb) = four_p_w
         .tensors
         .iter_mut()
@@ -2146,7 +2146,7 @@ fn test_sanma_v2_shard_s2_sl_4p_to_3p_transfer_vrpo_and_soup() {
     );
     let _ = V2Action::KITA;
 
-    // 6) Run 3-seat Greedy Model Soup on the exported Sanma tail checkpoints & verify 4P/3P mix rejection!
+    // 6) Run 3-seat Greedy Model Soup on the exported Sanma tail checkpoints & verify 4P/3P mix rejection
     let soup_out = tmp.join("sanma_soup.safetensors");
     let soup_rep = run_greedy_model_soup(&SoupConfig {
         candidates_dir: vrpo_save_dir.clone(),
@@ -2161,7 +2161,7 @@ fn test_sanma_v2_shard_s2_sl_4p_to_3p_transfer_vrpo_and_soup() {
     let soup_loaded = JanriWeights::load_safetensors(&soup_out).unwrap();
     assert_eq!(soup_loaded.config.num_players, 3);
 
-    // Mixing a 4P candidate into a 3P soup directory MUST error cleanly!
+    // Mixing a 4P candidate into a 3P soup directory must error cleanly.
     std::fs::copy(
         &four_p_v2_path,
         vrpo_save_dir.join("tail_epoch_9999.safetensors"),
@@ -2299,7 +2299,7 @@ fn test_paper_aligned_whole_table_qboost_retrace_raw_score_bonus_and_legacy_v2_r
 
     // Verify exact whole-table simultaneous-claim (`|M_k| = 3`) unbiasedness on-policy:
     // For every seat `j` and action `a_j`, `\mathbb{E}_{a_{-j} \sim \pi_{-j}}[Y_{k,j} | a_j] == \mathbb{E}_{a_{-j}}[G_{after} | a_j]`,
-    // AND `\mathbb{E}_{a \sim \pi}[\hat{A}_{k,j}] == \mathbb{E}_{a}[C_mikiri <w, G_{after}[j] - \bar{V}^{(j)}[j]> / rms(w)]`!
+    // AND `\mathbb{E}_{a \sim \pi}[\hat{A}_{k,j}] == \mathbb{E}_{a}[C_mikiri <w, G_{after}[j] - \bar{V}^{(j)}[j]> / rms(w)]`.
     let sim_tick = [V2TableTickRecord {
         seat_frames: [
             Some(V2TickSeatFrameRef {
@@ -2409,7 +2409,7 @@ fn test_paper_aligned_whole_table_qboost_retrace_raw_score_bonus_and_legacy_v2_r
     }
 
     // 2) Off-Policy Log-Safe Retrace(`\lambda`) (`|M_k| = 1`):
-    //    Verify `rho > 1` clips to `1.0`, `delta_ll = -2.0` shrinks by `exp(-2.0)`, and extreme `-80.0 - (-80.0)` / `-100.0` never NaNs!
+    //    Verify `rho > 1` clips to `1.0`, `delta_ll = -2.0` shrinks by `exp(-2.0)`, and extreme `-80.0 - (-80.0)` / `-100.0` Never NaNs.
     let two_ticks = [
         V2TableTickRecord {
             seat_frames: [
@@ -2526,7 +2526,7 @@ fn test_paper_aligned_whole_table_qboost_retrace_raw_score_bonus_and_legacy_v2_r
     let expected_g0 = v_seq[1][0][0] + 0.90 * (-2.0f32).exp() * (term[0][0] - q_seq[1][0][0]);
     assert!((g_shrunk[0].seat_target_g20[0][0][0][0] - expected_g0).abs() < 1e-6);
 
-    // Extreme tiny log-prob difference (`-95.0 - (-95.0)` and `-120.0 - (-1.0)`) must never produce NaN!
+    // Extreme tiny log-prob difference (`-95.0 - (-95.0)` and `-120.0 - (-1.0)`) must never produce NaN.
     let eval_lp_tiny = [-95.0f32, -120.0];
     let beh_lp_tiny = [-95.0f32, -1.0];
     let ke_tiny = [V2TableKyokuEval {
@@ -2550,7 +2550,7 @@ fn test_paper_aligned_whole_table_qboost_retrace_raw_score_bonus_and_legacy_v2_r
     assert!(g_tiny[0].seat_target_g20[0][0][0][0].is_finite());
 
     // 3) Continuous Zero-Sum Raw-Score Shaping (`compute_terminal_v_dp_with_score_bonus`):
-    //    Verify row zero-sum, table zero-sum, Sanma slot-3/seat-3 zero lock, and exact `<w, v_dp[s]> == u_rank[s] + \kappa*(S_s - \bar{S})/10000`!
+    //    Verify row zero-sum, table zero-sum, Sanma slot-3/seat-3 zero lock, and exact `<w, v_dp[s]> == u_rank[s] + \kappa*(S_s - \bar{S})/10000`.
     let kappa = 0.25f32;
     for (rules, scores, kyotaku) in [
         (
@@ -2608,7 +2608,7 @@ fn test_paper_aligned_whole_table_qboost_retrace_raw_score_bonus_and_legacy_v2_r
     }
 
     // 4) Gate 1 Legacy `v2_arch_version != 2` Hard Rejection (including stripped 197-tensor weights)
-    //    + Full Cross-Epoch Critic Replay `save_rl_checkpoint -> try_load_rl_checkpoint -> resume`!
+    //    + Full Cross-Epoch Critic Replay `save_rl_checkpoint -> try_load_rl_checkpoint -> resume`
     let tmp = unique_test_dir("legacy_v2_reject_and_vrpo_resume");
     let mut legacy_v2_stripped =
         JanriWeights::init(ModelConfig::v2_default(), 17).strip_oracle_critic();
@@ -2701,7 +2701,7 @@ fn test_v2_compact_kyoku_streaming_replay_bit_exact_4p_and_sanma() {
         assert!(hc_stats.total_steps > 0);
 
         // Verify `V2CompactHanchanReplay` preserves every occurred table kyoku AND single-seat / whole-table
-        // shared-DP materialization is 100% bit-exact!
+        // shared-DP materialization is 100% bit-exact
         for hc in &compact_hcs {
             let p_cnt = hc.rules.active_players();
             for k_idx in 0..hc.kyokus.len() {
@@ -2856,7 +2856,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
             let term_row: [f32; 4] =
                 std::array::from_fn(|p| g_gae[term_key][p].as_f64().unwrap() as f32);
             // In `marvel`, player `p`'s scalar payoff is stored in `qvalues[..., p]`.
-            // Embed player `p`'s scalar payoff into rank slot `0` (`[val, -val, 0, 0, 0]`) of seat `p`!
+            // Embed player `p`'s scalar payoff into rank slot `0` (`[val, -val, 0, 0, 0]`) of seat `p`.
             let pack_4p_payoff = |vec4: [f32; 4]| -> [[f32; 5]; 4] {
                 std::array::from_fn(|s| [vec4[s], -vec4[s], 0.0, 0.0, 0.0])
             };
@@ -2943,9 +2943,9 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
 
     // ====================================================================
     // Part B: `compute_unbiased_epoch_mean_std` (`N - 1` std) golden check +
-    //         Spec §5.2 C++ `ActorOnly` Pearson `χ² <= 0.015` DR-VRPO exact
+    //         C++ `ActorOnly` Pearson `χ² <= 0.015` DR-VRPO exact
     //         analytical loss & readout gradient parity (`< 1e-5`) both inside
-    //         and outside (`0.25 * CE(π_old || π_θ)`) the trust region!
+    //         and outside (`0.25 * CE(π_old || π_θ)`) the trust region.
     // ====================================================================
     let use_cuda = TorchEngine::cuda_is_available();
     {
@@ -3058,7 +3058,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
             .copy_from_slice(&global_bias_4);
 
         // Construct `old_probs` so half of active frames satisfy `χ² <= 0.015` (in-gate)
-        // and the other half violate `χ² > 0.015` (out-of-gate `0.25 * CE(π_old || π_θ)` fallback)!
+        // and the other half violate `χ² > 0.015` (out-of-gate `0.25 * CE(π_old || π_θ)` fallback)
         let mut old_probs = vec![0.0f32; bt * NUM_V2_ACTIONS];
         let mut old_log_probs_dr = vec![0.0f32; bt];
         let mut tilde_q_adv684 = vec![0.0f32; bt * NUM_V2_ACTIONS];
@@ -3305,8 +3305,8 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
 
     // ====================================================================
     // Part C: `marvel_optim_muon.py` (`match_rms_adamw, wd = 0.01, FP32`) Parity `< 1e-5`
-    //         on REAL CUDA `--bf16` GPU (`ScopedExactFp32Guard` anti-TF32 proof!)
-    //         + `ftt.readout.*` `AdamW(wd = 0.0)` Zero-Decay Proof!
+    //         on real CUDA `--bf16` GPU (`ScopedExactFp32Guard` anti-TF32 proof)
+    //         + `ftt.readout.*` `AdamW(wd = 0.0)` Zero-Decay Proof
     // ====================================================================
     {
         let g_mu = &golden["muon"];
@@ -3340,7 +3340,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
             .data
             .fill(0.50);
 
-        // Real CUDA GPU with `use_bf16 = true` locally, or LibTorch CPU FP32 on headless CI!
+        // Real CUDA GPU with `use_bf16 = true` locally, or LibTorch CPU FP32 on headless CI.
         let eng_mu = TrainEngine::new(
             &w_mu,
             OptimGroupConfig::online_rl(),
@@ -3399,7 +3399,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
         // Verify `ftt.readout.tile.weight` used `AdamW(wd = 0.0)`:
         // At step 1 with `g = 0.25`, `m_hat = 0.25`, `v_hat = 0.0625`, `upd = 0.25 / (0.25 + 1e-8) = 1.0`,
         // so `w1 = 0.50 - lr * 1.0` (if `wd = 0.01` were applied, it would shift by `-0.50 * lr * 0.01 = -7.5e-6`,
-        // and if Muon Newton-Schulz were applied on constant `[20, 128]`, `w1` would differ massively!).
+        // and if Muon Newton-Schulz were applied on constant `[20, 128]`, `w1` would differ massively).
         let ro_w1 = after1.get("ftt.readout.tile.weight").unwrap().data[0];
         let expected_ro_w1 = 0.50 - lr * (0.25 / (0.25 + 1e-8));
         assert!(
@@ -3441,11 +3441,11 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
     // ====================================================================
     // Part D: Multi-Kyoku Simultaneous-Claim Game Tree (`Ron > Pon > Chi` Priority Override
     //         + Post-Riichi Forced Tsumogiri + Turn-1 `0`-Frame Idle Seats)
-    //         Exact On-Policy (`\lambda = 1`) & Off-Policy (`\rho <= 4.0`) Unbiasedness `< 1e-5`!
+    //         Exact On-Policy (`\lambda = 1`) & Off-Policy (`\rho <= 4.0`) Unbiasedness `< 1e-5`.
     // ====================================================================
     {
-        // Target evaluation policy `\pi_{eval}` vs off-policy behavior `\pi_{beh}` (ratios <= 2.0, so joint 3-player ratio <= 4.0!)
-        // Kyoku 0: Turn-1 Dealer `Seat 0` has 2 actions (`0`, `1`), `Seats 1..=3` have `0` frames!
+        // Target evaluation policy `\pi_{eval}` vs off-policy behavior `\pi_{beh}` (ratios <= 2.0, so joint 3-player ratio <= 4.0)
+        // Kyoku 0: Turn-1 Dealer `Seat 0` has 2 actions (`0`, `1`), `Seats 1..=3` have `0` frames.
         let pi_ev_k0 = [0.60f32, 0.40];
         let pi_bh_k0 = [0.50f32, 0.50];
         let pad5_mat = |g4: [[f32; 4]; 4]| -> [[f32; 5]; 4] {
@@ -3464,8 +3464,8 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
         // - Tick 0: Opponent `Seat 1` acts (`a0 in {0, 1}`)
         // - Tick 1: Hero `Seat 0` post-Riichi FORCED tsumogiri (`M_1 = \varnothing`)
         // - Tick 2: Simultaneous 3-claimant window `M_2 = {1, 2, 3}` (`0 = Call`, `1 = Pass`):
-        //           Priority override: `Seat 3 Ron` > `Seat 2 Pon` > `Seat 1 Chi` > `All-Pass -> Tick 3`!
-        // - Tick 3 (only if All-Pass): `Seat 1` acts (`a3 in {0, 1}`) -> terminal `[4, 4]` zero-sum outcome!
+        //           Priority override: `Seat 3 Ron` > `Seat 2 Pon` > `Seat 1 Chi` > `All-Pass -> Tick 3`.
+        // - Tick 3 (only if All-Pass): `Seat 1` acts (`a3 in {0, 1}`) -> terminal `[4, 4]` zero-sum outcome
         let pi_ev_t0 = [0.35f32, 0.65];
         let pi_bh_t0 = [0.50f32, 0.50];
 
@@ -3490,7 +3490,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
                 + if t0_a == 0 { 0.06f32 } else { -0.03f32 };
             // Priority override: Ron (c3==0) > Pon (c2==0) > Chi (c1==0) > All-Pass (t3_a)
             let base: [[f32; 4]; 4] = if c3 == 0 {
-                // Seat 3 Ron overrides Seat 2 Pon & Seat 1 Chi!
+                // Seat 3 Ron overrides Seat 2 Pon & Seat 1 Chi.
                 [
                     [-0.35, -0.15, 0.10, 0.40],
                     [0.05, 0.10, -0.05, -0.10],
@@ -3498,7 +3498,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
                     [0.25, -0.05, 0.00, -0.20],
                 ]
             } else if c2 == 0 {
-                // Seat 2 Pon overrides Seat 1 Chi!
+                // Seat 2 Pon overrides Seat 1 Chi
                 [
                     [-0.10, -0.05, 0.05, 0.10],
                     [-0.15, 0.05, 0.05, 0.05],
@@ -3506,7 +3506,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
                     [-0.10, -0.05, 0.05, 0.10],
                 ]
             } else if c1 == 0 {
-                // Seat 1 Chi wins!
+                // Seat 1 Chi wins
                 [
                     [-0.05, 0.00, 0.05, 0.00],
                     [0.30, 0.05, -0.15, -0.20],
@@ -3536,7 +3536,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
             out
         };
 
-        // Compute exact tree-recursive ground truth under `\pi_{eval}`!
+        // Compute exact tree-recursive ground truth under `\pi_{eval}`.
         let mut q_true_t3 = [[[[[0.0f32; 4]; 4]; 2]; 2]; 2]; // [k0_a][t0_a][t3_a]
         let mut v_true_t3 = [[[[0.0f32; 4]; 4]; 2]; 2];
         let mut v_true_t2 = [[[[0.0f32; 4]; 4]; 2]; 2];
@@ -3587,7 +3587,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
             }
         }
 
-        // Construct an IMPERFECT (perturbed, unconverged) Dueling Critic `\hat{Q}` centered wrt `\pi_{eval}`!
+        // Construct an IMPERFECT (perturbed, unconverged) Dueling Critic `\hat{Q}` centered wrt `\pi_{eval}`.
         let make_duel_2 = |v_b: [[f32; 4]; 4],
                            probs: [f32; 2],
                            scale: f32|
@@ -3644,7 +3644,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
                                     let w_claims = p_c1[c1] * p_c2[c2] * p_c3[c3] * w_t3;
                                     let term = term_outcome(k0, t0, c1, c2, c3, a3);
 
-                                    // Kyoku 0: Seat 0 has 1 frame, Seats 1..=3 have 0 frames!
+                                    // Kyoku 0: Seat 0 has 1 frame, Seats 1..=3 have 0 frames.
                                     let k0_ticks = [V2TableTickRecord {
                                         seat_frames: [
                                             Some(V2TickSeatFrameRef {
@@ -3662,7 +3662,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
                                     let k0_ev_lp = [pi_ev_k0[k0].ln()];
                                     let k0_bh_lp = [p_k0[k0].ln()];
 
-                                    // Kyoku 1: Tick 0 (Seat 1), Tick 1 (Seat 0 forced!), Tick 2 (Seats 1, 2, 3 simultaneous!), optional Tick 3 (Seat 1)
+                                    // Kyoku 1: Tick 0 (Seat 1), Tick 1 (Seat 0 forced), Tick 2 (Seats 1, 2, 3 simultaneous), optional Tick 3 (Seat 1)
                                     let mut k1_ticks = vec![
                                         V2TableTickRecord {
                                             seat_frames: [
@@ -3694,7 +3694,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
                                                     frame_idx: 1,
                                                     is_forced: true,
                                                     actor_overridden: false,
-                                                }), // passive NOOP on Seat 0 to read G_{before 2}!
+                                                }), // passive NOOP on Seat 0 to read G_{before 2}
                                                 Some(V2TickSeatFrameRef {
                                                     frame_idx: 1,
                                                     is_forced: false,
@@ -3876,7 +3876,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
             (exp_y_k0, exp_y_t0, exp_y_c, exp_gbef_t2)
         };
 
-        // (D1) On-Policy `\lambda = 1` zero-bias across the ENTIRE multi-kyoku simultaneous-claim tree!
+        // (D1) On-Policy `\lambda = 1` zero-bias across the ENTIRE multi-kyoku simultaneous-claim tree
         let (on_k0, on_t0, on_c, on_gb2) = run_tree_expectation(false);
         for k0 in 0..2 {
             for s in 0..4 {
@@ -3912,16 +3912,16 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
             }
         }
 
-        // (D2) Off-Policy (`\pi_{eval} != \pi_{beh}`, `\rho <= 4.0`) Doubly-Robust Counterfactual Unbiasedness!
+        // (D2) Off-Policy (`\pi_{eval} != \pi_{beh}`, `\rho <= 4.0`) Doubly-Robust Counterfactual Unbiasedness
         //      Even with IMPERFECT `\hat{Q}`, on the simultaneous-claim tick (`Tick 2`, when `all_pass` uses exact
-        //      or unclipped downstream), let's verify at `c3 == 0` (Ron overrides Pon & Chi -> immediate terminal!)
-        //      AND across all claimants when `t3` is on-policy (`pi_bh_t3 == pi_ev_t3`) or at Critic fixed point!
+        //      or unclipped downstream), let's verify at `c3 == 0` (Ron overrides Pon & Chi -> immediate terminal)
+        //      AND across all claimants when `t3` is on-policy (`pi_bh_t3 == pi_ev_t3`) or at Critic fixed point.
         let (_, _, off_c, off_gb2) = run_tree_expectation(true);
         // Notice: when `Seat 3` chooses `Ron` (`act = 0`), Tick 3 is never entered (`G_after == term`), so
         // EVEN WITH IMPERFECT `\hat{Q}`, `\mathbb{E}_{a_{-3} \sim \pi_{beh}}[Y_{2,3} | a_3 = Ron] == Q^{\pi_{eval}}(s_2, Ron)`
-        // holds to `< 1e-5`! And for `c2 = Pon` (`act = 0`), Tick 3 is ALSO never entered, so
+        // holds to `< 1e-5`! And for `c2 = Pon` (`act = 0`), Tick 3 is also never entered, so
         // `\mathbb{E}_{a_{-2} \sim \pi_{beh}}[Y_{2,2} | a_2 = Pon] == Q^{\pi_{eval}}(s_2, Pon)` (properly weighting
-        // the counterfactual probability `\pi_{eval}(Seat 3 Ron)` instead of `\pi_{beh}(Seat 3 Ron)`!) holds to `< 1e-5`!
+        // the counterfactual probability `\pi_{eval}(Seat 3 Ron)` instead of `\pi_{beh}(Seat 3 Ron)`!) holds to `< 1e-5`
         for k0 in 0..2 {
             for t0 in 0..2 {
                 for s in 0..4 {
@@ -3978,8 +3978,8 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
     let use_cuda = TorchEngine::cuda_is_available();
 
     let mut init_w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 202604);
-    // Populate ALL zero-init `cond_gb` & readout layers with non-zero weights so every single one of
-    // the 200+ parameter tensors (including `ftt.cond.fc1` & `ftt.q_oracle.cond.fc1`) receives rich gradients!
+    // Populate all zero-init `cond_gb` & readout layers with non-zero weights so every single one of
+    // the 200+ parameter tensors (including `ftt.cond.fc1` & `ftt.q_oracle.cond.fc1`) receives rich gradients
     for pt in &mut init_w.tensors {
         if pt.name.contains("cond_gb")
             || pt.name.contains("rel_bias")
@@ -3997,7 +3997,7 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
 
     // Build `16` synthetic seat-kyoku sequences mixing short `8`-frame kyokus and full `96`-frame kyokus
     // under `M-League` (`\Delta w != 0`) & `OpenSkill` (`\Delta w != 0`), PLUS `20` scoreboard samples
-    // (`B_tbl = 20 > B = 16`, simulating a Turn-1 Tenhou/Kyuushu kyoku with `0`-frame idle seats)!
+    // (`B_tbl = 20 > B = 16`, simulating a Turn-1 Tenhou/Kyuushu kyoku with `0`-frame idle seats)
     let seq_lengths: [usize; 16] = [8, 96, 8, 96, 12, 8, 96, 16, 8, 96, 8, 24, 96, 8, 12, 96];
     struct RawSeqItem {
         frames: Vec<V2EntityObs>,
@@ -4252,7 +4252,7 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
     sorted_refs.sort_by_key(|r| r.frames.len());
 
     let mb_single = pack_subset(&all_refs, 0..20);
-    // `mb = 8`: MB0 gets all 20 table samples (`B_tbl = 20 > B = 8`), MB1 gets `B_tbl = 0` (empty table guard!)
+    // `mb = 8`: MB0 gets all 20 table samples (`B_tbl = 20 > B = 8`), MB1 gets `B_tbl = 0` (empty table guard)
     let mbs_8 = vec![
         pack_subset(&sorted_refs[0..8], 0..20),
         pack_subset(&sorted_refs[8..16], 20..20),
@@ -4335,7 +4335,7 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
     }
 
     // Part B: Cross-microbatch (`mb=8`, `mb=14`, 2-engine `v2_add_grads_from`, single unsplit) parity `< 1e-5`
-    // across ALL 4 `V2TrainMode`s (`JointSl`, `ActorOnly`, `CriticWithPubAux`, `CriticOnlyNoAux`)!
+    // across all 4 `V2TrainMode`s (`JointSl`, `ActorOnly`, `CriticWithPubAux`, `CriticOnlyNoAux`)
     let eng_single = TrainEngine::new(
         &init_w,
         OptimGroupConfig::online_rl(),
@@ -4479,13 +4479,13 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
         }
     }
 
-    // Part B2: `JointSl` `100x` Critic Loss Scaling Decoupling Proof (`q_loss_coef = 100.0` vs `1.0`)!
-    // Because `Q_oracle` is independent and `step_v2_muon_adamw` ALWAYS clips `is_actor == true` and
-    // `is_actor == false` independently (`max_grad_norm = 1.0`), amplifying Critic loss `100x` MUST NOT
-    // change any Actor weight update by even 1 ULP!
+    // Part B2: `JointSl` `100x` Critic Loss Scaling Decoupling Proof (`q_loss_coef = 100.0` vs `1.0`).
+    // Because `Q_oracle` is independent and `step_v2_muon_adamw` Always clips `is_actor == true` and
+    // `is_actor == false` independently (`max_grad_norm = 1.0`), amplifying Critic loss `100x` Must not
+    // change any Actor weight update by even 1 ULP
     {
         let opt_dec = V2MuonAdamwConfig {
-            max_grad_norm: 0.05, // force active gradient clipping on both groups!
+            max_grad_norm: 0.05, // force active gradient clipping on both groups
             ..V2MuonAdamwConfig::stage1_sl(1.5e-3)
         };
         let e_q1 = TrainEngine::new(
@@ -4521,7 +4521,7 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
             V2TrainMode::JointSl,
             V2GlobalDenoms::from_single_microbatch(&mbs_8[0]),
             0.003,
-            100.0, // 100x Critic loss!
+            100.0, // 100x Critic loss
             0.25,
         );
         let s_q100 = e_q100.v2_step_muon_adamw(&opt_dec);
@@ -4550,7 +4550,7 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
     }
 
     // Part C: Disk `save_step_checkpoint -> try_load_step_checkpoint -> step` &
-    //         `save_rl_checkpoint -> try_load_rl_checkpoint -> step` bit-exact resume on CUDA!
+    //         `save_rl_checkpoint -> try_load_rl_checkpoint -> step` bit-exact resume on CUDA
     let tmp = unique_test_dir("gate4_cuda_ckpt_and_16step_locks");
     {
         let sl_opt = V2MuonAdamwConfig::stage1_sl(1.5e-3);
@@ -4668,13 +4668,13 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
         }
     }
 
-    // Part D: Outer `run_v2_vrpo` (`macro_steps = 16`) State-Lock Assertions!
+    // Part D: Outer `run_v2_vrpo` (`macro_steps = 16`) State-Lock Assertions.
     //   1) Stage B (`warmup_critic_epochs = 1, epochs = 1`): `new_ema_actor == old_ema_actor` (bit-identical);
     //   2) Stage C (`warmup_critic_epochs = 0, epochs = 1, macro_steps = 16`):
-    //      - `last_pre_step1_q_oracle_hash == last_post_step1_q_oracle_hash` (100% bit-identical across 16 Actor macro-steps!);
-    //      - `last_macro_step1_clip_frac == 0.0` (exact zero-lag on-policy `\rho_t \equiv 1` on Macro-Step 1!);
+    //      - `last_pre_step1_q_oracle_hash == last_post_step1_q_oracle_hash` (100% bit-identical across 16 Actor macro-steps);
+    //      - `last_macro_step1_clip_frac == 0.0` (exact zero-lag on-policy `\rho_t \equiv 1` on Macro-Step 1);
     //      - `(last_adv_std_norm - 1.0).abs() < 1e-5`;
-    //      - `new_ema_actor == 0.990 * old_ema_actor + 0.010 * new_master_actor` (`< 1e-6`, proving single per-epoch EMA!).
+    //      - `new_ema_actor == 0.990 * old_ema_actor + 0.010 * new_master_actor` (`< 1e-6`, proving single per-epoch EMA).
     {
         let init_p = tmp.join("init_v2.safetensors");
         init_w
@@ -4808,18 +4808,18 @@ fn test_gate5_tenhou_pt7d_physical_units_and_probabilistic_baiman_dealin_qre_fix
 
     let use_cuda = TorchEngine::cuda_is_available();
 
-    // Exact Section 5 Gate 5 physical specification:
+    // Synthetic defense-gate variance-reduction specification:
     // - `N_epoch = 65,536` active frames per step:
     //   - `7/8` (`57,344` frames): regular background state (zero-mean, `\sigma_{bg} = 4.0 pt_7d`) on `{action 10, action 11}`;
     //   - `1/8` (`8,192` frames): South-4 life-or-death defense state on 3 legal actions `{0 (A), 1 (B), 2 (C)}` at
     //     `alpha = 0.003` (`0.120 pt_7d / nat`):
     //     * Action A (Genbutsu fold): deterministic `0.0 pt_7d`;
     //     * Action B (Mawashi): deterministic `-0.24 pt_7d`;
-    //     * Action C (Raw push, `10%` Baiman deal-in): `90%` `+6.30 pt_7d`, `10%` `-60.0 pt_7d` (true EV `-0.33 pt_7d`, `-15\sigma` heavy tail!);
+    //     * Action C (Raw push, `10%` Baiman deal-in): `90%` `+6.30 pt_7d`, `10%` `-60.0 pt_7d` (true EV `-0.33 pt_7d`, `-15\sigma` heavy tail);
     // - Every reward is mapped from `pt_7d` into a zero-sum 4-rank offset `adv4 = [pt/225, 0, 0, -pt/225]`,
     //   projected through `project_mikiri_scalar_advantage(RankWeights::TENHOU, 4, &adv4)`, standardized by
     //   whole-epoch `N - 1` `compute_unbiased_epoch_mean_std` across all `65,536` active frames, and optimized
-    //   for `300` closed-loop on-policy steps via real C++ `TrainEngine` `V2TrainMode::ActorOnly`!
+    //   for `300` closed-loop on-policy steps via real C++ `TrainEngine` `V2TrainMode::ActorOnly`
     const N_EPOCH: usize = 65_536;
     const N_DEFENSE: usize = N_EPOCH / 8; // 8,192
     const N_BG: usize = N_EPOCH - N_DEFENSE; // 57,344
@@ -4860,7 +4860,7 @@ fn test_gate5_tenhou_pt7d_physical_units_and_probabilistic_baiman_dealin_qre_fix
 
     let mut w = JanriWeights::init(fast_v2_cfg, 202605);
     // Zero `output_norm.weight` and readout weights/biases so `ftt.readout.tile.bias[0..3]` directly
-    // parameterize the South-4 action logits `[z_A, z_B, z_C]` inside the real C++ `TrainEngine`!
+    // parameterize the South-4 action logits `[z_A, z_B, z_C]` inside the real C++ `TrainEngine`
     w.get_mut("ftt.output_norm.weight").unwrap().data.fill(0.0);
     w.get_mut("ftt.readout.tile.weight").unwrap().data.fill(0.0);
     w.get_mut("ftt.readout.tile.bias").unwrap().data.fill(0.0);
@@ -4876,7 +4876,7 @@ fn test_gate5_tenhou_pt7d_physical_units_and_probabilistic_baiman_dealin_qre_fix
     let mut mask_def = V2LegalMask::EMPTY;
     mask_def.set(V2Action(0)); // A (Genbutsu fold: deterministic 0.0 pt_7d)
     mask_def.set(V2Action(1)); // B (Mawashi: deterministic -0.24 pt_7d)
-    mask_def.set(V2Action(2)); // C (Raw push: 90% +6.30 pt_7d, 10% -60.0 pt_7d Baiman!)
+    mask_def.set(V2Action(2)); // C (Raw push: 90% +6.30 pt_7d, 10% -60.0 pt_7d Baiman)
 
     let mut mask_bg = V2LegalMask::EMPTY;
     mask_bg.set(V2Action(10));
@@ -4885,7 +4885,7 @@ fn test_gate5_tenhou_pt7d_physical_units_and_probabilistic_baiman_dealin_qre_fix
     let c_stride = V2_NUM_ENTITIES * V2_MAX_SLOTS;
     let f_stride = V2_NUM_ENTITIES * V2_CONT_DIM;
 
-    // Spread `cells_i16` evenly across `0..250` so `at::embedding_bag` backward has zero single-row atomic contention!
+    // Spread `cells_i16` evenly across `0..250` so `at::embedding_bag` backward has zero single-row atomic contention.
     let mut cells_i16 = vec![0i16; frames_mb * c_stride];
     for (i, slot) in cells_i16.iter_mut().enumerate() {
         *slot = ((i * 7 + 3) % 250) as i16;
@@ -4985,7 +4985,7 @@ fn test_gate5_tenhou_pt7d_physical_units_and_probabilistic_baiman_dealin_qre_fix
         let lp_b = [pi_b[0].max(1e-30).ln(), pi_b[1].max(1e-30).ln()];
 
         // 1) Closed-loop unbiased Cranley-Patterson shifted-QMC on-policy sampling across all `8,192`
-        //    South-4 defense frames (every chosen Action C frame realizes individual `+6.30` or `-60.0 pt_7d` Baiman!):
+        //    South-4 defense frames (every chosen Action C frame realizes individual `+6.30` or `-60.0 pt_7d` Baiman):
         perm_def.shuffle(&mut rng);
         let shift_act: f32 = rng.random();
         c_indices.clear();
@@ -5046,7 +5046,7 @@ fn test_gate5_tenhou_pt7d_physical_units_and_probabilistic_baiman_dealin_qre_fix
             }
         }
 
-        // 3) Whole-epoch unbiased `N - 1` advantage standardization across ALL `65,536` active frames (no `mu_ep` subtraction in v3 DR-VRPO!)
+        // 3) Whole-epoch unbiased `N - 1` advantage standardization across all `65,536` active frames (no `mu_ep` subtraction in v3 DR-VRPO)
         let (_mu_ep, sigma_ep, _) = compute_unbiased_epoch_mean_std(&raw_advs);
         if use_cuda {
             mb.executed_actions.copy_from_slice(&unrolled_acts);
@@ -5059,7 +5059,7 @@ fn test_gate5_tenhou_pt7d_physical_units_and_probabilistic_baiman_dealin_qre_fix
                 mb.tilde_residuals[fi] = raw_advs[fi] / sigma_ep;
             }
         } else {
-            // Algebraically exact sufficient-statistic microbatch (`B = 8, T = 1`) for headless CPU CI!
+            // Algebraically exact sufficient-statistic microbatch (`B = 8, T = 1`) for headless CPU CI.
             mb.executed_actions
                 .copy_from_slice(&[0, 1, 2, 2, 10, 10, 11, 11]);
             mb.old_log_probs.copy_from_slice(&[
@@ -5159,7 +5159,7 @@ fn test_hotfix_p1_7_critic_replay_disk_persistence_and_pfsp_v1_rejection() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
-    // 1. Round-trip both 4-player and 3-player `V2CompactHanchanReplay` games through `critic_replay.bin`!
+    // 1. Round-trip both 4-player and 3-player `V2CompactHanchanReplay` games through `critic_replay.bin`
     let mut cfg4 = ModelConfig::tiny_smoke(ModelGeneration::V2);
     cfg4.has_oracle_critic = true;
     let w4 = JanriWeights::init(cfg4, 7070);
@@ -5229,7 +5229,7 @@ fn test_hotfix_p1_7_critic_replay_disk_persistence_and_pfsp_v1_rejection() {
     assert_eq!(truncated[0].as_ref(), dq[1].as_ref());
     assert_eq!(truncated[1].as_ref(), dq[2].as_ref());
 
-    // 2. `[P0-4]` Guard: Reject `ModelGeneration::V1` `--examiner-weights` when PFSP league is active!
+    // 2. Reject `ModelGeneration::V1` `--examiner-weights` when PFSP league is active.
     let v1_path = tmp.join("v1_examiner.safetensors");
     let w_v1 = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V1), 99);
     w_v1.save_safetensors(&v1_path, janri_nn::SafetensorsDtype::F32, false)
@@ -5270,10 +5270,10 @@ fn test_audit_v2_sl_ema_ramp_disjoint_elite_sampler_double_ron_bc_and_cross_dir_
     use janri_core::{DecisionPhase, KyokuState, SeatGameHistory, Wall};
 
     // 1. `[HIGH-03]` SL EMA cold-start ramp formula:
-    //    - `--init-weights` warm-start: NO cold-start wipeout (`step 1` keeps exact `0.9992`)!
+    //    - `--init-weights` warm-start: no cold-start wipeout (`step 1` keeps exact `0.9992`)
     assert_eq!(compute_v2_sl_effective_ema_decay(0.9992, 1, true), 0.9992);
     //    - From scratch (`has_init_weights = false`): `step 1` retains `10/19 > 52%`,
-    //      reaches `0.9992` before `step 1,500`, and hits full `0.9998` well before Phase 2 (`step 27,001`)!
+    //      reaches `0.9992` before `step 1,500`, and hits full `0.9998` well before Phase 2 (`step 27,001`)
     let d_step1 = compute_v2_sl_effective_ema_decay(0.9992, 1, false);
     assert!((d_step1 - 10.0 / 19.0).abs() < 1e-6);
     assert_eq!(
@@ -5296,8 +5296,8 @@ fn test_audit_v2_sl_ema_ramp_disjoint_elite_sampler_double_ron_bc_and_cross_dir_
 
     // 3. `[MED-04]` Disjoint `elite_pool` vs `broad_pool` in `StreamingV2KyokuSampler`:
     //    Build a 50% elite (`year=2024, eb_pt=+2.50, w_sl=2.0`) / 50% non-elite (`year=2015, eb_pt=-1.00, w_sl=0.5`)
-    //    `.jv2shard`. Under old duplicate-insertion code, `elite_mix = 0.70` drew `0.70 + 0.30*0.50 = 85%` elite!
-    //    With disjoint pools, every 20-kyoku macro-batch draws exact `round(20 * 0.70) == 14` elite + `6` non-elite!
+    //    `.jv2shard`. Under old duplicate-insertion code, `elite_mix = 0.70` drew `0.70 + 0.30*0.50 = 85%` elite
+    //    With disjoint pools, every 20-kyoku macro-batch draws exact `round(20 * 0.70) == 14` elite + `6` non-elite.
     let tmp = std::env::temp_dir().join(format!(
         "janri_audit_train_{}_{}",
         std::process::id(),
@@ -5423,7 +5423,7 @@ fn test_audit_v2_sl_ema_ramp_disjoint_elite_sampler_double_ron_bc_and_cross_dir_
     assert!(!p40.exists());
     assert!(p60.exists());
 
-    // 5b. `[NEW-MED-02]` Forked cross-directory resume (`--resume-dir A --save-dir B`) MUST NEVER
+    // 5b. `[NEW-MED-02]` Forked cross-directory resume (`--resume-dir A --save-dir B`) must never
     //     delete `tail_epoch_*.safetensors` files residing inside read-only source directory `A`:
     let src_dir_a = tmp.join("fork_src_a");
     let dst_dir_b = tmp.join("fork_dst_b");
@@ -5443,7 +5443,7 @@ fn test_audit_v2_sl_ema_ramp_disjoint_elite_sampler_double_ron_bc_and_cross_dir_
     assert!(!dst_p45.exists());
     assert!(forked_tracked.is_empty());
 
-    // 5c. `[NEW-MED-01]` Zero-elite corpus in Phase 2 (`elite_mix = 0.70`) MUST NOT rescan all shards every step!
+    // 5c. `[NEW-MED-01]` Zero-elite corpus in Phase 2 (`elite_mix = 0.70`) must not rescan all shards every step
     let no_elite_dir = tmp.join("no_elite_shards");
     std::fs::create_dir_all(&no_elite_dir).unwrap();
     let mut non_elite_games = Vec::with_capacity(48);
@@ -5575,8 +5575,8 @@ fn test_v2_claim_override_vrpo_unbiasedness_and_right_censored_sl_guard() {
 
     let masks: [Option<V2LegalMask>; 4] = [None, Some(m1), Some(m2), Some(m3)];
 
-    // 1a. Seat 2 calls `Pon`, Seat 3 passes `Ron`: Seat 1 (`Chi`-only) MUST be overridden (`true`),
-    //     while Seat 2 (`Pon` winner) and Seat 3 (`Ron` passer) MUST remain active (`false`)!
+    // 1a. Seat 2 calls `Pon`, Seat 3 passes `Ron`: Seat 1 (`Chi`-only) must be overridden (`true`),
+    //     while Seat 2 (`Pon` winner) and Seat 3 (`Ron` passer) must remain active (`false`)
     let ov_pon = compute_v2_claim_overridden_seats(
         &ks,
         &masks,
@@ -5585,7 +5585,7 @@ fn test_v2_claim_override_vrpo_unbiasedness_and_right_censored_sl_guard() {
     );
     assert_eq!(ov_pon, [false, true, false, false]);
 
-    // 1b. Seat 1 calls `Chi`, Seats 2 & 3 pass: NO seat is overridden!
+    // 1b. Seat 1 calls `Chi`, Seats 2 & 3 pass: no seat is overridden
     let ov_chi = compute_v2_claim_overridden_seats(
         &ks,
         &masks,
@@ -5601,11 +5601,11 @@ fn test_v2_claim_override_vrpo_unbiasedness_and_right_censored_sl_guard() {
     let m1_ron = ks_ata.legal_v2_actions(1);
     assert!(m1_ron.contains(ron_3m));
     let masks_ata = [None, Some(m1_ron), Some(m2), Some(m3)];
-    // Upstream Seat 1 calls `Ron`: BOTH Seat 2 (`Pon`) and downstream Seat 3 (`Ron`) are overridden!
+    // Upstream Seat 1 calls `Ron`: BOTH Seat 2 (`Pon`) and downstream Seat 3 (`Ron`) are overridden.
     let ov_ata_s1 =
         compute_v2_claim_overridden_seats(&ks_ata, &masks_ata, &[0, 3, 0, 3], false);
     assert_eq!(ov_ata_s1, [false, false, true, true]);
-    // Upstream Seat 1 passes `Ron` and downstream Seat 3 calls `Ron`: Seat 1's pass WAS causal (`false`), Seat 2 (`Pon`) is overridden (`true`)!
+    // Upstream Seat 1 passes `Ron` and downstream Seat 3 calls `Ron`: Seat 1's pass WAS causal (`false`), Seat 2 (`Pon`) is overridden (`true`).
     let ov_ata_s3 =
         compute_v2_claim_overridden_seats(&ks_ata, &masks_ata, &[0, 0, 0, 3], false);
     assert_eq!(ov_ata_s3, [false, false, true, false]);
@@ -5643,7 +5643,7 @@ fn test_v2_claim_override_vrpo_unbiasedness_and_right_censored_sl_guard() {
     // Converged Dueling `Q_oracle` values under overridden-seat masking:
     // - `V_base^(2) == V_base^(1) == u_bar`
     // - `Q^(2)(Pon) = u_pon`, `Q^(2)(Pass) = u_bar_pass`
-    // - `Q^(1)(a1) = u_bar + (U(Pass, a1) - u_bar_pass)` (full conditional advantage!)
+    // - `Q^(1)(a1) = u_bar + (U(Pass, a1) - u_bar_pass)` (full conditional advantage)
     let q2_abs = [u_pon, u_bar_pass];
     let mut q1_abs = [[[0.0f32; 4]; 4]; 2];
     for (a1, u_a1) in [u_chi, u_pass].iter().enumerate() {
@@ -5667,7 +5667,7 @@ fn test_v2_claim_override_vrpo_unbiasedness_and_right_censored_sl_guard() {
     };
 
     // 2a. When Seat 2 chooses `Pon` (`a2 = 0`), Seat 1 has `actor_overridden = true`:
-    //     Verify off-policy `delta_ll[Seat 1] = -10.0` & wild `q_exec[Seat 1]` have ZERO effect on `Y_{k,2}` or `G_before`!
+    //     Verify off-policy `delta_ll[Seat 1] = -10.0` & wild `q_exec[Seat 1]` have zero effect on `Y_{k,2}` or `G_before`.
     let tick_pon = [V2TableTickRecord {
         seat_frames: [
             None,
@@ -5753,9 +5753,9 @@ fn test_v2_claim_override_vrpo_unbiasedness_and_right_censored_sl_guard() {
     );
     assert_eq!(out_c[0].g_before_tick0_abs, out_d[0].g_before_tick0_abs);
 
-    // 2b. When Seat 2 chooses `Pass` (`a2 = 1`), Seat 1 is NOT overridden:
+    // 2b. When Seat 2 chooses `Pass` (`a2 = 1`), Seat 1 is not overridden:
     //     Verify Seat 1 receives the FULL un-shrunk conditional advantage `U(Pass, Chi) - u_bar_pass`
-    //     (NOT `0.30 * (U(Pass, Chi) - u_bar_pass)`!), and `g_before == u_bar`!
+    //     (not `0.30 * (U(Pass, Chi) - u_bar_pass)`!), and `g_before == u_bar`
     let tick_pass = [V2TableTickRecord {
         seat_frames: [
             None,

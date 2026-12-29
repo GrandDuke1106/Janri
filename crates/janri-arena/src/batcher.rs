@@ -103,7 +103,7 @@ fn run_batch_worker(
     max_wait_micros: u64,
 ) {
     // Isolate `engine.forward_batch(...)` inside a private Rayon pool so `PureCpuEngine::forward_batch`
-    // never dispatches `.into_par_iter()` jobs back onto the global Rayon pool while global Rayon
+    // Never dispatches `.into_par_iter()` jobs back onto the global Rayon pool while global Rayon
     // self-play/duplicate threads are blocked waiting on `reply_rx.recv()`.
     let infer_threads = if matches!(*engine, InferenceEngine::PureCpu(_)) {
         std::env::var("RAYON_NUM_THREADS")

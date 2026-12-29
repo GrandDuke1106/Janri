@@ -56,7 +56,7 @@ pub struct V2TableKyokuTargets {
 }
 
 /// Compute whole-Hanchan (`m = M - 1, ..., 0`) synchronous `table_tick` (`k = K_m - 1, ..., 0`)
-/// doubly-robust counterfactual `Q-boosting` targets (`Section 5.1`, Sanma mask `[1, 1, 1, 0, 1]`).
+/// doubly-robust counterfactual `Q-boosting` targets (Sanma mask `[1, 1, 1, 0, 1]`).
 pub fn compute_whole_table_vrpo_hanchan_targets(
     num_players: u8,
     cond: V2RewardCond,

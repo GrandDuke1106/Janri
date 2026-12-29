@@ -180,7 +180,7 @@ fn pack_v2_seq_eval_microbatch(
 }
 
 /// Flat sparse targets for Step 1 (`ActorOnly` Pearson `χ²` DR-VRPO): stores legal-only
-/// `old_probs` and `q_adv` (compact in Host RAM, scattered into `[BT, 684]` per micro-batch!).
+/// `old_probs` and `q_adv` (compact in Host RAM, scattered into `[BT, 684]` per micro-batch).
 pub(super) struct FlatActorSeatTargets {
     pub(super) is_forced: Box<[bool]>,
     pub(super) legal_old_probs: Box<[f32]>,
@@ -192,7 +192,7 @@ pub(super) struct FlatActorSeatTargets {
 }
 
 /// Flat scalar targets for Step 2 (`CriticWithPubAux` / `CriticOnlyNoAux`): stores `target_g20`
-/// (uniform-legal-mean Dueling needs no `old_probs` in Step 2!).
+/// (uniform-legal-mean Dueling needs no `old_probs` in Step 2).
 pub(super) struct FlatCriticSeatTargets {
     pub(super) target_g20: Box<[[[f32; 5]; 4]]>,
 }
@@ -298,7 +298,7 @@ pub(super) fn evaluate_hanchans_vrpo_streaming(
     let n_games = hanchans.len();
     let p_cnt = if num_players == 3 { 3usize } else { 4usize };
 
-    // 1. Batch-evaluate all inter-kyoku scoreboard boundaries `S_{m+1}` (`m + 1 in 1..M`) in one fast call!
+    // 1. Batch-evaluate all inter-kyoku scoreboard boundaries `S_{m+1}` (`m + 1 in 1..M`) in one fast call
     let mut boundary_quads: Vec<[[f32; TABLE_OBS_DIM]; 4]> = Vec::with_capacity(n_games * 11);
     let mut boundary_conds: Vec<V2RewardCond> = Vec::with_capacity(n_games * 11);
     let mut game_boundary_offsets: Vec<usize> = Vec::with_capacity(n_games);
@@ -354,7 +354,7 @@ pub(super) fn evaluate_hanchans_vrpo_streaming(
     let mut hi_ent_sum = 0.0f64;
     let mut hi_ent_cnt = 0usize;
 
-    // 2. Process Hanchans in bounded 16-game chunks so expanded materialized kyokus are freed immediately!
+    // 2. Process Hanchans in bounded 16-game chunks so expanded materialized kyokus are freed immediately
     // When `opt_cache` is `Some`, keep the exact same 16-game chunking and length-sorting order for `0.0` ULP parity.
     const HANCHAN_EVAL_CHUNK: usize = 16;
     for chunk_start in (0..n_games).step_by(HANCHAN_EVAL_CHUNK) {
@@ -579,7 +579,7 @@ pub(super) fn evaluate_hanchans_vrpo_streaming(
             }
         }
 
-        // Run synchronous whole-table backward trace per Hanchan in this chunk!
+        // Run synchronous whole-table backward trace per Hanchan in this chunk.
         let empty_g20: &[[[f32; 5]; 4]] = &[];
         let empty_f32: &[f32] = &[];
         for (lh, hc) in chunk_slice.iter().enumerate() {
@@ -712,7 +712,7 @@ pub(super) fn evaluate_hanchans_vrpo_streaming(
             per_hanchan: critic_storage,
         }
     } else {
-        // Spec §5.2: divide strictly by `sigma_epoch = max(Std(A_t^total), 1e-4)` — NO `mu_epoch` subtraction!
+        // Scale by `sigma_epoch = max(Std(A_t^total), 1e-4)` without subtracting `mu_epoch`.
         let (_, _, raw_adv_std) = compute_unbiased_epoch_mean_std(&all_active_raw_advs);
         let sigma_epoch = raw_adv_std.max(1e-4);
         let inv_sigma = 1.0f32 / sigma_epoch;

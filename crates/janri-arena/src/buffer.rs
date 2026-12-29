@@ -21,7 +21,7 @@ pub fn compute_terminal_v_dp(
 ) -> [[f32; 4]; 4] {
     let _ = leftover_kyotaku;
     if rules.is_sanma() {
-        // 3-player Sanma: NEVER include dummy `abs_seat = 3` in score ranking.
+        // 3-player Sanma: never include dummy `abs_seat = 3` in score ranking.
         // Active seats `0, 1, 2` receive centered 3-rank offsets `[+2/3, -1/3, -1/3, 0.0]`
         // (with rank slot `3` locked to `0.0` and 4-dim sum `== 0.0` aligning with C++ `x - x.mean(-1)`),
         // while dummy `out[3]` stays `[0.0; 4]`.
@@ -81,7 +81,7 @@ pub fn compute_terminal_v_dp(
         }
         TieBreakPolicy::SplitRankWeights => {
             // Group ties strictly by pre-remainder `raw_scores` so 3-way 1st-place ties with
-            // `leftover_kyotaku % 3 != 0` split 1st/2nd/3rd rank probability offsets identically!
+            // `leftover_kyotaku % 3 != 0` split 1st/2nd/3rd rank probability offsets identically
             let mut i = 0usize;
             while i < 4 {
                 let mut j = i + 1;
@@ -110,11 +110,11 @@ pub fn compute_terminal_v_dp(
     out
 }
 
-/// Compute pure 5-column terminal outcome `terminal_v5[abs_seat][0..5]` (zero double-counting!):
+/// Compute pure 5-column terminal outcome `terminal_v5[abs_seat][0..5]` (zero double-counting):
 /// - Columns `0..4`: pure zero-sum rank probability offsets from [`compute_terminal_v_dp`]
 ///   (`rank 3 == 0.0` in 3P Sanma).
 /// - Column `4`: exact zero-sum post-kyotaku score delta `(S_exact[s] - S_bar) / 10_000.0`
-///   (`sum_{s < P} col4 == 0.0`; dummy `abs_seat = 3` strictly `[0.0; 5]` in 3P Sanma).
+///   (`sum_{s < P} col4 == 0.0`; dummy `abs_seat = 3` Strictly `[0.0; 5]` in 3P Sanma).
 pub fn compute_terminal_v5(
     rules: &RulesetConfig,
     raw_scores: [i32; 4],

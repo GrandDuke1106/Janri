@@ -81,7 +81,7 @@ pub enum ClosedMentsu {
 pub enum ResolvedMentsu {
     /// Sequence `[t, t+1, t+2]`, `is_open == true` if from `Chi`.
     Shuntsu { base: Tile34, is_open: bool },
-    /// Triplet `[t, t, t]`, `is_open == true` if from `Pon` OR completed by Ron on Shanpon!
+    /// Triplet `[t, t, t]`, `is_open == true` if from `Pon` OR completed by Ron on Shanpon.
     Koutsu { tile: Tile34, is_open: bool },
     /// Quad `[t, t, t, t]`, `is_open == false` iff `Ankan`.
     Kantsu { tile: Tile34, is_open: bool },

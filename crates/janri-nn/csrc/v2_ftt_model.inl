@@ -118,8 +118,8 @@ void TorchEngineImpl::bind_ftt_handles() {
             ftt_qo_agb = idx("ftt.q_oracle.a_global.bias");
         }
 
-        // Classify parameters strictly into Muon (internal 2D FTT & Q_oracle block matrices ONLY, with wd)
-        // vs AdamW (embeddings, norms/biases, conditioning/stems, and ALL readout heads including ftt.readout.*, forced wd = 0.0)
+        // Classify parameters strictly into Muon (internal 2D FTT & Q_oracle block matrices only, with wd)
+        // vs AdamW (embeddings, norms/biases, conditioning/stems, and all readout heads including ftt.readout.*, forced wd = 0.0)
         const size_t n_p = master_params.size();
         ftt_optim_meta.assign(n_p, FttParamOptimMeta{});
         const int64_t s_dim = static_cast<int64_t>(num_heads) * static_cast<int64_t>(head_dim);
@@ -512,7 +512,7 @@ torch::Tensor TorchEngineImpl::ftt_embed_frames(
         auto x0 = normed.slice(-1, 0, half_d);
         auto x1 = normed.slice(-1, half_d, D);
         auto rot = torch::cat({x0 * c - x1 * s, x0 * s + x1 * c}, -1);
-        return rot; // Keep master residual stream `x` in exact FP32 across all 36 sublayers!
+        return rot; // Keep master residual stream `x` in exact FP32 across all 36 sublayers.
     }
 
 torch::Tensor TorchEngineImpl::ftt_spatial_mha_39(
@@ -768,7 +768,7 @@ torch::Tensor TorchEngineImpl::ftt_forward_ring_blocks(
             auto ring_1d = (t_slots_sub.unsqueeze(1) * W + ring_idx).reshape({bc * sub_max_len});
             torch::Tensor local_write_1d;
             if (!commit) {
-                // CRITICAL: use (t_len_sub - 1), NEVER (sub_max_len - 1), so shorter slots write at their own valid tail!
+                // Note: use (t_len_sub - 1), never (sub_max_len - 1), so shorter slots write at their own valid tail.
                 local_write_1d = torch::arange(bc, i64_dev) * sub_max_len + (t_len_sub - 1);
             }
             std::optional<torch::Tensor> attn_mask_opt = std::nullopt;
@@ -844,7 +844,7 @@ torch::Tensor TorchEngineImpl::ftt_forward_ring_blocks(
                     kh_buf.index_copy_(0, ck.local_write_1d, k_rot.slice(0, ck.s, ck.e));
                     vh_buf.index_copy_(0, ck.local_write_1d, v_cur.slice(0, ck.s, ck.e));
                 }
-                // CRITICAL: `.contiguous()` is mandatory after `.permute({0, 2, 3, 1, 4})` when `ck.max_len > 1`!
+                // Note: `.contiguous()` is mandatory after `.permute({0, 2, 3, 1, 4})` when `ck.max_len > 1`.
                 auto k_hist = kh_buf.view({ck.bc, ck.max_len, kV2Entities, H_kv, T_hd})
                                   .permute({0, 2, 3, 1, 4})
                                   .contiguous()
@@ -926,14 +926,14 @@ TorchEngineImpl::FttReadoutTensors TorchEngineImpl::ftt_forward_readouts(
             };
         }
 
-        // Detached backbone `h_det`, while `critic_e_cond_fp32` keeps FULL autograd (NO .detach()!)
+        // Detached backbone `h_det`, while `critic_e_cond_fp32` keeps FULL autograd (NO .detach())
         auto h_det = (compute_dtype == torch::kFloat32) ? h_final32.detach() : h_final32.detach().to(compute_dtype);
         auto critic_ec = (critic_e_cond_fp32.scalar_type() == compute_dtype)
             ? critic_e_cond_fp32
             : critic_e_cond_fp32.to(compute_dtype);
         auto h_self_reg = torch::cat({h_det.select(1, 34), h_det.select(1, 38)}, -1); // [N, 2*D]
 
-        // 4-seat shared readout: hero ranks [0..4] 1D-centered ONLY; score col [4] double-masked seat-centered across 0..P!
+        // 4-seat shared readout: hero ranks [0..4] 1D-centered only; score col [4] double-masked seat-centered across 0..P
         auto h_seats4 = h_det.slice(1, 34, 38); // [N, 4, D]
         auto h_reg4 = h_det.select(1, 38).unsqueeze(1).expand({N, 4, D});
         auto ec4 = critic_ec.unsqueeze(1).expand({N, 4, cond_dim});
@@ -942,7 +942,7 @@ TorchEngineImpl::FttReadoutTensors TorchEngineImpl::ftt_forward_readouts(
         auto pv_raw4 = F::linear(pv_h4, pc(ftt_pv_w2), pc(ftt_pv_b2)).to(torch::kFloat32); // [N, 4, 5]
 
         auto pv_rank0 = ftt_center_ranks_1d(pv_raw4.select(1, 0).slice(-1, 0, 4)); // [N, 4]
-        auto pub_s_centered4 = ftt_center_ranks_1d(pv_raw4.select(2, 4)); // [N, 4], double-masked across 0..P!
+        auto pub_s_centered4 = ftt_center_ranks_1d(pv_raw4.select(2, 4)); // [N, 4], double-masked across 0..P
         auto pub_v_dp32 = torch::cat({pv_rank0, pub_s_centered4.slice(-1, 0, 1)}, -1); // [N, 5]
 
         auto reg_exp = h_det.select(1, 38).unsqueeze(1).expand({N, 34, D});
@@ -970,7 +970,7 @@ TorchEngineImpl::FttReadoutTensors TorchEngineImpl::ftt_forward_readouts(
         };
     }
 
-    // Independent `Q_oracle` Entity Stem + Non-Spoiler 72-ch / 24-dim Fusion + `in_norm` + Mikiri `log(alpha)` Rotation!
+    // Independent `Q_oracle` Entity Stem + Non-Spoiler 72-ch / 24-dim Fusion + `in_norm` + Mikiri `log(alpha)` Rotation.
 torch::Tensor TorchEngineImpl::ftt_embed_q_oracle_frames(
         const torch::Tensor& cells_i16,     // [N, 39, 76] int16
         const torch::Tensor& cont_f32,      // [N, 39, 16] float32
@@ -1019,13 +1019,13 @@ torch::Tensor TorchEngineImpl::ftt_embed_q_oracle_frames(
 
         auto opp3_in = ora_gl_n72.view({N, 3, 24}); // [N, 3, 24] FP32
         if (num_players == 3) {
-            // Explicitly zero dummy seat `rel = 3` (`opp_idx = 2`, entity 37) for 3-player Sanma!
+            // Explicitly zero dummy seat `rel = 3` (`opp_idx = 2`, entity 37) for 3-player Sanma.
             opp3_in = torch::cat({
                 opp3_in.slice(1, 0, 2),
                 torch::zeros({N, 1, 24}, opp3_in.options())
             }, 1);
         }
-        auto add_opp3 = F::linear(opp3_in, pf(ftt_qo_os_w)); // [N, 3, OD], bias = false!
+        auto add_opp3 = F::linear(opp3_in, pf(ftt_qo_os_w)); // [N, 3, OD], bias = false
         if (num_players == 3) {
             add_opp3 = torch::cat({
                 add_opp3.slice(1, 0, 2),
@@ -1047,7 +1047,7 @@ torch::Tensor TorchEngineImpl::ftt_embed_q_oracle_frames(
         auto z0 = normed.slice(-1, 0, half_od);
         auto z1 = normed.slice(-1, half_od, OD);
         auto rot = torch::cat({z0 * c - z1 * s, z0 * s + z1 * c}, -1);
-        return rot; // Keep `Q_oracle` residual stream `z` in exact FP32!
+        return rot; // Keep `Q_oracle` residual stream `z` in exact FP32.
     }
 
     // Single 3-sublayer `Q_oracle` block on whole-kyoku sequence (`z_bt39od`: `[B, T, 39, OD]`, `ora_e_cond_fp32`: `[B, cd]`).
@@ -1223,7 +1223,7 @@ TorchEngineImpl::FttOracleQEvalTensors TorchEngineImpl::ftt_readout_q_oracle_eva
     ) const {
         const int64_t N = z_n39od.size(0);
         auto qo = ftt_readout_q_oracle(z_n39od, ora_e_cond_n_fp32, mask_n684_bool);
-        auto tilde_A = qo.q_all32 - qo.v_base32.unsqueeze(1); // [N, 684, 4, 5] (0 on illegal!)
+        auto tilde_A = qo.q_all32 - qo.v_base32.unsqueeze(1); // [N, 684, 4, 5] (0 on illegal)
         auto pi_det = pi_eval_n684.detach().unsqueeze(1); // [N, 1, 684]
         auto a_pi_mean = torch::bmm(pi_det, tilde_A.reshape({N, kNumV2Actions, kV2PerActionQ}))
                              .view({N, 4, kV2ValDim});
@@ -1436,7 +1436,7 @@ TorchEngineImpl::FttOracleQTensors TorchEngineImpl::ftt_forward_q_oracle_ring(
             auto ring_1d = (t_slots_sub.unsqueeze(1) * W + ring_idx).reshape({bc * sub_max_len});
             torch::Tensor local_write_1d;
             if (!commit) {
-                // CRITICAL: use (t_len_sub - 1), NEVER (sub_max_len - 1), so shorter slots write at their own valid tail!
+                // Note: use (t_len_sub - 1), never (sub_max_len - 1), so shorter slots write at their own valid tail.
                 local_write_1d = torch::arange(bc, i64_dev) * sub_max_len + (t_len_sub - 1);
             }
             std::optional<torch::Tensor> attn_mask_opt = std::nullopt;
@@ -1548,7 +1548,7 @@ TorchEngineImpl::FttOracleQTensors TorchEngineImpl::ftt_forward_q_oracle_ring(
     }
 
     // Exact IEEE FP32 5-step Quintic Newton-Schulz (`cast_dtype = torch.float32`, `match_rms_adamw`).
-    // Must run under `ScopedExactFp32Guard` so cuBLAS never truncates FP32 matmuls to 10-bit TF32!
+    // Must run under `ScopedExactFp32Guard` so cuBLAS never truncates FP32 matmuls to 10-bit TF32.
 torch::Tensor TorchEngineImpl::newton_schulz_5_ortho(const torch::Tensor& g_2d_fp32) const {
         const int64_t rows = g_2d_fp32.size(0);
         const int64_t cols = g_2d_fp32.size(1);
@@ -1586,7 +1586,7 @@ void TorchEngineImpl::step_v2_muon_adamw(
     ) {
         TORCH_CHECK(is_train && is_v2, "step_v2_muon_adamw requires trainable Janri v2 FTT engine");
         torch::NoGradGuard no_grad;
-        // Unconditionally disable TF32 on CUDA even when `compute_dtype == kBFloat16` so FP32 Muon is true IEEE FP32!
+        // Unconditionally disable TF32 on CUDA even when `compute_dtype == kBFloat16` so FP32 Muon is true IEEE FP32.
         ScopedExactFp32Guard fp32_guard(device.is_cuda());
 
         const size_t n_total = master_params.size();
@@ -1645,7 +1645,7 @@ void TorchEngineImpl::step_v2_muon_adamw(
             return;
         }
 
-        // Always clip Actor and Non-Actor gradient norms independently to `max_grad_norm`!
+        // Always clip Actor and Non-Actor gradient norms independently to `max_grad_norm`.
         if (!actor_grads.empty() && max_grad_norm > 0.0f && actor_gnorm > static_cast<double>(max_grad_norm)) {
             const double clip_coef = static_cast<double>(max_grad_norm) / (actor_gnorm + 1e-6);
             torch::_foreach_mul_(actor_grads, clip_coef);
@@ -1688,7 +1688,7 @@ void TorchEngineImpl::step_v2_muon_adamw(
                     }
                     p.add_(u_ortho, -m_lr);
                 } else {
-                    // Decoupled bias-corrected AdamW with STRICT `wd = 0.0`!
+                    // Decoupled bias-corrected AdamW with STRICT `wd = 0.0`.
                     const double lr_i = static_cast<double>(meta.is_actor ? adamw_actor_lr : adamw_critic_lr);
                     auto& m1 = exp_avg[idx];
                     auto& m2 = exp_avg_sq[idx];

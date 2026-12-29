@@ -33,7 +33,7 @@ pub struct OptimGroupConfig {
     /// Multiplier `lr_v2_side / base_lr` for newly initialized `v2.*` side-branches (`3.5x` by default in online RL).
     #[serde(default = "default_v2_side_lr_mult")]
     pub v2_side_lr_mult: f64,
-    /// Multiplier `lr_critic / base_lr` for `ValueHead`, `AdvHead`, `AuxHiddenHead`, `v2.table_value`, `v2.hl_gauss`, `v2.oracle_critic`.
+    /// Multiplier `lr_critic / base_lr` for `ValueHead`, `AdvHead`, `AuxHiddenHead`, `table_value`, `hl_gauss`, and `q_oracle`.
     pub critic_lr_mult: f64,
     /// Decoupled AdamW weight decay on 2D matrices in Stem/Backbone/Pool/PolicyHead/V2SideBranch.
     pub backbone_policy_wd_2d: f64,
@@ -820,7 +820,7 @@ pub struct OptimizerState {
     pub param_steps: Vec<i64>,
 }
 
-/// Pure-Rust CPU analytical output-bias / output-head trainer used ONLY for zero-`libtorch.so`
+/// Pure-Rust CPU analytical output-bias / output-head trainer used only for zero-`libtorch.so`
 /// unit & CI smoke tests when compiled without `--features libtorch`.
 /// Production training always runs through `TorchEngine` (`--features libtorch`).
 pub struct PureCpuSmokeTrainer {
@@ -1418,11 +1418,11 @@ fn apply_smoke_bias_step(
 pub enum V2TrainMode {
     /// Stage 1 Offline Sequence SL: jointly updates 6-layer Actor, 6-layer `Q_oracle`, `TableValueHead`, `pub_value`, and `AuxHidden`.
     JointSl = 0,
-    /// Stage 2 Step 1 Actor VRPO update: forwards & backprops ONLY 6-layer Actor + `ftt.readout.*`.
+    /// Stage 2 Step 1 Actor VRPO update: forwards & backprops only 6-layer Actor + `ftt.readout.*`.
     ActorOnly = 1,
     /// Stage 2 Step 2 Pass 1 (fresh rollout): updates `Q_oracle` + `TableValueHead`, plus `no_grad` Actor forward for detached `pub_value` & `AuxHidden`.
     CriticWithPubAux = 2,
-    /// Stage 2 Step 2 Pass 2 (replay buffer): skips 6-layer Actor forward completely; updates ONLY `Q_oracle` (centered under `old_probs = pi_new`) + `TableValueHead`.
+    /// Stage 2 Step 2 Pass 2 (replay buffer): skips 6-layer Actor forward completely; updates only `Q_oracle` (centered under `old_probs = pi_new`) + `TableValueHead`.
     CriticOnlyNoAux = 3,
 }
 
@@ -1484,7 +1484,7 @@ impl V2StepGradNorms {
 }
 
 /// Hybrid `FP32 Muon(match_rms_adamw)` (strictly on internal 2D FTT & `Q_oracle` block matrices, `wd = 0.01`)
-/// + `AdamW(wd = 0.0)` (embeddings, norms/biases, conditioning/stem projections, and ALL readout heads including `ftt.readout.*`).
+/// + `AdamW(wd = 0.0)` (embeddings, norms/biases, conditioning/stem projections, and all readout heads including `ftt.readout.*`).
 ///
 /// Note: EMA updates are invoked explicitly via `v2_update_ema(decay, include_actor)`, never implicitly inside `v2_step_muon_adamw`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1497,11 +1497,11 @@ pub struct V2MuonAdamwConfig {
     pub muon_momentum: f32,
     pub adamw_actor_lr: f32,
     pub adamw_critic_lr: f32,
-    /// Weight decay applied ONLY to Actor `Muon` matrices (`0.01` default; `AdamW` is strictly `0.0`).
+    /// Weight decay applied only to Actor `Muon` matrices (`0.01` default; `AdamW` is strictly `0.0`).
     pub actor_weight_decay: f32,
-    /// Weight decay applied ONLY to Critic `Muon` matrices (`0.01` default; `AdamW` is strictly `0.0`).
+    /// Weight decay applied only to Critic `Muon` matrices (`0.01` default; `AdamW` is strictly `0.0`).
     pub critic_weight_decay: f32,
-    /// Per-group L2 gradient clip threshold (`1.0` default; Actor and Non-Actor are ALWAYS clipped independently).
+    /// Per-group L2 gradient clip threshold (`1.0` default; Actor and Non-Actor are always clipped independently).
     pub max_grad_norm: f32,
 }
 

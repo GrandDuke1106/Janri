@@ -47,7 +47,7 @@ pub fn keep_tensor_fp32_in_bf16_safetensors(name: &str, shape: &[usize]) -> bool
 
 impl JanriWeights {
     /// Serialize weights directly into an in-memory `.safetensors` byte buffer (`FP32` or `BF16`,
-    /// optionally stripping `v2.oracle_critic.*` for inference/deployment).
+    /// optionally stripping `ftt.q_oracle.*` for inference/deployment).
     pub fn to_safetensors_bytes(
         &self,
         dtype: SafetensorsDtype,
@@ -118,7 +118,7 @@ impl JanriWeights {
             .context("failed to serialize safetensors")
     }
 
-    /// Save weights to a `.safetensors` file (optionally stripping `v2.oracle_critic.*` for deployment).
+    /// Save weights to a `.safetensors` file (optionally stripping `ftt.q_oracle.*` for deployment).
     pub fn save_safetensors(
         &self,
         path: &Path,
@@ -143,7 +143,7 @@ impl JanriWeights {
         Self::load_safetensors_from_bytes(&bytes)
     }
 
-    /// Load raw `.safetensors` weights WITHOUT invoking `upgrade_v2_arch_v2_to_v3()` (used by Gate A tests).
+    /// Load raw `.safetensors` weights without invoking `upgrade_v2_arch_v2_to_v3()` (used by invariant tests).
     pub fn load_safetensors_raw_no_upgrade(path: &Path) -> Result<Self> {
         let bytes =
             std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
@@ -200,7 +200,7 @@ impl JanriWeights {
 
         let st = SafeTensors::deserialize(bytes).context("invalid safetensors payload")?;
 
-        // Build canonical skeleton matching the checkpoint's on-disk arch version!
+        // Build canonical skeleton matching the checkpoint's on-disk arch version.
         let mut skeleton = if config.generation == ModelGeneration::V2 && config.v2_arch_version == 2 {
             Self::init_v2_arch2_skeleton(config)
         } else {

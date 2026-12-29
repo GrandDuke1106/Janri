@@ -13,12 +13,12 @@ pub fn kuikae_forbidden_mask(kind: MeldKind, base_tile: Tile34, called_tile: Til
             let mut mask = 1u64 << called_tile.0;
             let rank_base = base_tile.0 % 9;
             if called_tile == base_tile {
-                // Sequence `[called, base+1, base+2]`: suji-opposite `base + 3` in same suit is also forbidden!
+                // Sequence `[called, base+1, base+2]`: suji-opposite `base + 3` in same suit is also forbidden.
                 if rank_base + 3 < 9 {
                     mask |= 1u64 << (base_tile.0 + 3);
                 }
             } else if called_tile.0 == base_tile.0 + 2 {
-                // Sequence `[base, base+1, called]`: suji-opposite `base - 1` in same suit is also forbidden!
+                // Sequence `[base, base+1, called]`: suji-opposite `base - 1` in same suit is also forbidden.
                 if rank_base >= 1 {
                     mask |= 1u64 << (base_tile.0 - 1);
                 }
@@ -52,7 +52,7 @@ pub fn chi_partners(chi_action: Action, called_tile: Tile34) -> Option<(Tile34, 
 }
 
 /// Checks whether `hand` can legally perform `chi_action` (`CHI_LOW`, `CHI_MID`, `CHI_HIGH`) on `called_tile`,
-/// INCLUDING verifying that at least one non-Kuikae discard remains in hand after consuming `(p1, p2)`!
+/// INCLUDING verifying that at least one non-Kuikae discard remains in hand after consuming `(p1, p2)`.
 #[inline]
 pub fn can_chi(hand: &HandCounts, chi_action: Action, called_tile: Tile34) -> bool {
     let Some((base, p1, p2)) = chi_partners(chi_action, called_tile) else {
@@ -84,7 +84,7 @@ pub fn can_pon(hand: &HandCounts, called_tile: Tile34) -> bool {
     if hand.counts[idx] < 2 {
         return false;
     }
-    // Since Pon forbids discarding `called_tile`, player must hold at least one tile != `called_tile`!
+    // Since Pon forbids discarding `called_tile`, player must hold at least one tile != `called_tile`.
     for (t, &c) in hand.counts.iter().enumerate() {
         if t != idx && c > 0 {
             return true;

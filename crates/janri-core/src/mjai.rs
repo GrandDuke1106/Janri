@@ -493,7 +493,7 @@ impl KyokuState {
     /// `riichi.dev` WebSocket client, or omniscient game Reviewer mode.
     ///
     /// Note for omniscient no-wall (`wall.is_none()`) callers: `Dahai` opens `DecisionPhase::Claim`
-    /// only when at least one known opponent hand has a legal claim (`!m.is_forced()`). Callers
+    /// Only when at least one known opponent hand has a legal claim (`!m.is_forced()`). Callers
     /// extracting V2 claim-window frames (`LiveMjaiSession` / `evaluate_game_review`) should defer
     /// `Dahai` resolution or drive `V2TableStepper` so claim-window frames align 1:1 with training.
     pub fn apply_live_mjai_event(&mut self, ev: &MjaiEvent) -> Result<()> {
@@ -682,7 +682,7 @@ impl KyokuState {
                 deltas,
                 ..
             } => {
-                // If an opponent Ron'd a Riichi declaration tile, `ReachAccepted` never fired so no 1000 stick was paid!
+                // If an opponent Ron'd a Riichi declaration tile, `ReachAccepted` Never fired so no 1000 stick was paid.
                 self.pending_reach_actor = Option::None;
                 let prev_won_mask = self.stream_won_mask;
                 let prev_scores = self.scores;
@@ -691,7 +691,7 @@ impl KyokuState {
                     if *actor != *target && *target < p_u8 {
                         self.stream_dealt_in_mask |= 1u8 << *target;
                     }
-                    // Extract pure Hora hand points (excluding kyotaku and honba) BEFORE clearing `self.kyotaku = 0`.
+                    // Extract pure Hora hand points (excluding kyotaku and honba) before clearing `self.kyotaku = 0`.
                     let raw_delta = if let Some(d) = deltas {
                         Some(d[*actor as usize])
                     } else {

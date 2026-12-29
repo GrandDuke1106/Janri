@@ -809,7 +809,7 @@ impl ShardChunkProducer {
                 self.next_file_cursor = 0;
             }
 
-            // Select enough `.jshard` files to fill `rem_records` and decompress them in parallel via Rayon!
+            // Select enough `.jshard` files to fill `rem_records` and decompress them in parallel via Rayon.
             let rem_records = self.max_buffer_records - buf.len();
             let mut planned_records = 0usize;
             let mut wave_files = 0usize;
@@ -1076,11 +1076,8 @@ pub fn pack_mjson_to_jshards(cfg: &ShardPackConfig) -> Result<ShardPackReport> {
         accepted.sort();
     }
 
-    // Replay all accepted files while preserving chronological order so incomplete games don't skew val_split_ratio.
-    // Wait: to keep RAM strictly bounded O(records_per_shard) even on 100k+ files, if accepted.len() is large we split
-    // paths directly, or if small/moderate both give deterministic chronological tail holdout!
-    // Even better: two-pass or path-level split? Wait: what if one of 2 files in a test is incomplete and val_split_ratio=0.0?
-    // Path-level tail split when val_split_ratio > 0 and val_out_dir.is_some():
+    // Use a chronological path-level tail split when validation is requested so RAM stays
+    // bounded to O(records_per_shard) even on very large log archives.
     let use_val = cfg.val_out_dir.is_some() && cfg.val_split_ratio > 0.0;
     let val_path_count = if use_val && !accepted.is_empty() {
         let raw = ((accepted.len() as f64) * (cfg.val_split_ratio.clamp(0.0, 1.0) as f64)).round()
@@ -1390,7 +1387,7 @@ pub(crate) fn replay_mjson_non_forced_decisions<R: BufRead>(
                     }
                     DecisionPhase::Claim { .. } => {
                         // Post-discard Kan-Dora flip arrived while simultaneous discard Claim window is still open;
-                        // defer pushing `dt` until all claimants emit on the pre-flip state!
+                        // defer pushing `dt` until all claimants emit on the pre-flip state
                         deferred_doras.push((dt, dt_aka));
                     }
                     _ => {
@@ -1423,7 +1420,7 @@ pub(crate) fn replay_mjson_non_forced_decisions<R: BufRead>(
                     .as_mut()
                     .context("reach_accepted outside active kyoku")?;
                 if matches!(ks.phase, DecisionPhase::Claim { .. }) {
-                    // Defer checking/accepting until the simultaneous Claim window emits & resolves!
+                    // Defer checking/accepting until the simultaneous Claim window emits & resolves.
                     deferred_reach = Some((actor, deltas, scores, line_no));
                 } else {
                     verify_reach_accepted(ks, actor, deltas, scores, line_no)?;
@@ -1723,7 +1720,7 @@ fn resolve_non_ron_claim_window(
     deferred_reach: &mut Option<DeferredReachCheck>,
     decisions: &mut Vec<RawReplayDecision>,
 ) -> Result<()> {
-    // 1. Emit all open claimants strictly in ascending `actor = 0, 1, 2, 3` order on the un-mutated Claim state!
+    // 1. Emit all open claimants strictly in ascending `actor = 0, 1, 2, 3` order on the un-mutated Claim state
     let mut to_apply: Vec<(u8, Action)> = Vec::with_capacity(3);
     for actor in 0..4u8 {
         if ks.claim_responses[actor as usize].is_none() {
@@ -1834,7 +1831,7 @@ fn apply_horas_with_emissions(
             claim_actions[w as usize] = Some(Action::HORA);
         }
 
-        // Emit all open claimants strictly in ascending `actor = 0, 1, 2, 3` order!
+        // Emit all open claimants strictly in ascending `actor = 0, 1, 2, 3` order.
         for actor in 0..4u8 {
             if ks.claim_responses[actor as usize].is_none() {
                 let chosen = claim_actions[actor as usize].unwrap_or(Action::PASS);

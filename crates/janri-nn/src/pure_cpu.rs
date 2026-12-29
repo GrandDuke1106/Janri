@@ -856,7 +856,7 @@ pub fn compute_masked_log_softmax(
 }
 
 /// Apply optional `deal_in_risk_penalty` to discard slots (`0..=36`) and `Action::REACH (37)`,
-/// strictly zeroing risk on tiles marked as 100% safe `Genbutsu` (`PublicObs` channels `76..79`).
+/// Strictly zeroing risk on tiles marked as 100% safe `Genbutsu` (`PublicObs` channels `76..79`).
 pub fn apply_deal_in_risk_gating(
     pub_obs: &PublicObs,
     legal_mask: LegalActionMask,
