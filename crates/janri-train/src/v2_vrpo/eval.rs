@@ -748,8 +748,16 @@ pub(super) fn evaluate_hanchans_vrpo_streaming(
                 }
             }
         }
-        let low_alpha_ent = (lo_ent_cnt > 0).then(|| (lo_ent_sum / (lo_ent_cnt as f64)) as f32);
-        let high_alpha_ent = (hi_ent_cnt > 0).then(|| (hi_ent_sum / (hi_ent_cnt as f64)) as f32);
+        let low_alpha_ent = if lo_ent_cnt > 0 {
+            Some((lo_ent_sum / (lo_ent_cnt as f64)) as f32)
+        } else {
+            None
+        };
+        let high_alpha_ent = if hi_ent_cnt > 0 {
+            Some((hi_ent_sum / (hi_ent_cnt as f64)) as f32)
+        } else {
+            None
+        };
 
         EvaluatedPassTargets::Actor {
             per_hanchan: actor_storage,

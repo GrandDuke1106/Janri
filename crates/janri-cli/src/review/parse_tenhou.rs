@@ -489,12 +489,12 @@ pub fn parse_tenhou_xml_to_mjai(xml: &str) -> Result<Vec<MjaiEvent>> {
                 .with_context(|| format!("invalid tile136 in Tenhou XML tag <{tag_name}/>"))?;
             let pai = tile136_to_mjai(tile_id, has_aka)?;
             match tag_bytes[0] {
-                b'T' | b'U' | b'V' | b'W' => {
+                b'T'..=b'W' => {
                     let actor = tag_bytes[0] - b'T';
                     last_drawn_136[actor as usize] = Some(tile_id);
                     events.push(MjaiEvent::Tsumo { actor, pai });
                 }
-                b'D' | b'E' | b'F' | b'G' => {
+                b'D'..=b'G' => {
                     let actor = tag_bytes[0] - b'D';
                     let tsumogiri = last_drawn_136[actor as usize] == Some(tile_id);
                     last_drawn_136[actor as usize] = None;
