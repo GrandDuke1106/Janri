@@ -1615,38 +1615,7 @@ fn gate_a_6_torch_cpp_vs_pure_cpu_and_sanma_mask_lock() {
 }
 
 #[cfg(feature = "libtorch")]
-#[test]
-fn gate_a_7_freeze_isolation_sha256_and_two_step_grad_connectivity_on_real_v2_sl_best() {
-    let path = real_v2_sl_path();
-    let w = if path.is_file() {
-        let loaded = JanriWeights::load_safetensors(&path).unwrap();
-        assert_eq!(loaded.config.v2_arch_version, 3);
-        assert_eq!(loaded.tensors.len(), 311);
-        loaded
-    } else {
-        eprintln!(
-            "[gate_a_7] real SL checkpoint absent; exercising freeze + 2-step connectivity on synthetic tiny_smoke v3"
-        );
-        let mut syn = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 20261225);
-        assert_eq!(syn.config.v2_arch_version, 3);
-        assert_eq!(syn.tensors.len(), 311);
-        for wn in [
-            "ftt.readout.tile.weight",
-            "ftt.readout.global.weight",
-            "ftt.pub_value.fc2.weight",
-            "ftt.table_value.fc3.weight",
-            "ftt.q_oracle.v_fc2.weight",
-            "ftt.q_oracle.a_tile.weight",
-            "ftt.q_oracle.a_global.weight",
-        ] {
-            let t = syn.get_mut(wn).expect("v3 readout weight");
-            for (i, v) in t.data.iter_mut().enumerate() {
-                *v = 0.02 * ((i as f32) * 0.37).sin();
-            }
-        }
-        syn
-    };
-
+fn run_gate_a_7_on_weights(w: &JanriWeights, label: &str) {
     let rules = RulesetConfig::m_league(); // tilde_kappa = 0.29471 > 0
     let cond = V2RewardCond::from_rules(&rules);
     let c6 = cond.cond_in6(4);
@@ -1760,8 +1729,7 @@ fn gate_a_7_freeze_isolation_sha256_and_two_step_grad_connectivity_on_real_v2_sl
 
     let use_cuda = janri_nn::TorchEngine::cuda_is_available();
     // 1. CriticWithPubAux Step 1
-    let eng_c =
-        TrainEngine::new(&w, OptimGroupConfig::online_rl(), use_cuda, false, false).unwrap();
+    let eng_c = TrainEngine::new(w, OptimGroupConfig::online_rl(), use_cuda, false, false).unwrap();
     let actor_h0 = hash_v2_actor_tensors(&eng_c.export_weights());
     eng_c.v2_zero_grad();
     let _ =
@@ -1796,8 +1764,7 @@ fn gate_a_7_freeze_isolation_sha256_and_two_step_grad_connectivity_on_real_v2_sl
     );
 
     // 2. ActorOnly Two-Step (Step 1: cond_gb + cont[16..24] > 0, non-Actor SHA-256 unchanged; Step 2: ftt.cond.fc1[:, 5] > 0)
-    let eng_a =
-        TrainEngine::new(&w, OptimGroupConfig::online_rl(), use_cuda, false, false).unwrap();
+    let eng_a = TrainEngine::new(w, OptimGroupConfig::online_rl(), use_cuda, false, false).unwrap();
     let non_actor_h0 = hash_v2_non_actor_tensors(&eng_a.export_weights());
     eng_a.v2_zero_grad();
     let _ = eng_a.v2_accum_seq_microbatch(&mb, V2TrainMode::ActorOnly, denoms, 0.003, 1.0, 0.25);
@@ -1848,8 +1815,41 @@ fn gate_a_7_freeze_isolation_sha256_and_two_step_grad_connectivity_on_real_v2_sl
     );
 
     eprintln!(
-        "[Gate A ⑦] real v2_sl_best freeze+2-step: cc_c5={cc_c5:.3e}, oc_c5={oc_c5:.3e}, r4=({pv_r4:.2e},{tv_r4:.2e},{qv_r4:.2e},{qa_t4:.2e},{qa_g4:.2e}), q_cont=({q_ct:.2e},{q_cs:.2e},{q_cr:.2e}), a_cont=({a_ct:.2e},{a_cs:.2e},{a_cr:.2e}), gb=({out_gb_n:.2e},{blk0_gb_n:.2e}), a_c5_step2={a_c5_step2:.3e}"
+        "[Gate A ⑦] {label} freeze+2-step: cc_c5={cc_c5:.3e}, oc_c5={oc_c5:.3e}, r4=({pv_r4:.2e},{tv_r4:.2e},{qv_r4:.2e},{qa_t4:.2e},{qa_g4:.2e}), q_cont=({q_ct:.2e},{q_cs:.2e},{q_cr:.2e}), a_cont=({a_ct:.2e},{a_cs:.2e},{a_cr:.2e}), gb=({out_gb_n:.2e},{blk0_gb_n:.2e}), a_c5_step2={a_c5_step2:.3e}"
     );
+}
+
+#[cfg(feature = "libtorch")]
+#[test]
+fn gate_a_7_freeze_isolation_sha256_and_two_step_grad_connectivity_on_real_v2_sl_best() {
+    let mut syn = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 20261225);
+    assert_eq!(syn.config.v2_arch_version, 3);
+    assert_eq!(syn.tensors.len(), 143);
+    for wn in [
+        "ftt.readout.tile.weight",
+        "ftt.readout.global.weight",
+        "ftt.pub_value.fc2.weight",
+        "ftt.table_value.fc3.weight",
+        "ftt.q_oracle.v_fc2.weight",
+        "ftt.q_oracle.a_tile.weight",
+        "ftt.q_oracle.a_global.weight",
+    ] {
+        let t = syn.get_mut(wn).expect("v3 readout weight");
+        for (i, v) in t.data.iter_mut().enumerate() {
+            *v = 0.02 * ((i as f32) * 0.37).sin();
+        }
+    }
+    run_gate_a_7_on_weights(&syn, "synthetic tiny_smoke v3");
+
+    let path = real_v2_sl_path();
+    if path.is_file() {
+        let loaded = JanriWeights::load_safetensors(&path).unwrap();
+        assert_eq!(loaded.config.v2_arch_version, 3);
+        assert_eq!(loaded.tensors.len(), 311);
+        run_gate_a_7_on_weights(&loaded, "real v2_sl_best");
+    } else {
+        eprintln!("[gate_a_7] real SL checkpoint absent; verified synthetic tiny_smoke v3");
+    }
 }
 
 #[test]
