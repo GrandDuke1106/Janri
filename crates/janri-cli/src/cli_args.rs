@@ -345,6 +345,9 @@ pub struct EvalDuplicateArgs {
     /// Target CUDA device index (`0` default).
     #[arg(long, default_value_t = 0)]
     pub cuda_device: usize,
+    /// Comma-separated CUDA device IDs (e.g. `0,1` or `0,1,2,3`) for local multi-GPU sharded evaluation.
+    #[arg(long)]
+    pub cuda_devices: Option<String>,
     /// Optional WebSocket listener (`<HOST:PORT>`, e.g. `127.0.0.1:7878` or `0.0.0.0:7878`) accepting hot-pluggable `janri worker` GPUs.
     #[arg(long)]
     pub worker_listen: Option<String>,
@@ -1107,6 +1110,9 @@ pub struct SoupArgs {
     /// Target CUDA device index (`0` default).
     #[arg(long, default_value_t = 0)]
     pub cuda_device: usize,
+    /// Comma-separated CUDA device IDs (e.g. `0,1` or `0,1,2,3`) for local multi-GPU sharded soup evaluation.
+    #[arg(long)]
+    pub cuda_devices: Option<String>,
     /// Optional WebSocket listener (`<HOST:PORT>`) accepting hot-pluggable `janri worker` GPUs.
     #[arg(long)]
     pub worker_listen: Option<String>,

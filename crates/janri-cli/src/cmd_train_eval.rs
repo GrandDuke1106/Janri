@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use janri_arena::{
     BatchClient, BatchInferenceQueue, DuplicateConfig, DuplicateParticipant, ExternalMjaiPool,
     RulesetMixConfig, SeatAssignmentConfig, WorkerCoordinator, WorkerCoordinatorConfig,
-    evaluate_duplicate_4seat_distributed, evaluate_duplicate_mixed,
+    evaluate_duplicate_4seat_distributed_sharded, evaluate_duplicate_mixed,
 };
 use janri_core::RulesetConfig;
 use janri_nn::{
@@ -104,29 +104,49 @@ pub(crate) fn run_eval_duplicate(args: EvalDuplicateArgs) -> Result<()> {
                 }
             }
 
-            let cand_eng_opt: Option<Arc<InferenceEngine>> = match cand_w_opt {
-                Some(w) => Some(Arc::new(InferenceEngine::from_weights_on_device(
-                    w,
-                    use_cuda,
-                    args.cuda_device,
-                    args.bf16,
-                )?)),
-                None => None,
+            let gpu_ids = parse_cuda_devices(args.cuda_device, args.cuda_devices.as_deref())?;
+            let eval_device_ids: &[usize] = if has_external_mjai {
+                &gpu_ids[..1]
+            } else {
+                &gpu_ids
             };
-            let base_eng_opt: Option<Arc<InferenceEngine>> =
+            let cand_engines: Vec<Arc<InferenceEngine>> = match cand_w_opt {
+                Some(w) => {
+                    let mut v = Vec::with_capacity(eval_device_ids.len());
+                    for &dev_id in eval_device_ids {
+                        v.push(Arc::new(InferenceEngine::from_weights_on_device(
+                            w.clone(),
+                            use_cuda,
+                            dev_id,
+                            args.bf16,
+                        )?));
+                    }
+                    v
+                }
+                None => Vec::new(),
+            };
+            let base_engines: Vec<Arc<InferenceEngine>> =
                 if args.challenger.is_some() && args.challenger == args.anchor {
-                    cand_eng_opt.clone()
+                    cand_engines.clone()
                 } else {
                     match base_w_opt {
-                        Some(w) => Some(Arc::new(InferenceEngine::from_weights_on_device(
-                            w,
-                            use_cuda,
-                            args.cuda_device,
-                            args.bf16,
-                        )?)),
-                        None => None,
+                        Some(w) => {
+                            let mut v = Vec::with_capacity(eval_device_ids.len());
+                            for &dev_id in eval_device_ids {
+                                v.push(Arc::new(InferenceEngine::from_weights_on_device(
+                                    w.clone(),
+                                    use_cuda,
+                                    dev_id,
+                                    args.bf16,
+                                )?));
+                            }
+                            v
+                        }
+                        None => Vec::new(),
                     }
                 };
+            let cand_eng_opt: Option<Arc<InferenceEngine>> = cand_engines.first().cloned();
+            let base_eng_opt: Option<Arc<InferenceEngine>> = base_engines.first().cloned();
             let explicit_aivat_eng: Option<Arc<InferenceEngine>> = match &args.aivat_weights {
                 Some(p) => {
                     let mut aw = JanriWeights::load_safetensors(p)?.strip_oracle_critic();
@@ -139,7 +159,7 @@ pub(crate) fn run_eval_duplicate(args: EvalDuplicateArgs) -> Result<()> {
                     Some(Arc::new(InferenceEngine::from_weights_on_device(
                         aw,
                         use_cuda,
-                        args.cuda_device,
+                        gpu_ids[0],
                         args.bf16,
                     )?))
                 }
@@ -207,38 +227,47 @@ pub(crate) fn run_eval_duplicate(args: EvalDuplicateArgs) -> Result<()> {
                     })?),
                     None => None,
                 };
-                let cand_eng = cand_eng_opt.expect("native Challenger loaded");
-                let base_eng = base_eng_opt.expect("native Anchor loaded");
-                let _cand_queue;
-                let _base_queue;
-                let (cand_client, base_client): (BatchClient, BatchClient) =
+                let mut _cand_queues: Vec<BatchInferenceQueue> = Vec::new();
+                let mut _base_queues: Vec<BatchInferenceQueue> = Vec::new();
+                let (cand_clients, base_clients): (Vec<BatchClient>, Vec<BatchClient>) =
                     if challenger_search.is_some() {
+                        let n_shards = cand_engines.len().max(1);
                         let active_games = args
                             .duplicate_seeds
                             .max(1)
                             .saturating_mul(ruleset.active_players());
                         let worker_threads = rayon::current_num_threads().max(1);
-                        let max_in_flight = args
+                        let max_in_flight = (args
                             .num_envs
                             .min(active_games)
                             .min(worker_threads)
-                            .clamp(1, 512);
+                            .clamp(1, 512)
+                            / n_shards)
+                            .max(1);
                         let cand_cap = (max_in_flight / 2).max(1);
-                        let cq = BatchInferenceQueue::new(cand_eng, cand_cap, 120);
-                        let bq = BatchInferenceQueue::new(base_eng, max_in_flight, 120);
-                        let cc = cq.client();
-                        let bc = bq.client();
-                        _cand_queue = Some(cq);
-                        _base_queue = Some(bq);
-                        (cc, bc)
+                        let mut ccs = Vec::with_capacity(cand_engines.len());
+                        let mut bcs = Vec::with_capacity(base_engines.len());
+                        for (c_eng, b_eng) in cand_engines.into_iter().zip(base_engines) {
+                            let cq = BatchInferenceQueue::new(c_eng, cand_cap, 120);
+                            let bq = BatchInferenceQueue::new(b_eng, max_in_flight, 120);
+                            ccs.push(cq.client());
+                            bcs.push(bq.client());
+                            _cand_queues.push(cq);
+                            _base_queues.push(bq);
+                        }
+                        (ccs, bcs)
                     } else {
-                        _cand_queue = None;
-                        _base_queue = None;
-                        (BatchClient::direct(cand_eng), BatchClient::direct(base_eng))
+                        (
+                            cand_engines.into_iter().map(BatchClient::direct).collect(),
+                            base_engines.into_iter().map(BatchClient::direct).collect(),
+                        )
                     };
-                evaluate_duplicate_4seat_distributed(
-                    &cand_client,
-                    &base_client,
+                let shard_refs: Vec<(&BatchClient, &BatchClient)> = cand_clients
+                    .iter()
+                    .zip(base_clients.iter())
+                    .collect();
+                evaluate_duplicate_4seat_distributed_sharded(
+                    &shard_refs,
                     &cfg,
                     coordinator.as_ref(),
                 )
@@ -881,6 +910,7 @@ pub(crate) fn run_soup(args: SoupArgs) -> Result<()> {
                 },
                 use_cuda: effective_use_cuda(args.cuda),
                 cuda_device: args.cuda_device,
+                cuda_devices: parse_cuda_devices(args.cuda_device, args.cuda_devices.as_deref())?,
                 use_bf16: args.bf16,
                 worker_listen: args.worker_listen,
                 worker_token: args.worker_token,

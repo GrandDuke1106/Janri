@@ -7,7 +7,9 @@ mod worker;
 
 pub use coordinator::{
     WorkerCoordinator, WorkerCoordinatorConfig, evaluate_duplicate_4seat_distributed,
-    run_self_play_games_distributed, run_v2_self_play_compact_hanchans_distributed,
+    evaluate_duplicate_4seat_distributed_sharded, run_self_play_games_distributed,
+    run_v2_self_play_compact_hanchans_distributed,
+    run_v2_self_play_compact_hanchans_distributed_sharded,
 };
 pub use crypto_delta::{
     decode_safetensors_xor_delta_gz, encode_safetensors_xor_delta_gz, hash_janri_weights,

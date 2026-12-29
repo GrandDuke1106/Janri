@@ -2461,3 +2461,223 @@ fn test_v2_multi_engine_ring_pool_presize_and_league_determinism() {
         assert_eq!(a.kyokus.len(), b.kyokus.len());
     }
 }
+
+#[test]
+fn test_v2_sharded_self_play_exact_parity_with_single_shard() {
+    let learner_w = make_tiny_ftt_v2_engine(8101)
+        .export_weights()
+        .strip_oracle_critic();
+    let snap_a_w = make_tiny_ftt_v2_engine(8102)
+        .export_weights()
+        .strip_oracle_critic();
+    let snap_b_w = make_tiny_ftt_v2_engine(8103)
+        .export_weights()
+        .strip_oracle_critic();
+
+    let seat_cfg = SeatAssignmentConfig {
+        self_play_seat_prob: 0.55,
+        pfsp_power: 2.0,
+        min_learner_seats: 1,
+        examiner_floor_prob: 0.0,
+        active_cohort_size: 2,
+    };
+    let sp_cfg = V2SelfPlayConfig {
+        num_games: 7,
+        alpha_min: 0.003,
+        alpha_max: 0.003,
+        fixed_alpha: None,
+        temperature: 1.0,
+        ruleset_mix: RulesetMixConfig::v2_multi_ruleset(),
+        base_seed: 20261229,
+        max_concurrent_tables: 2,
+    };
+
+    // 1) Single-shard baseline
+    let learner_1 = Arc::new(InferenceEngine::new_pure_cpu(learner_w.clone()));
+    let snap_a_1 = Arc::new(InferenceEngine::new_pure_cpu(snap_a_w.clone()));
+    let snap_b_1 = Arc::new(InferenceEngine::new_pure_cpu(snap_b_w.clone()));
+    let mut league_1 = OpponentLeague::new(4, seat_cfg);
+    league_1.add_snapshot("snap_a", Arc::clone(&snap_a_1));
+    league_1.add_snapshot("snap_b", Arc::clone(&snap_b_1));
+    let shard_1 = [V2RolloutDeviceShard {
+        learner_eng: Arc::clone(&learner_1),
+        opp_engines: vec![Some(Arc::clone(&snap_a_1)), Some(Arc::clone(&snap_b_1))],
+    }];
+    let (h1, s1) = run_v2_self_play_compact_hanchans_sharded(&shard_1, Some(&mut league_1), &sp_cfg)
+        .expect("single-shard V2 self-play failed");
+
+    // 2) 3-shard isolated CPU replicas (mirrors 3 GPUs owning separate RingPools)
+    let learner_lg3 = Arc::new(InferenceEngine::new_pure_cpu(learner_w.clone()));
+    let snap_a_lg3 = Arc::new(InferenceEngine::new_pure_cpu(snap_a_w.clone()));
+    let snap_b_lg3 = Arc::new(InferenceEngine::new_pure_cpu(snap_b_w.clone()));
+    let mut league_3 = OpponentLeague::new(4, seat_cfg);
+    league_3.add_snapshot("snap_a", Arc::clone(&snap_a_lg3));
+    league_3.add_snapshot("snap_b", Arc::clone(&snap_b_lg3));
+    let shards_3: Vec<V2RolloutDeviceShard> = (0..3)
+        .map(|i| {
+            let l = if i == 0 {
+                Arc::clone(&learner_lg3)
+            } else {
+                Arc::new(InferenceEngine::new_pure_cpu(learner_w.clone()))
+            };
+            let sa = if i == 0 {
+                Arc::clone(&snap_a_lg3)
+            } else {
+                Arc::new(InferenceEngine::new_pure_cpu(snap_a_w.clone()))
+            };
+            let sb = if i == 0 {
+                Arc::clone(&snap_b_lg3)
+            } else {
+                Arc::new(InferenceEngine::new_pure_cpu(snap_b_w.clone()))
+            };
+            V2RolloutDeviceShard {
+                learner_eng: l,
+                opp_engines: vec![Some(sa), Some(sb)],
+            }
+        })
+        .collect();
+    let (h3, s3) =
+        run_v2_self_play_compact_hanchans_sharded(&shards_3, Some(&mut league_3), &sp_cfg)
+            .expect("3-shard V2 self-play failed");
+
+    assert_eq!(s1.games_completed, 7);
+    assert_eq!(s3.games_completed, 7);
+    assert_eq!(s1.kyokus_completed, s3.kyokus_completed);
+    assert_eq!(s1.total_steps, s3.total_steps);
+    assert_eq!(s1.learner_rank_counts, s3.learner_rank_counts);
+    assert_eq!(h1.len(), h3.len());
+    for (a, b) in h1.iter().zip(h3.iter()) {
+        assert_eq!(a.game_id, b.game_id);
+        assert_eq!(a.wall_seed, b.wall_seed);
+        assert_eq!(a.non_forced_actions, b.non_forced_actions);
+        assert_eq!(a.beh_log_probs.len(), b.beh_log_probs.len());
+        for (&la, &lb) in a.beh_log_probs.iter().zip(b.beh_log_probs.iter()) {
+            assert_eq!(la.to_bits(), lb.to_bits());
+        }
+        assert_eq!(a.final_ranks, b.final_ranks);
+        for (&ua, &ub) in a.final_utilities.iter().zip(b.final_utilities.iter()) {
+            assert_eq!(ua.to_bits(), ub.to_bits());
+        }
+    }
+    assert_eq!(league_1.learner_elo().to_bits(), league_3.learner_elo().to_bits());
+    for (e1, e3) in league_1.entries().iter().zip(league_3.entries().iter()) {
+        assert_eq!(e1.games_played, e3.games_played);
+        assert_eq!(e1.win_score_ema.to_bits(), e3.win_score_ema.to_bits());
+        assert_eq!(e1.elo.to_bits(), e3.elo.to_bits());
+    }
+
+    // 3) 3-shard distributed coordinator + connected loopback WorkerClient
+    let cache_dir = unique_arena_test_dir("sharded_dist_v2");
+    let coord = WorkerCoordinator::bind(WorkerCoordinatorConfig {
+        listen_addr: "127.0.0.1:0".to_string(),
+        auth_token: Some("sharded_v2_tok".to_string()),
+        wire_bf16: true,
+        worker_sync_every: 1,
+        master_participates: true,
+        allow_rollover_overshoot: false,
+        ..WorkerCoordinatorConfig::default()
+    })
+    .expect("bind coordinator");
+    let ws_url = format!("ws://{}", coord.local_addr());
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_cl = Arc::clone(&stop_flag);
+    let w_cache = cache_dir.join("w0");
+    let w_handle = thread::spawn(move || {
+        let _ = run_worker(WorkerClientConfig {
+            connect_url: ws_url,
+            auth_token: Some("sharded_v2_tok".to_string()),
+            worker_name: "sharded-v2-worker".to_string(),
+            use_cuda: false,
+            cuda_device: 0,
+            use_bf16: false,
+            num_envs: 2,
+            cache_dir: w_cache,
+            max_sessions: Some(1),
+            stop_flag: stop_cl,
+        });
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while coord.connected_workers() < 1 && std::time::Instant::now() < deadline {
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(coord.connected_workers(), 1);
+
+    let (hd, sd) = run_v2_self_play_compact_hanchans_distributed_sharded(
+        &shards_3,
+        Some(&mut league_3),
+        &V2SelfPlayConfig {
+            base_seed: 20261299,
+            ..sp_cfg
+        },
+        1,
+        1,
+        Some(&coord),
+    )
+    .expect("3-shard distributed V2 self-play failed");
+    coord.clear_v2_rollout_pool_and_set_idle();
+    stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = w_handle.join();
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    assert_eq!(sd.games_completed, 7);
+    assert_eq!(hd.len(), 7);
+}
+
+#[test]
+fn test_v2_sharded_duplicate_eval_exact_parity_with_single_shard() {
+    let cand_v2_w = make_tiny_ftt_v2_engine(8201)
+        .export_weights()
+        .strip_oracle_critic();
+    let base_v1_w = make_tiny_v2_engine(8202).export_weights();
+    let base_v2_w = make_tiny_ftt_v2_engine(8203)
+        .export_weights()
+        .strip_oracle_critic();
+    let dup_cfg = DuplicateConfig {
+        num_wall_sets: 5,
+        ruleset: RulesetConfig::tenhou_hanchan(),
+        base_seed: 424242,
+        gating: InferenceGatingConfig::default(),
+        ..DuplicateConfig::default()
+    };
+
+    for (label, base_w) in [("v2_vs_v1", base_v1_w), ("v2_vs_v2", base_v2_w)] {
+        let c1 = BatchClient::direct(Arc::new(InferenceEngine::new_pure_cpu(cand_v2_w.clone())));
+        let b1 = BatchClient::direct(Arc::new(InferenceEngine::new_pure_cpu(base_w.clone())));
+        let rep1 = evaluate_duplicate_4seat_sharded(&[(&c1, &b1)], &dup_cfg);
+
+        let pairs: Vec<(BatchClient, BatchClient)> = (0..3)
+            .map(|_| {
+                (
+                    BatchClient::direct(Arc::new(InferenceEngine::new_pure_cpu(cand_v2_w.clone()))),
+                    BatchClient::direct(Arc::new(InferenceEngine::new_pure_cpu(base_w.clone()))),
+                )
+            })
+            .collect();
+        let shard_refs: Vec<(&BatchClient, &BatchClient)> =
+            pairs.iter().map(|(c, b)| (c, b)).collect();
+        let rep3 = evaluate_duplicate_4seat_sharded(&shard_refs, &dup_cfg);
+
+        assert_eq!(rep1.total_games, 20, "{label}");
+        assert_eq!(rep3.total_games, 20, "{label}");
+        assert_eq!(
+            rep1.mean_utility.to_bits(),
+            rep3.mean_utility.to_bits(),
+            "{label} mean_utility mismatch"
+        );
+        assert_eq!(
+            rep1.aivat_utility.to_bits(),
+            rep3.aivat_utility.to_bits(),
+            "{label} aivat_utility mismatch"
+        );
+        assert_eq!(
+            rep1.aivat_tenhou_7dan_pt_ev.to_bits(),
+            rep3.aivat_tenhou_7dan_pt_ev.to_bits(),
+            "{label} aivat_tenhou_7dan_pt_ev mismatch"
+        );
+        assert_eq!(
+            rep1.challenger_stats, rep3.challenger_stats,
+            "{label} challenger_stats mismatch"
+        );
+    }
+}

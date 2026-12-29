@@ -721,114 +721,201 @@ pub fn aggregate_v2_compact_hanchans_stats(
     }
 }
 
-pub(crate) fn collect_local_v2_compact_hanchans_updating_league(
-    learner_eng: &Arc<InferenceEngine>,
-    mut league: Option<&mut OpponentLeague>,
+/// One local device shard (`GPU g` or CPU test shard) owning its dedicated `learner_eng`
+/// and per-entry `OpponentLeague` snapshot replicas resident on the same device.
+#[derive(Clone)]
+pub struct V2RolloutDeviceShard {
+    pub learner_eng: Arc<InferenceEngine>,
+    /// Aligned with `league.entries()`: `Some(eng)` for active entries replicated on this device.
+    pub opp_engines: Vec<Option<Arc<InferenceEngine>>>,
+}
+
+fn run_single_v2_shard_loop(
+    shard: &V2RolloutDeviceShard,
     cfg: &V2SelfPlayConfig,
-) -> Result<Vec<Arc<V2CompactHanchanReplay>>> {
-    let total_games = cfg.num_games;
-    if total_games == 0 {
-        return Ok(Vec::new());
-    }
-
-    let league_spec = league
-        .as_ref()
-        .map(|lg| lg.build_sampling_spec(|_| String::new()));
-    let opp_engines: Vec<Arc<InferenceEngine>> = league
-        .as_ref()
-        .map(|lg| {
-            lg.entries()
-                .iter()
-                .map(|e| Arc::clone(e.client.engine()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let opp_is_v2: Vec<bool> = opp_engines
-        .iter()
-        .map(|e| e.generation() == ModelGeneration::V2)
-        .collect();
-
+    league_spec: Option<&crate::league::LeagueSamplingSpec>,
+    max_slots: usize,
+    claim_next_game: impl Fn() -> Option<u32>,
+) -> Result<Vec<CompactV2SelfPlayGame>> {
     let num_players = cfg.ruleset_mix.num_players();
     let default_learners = if num_players == 3 {
         [true, true, true, false]
     } else {
         [true; 4]
     };
-    let max_slots = total_games.min(
-        cfg.max_concurrent_tables
-            .clamp(1, MAX_CONCURRENT_V2_SELF_PLAY_TABLES),
-    );
     let mut ring_pool = V2MultiEngineRingPool::new();
     let mut slots: Vec<Option<ActiveV2RolloutSlot>> = (0..max_slots).map(|_| None).collect();
-    let mut next_game_idx = 0usize;
     let mut active_count = 0usize;
-    let mut compact_games: Vec<CompactV2SelfPlayGame> = Vec::with_capacity(total_games);
+    let mut exhausted = false;
+    let mut compact_games: Vec<CompactV2SelfPlayGame> = Vec::new();
 
-    loop {
-        let mut pending_spawns: Vec<(usize, u32, DeterministicV2TableSetup)> = Vec::new();
-        for (slot_idx, s_opt) in slots.iter().enumerate() {
-            if s_opt.is_none() && next_game_idx < total_games {
-                let g_idx = next_game_idx as u32;
-                next_game_idx += 1;
-                let setup =
-                    setup_v2_table_deterministic(g_idx as usize, cfg, |rng| match league_spec
-                        .as_ref()
-                    {
-                        Some(spec) => spec.sample_table_opponents_for_players(num_players, rng),
-                        None => ([None; 4], default_learners),
-                    });
-                pending_spawns.push((slot_idx, g_idx, setup));
-            }
-        }
-        if !pending_spawns.is_empty() {
-            let mut add_counts: HashMap<usize, (Arc<InferenceEngine>, usize)> = HashMap::new();
-            for (_, _, setup) in &pending_spawns {
-                let p_cnt = setup.game.rules.active_players();
-                for s in 0..p_cnt {
-                    let eng = if setup.is_learner[s] {
-                        Arc::clone(learner_eng)
-                    } else {
-                        setup.opp_indices[s]
-                            .and_then(|idx| opp_engines.get(idx).cloned())
-                            .unwrap_or_else(|| Arc::clone(learner_eng))
-                    };
-                    if eng.generation() == ModelGeneration::V2 {
-                        let key = Arc::as_ptr(&eng) as usize;
-                        add_counts.entry(key).or_insert((eng, 0)).1 += 1;
+    let res = (|| -> Result<Vec<CompactV2SelfPlayGame>> {
+        loop {
+            let mut pending_spawns: Vec<(usize, u32, DeterministicV2TableSetup)> = Vec::new();
+            if !exhausted {
+                for (slot_idx, s_opt) in slots.iter().enumerate() {
+                    if s_opt.is_none() {
+                        let Some(g_idx) = claim_next_game() else {
+                            exhausted = true;
+                            break;
+                        };
+                        let setup = setup_v2_table_deterministic(g_idx as usize, cfg, |rng| {
+                            match league_spec {
+                                Some(spec) => {
+                                    spec.sample_table_opponents_for_players(num_players, rng)
+                                }
+                                None => ([None; 4], default_learners),
+                            }
+                        });
+                        pending_spawns.push((slot_idx, g_idx, setup));
                     }
                 }
             }
-            let mut sorted_keys: Vec<usize> = add_counts.keys().copied().collect();
-            sorted_keys.sort_unstable();
-            for key in sorted_keys {
-                let (eng, add_n) = &add_counts[&key];
-                ring_pool.reserve_additional_slots(eng, *add_n);
+            if !pending_spawns.is_empty() {
+                let mut add_counts: HashMap<usize, (Arc<InferenceEngine>, usize)> = HashMap::new();
+                for (_, _, setup) in &pending_spawns {
+                    let p_cnt = setup.game.rules.active_players();
+                    for s in 0..p_cnt {
+                        let eng = if setup.is_learner[s] {
+                            Arc::clone(&shard.learner_eng)
+                        } else {
+                            setup.opp_indices[s]
+                                .and_then(|idx| {
+                                    shard.opp_engines.get(idx).and_then(|o| o.as_ref()).cloned()
+                                })
+                                .unwrap_or_else(|| Arc::clone(&shard.learner_eng))
+                        };
+                        if eng.generation() == ModelGeneration::V2 {
+                            let key = Arc::as_ptr(&eng) as usize;
+                            add_counts.entry(key).or_insert((eng, 0)).1 += 1;
+                        }
+                    }
+                }
+                let mut sorted_keys: Vec<usize> = add_counts.keys().copied().collect();
+                sorted_keys.sort_unstable();
+                for key in sorted_keys {
+                    let (eng, add_n) = &add_counts[&key];
+                    ring_pool.reserve_additional_slots(eng, *add_n);
+                }
+                for (slot_idx, g_idx, setup) in pending_spawns {
+                    slots[slot_idx] = Some(ActiveV2RolloutSlot::from_setup(
+                        0,
+                        0,
+                        0,
+                        0,
+                        g_idx,
+                        cfg,
+                        setup,
+                        &shard.learner_eng,
+                        |idx| shard.opp_engines.get(idx).and_then(|o| o.as_ref()).cloned(),
+                        &mut ring_pool,
+                    ));
+                    active_count += 1;
+                }
             }
-            for (slot_idx, g_idx, setup) in pending_spawns {
-                slots[slot_idx] = Some(ActiveV2RolloutSlot::from_setup(
-                    0,
-                    0,
-                    0,
-                    0,
-                    g_idx,
-                    cfg,
-                    setup,
-                    learner_eng,
-                    |idx| opp_engines.get(idx).cloned(),
-                    &mut ring_pool,
-                ));
-                active_count += 1;
+            if active_count == 0 {
+                break;
+            }
+            let done = step_active_v2_rollout_slots(&mut slots)?;
+            for d in done {
+                active_count -= 1;
+                compact_games.push(d.release_rings_and_into_compact(&mut ring_pool));
             }
         }
-        if active_count == 0 {
-            break;
-        }
-        let done = step_active_v2_rollout_slots(&mut slots)?;
-        for d in done {
-            active_count -= 1;
-            compact_games.push(d.release_rings_and_into_compact(&mut ring_pool));
-        }
+        Ok(compact_games)
+    })();
+
+    // Always release all RingHistory KV slots on this shard before returning.
+    for sl in slots.into_iter().flatten() {
+        let _ = sl.release_rings_and_into_compact(&mut ring_pool);
     }
+    ring_pool.clear_all();
+    shard.learner_eng.v2_pool_clear();
+    for eng in shard.opp_engines.iter().flatten() {
+        eng.v2_pool_clear();
+    }
+    res
+}
+
+/// Run `cfg.num_games` `Janri v2` self-play games sharded across one or more isolated
+/// [`V2RolloutDeviceShard`] instances (each owning its dedicated `learner_eng` and replicated
+/// opponent snapshots), sorting completed games by `game_idx` for exact `0.0`-diff determinism.
+pub fn run_v2_self_play_compact_hanchans_sharded(
+    shards: &[V2RolloutDeviceShard],
+    mut league: Option<&mut OpponentLeague>,
+    cfg: &V2SelfPlayConfig,
+) -> Result<(Vec<Arc<V2CompactHanchanReplay>>, SelfPlayStats)> {
+    if shards.is_empty() {
+        bail!("run_v2_self_play_compact_hanchans_sharded requires >= 1 device shard");
+    }
+    let total_games = cfg.num_games;
+    if total_games == 0 {
+        let empty: Vec<Arc<V2CompactHanchanReplay>> = Vec::new();
+        let stats = aggregate_v2_compact_hanchans_stats(&empty);
+        return Ok((empty, stats));
+    }
+
+    let league_spec = league
+        .as_ref()
+        .map(|lg| lg.build_sampling_spec(|_| String::new()));
+    let opp_is_v2: Vec<bool> = league
+        .as_ref()
+        .map(|lg| {
+            lg.entries()
+                .iter()
+                .map(|e| e.client.engine().generation() == ModelGeneration::V2)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let num_players = cfg.ruleset_mix.num_players();
+    let per_shard_cap = cfg
+        .max_concurrent_tables
+        .clamp(1, MAX_CONCURRENT_V2_SELF_PLAY_TABLES);
+    let max_slots = total_games
+        .div_ceil(shards.len())
+        .max(1)
+        .min(per_shard_cap);
+
+    let mut compact_games = if shards.len() == 1 {
+        let local_idx = std::cell::Cell::new(0usize);
+        run_single_v2_shard_loop(&shards[0], cfg, league_spec.as_ref(), max_slots, || {
+            let idx = local_idx.get();
+            if idx < total_games {
+                local_idx.set(idx + 1);
+                Some(idx as u32)
+            } else {
+                None
+            }
+        })?
+    } else {
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let shard_results: Vec<Result<Vec<CompactV2SelfPlayGame>>> = std::thread::scope(|sc| {
+            let mut handles = Vec::with_capacity(shards.len());
+            for shard in shards {
+                let spec_ref = league_spec.as_ref();
+                let next_ref = &next_idx;
+                handles.push(sc.spawn(move || {
+                    run_single_v2_shard_loop(shard, cfg, spec_ref, max_slots, || {
+                        let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        (idx < total_games).then_some(idx as u32)
+                    })
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| bail!("V2 rollout shard thread panicked"))
+                })
+                .collect()
+        });
+        let mut all = Vec::with_capacity(total_games);
+        for res in shard_results {
+            all.extend(res?);
+        }
+        all
+    };
 
     compact_games.sort_by_key(|p| p.game_idx);
     let hanchans: Vec<Arc<V2CompactHanchanReplay>> = compact_games
@@ -854,6 +941,30 @@ pub(crate) fn collect_local_v2_compact_hanchans_updating_league(
         }
     }
 
+    let stats = aggregate_v2_compact_hanchans_stats(&hanchans);
+    Ok((hanchans, stats))
+}
+
+pub(crate) fn collect_local_v2_compact_hanchans_updating_league(
+    learner_eng: &Arc<InferenceEngine>,
+    league: Option<&mut OpponentLeague>,
+    cfg: &V2SelfPlayConfig,
+) -> Result<Vec<Arc<V2CompactHanchanReplay>>> {
+    let opp_engines: Vec<Option<Arc<InferenceEngine>>> = league
+        .as_ref()
+        .map(|lg| {
+            lg.entries()
+                .iter()
+                .map(|e| Some(Arc::clone(e.client.engine())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let shard = V2RolloutDeviceShard {
+        learner_eng: Arc::clone(learner_eng),
+        opp_engines,
+    };
+    let (hanchans, _) =
+        run_v2_self_play_compact_hanchans_sharded(std::slice::from_ref(&shard), league, cfg)?;
     Ok(hanchans)
 }
 

@@ -34,9 +34,10 @@ use crate::telemetry::{TelemetryLogger, TelemetryRecord, resolve_telemetry_dir};
 use crate::trim_process_heap;
 use anyhow::{Result, bail};
 use janri_arena::{
-    BatchClient, DuplicateConfig, OpponentLeague, V2CompactHanchanReplay, V2SelfPlayConfig,
-    WorkerCoordinator, WorkerCoordinatorConfig, evaluate_duplicate_4seat_distributed,
-    run_v2_self_play_compact_hanchans_distributed,
+    BatchClient, DuplicateConfig, OpponentLeague, V2CompactHanchanReplay, V2RolloutDeviceShard,
+    V2SelfPlayConfig, WorkerCoordinator, WorkerCoordinatorConfig,
+    evaluate_duplicate_4seat_distributed_sharded,
+    run_v2_self_play_compact_hanchans_distributed_sharded,
 };
 use janri_core::RulesetConfig;
 use janri_nn::{
@@ -45,7 +46,7 @@ use janri_nn::{
 };
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -137,11 +138,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         JanriWeights::init(mc, cfg.seed)
     };
 
-    let gpu_ids: Vec<usize> = if !cfg.use_cuda {
-        vec![0]
-    } else if cfg.cuda_devices.is_empty() {
-        vec![cfg.cuda_device]
-    } else {
+    let gpu_ids: Vec<usize> = if !cfg.cuda_devices.is_empty() {
         let mut v = Vec::new();
         for &d in &cfg.cuda_devices {
             if !v.contains(&d) {
@@ -149,10 +146,14 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             }
         }
         if v.is_empty() {
-            vec![cfg.cuda_device]
+            vec![if cfg.use_cuda { cfg.cuda_device } else { 0 }]
         } else {
             v
         }
+    } else if !cfg.use_cuda {
+        vec![0]
+    } else {
+        vec![cfg.cuda_device]
     };
     let primary_gpu = gpu_ids[0];
 
@@ -187,13 +188,23 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         all_train_engines.push(rep);
     }
 
-    // `rollout_eng` loads strictly `Q_oracle`-stripped weights (`Section 4.1.3`: saves ~22M Critic params on rollout/workers while keeping `TableValueHead`)!
-    let rollout_eng = Arc::new(InferenceEngine::from_weights_on_device(
-        init_weights.strip_oracle_critic(),
-        cfg.use_cuda,
-        primary_gpu,
-        cfg.use_bf16,
-    )?);
+    // `rollout_engines` load strictly `Q_oracle`-stripped weights across every local GPU shard
+    // (`Section 4.1.3`: saves ~22M Critic params on rollout/workers while keeping `TableValueHead`)!
+    let stripped_init = init_weights.strip_oracle_critic();
+    let mut rollout_engines: Vec<Arc<InferenceEngine>> = Vec::with_capacity(gpu_ids.len());
+    for &dev_id in &gpu_ids {
+        rollout_engines.push(Arc::new(InferenceEngine::from_weights_on_device(
+            stripped_init.clone(),
+            cfg.use_cuda,
+            dev_id,
+            cfg.use_bf16,
+        )?));
+    }
+    drop(stripped_init);
+    let mut secondary_league_caches: Vec<HashMap<String, Arc<InferenceEngine>>> =
+        (0..gpu_ids.len().saturating_sub(1))
+            .map(|_| HashMap::new())
+            .collect();
 
     let eval_anchor_weights = if let Some(ref ep) = cfg.eval_anchor_path {
         let mut aw = JanriWeights::load_safetensors(ep)?.strip_oracle_critic();
@@ -216,13 +227,22 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         init_weights.strip_oracle_critic()
     };
     let eval_on_gpu = cfg.use_cuda && cfg.eval_interval > 0;
-    let eval_anchor_eng = Arc::new(InferenceEngine::from_weights_on_device(
-        eval_anchor_weights,
-        eval_on_gpu,
-        primary_gpu,
-        cfg.use_bf16 && eval_on_gpu,
-    )?);
-    let eval_anchor_client = BatchClient::direct(Arc::clone(&eval_anchor_eng));
+    let eval_device_ids: &[usize] = if eval_on_gpu || (!cfg.use_cuda && gpu_ids.len() > 1) {
+        &gpu_ids
+    } else {
+        &gpu_ids[..1]
+    };
+    let mut eval_anchor_clients: Vec<BatchClient> = Vec::with_capacity(eval_device_ids.len());
+    for &dev_id in eval_device_ids {
+        let eng = Arc::new(InferenceEngine::from_weights_on_device(
+            eval_anchor_weights.clone(),
+            eval_on_gpu,
+            dev_id,
+            cfg.use_bf16 && eval_on_gpu,
+        )?);
+        eval_anchor_clients.push(BatchClient::direct(eng));
+    }
+    drop(eval_anchor_weights);
     drop(init_weights);
 
     // Distributed WebSocket Coordinator with STRICT zero-lag (`allow_rollover_overshoot = false`, `Section 4.1.3`)!
@@ -460,7 +480,10 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             // =========================================================================
             // Step 0: Pure 4v0 in Stage B; 80/20 V2 League Mix in Stage C (auto-seeded!)
             // =========================================================================
-            let active_league_opt = if use_league && !is_critic_warmup {
+            let use_active_league = use_league && !is_critic_warmup;
+            let mut rollout_shards: Vec<V2RolloutDeviceShard> =
+                Vec::with_capacity(rollout_engines.len());
+            if use_active_league {
                 if league.entries().is_empty() {
                     let seed_w = trainer.export_ema_weights().strip_oracle_critic();
                     let seed_eng = Arc::new(InferenceEngine::from_weights_on_device(
@@ -472,12 +495,62 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                     league.add_snapshot("v2_stage_b_seed".to_string(), seed_eng);
                 }
                 league.refresh_epoch_cohort(&mut rng);
+                let probs = league.sampling_probabilities();
+                let entries = league.entries();
+                rollout_shards.push(V2RolloutDeviceShard {
+                    learner_eng: Arc::clone(&rollout_engines[0]),
+                    opp_engines: entries
+                        .iter()
+                        .map(|e| Some(Arc::clone(e.client.engine())))
+                        .collect(),
+                });
+                for (sec_i, &dev_id) in gpu_ids[1..].iter().enumerate() {
+                    let cache = &mut secondary_league_caches[sec_i];
+                    cache.retain(|k, _| entries.iter().any(|e| &e.id == k));
+                    let mut opp_engines = Vec::with_capacity(entries.len());
+                    for (e_idx, entry) in entries.iter().enumerate() {
+                        if probs.get(e_idx).copied().unwrap_or(0.0) > 0.0 {
+                            let eng = if let Some(existing) = cache.get(&entry.id) {
+                                Arc::clone(existing)
+                            } else {
+                                let w = entry.client.engine().export_weights();
+                                let rep_eng = Arc::new(InferenceEngine::from_weights_on_device(
+                                    w,
+                                    cfg.use_cuda,
+                                    dev_id,
+                                    cfg.use_bf16,
+                                )?);
+                                cache.insert(entry.id.clone(), Arc::clone(&rep_eng));
+                                rep_eng
+                            };
+                            opp_engines.push(Some(eng));
+                        } else {
+                            opp_engines.push(cache.get(&entry.id).cloned());
+                        }
+                    }
+                    rollout_shards.push(V2RolloutDeviceShard {
+                        learner_eng: Arc::clone(&rollout_engines[sec_i + 1]),
+                        opp_engines,
+                    });
+                }
+            } else {
+                for cache in &mut secondary_league_caches {
+                    cache.clear();
+                }
+                for eng in &rollout_engines {
+                    rollout_shards.push(V2RolloutDeviceShard {
+                        learner_eng: Arc::clone(eng),
+                        opp_engines: Vec::new(),
+                    });
+                }
+            }
+            let active_league_opt = if use_active_league {
                 Some(&mut league)
             } else {
                 None
             };
-            let (epoch_hanchans, stats) = run_v2_self_play_compact_hanchans_distributed(
-                &rollout_eng,
+            let (epoch_hanchans, stats) = run_v2_self_play_compact_hanchans_distributed_sharded(
+                &rollout_shards,
                 active_league_opt,
                 &v2_sp_cfg,
                 epoch as u64,
@@ -487,7 +560,17 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             if let Some(ref coord) = coordinator {
                 coord.clear_v2_rollout_pool_and_set_idle();
             }
-            rollout_eng.v2_pool_clear();
+            for eng in &rollout_engines {
+                eng.v2_pool_clear();
+            }
+            for entry in league.entries() {
+                entry.client.engine().v2_pool_clear();
+            }
+            for cache in &secondary_league_caches {
+                for eng in cache.values() {
+                    eng.v2_pool_clear();
+                }
+            }
 
             sp_secs = sp_t0.elapsed().as_secs_f64();
             grad_t0 = Instant::now();
@@ -519,7 +602,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 } = evaluate_hanchans_vrpo_streaming(
                     &epoch_hanchans,
                     fresh_mat.as_ref(),
-                    &rollout_eng,
+                    &rollout_engines[0],
                     &trainer,
                     &replicas,
                     &all_train_engines,
@@ -536,7 +619,9 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 else {
                     unreachable!();
                 };
-                rollout_eng.v2_pool_clear();
+                for eng in &rollout_engines {
+                    eng.v2_pool_clear();
+                }
 
                 last_adv_std_raw = raw_adv_std;
                 last_adv_std_norm = norm_adv_std;
@@ -574,7 +659,9 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 last_macro_step1_clip_frac = clip1;
                 last_macro_steps_2_to_m_clip_frac = clip_rest;
                 actor_m = am;
-                rollout_eng.v2_pool_clear();
+                for eng in &rollout_engines {
+                    eng.v2_pool_clear();
+                }
             }
 
             if cfg.verify_epoch_state_locks {
@@ -629,7 +716,9 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
 
                 if c_pass > 0 || !is_critic_warmup {
                     let stripped_now = trainer.export_weights().strip_oracle_critic();
-                    rollout_eng.import_weights(&stripped_now)?;
+                    for eng in &rollout_engines {
+                        eng.import_weights(&stripped_now)?;
+                    }
                 }
 
                 let replay_mat = if c_pass > 0
@@ -654,7 +743,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 } = evaluate_hanchans_vrpo_streaming(
                     pass_hanchans,
                     pass_cache,
-                    &rollout_eng,
+                    &rollout_engines[0],
                     &trainer,
                     &replicas,
                     &all_train_engines,
@@ -671,7 +760,9 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 else {
                     unreachable!();
                 };
-                rollout_eng.v2_pool_clear();
+                for eng in &rollout_engines {
+                    eng.v2_pool_clear();
+                }
 
                 let pass_mode = if c_pass == 0 {
                     V2TrainMode::CriticWithPubAux
@@ -715,7 +806,9 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 critic_m.table_value_loss *= inv_cs;
                 critic_m.critic_grad_norm *= inv_cs;
             }
-            rollout_eng.v2_pool_clear();
+            for eng in &rollout_engines {
+                eng.v2_pool_clear();
+            }
 
             // Push fresh epoch Hanchans AFTER sampling replay so `c_pass == 1` only draws historical games!
             if cfg.critic_replay_games > 0 {
@@ -768,9 +861,11 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             }
         };
 
-        // Sync stripped live weights back to `rollout_eng` for next epoch and return freed pages to OS
+        // Sync stripped live weights back to all `rollout_engines` for next epoch and return freed pages to OS
         let stripped_live = trainer.export_weights().strip_oracle_critic();
-        rollout_eng.import_weights(&stripped_live)?;
+        for eng in &rollout_engines {
+            eng.import_weights(&stripped_live)?;
+        }
         trim_process_heap();
 
         let grad_secs = grad_t0.elapsed().as_secs_f64();
@@ -893,13 +988,21 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         // Periodic N-seat symmetric cross-gen / same-gen duplicate AIVAT evaluation
         if !is_critic_warmup && cfg.eval_interval > 0 && epoch.is_multiple_of(cfg.eval_interval) {
             let ema_eval_w = trainer.export_ema_weights().strip_oracle_critic();
-            let ema_eval_eng = Arc::new(InferenceEngine::from_weights_on_device(
-                ema_eval_w,
-                cfg.use_cuda,
-                primary_gpu,
-                cfg.use_bf16,
-            )?);
-            let cand_cli = BatchClient::direct(ema_eval_eng);
+            let mut cand_clients: Vec<BatchClient> = Vec::with_capacity(eval_device_ids.len());
+            for &dev_id in eval_device_ids {
+                let ema_eval_eng = Arc::new(InferenceEngine::from_weights_on_device(
+                    ema_eval_w.clone(),
+                    cfg.use_cuda,
+                    dev_id,
+                    cfg.use_bf16,
+                )?);
+                cand_clients.push(BatchClient::direct(ema_eval_eng));
+            }
+            drop(ema_eval_w);
+            let eval_shards: Vec<(&BatchClient, &BatchClient)> = cand_clients
+                .iter()
+                .zip(eval_anchor_clients.iter())
+                .collect();
             let fallback_sanma_eval = [(
                 "tenhou-sanma-hanchan".to_string(),
                 RulesetConfig::tenhou_sanma_hanchan(),
@@ -931,9 +1034,8 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                     gating: InferenceGatingConfig::default(),
                     ..DuplicateConfig::default()
                 };
-                let rep = evaluate_duplicate_4seat_distributed(
-                    &cand_cli,
-                    &eval_anchor_client,
+                let rep = evaluate_duplicate_4seat_distributed_sharded(
+                    &eval_shards,
                     &dup_cfg,
                     coordinator.as_ref(),
                 );
@@ -962,8 +1064,13 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             if let Some(ref coord) = coordinator {
                 coord.clear_v2_rollout_pool_and_set_idle();
             }
-            drop(cand_cli);
-            rollout_eng.v2_pool_clear();
+            drop(cand_clients);
+            for ac in &eval_anchor_clients {
+                ac.engine().v2_pool_clear();
+            }
+            for eng in &rollout_engines {
+                eng.v2_pool_clear();
+            }
         }
 
         // Atomic checkpoint save (`latest_ema.safetensors`, `latest_deploy_bf16.safetensors`, + full `resume/`)
@@ -993,8 +1100,8 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                 "v2-ftt-whole-table-vrpo",
                 &trainer,
                 Some(&ema_w),
-                &eval_anchor_eng,
-                Some(&eval_anchor_eng),
+                eval_anchor_clients[0].engine(),
+                Some(eval_anchor_clients[0].engine()),
                 &league,
                 epoch,
                 total_games,
@@ -1014,7 +1121,9 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     if let Some(ref coord) = coordinator {
         coord.clear_v2_rollout_pool_and_set_idle();
     }
-    rollout_eng.v2_pool_clear();
+    for eng in &rollout_engines {
+        eng.v2_pool_clear();
+    }
 
     let final_ema = trainer.export_ema_weights();
     let effective_output_dtype = if !cfg.strip_oracle_critic_on_output

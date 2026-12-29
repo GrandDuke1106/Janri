@@ -71,12 +71,14 @@ flowchart LR
 
 ## 3. 命令行部署示例
 
-### 3.1 同机双卡 + 远端工作站混合并网 (`train-v2-vrpo`)
+### 3.1 同机多卡（单进程原生分片）+ 远端工作站并网 (`train-v2-vrpo`)
+
+传入 `--cuda-devices 0,1` 后，单进程会自动将 `Step 0` 自对弈、PFSP 活跃对手分群、定期复式评测与 `Step 1 / Step 2` 序列估值及反传全链路分片到所有本地显卡（无需额外启动同机回环 `janri worker`）；`janri worker` 仅用于接入其他机器的远端 GPU：
 
 ```bash
 export JANRI_WORKER_TOKEN="replace_with_your_secret_token"
 
-# 1. 主节点：运行 train-v2-vrpo 并监听 10100 协调端口（支持 --cuda-devices 0,1 双卡梯度累加或 --cuda-device 0 单卡）
+# 1. 主节点（同机双卡示例）：单进程吃满 GPU 0/1，并可选监听 10100 端口接入远端机器
 ./target/release/janri train-v2-vrpo \
   --init-weights checkpoints/v2_sl/v2_sl_best.safetensors \
   --resume \
@@ -86,17 +88,7 @@ export JANRI_WORKER_TOKEN="replace_with_your_secret_token"
   --cuda --cuda-devices 0,1 --microbatch-kyokus 16 --bf16 \
   --output models/janri_v2_ftt.safetensors
 
-# 2. 主节点同机 GPU 1（32GB 显卡示例）：连接本地回环地址参与采样
-./target/release/janri worker \
-  --connect ws://127.0.0.1:10100 \
-  --worker-token "${JANRI_WORKER_TOKEN}" \
-  --name node0-gpu1 \
-  --num-envs 80 \
-  --threads 12 \
-  --cache-dir .janri_worker_cache_gpu1 \
-  --cuda --cuda-device 1 --bf16
-
-# 3. 远端工作站 GPU（24GB RTX 3090 Ti 示例）：通过加密 wss:// 或 SSH 端口转发随时热接入
+# 2. 远端工作站 GPU（24GB RTX 3090 Ti 示例）：通过加密 wss:// 或 SSH 端口转发随时热接入
 ./target/release/janri worker \
   --connect wss://worker.example.com \
   --worker-token "${JANRI_WORKER_TOKEN}" \
@@ -107,9 +99,9 @@ export JANRI_WORKER_TOKEN="replace_with_your_secret_token"
   --cuda --cuda-device 0 --bf16
 ```
 
-### 3.2 分布式加速跨代复式评测与模型汤 (`eval-duplicate` & `soup`)
+### 3.2 多卡 / 分布式加速跨代复式评测与模型汤 (`eval-duplicate` & `soup`)
 
-同一组在线 `janri worker` 节点无需重启，可直接承接主节点发起的跨代或同代 4 座对称复式评测任务：
+`eval-duplicate` 与 `soup` 均已支持 `--cuda-devices 0,1` 单机多卡分片评测；若同时开启 `--worker-listen`，同一组在线 `janri worker` 节点无需重启也可协同分担牌山簇：
 
 ```bash
 ./target/release/janri eval-duplicate \
@@ -120,7 +112,7 @@ export JANRI_WORKER_TOKEN="replace_with_your_secret_token"
   --base-seed 20261211 \
   --worker-listen 0.0.0.0:10100 \
   --worker-token "${JANRI_WORKER_TOKEN}" \
-  --cuda --bf16 \
+  --cuda --cuda-devices 0,1 --bf16 \
   --output eval_v2_vs_v1_tenhou.json \
   --markdown-out eval_v2_vs_v1_tenhou.md
 ```

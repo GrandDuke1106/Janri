@@ -2217,6 +2217,182 @@ pub fn evaluate_duplicate_4seat(
     aggregate_duplicate_outcomes(n, &raw_outcomes, cfg)
 }
 
+/// Evaluate `candidate` against 3 `baseline` copies across `cfg.num_wall_sets` 4-seat symmetric
+/// duplicate wall sets (`4 * cfg.num_wall_sets` total Hanchan games) sharded across one or more
+/// independent `(cand_client, base_client)` device pairs.
+pub fn evaluate_duplicate_4seat_sharded(
+    shards: &[(&BatchClient, &BatchClient)],
+    cfg: &DuplicateConfig,
+) -> DuplicateReport {
+    assert!(
+        !shards.is_empty(),
+        "evaluate_duplicate_4seat_sharded requires >= 1 shard"
+    );
+    let n = cfg.num_wall_sets;
+    if shards.len() == 1 || n == 0 {
+        return evaluate_duplicate_4seat(shards[0].0, shards[0].1, cfg);
+    }
+
+    let p_cnt = cfg.ruleset.active_players();
+    let total_games = p_cnt * n;
+    let is_any_v2 = shards.iter().any(|(c, b)| {
+        c.engine().generation() == ModelGeneration::V2
+            || b.engine().generation() == ModelGeneration::V2
+    });
+    let use_search = cfg
+        .challenger_search
+        .as_ref()
+        .is_some_and(|s| s.sampler.num_worlds > 0);
+
+    let raw_outcomes: Vec<SingleDuplicateGameResult> = if is_any_v2 {
+        let next_flat = std::sync::atomic::AtomicUsize::new(0);
+        let progress = SharedV2DupProgress::new(total_games);
+        let est_per_shard = total_games.div_ceil(shards.len()).max(1);
+        let mut pairs: Vec<(usize, SingleDuplicateGameResult)> = std::thread::scope(|sc| {
+            let mut handles = Vec::with_capacity(shards.len());
+            for &(cand_cli, base_cli) in shards {
+                let next_ref = &next_flat;
+                let prog_ref = &progress;
+                handles.push(sc.spawn(move || {
+                    play_duplicate_v2_or_crossgen_with_claim(
+                        est_per_shard,
+                        || {
+                            let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            (idx < total_games).then_some(idx)
+                        },
+                        cand_cli.engine(),
+                        base_cli.engine(),
+                        cfg,
+                        Some(prog_ref),
+                    )
+                }));
+            }
+            let mut all = Vec::with_capacity(total_games);
+            for h in handles {
+                all.extend(h.join().expect("V2 duplicate eval shard thread panicked"));
+            }
+            all
+        });
+        pairs.sort_unstable_by_key(|(f_idx, _)| *f_idx);
+        pairs.into_iter().map(|(_, r)| r).collect()
+    } else if use_search {
+        (0..total_games)
+            .into_par_iter()
+            .map(|flat_idx| {
+                let (cand_cli, base_cli) = shards[flat_idx % shards.len()];
+                let set_idx = flat_idx / p_cnt;
+                let cand_seat = (flat_idx % p_cnt) as u8;
+                let wall_seed = cfg
+                    .base_seed
+                    .wrapping_add((set_idx as u64).wrapping_mul(GOLDEN_GAMMA));
+                play_duplicate_game(wall_seed, cand_seat, cand_cli, base_cli, cfg)
+            })
+            .collect()
+    } else {
+        let num_shards = shards.len();
+        let base_ws = n / num_shards;
+        let rem_ws = n % num_shards;
+        let mut ranges = Vec::with_capacity(num_shards);
+        let mut cur = 0usize;
+        for s_idx in 0..num_shards {
+            let len = base_ws + usize::from(s_idx < rem_ws);
+            ranges.push((cur, cur + len));
+            cur += len;
+        }
+        std::thread::scope(|sc| {
+            let mut handles = Vec::with_capacity(num_shards);
+            for (&(cand_cli, base_cli), (ws_start, ws_end)) in shards.iter().zip(ranges) {
+                if ws_start >= ws_end {
+                    continue;
+                }
+                let sub_ws = ws_end - ws_start;
+                let sub_cfg = DuplicateConfig {
+                    num_wall_sets: sub_ws,
+                    base_seed: cfg
+                        .base_seed
+                        .wrapping_add((ws_start as u64).wrapping_mul(GOLDEN_GAMMA)),
+                    ..*cfg
+                };
+                handles.push(sc.spawn(move || {
+                    evaluate_duplicate_rolling_vectorized(
+                        p_cnt * sub_ws,
+                        cand_cli,
+                        base_cli,
+                        &sub_cfg,
+                    )
+                }));
+            }
+            let mut all = Vec::with_capacity(total_games);
+            for h in handles {
+                all.extend(h.join().expect("V1 duplicate eval shard thread panicked"));
+            }
+            all
+        })
+    };
+
+    aggregate_duplicate_outcomes(n, &raw_outcomes, cfg)
+}
+
+struct SharedV2DupProgressState {
+    last_report_t: std::time::Instant,
+    last_reported_done: usize,
+    done_n: usize,
+    live_th7d_sum: f64,
+    live_rank_sum: f64,
+}
+
+pub(crate) struct SharedV2DupProgress {
+    eval_start_t: std::time::Instant,
+    total_n: usize,
+    state: parking_lot::Mutex<SharedV2DupProgressState>,
+}
+
+impl SharedV2DupProgress {
+    pub(crate) fn new(total_n: usize) -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            eval_start_t: now,
+            total_n,
+            state: parking_lot::Mutex::new(SharedV2DupProgressState {
+                last_report_t: now,
+                last_reported_done: 0,
+                done_n: 0,
+                live_th7d_sum: 0.0,
+                live_rank_sum: 0.0,
+            }),
+        }
+    }
+
+    pub(crate) fn record_and_maybe_report(&self, th7d: f64, rank: f64) {
+        let mut st = self.state.lock();
+        st.done_n += 1;
+        st.live_th7d_sum += th7d;
+        st.live_rank_sum += rank;
+        if self.total_n >= 200
+            && st.done_n > st.last_reported_done
+            && st.last_report_t.elapsed().as_secs() >= 30
+        {
+            let done_n = st.done_n;
+            let total_n = self.total_n;
+            let elapsed_s = self.eval_start_t.elapsed().as_secs_f64().max(1e-6);
+            let gps = done_n as f64 / elapsed_s;
+            let rem_min = if gps > 1e-9 {
+                (total_n.saturating_sub(done_n) as f64 / gps) / 60.0
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[janri-v2-eval] {done_n}/{total_n} games ({:.1}%) | {gps:.2} games/s | ETA {rem_min:.1}m | Tenhou 7d (raw) = {:+.2} pt | rank = {:.4}",
+                100.0 * done_n as f64 / total_n as f64,
+                st.live_th7d_sum / done_n as f64,
+                st.live_rank_sum / done_n as f64,
+            );
+            st.last_reported_done = done_n;
+            st.last_report_t = std::time::Instant::now();
+        }
+    }
+}
+
 /// Vectorized stateful `RingHistory` + Cross-Generation (`V2 vs V2`, `V2 vs V1`, `V1 vs V2`)
 /// 4-seat symmetric duplicate evaluator over an arbitrary list of `flat_indices` (`flat_idx = 4 * wall_set_idx + cand_seat`),
 /// shared seamlessly by single-node `evaluate_duplicate_4seat` and distributed `WorkerCoordinator / run_worker`!
@@ -2228,6 +2404,29 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
     cfg: &DuplicateConfig,
 ) -> Vec<(usize, SingleDuplicateGameResult)> {
     if flat_indices.is_empty() {
+        return Vec::new();
+    }
+    let mut iter = flat_indices.iter().copied();
+    play_duplicate_v2_or_crossgen_with_claim(
+        flat_indices.len(),
+        || iter.next(),
+        cand_eng,
+        base_eng,
+        cfg,
+        None,
+    )
+}
+
+#[allow(clippy::needless_range_loop)]
+fn play_duplicate_v2_or_crossgen_with_claim(
+    est_games: usize,
+    mut claim_next_flat_idx: impl FnMut() -> Option<usize>,
+    cand_eng: &Arc<InferenceEngine>,
+    base_eng: &Arc<InferenceEngine>,
+    cfg: &DuplicateConfig,
+    shared_progress: Option<&SharedV2DupProgress>,
+) -> Vec<(usize, SingleDuplicateGameResult)> {
+    if est_games == 0 {
         return Vec::new();
     }
 
@@ -2300,7 +2499,7 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
     } else {
         (MAX_CONCURRENT_V2_SELF_PLAY_TABLES * 4) / max_v2_seats_per_eng
     };
-    let max_slots = flat_indices.len().min(table_cap.max(1));
+    let max_slots = est_games.max(1).min(table_cap.max(1));
     // Pre-reserve all user `RingPool` slots upfront so `v2_reserved_user_slots` sits strictly
     // above every concurrent duplicate table slot, allowing triggered Challenger searches to
     // clone directly on-GPU into ephemeral slots with zero PCIe KV traffic.
@@ -2326,14 +2525,13 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
     };
 
     let mut slots: Vec<Option<ActiveV2DupTable>> = (0..max_slots).map(|_| None).collect();
-    let mut cursor = 0usize;
+    let mut exhausted = false;
     let mut active_count = 0usize;
-    let mut finished_tables: Vec<ActiveV2DupTable> = Vec::with_capacity(flat_indices.len());
-    let eval_start_t = std::time::Instant::now();
-    let mut last_report_t = eval_start_t;
-    let mut last_reported_done = 0usize;
-    let mut live_th7d_sum = 0.0_f64;
-    let mut live_rank_sum = 0.0_f64;
+    let mut finished_tables: Vec<ActiveV2DupTable> = Vec::with_capacity(est_games);
+    let local_prog = shared_progress
+        .is_none()
+        .then(|| SharedV2DupProgress::new(est_games));
+    let prog = shared_progress.or(local_prog.as_ref()).unwrap();
 
     let spawn_dup_table =
         |flat_idx: usize, ring_pool: &mut V2MultiEngineRingPool| -> ActiveV2DupTable {
@@ -2416,12 +2614,17 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
         };
 
     loop {
-        for s_opt in &mut slots {
-            if s_opt.is_none() && cursor < flat_indices.len() {
-                let f_idx = flat_indices[cursor];
-                cursor += 1;
-                *s_opt = Some(spawn_dup_table(f_idx, &mut ring_pool));
-                active_count += 1;
+        if !exhausted {
+            for s_opt in &mut slots {
+                if s_opt.is_none() {
+                    if let Some(f_idx) = claim_next_flat_idx() {
+                        *s_opt = Some(spawn_dup_table(f_idx, &mut ring_pool));
+                        active_count += 1;
+                    } else {
+                        exhausted = true;
+                        break;
+                    }
+                }
             }
         }
         if active_count == 0 {
@@ -2550,44 +2753,18 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
                     compute_terminal_v_dp(&done.game.rules, done.game.scores, done.game.kyotaku);
                 let probs =
                     reconstruct_seat_rank_probs(all_v_dp[done.cand_seat as usize], is_sanma);
-                live_rank_sum +=
-                    probs[0] * 1.0 + probs[1] * 2.0 + probs[2] * 3.0 + probs[3] * 4.0;
-                live_th7d_sum += if is_sanma {
+                let rank_i = probs[0] * 1.0 + probs[1] * 2.0 + probs[2] * 3.0 + probs[3] * 4.0;
+                let th7d_i = if is_sanma {
                     90.0 * probs[0] - 90.0 * probs[2]
                 } else {
                     90.0 * probs[0] + 45.0 * probs[1] - 135.0 * probs[3]
                 };
+                prog.record_and_maybe_report(th7d_i, rank_i);
                 active_count -= 1;
                 finished_tables.push(done);
             }
         }
-        if flat_indices.len() >= 200
-            && finished_tables.len() > last_reported_done
-            && last_report_t.elapsed().as_secs() >= 30
-        {
-            let done_n = finished_tables.len();
-            let total_n = flat_indices.len();
-            let elapsed_s = eval_start_t.elapsed().as_secs_f64().max(1e-6);
-            let gps = done_n as f64 / elapsed_s;
-            let rem_min = if gps > 1e-9 {
-                (total_n.saturating_sub(done_n) as f64 / gps) / 60.0
-            } else {
-                0.0
-            };
-            eprintln!(
-                "[janri-v2-eval] {}/{} games ({:.1}%) | {:.2} games/s | ETA {:.1}m | Tenhou 7d (raw) = {:+.2} pt | rank = {:.4}",
-                done_n,
-                total_n,
-                100.0 * done_n as f64 / total_n as f64,
-                gps,
-                rem_min,
-                live_th7d_sum / done_n as f64,
-                live_rank_sum / done_n as f64,
-            );
-            last_reported_done = done_n;
-            last_report_t = std::time::Instant::now();
-        }
-        if active_count == 0 && cursor >= flat_indices.len() {
+        if active_count == 0 && exhausted {
             break;
         }
         if slots.iter().all(Option::is_none) {
@@ -2917,6 +3094,9 @@ pub(crate) fn play_duplicate_v2_or_crossgen_indices(
         }
     }
     ring_pool.release_slot(base_eng, aivat_v2_slot);
+    ring_pool.clear_all();
+    cand_eng.v2_pool_clear();
+    base_eng.v2_pool_clear();
 
     finished_tables
         .into_iter()

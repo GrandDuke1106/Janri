@@ -4,7 +4,7 @@ use crate::shard::save_safetensors_atomic;
 use anyhow::{Context, Result, bail};
 use janri_arena::{
     BatchClient, DuplicateConfig, WorkerCoordinator, WorkerCoordinatorConfig,
-    evaluate_duplicate_4seat_distributed,
+    evaluate_duplicate_4seat_distributed_sharded,
 };
 use janri_core::RulesetConfig;
 use janri_nn::{InferenceEngine, InferenceGatingConfig, JanriWeights, SafetensorsDtype};
@@ -74,6 +74,8 @@ pub struct SoupConfig {
     pub use_cuda: bool,
     #[serde(default)]
     pub cuda_device: usize,
+    #[serde(default)]
+    pub cuda_devices: Vec<usize>,
     pub use_bf16: bool,
     #[serde(default)]
     pub worker_listen: Option<String>,
@@ -120,6 +122,7 @@ impl Default for SoupConfig {
             gating: InferenceGatingConfig::default(),
             use_cuda: false,
             cuda_device: 0,
+            cuda_devices: Vec::new(),
             use_bf16: false,
             worker_listen: None,
             worker_token: None,
@@ -225,19 +228,40 @@ pub fn discover_soup_candidates(dir: &Path, pattern: &str) -> Result<Vec<PathBuf
     Ok(paths)
 }
 
+fn resolve_soup_gpu_ids(cfg: &SoupConfig) -> Vec<usize> {
+    if !cfg.cuda_devices.is_empty() {
+        let mut v = Vec::new();
+        for &d in &cfg.cuda_devices {
+            if !v.contains(&d) {
+                v.push(d);
+            }
+        }
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    vec![if cfg.use_cuda { cfg.cuda_device } else { 0 }]
+}
+
 fn evaluate_weights_multi_ruleset(
     weights: &JanriWeights,
-    anchor_client: &BatchClient,
+    anchor_clients: &[BatchClient],
+    gpu_ids: &[usize],
     cfg: &SoupConfig,
     coordinator: Option<&WorkerCoordinator>,
 ) -> Result<(f64, Vec<f64>)> {
-    let eng = Arc::new(InferenceEngine::from_weights_on_device(
-        weights.clone(),
-        cfg.use_cuda,
-        cfg.cuda_device,
-        cfg.use_bf16,
-    )?);
-    let cand_client = BatchClient::direct(eng);
+    let mut cand_clients: Vec<BatchClient> = Vec::with_capacity(gpu_ids.len());
+    for &dev_id in gpu_ids {
+        let eng = Arc::new(InferenceEngine::from_weights_on_device(
+            weights.clone(),
+            cfg.use_cuda,
+            dev_id,
+            cfg.use_bf16,
+        )?);
+        cand_clients.push(BatchClient::direct(eng));
+    }
+    let shard_refs: Vec<(&BatchClient, &BatchClient)> =
+        cand_clients.iter().zip(anchor_clients.iter()).collect();
 
     let default_4p = [RulesetConfig::tenhou_hanchan()];
     let default_3p = [RulesetConfig::tenhou_sanma_hanchan()];
@@ -270,13 +294,11 @@ fn evaluate_weights_multi_ruleset(
             anchor_gating: cfg.gating,
             ..DuplicateConfig::default()
         };
-        let rep = evaluate_duplicate_4seat_distributed(
-            &cand_client,
-            anchor_client,
-            &dup_cfg,
-            coordinator,
-        );
+        let rep = evaluate_duplicate_4seat_distributed_sharded(&shard_refs, &dup_cfg, coordinator);
         per_rs.push(rep.mean_utility);
+    }
+    for ac in anchor_clients {
+        ac.engine().v2_pool_clear();
     }
 
     let mean_u = per_rs.iter().sum::<f64>() / (per_rs.len() as f64);
@@ -322,13 +344,18 @@ pub fn run_greedy_model_soup(cfg: &SoupConfig) -> Result<SoupReport> {
         None => JanriWeights::load_safetensors(&cand_paths[0])?,
     };
     let anchor_num_players = anchor_weights.config.num_players;
-    let anchor_eng = Arc::new(InferenceEngine::from_weights_on_device(
-        anchor_weights,
-        cfg.use_cuda,
-        cfg.cuda_device,
-        cfg.use_bf16,
-    )?);
-    let anchor_client = BatchClient::direct(anchor_eng);
+    let gpu_ids = resolve_soup_gpu_ids(cfg);
+    let mut anchor_clients: Vec<BatchClient> = Vec::with_capacity(gpu_ids.len());
+    for &dev_id in &gpu_ids {
+        let anchor_eng = Arc::new(InferenceEngine::from_weights_on_device(
+            anchor_weights.clone(),
+            cfg.use_cuda,
+            dev_id,
+            cfg.use_bf16,
+        )?);
+        anchor_clients.push(BatchClient::direct(anchor_eng));
+    }
+    drop(anchor_weights);
 
     let t_start = Instant::now();
     let mut indiv_scores: Vec<(f64, Vec<f64>)> = Vec::with_capacity(cand_paths.len());
@@ -347,7 +374,7 @@ pub fn run_greedy_model_soup(cfg: &SoupConfig) -> Result<SoupReport> {
                     anchor_num_players
                 );
             }
-            evaluate_weights_multi_ruleset(&w, &anchor_client, cfg, coordinator.as_ref())?
+            evaluate_weights_multi_ruleset(&w, &anchor_clients, &gpu_ids, cfg, coordinator.as_ref())?
         };
         eprintln!(
             "[soup] candidate {}/{} ({}) | mean_utility {:+.5} | {:.1}s",
@@ -419,8 +446,13 @@ pub fn run_greedy_model_soup(cfg: &SoupConfig) -> Result<SoupReport> {
             }
         }
 
-        let (trial_utility, _) =
-            evaluate_weights_multi_ruleset(&trial_soup, &anchor_client, cfg, coordinator.as_ref())?;
+        let (trial_utility, _) = evaluate_weights_multi_ruleset(
+            &trial_soup,
+            &anchor_clients,
+            &gpu_ids,
+            cfg,
+            coordinator.as_ref(),
+        )?;
         let accepted = trial_utility > soup_utility + cfg.min_improvement;
         if accepted {
             for (acc_vec, cand_pt) in running_sum_f64.iter_mut().zip(cand_w.tensors.iter()) {

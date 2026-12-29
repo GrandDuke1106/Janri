@@ -5842,3 +5842,105 @@ fn test_v2_claim_override_vrpo_unbiasedness_and_right_censored_sl_guard() {
         &[1536, 512]
     ));
 }
+
+#[test]
+fn test_v2_vrpo_multi_device_sharded_pipeline_cpu_parity() {
+    let tmp = unique_test_dir("v2_vrpo_multi_device_parity");
+    let dir_1 = tmp.join("run_1dev");
+    let dir_2 = tmp.join("run_2dev");
+    let out_1 = tmp.join("out_1dev.safetensors");
+    let out_2 = tmp.join("out_2dev.safetensors");
+
+    let base_cfg = |save_dir: PathBuf, out_p: PathBuf, devs: Vec<usize>, epochs: usize, resume: bool| {
+        V2VrpoConfig {
+            init_weights_path: None,
+            warmup_critic_epochs: 1,
+            t_stable: 1,
+            tail_save_interval: 1,
+            epochs,
+            games_per_epoch: 2,
+            max_concurrent_tables: 2,
+            actor_macro_steps: 2,
+            critic_macro_steps: 2,
+            microbatch_kyokus: 1,
+            ppo_epochs_per_rollout: 1,
+            critic_passes: 1,
+            critic_replay_games: 0,
+            seat_assignment: janri_arena::SeatAssignmentConfig {
+                self_play_seat_prob: 0.5,
+                pfsp_power: 2.0,
+                min_learner_seats: 1,
+                examiner_floor_prob: 0.0,
+                active_cohort_size: 2,
+            },
+            league_snapshot_interval: 1,
+            model_config: ModelConfig::tiny_smoke(ModelGeneration::V2),
+            use_cuda: false,
+            cuda_device: 0,
+            cuda_devices: devs,
+            use_bf16: false,
+            allow_pure_cpu_smoke: true,
+            seed: 909,
+            eval_anchor_path: None,
+            eval_interval: 3,
+            eval_wall_sets: 1,
+            eval_rulesets: vec![(
+                "tenhou-hanchan".to_string(),
+                RulesetConfig::tenhou_hanchan(),
+            )],
+            checkpoint_interval: 1,
+            resume,
+            save_dir: Some(save_dir),
+            output_path: out_p,
+            verify_epoch_state_locks: true,
+            ..Default::default()
+        }
+    };
+
+    let rep1 = run_v2_vrpo(&base_cfg(dir_1.clone(), out_1.clone(), vec![0], 3, false))
+        .expect("1-device VRPO run failed");
+    let rep2 = run_v2_vrpo(&base_cfg(dir_2.clone(), out_2.clone(), vec![0, 1], 3, false))
+        .expect("2-device sharded VRPO run failed");
+
+    assert_eq!(rep1.total_games, rep2.total_games);
+    assert_eq!(rep1.total_kyokus, rep2.total_kyokus);
+    assert_eq!(rep1.total_optim_steps, rep2.total_optim_steps);
+    let check_close = |name: &str, a: f32, b: f32| {
+        assert!(
+            a.is_finite() && b.is_finite() && (a - b).abs() < 1e-5,
+            "{name} mismatch: 1-dev={a} vs 2-dev={b} (diff={})",
+            (a - b).abs()
+        );
+    };
+    check_close("policy_loss", rep1.final_metrics.policy_loss, rep2.final_metrics.policy_loss);
+    check_close("q_oracle_loss", rep1.final_metrics.q_oracle_loss, rep2.final_metrics.q_oracle_loss);
+    check_close("pub_value_loss", rep1.final_metrics.pub_value_loss, rep2.final_metrics.pub_value_loss);
+    check_close("table_value_loss", rep1.final_metrics.table_value_loss, rep2.final_metrics.table_value_loss);
+    check_close("aux_loss", rep1.final_metrics.aux_loss, rep2.final_metrics.aux_loss);
+    check_close("policy_entropy", rep1.final_metrics.policy_entropy, rep2.final_metrics.policy_entropy);
+    check_close("grad_norm", rep1.final_metrics.grad_norm, rep2.final_metrics.grad_norm);
+    check_close("critic_grad_norm", rep1.final_metrics.critic_grad_norm, rep2.final_metrics.critic_grad_norm);
+
+    let w1 = JanriWeights::load_safetensors(&out_1).unwrap();
+    let w2 = JanriWeights::load_safetensors(&out_2).unwrap();
+    let mut max_w_diff = 0.0f32;
+    for (t1, t2) in w1.tensors.iter().zip(w2.tensors.iter()) {
+        assert_eq!(t1.name, t2.name);
+        for (&a, &b) in t1.data.iter().zip(t2.data.iter()) {
+            max_w_diff = max_w_diff.max((a - b).abs());
+        }
+    }
+    assert!(
+        max_w_diff < 1e-5,
+        "1-dev vs 2-dev final EMA weight max diff {max_w_diff} >= 1e-5"
+    );
+
+    // Resume 2-device run through epoch 4 to verify multi-device resume + secondary league cache
+    let rep2_res = run_v2_vrpo(&base_cfg(dir_2, out_2, vec![0, 1], 4, true))
+        .expect("2-device VRPO resume to epoch 4 failed");
+    assert_eq!(rep2_res.epochs_completed, 4);
+    assert_eq!(rep2_res.total_games, 8);
+    assert!(rep2_res.final_metrics.policy_loss.is_finite());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
