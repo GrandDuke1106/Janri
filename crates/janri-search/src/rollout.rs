@@ -1124,7 +1124,7 @@ impl PosteriorSearchEngine {
                         (hero_slot(idx), alpha)
                     } else {
                         let rel = (((seat + p_u8 - observer_seat) % p_u8) as usize) - 1;
-                        (opp_slot(idx, rel), V2_DEFAULT_EVAL_ALPHA)
+                        (opp_slot(idx, rel), alpha)
                     };
                     batch_slots.push(sid);
                     batch_frames.push(V2EntityObs::encode(
@@ -1210,13 +1210,7 @@ impl PosteriorSearchEngine {
                     let rel = (((seat + p_u8 - observer_seat) % p_u8) as usize) - 1;
                     let sid = opp_slot(idx, rel);
                     batch_slots.push(sid);
-                    batch_frames.push(V2EntityObs::encode(
-                        sim,
-                        seat,
-                        cond,
-                        V2_DEFAULT_EVAL_ALPHA,
-                        awaiting_dmk,
-                    ));
+                    batch_frames.push(V2EntityObs::encode(sim, seat, cond, alpha, awaiting_dmk));
                     batch_masks.push(mask);
                     batch_conds.push(cond);
                     batch_meta.push((idx, seat));
@@ -1415,7 +1409,9 @@ impl PosteriorSearchEngine {
             0.0
         };
 
-        let prior_scale = 0.05 * (cond.rms_total(p_u8) / 3.5_f32.sqrt());
+        let prior_scale = 0.05
+            * (alpha.clamp(1e-5, 1.0) / V2_DEFAULT_EVAL_ALPHA)
+            * (cond.rms_total(p_u8) / 3.5_f32.sqrt());
         let inv_worlds = 1.0f32 / (num_worlds as f32);
         let mut candidates: Vec<V2CandidateEval> = Vec::with_capacity(num_cands);
         for (c_idx, &act) in root_actions.iter().enumerate() {

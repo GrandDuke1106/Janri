@@ -284,8 +284,8 @@ impl Default for V2SlConfig {
             elite_min_year: 2019,
             elite_min_eb_pt: 1.0,
             suit_augment: true,
-            alpha_min: 0.003,
-            alpha_max: 0.003,
+            alpha_min: 0.0010,
+            alpha_max: 0.0030,
             val_interval: 1_500,
             max_val_kyokus: 2_048,
             eval_anchor_path: None,
@@ -386,7 +386,7 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
         bail!("train_shard_paths must not be empty");
     }
 
-    let loaded_resume = if cfg.resume {
+    let mut loaded_resume = if cfg.resume {
         match cfg.save_dir.as_deref() {
             Some(dir) => try_load_step_checkpoint::<V2TrainMetrics>(dir)?,
             None => bail!("--resume requires --save-dir"),
@@ -402,7 +402,7 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
         cfg.rules
     };
 
-    let init_weights = if let Some(ref ckpt) = loaded_resume {
+    let mut init_weights = if let Some(ref ckpt) = loaded_resume {
         if ckpt.master_weights.config.generation != ModelGeneration::V2 {
             bail!("resume checkpoint is not ModelGeneration::V2");
         }
@@ -452,6 +452,12 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
     let num_gpus = gpu_list.len().max(1);
     let primary_dev = gpu_list[0];
 
+    let a_lo = cfg.alpha_min.clamp(1e-5, 1.0);
+    let a_hi = cfg.alpha_max.clamp(a_lo, 1.0);
+    // SL has no entropy regularizer; store the geometric center of the training temperature range.
+    let sl_eval_alpha = (a_lo * a_hi).sqrt();
+    init_weights.config.v2_eval_alpha = sl_eval_alpha;
+
     let master = TrainEngine::new_on_device(
         &init_weights,
         OptimGroupConfig::foundation_sl(),
@@ -460,7 +466,8 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
         cfg.use_bf16,
         cfg.allow_pure_cpu_smoke,
     )?;
-    if let Some(ref ckpt) = loaded_resume {
+    if let Some(ref mut ckpt) = loaded_resume {
+        ckpt.ema_weights.config.v2_eval_alpha = sl_eval_alpha;
         master.import_ema_weights(&ckpt.ema_weights)?;
         master.import_optimizer_state(&ckpt.optim_state)?;
     }
@@ -699,7 +706,7 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
                     mb,
                     V2TrainMode::JointSl,
                     step_denoms,
-                    0.003,
+                    0.0,
                     cfg.q_loss_coef,
                     cfg.aux_loss_coef,
                 ));
@@ -720,7 +727,7 @@ pub fn run_v2_sl(cfg: &V2SlConfig) -> Result<V2SlReport> {
                                     mb,
                                     V2TrainMode::JointSl,
                                     step_denoms,
-                                    0.003,
+                                    0.0,
                                     q_coef,
                                     a_coef,
                                 ));

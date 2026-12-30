@@ -33,6 +33,7 @@
 | `microbatch_kyokus` × `grad_accum_per_gpu` | `16 × 3`（双 32GB）/ `8 × 12`（单 24GB） | 全局帧等权分母 `(W_active, N_valid, B_tbl)` |
 | `max_steps` / `warmup_steps` | `36,000` / `1,000` | 余弦退火，`S_3` 6 倍花色置换增广，每小局随机抽 `1` 席位 |
 | `peak_lr` -> `min_lr` | `1.5e-3` -> `5.0e-5` | `Muon(match_rms_adamw, wd = 0.01)` + `AdamW(wd = 0.0)` |
+| `alpha_min` / `alpha_max` | `0.0010` / `0.0030` | 对数均匀采样；SL 权重保存几何中心 `v2_eval_alpha ≈ 0.00173` |
 | `elite_tail_fraction` / `elite_mix_prob` | `0.25` / `0.70` | 互斥双池流式刷新；尾段 `25%` 步按 `70:30` 混入 `2019+` 且 $\hat{\mu}_p \ge +1.0\text{pt}$ 子集 |
 | `ema_decay` / `tail_ema_decay` | `0.9992` / `0.9998` | 冷启动斜坡 `min(decay, (1 + 9*step)/(10 + 9*step))`，热启动直接取 `decay` |
 
@@ -44,10 +45,10 @@
 | `games_per_epoch` / `max_concurrent_tables` | `128` / `128` | 单卡 24GB 可满并发运行 1 波 128 桌 `RingPool` 自博弈 |
 | `actor_macro_steps` / `critic_macro_steps` | `4` / `16` | Step 1 Actor 切 `4` 宏步（`1` 遍）；Step 2 Critic 每遍切 `16` 宏步（`critic_passes = 2`） |
 | `microbatch_kyokus` | `16` | 双缓冲流式打包，按帧数控制单微批显存 |
-| `critic_replay_games` | `1,024` | 紧凑整半庄回放池（`JV2CRPL2`），保持 `8` 轮历史窗口 |
+| `critic_replay_games` | `1,024` | 紧凑整半庄回放池（`JV2CRPL3`），保持 `8` 轮历史窗口 |
 | `ruleset_mix` (4P) | `30 / 20 / 20 / 20 / 10` | 天凤 / OpenSkill / 雀魂(`κ=0.12`) / M-League(`κ=0.50`) / Dirichlet(`κ ~ U(0.05, 0.60)`) |
 | `actor_lr` / `critic_lr` | `1.5e-4` / `2.5e-4` | Stage C 前 `12` 轮对 `actor_lr` 做 `0.1 -> 1.0` 线性软启动；`muon_wd = 0.01`, `max_grad_norm = 1.0` |
-| `alpha_min` / `alpha_max` / `eval_alpha` | `0.003` / `0.003` / `0.003` | 全程固定输入观测旋转温度 `0.003`；尾段仅退火损失中的 `reg_alpha`（`0.003 -> 0.0012`） |
+| `alpha_min` / `alpha_max` / `v2_eval_alpha` | `0.0010` / `0.0030` / `0.0012` | 原生多温度逐帧 QRE 正则；零牌谱从零直训建议 `0.0010 .. 0.0100`。`v2_eval_alpha = min(1.2 * alpha_min, alpha_max)` 持久化于模型配置 |
 | `gamma` / `gae_lambda` / `lambda_kyoku` | `1.0` / `0.99` / `1.0` | 全半庄端到端回溯；`sim_claim_rho_max = 4.0`（回溯迹 `<= 1.0`） |
 | `trust_region` | Pearson $\chi^2 \le 0.015$ | 仅依赖公开观测 $o_t$；域内全 `684` 动作 DR 梯度，域外平滑拉回 $\pi_{\text{old}}$ |
 | `pfsp_ratio` / `max_league_snapshots` | `0.20`（CLI 默认 `0.0`） / `8` | 难度权重 `(1 - win_score_ema)^2`，活跃分群 `active_league_cohort = 2` |
@@ -74,4 +75,4 @@
 | `max_skip_top1_prob` / `min_entropy_nats` / `top2_prob_gap_max` | `0.85` / `0.85` / `0.22` | 除 `MinogashiCheck` 外，$\pi(a_{(1)}) \ge 0.85$ 快跳；高熵、胶着或 All-Last `8000` 点内触发 |
 | `num_worlds` / `gibbs_sweeps` | `32 ~ 48` / `2` | 136/108 牌守恒世界数与成对交换 Gibbs 轮数 |
 | `search_depth` / `top_k_candidates` | `2` 巡 / `4`（+ 和/`Pass`/立直） | `v1` 无状态推演或 `v2` `RingHistory::probe` 分支推演 |
-| `prior_utility_blend` | `0.15` | 根节点先验优势混合系数（`v2` 按 `0.05 * rms_total / sqrt(3.5)` 缩放） |
+| `prior_utility_blend` | `0.15` | 根节点先验优势混合系数（`v2` 按 `0.05 * (alpha / 0.003) * rms_total / sqrt(3.5)` 缩放） |

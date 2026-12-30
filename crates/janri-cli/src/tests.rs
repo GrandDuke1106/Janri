@@ -3286,3 +3286,193 @@ fn test_v2_multi_ruleset_probs_and_per_ruleset_eval_wall_sets() {
         _ => panic!("expected TrainV2Vrpo"),
     }
 }
+
+#[test]
+fn test_live_mjai_session_stamps_persisted_v2_eval_alpha_on_all_frames() {
+    let mut w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 9301)
+        .strip_oracle_critic();
+    w.config.v2_eval_alpha = 0.0012;
+    let eng_low = InferenceEngine::new_pure_cpu(w.clone());
+
+    let mut w_hi = w.clone();
+    w_hi.config.v2_eval_alpha = 0.0030;
+    let eng_hi = InferenceEngine::new_pure_cpu(w_hi);
+
+    let rules = RulesetConfig::tenhou_hanchan();
+    let cond = janri_core::V2RewardCond::from_rules(&rules);
+    let setup_lines = [
+        r#"{"type":"start_game","id":0,"names":["Hero","B","C","D"]}"#,
+        r#"{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"dora_marker":"1z","scores":[25000,25000,25000,25000],"tehais":[["1m","2m","3m","4p","5p","6p","2s","3s","4s","6s","7s","5z","5z"],["?","?","?","?","?","?","?","?","?","?","?","?","?"],["?","?","?","?","?","?","?","?","?","?","?","?","?"],["?","?","?","?","?","?","?","?","?","?","?","?","?"]]}"#,
+        r#"{"type":"tsumo","actor":0,"pai":"8s"}"#,
+    ];
+
+    // 1. Passive `!actionable` flush + actionable decision must both stamp `0.0012` into `v2_ring`.
+    let mut sess_low = LiveMjaiSession::new(
+        0,
+        rules,
+        rules.rank_weights,
+        InferenceGatingConfig::default(),
+        None,
+    );
+    let mut sess_probe = LiveMjaiSession::new(
+        0,
+        rules,
+        rules.rank_weights,
+        InferenceGatingConfig::default(),
+        None,
+    );
+    for line in setup_lines {
+        let ev: MjaiEvent = serde_json::from_str(line).unwrap();
+        sess_low.ingest_event(&ev).unwrap();
+        sess_probe.ingest_event(&ev).unwrap();
+    }
+    let buffered_before = sess_low.debug_v2_pending_frames();
+    assert!(!buffered_before.is_empty());
+    let custom_mask = sess_probe.kyoku.as_ref().unwrap().legal_v2_actions(0);
+
+    // Uncached `evaluate_v2_custom_mask` probe must stamp `eval_alpha = 0.0012`.
+    let probe_low = sess_probe
+        .evaluate_v2_custom_mask(&eng_low, custom_mask)
+        .expect("probe should succeed");
+    let probe_hi = sess_probe
+        .evaluate_v2_custom_mask(&eng_hi, custom_mask)
+        .expect("probe hi should succeed");
+
+    // Reference ring built directly at `0.0012` must match `probe_low` identically.
+    let mut ref_obs = buffered_before.last().unwrap().0;
+    ref_obs.set_alpha(0.0012);
+    let mut ref_ring = eng_low.v2_new_ring();
+    for (o, m) in buffered_before
+        .iter()
+        .take(buffered_before.len().saturating_sub(1))
+    {
+        let mut stamped = *o;
+        stamped.set_alpha(0.0012);
+        let _ = eng_low.v2_forward_with_ring(&mut ref_ring, &stamped, None, *m, cond, true);
+    }
+    let ref_out =
+        eng_low.v2_forward_with_ring(&mut ref_ring, &ref_obs, None, custom_mask, cond, true);
+    for a in custom_mask.iter() {
+        let i = a.index();
+        assert_eq!(
+            probe_low.policy_logits[i].to_bits(),
+            ref_out.policy_logits[i].to_bits(),
+            "evaluate_v2_custom_mask must match reference forward at v2_eval_alpha=0.0012"
+        );
+    }
+    let max_diff_hi = custom_mask
+        .iter()
+        .map(|a| (probe_low.policy_logits[a.index()] - probe_hi.policy_logits[a.index()]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff_hi > 1e-5,
+        "expected distinct logits between v2_eval_alpha=0.0012 and 0.0030, got {max_diff_hi}"
+    );
+
+    // After `decide_response` on the actionable turn, `v2_last_output` matches `probe_low` bit-for-bit.
+    let _ = sess_low.decide_response(&eng_low).unwrap();
+    let cached = sess_low
+        .evaluate_v2_custom_mask(&eng_low, custom_mask)
+        .unwrap();
+    for a in custom_mask.iter() {
+        let i = a.index();
+        assert_eq!(
+            cached.policy_logits[i].to_bits(),
+            ref_out.policy_logits[i].to_bits()
+        );
+    }
+
+    // Flush passive opponent frames (including `!actionable` flush before hero's next draw)
+    // and confirm subsequent `evaluate_v2_custom_mask` stays bit-exact with `0.0012`-stamped frames.
+    let passive_seq = [
+        r#"{"type":"dahai","actor":0,"pai":"8s","tsumogiri":true}"#,
+        r#"{"type":"tsumo","actor":1,"pai":"?"}"#,
+        r#"{"type":"dahai","actor":1,"pai":"1z","tsumogiri":true}"#,
+    ];
+    for line in passive_seq {
+        let ev: MjaiEvent = serde_json::from_str(line).unwrap();
+        sess_low.ingest_event(&ev).unwrap();
+    }
+    let passive_frames = sess_low.debug_v2_pending_frames();
+    assert!(!passive_frames.is_empty());
+    let _ = sess_low.decide_response(&eng_low).unwrap();
+
+    for (o, m) in &passive_frames {
+        let mut stamped = *o;
+        stamped.set_alpha(0.0012);
+        let _ = eng_low.v2_forward_with_ring(&mut ref_ring, &stamped, None, *m, cond, true);
+    }
+    let mut wrong_ring = eng_low.v2_new_ring();
+    let mut first_obs = buffered_before.last().unwrap().0;
+    first_obs.set_alpha(0.0012);
+    let _ =
+        eng_low.v2_forward_with_ring(&mut wrong_ring, &first_obs, None, custom_mask, cond, true);
+    for (o, m) in &passive_frames {
+        let _ = eng_low.v2_forward_with_ring(&mut wrong_ring, o, None, *m, cond, true);
+    }
+
+    let rest_of_turn = [
+        r#"{"type":"tsumo","actor":2,"pai":"?"}"#,
+        r#"{"type":"dahai","actor":2,"pai":"2z","tsumogiri":true}"#,
+    ];
+    for line in rest_of_turn {
+        let ev: MjaiEvent = serde_json::from_str(line).unwrap();
+        sess_low.ingest_event(&ev).unwrap();
+    }
+    let next_frames = sess_low.debug_v2_pending_frames();
+    assert!(!next_frames.is_empty());
+    let _ = sess_low.decide_response(&eng_low).unwrap();
+    for (o, m) in &next_frames {
+        let mut stamped = *o;
+        stamped.set_alpha(0.0012);
+        let _ = eng_low.v2_forward_with_ring(&mut ref_ring, &stamped, None, *m, cond, true);
+        let _ = eng_low.v2_forward_with_ring(&mut wrong_ring, o, None, *m, cond, true);
+    }
+    let turn_to_hero = [
+        r#"{"type":"tsumo","actor":3,"pai":"?"}"#,
+        r#"{"type":"dahai","actor":3,"pai":"3z","tsumogiri":true}"#,
+    ];
+    for line in turn_to_hero {
+        let ev: MjaiEvent = serde_json::from_str(line).unwrap();
+        sess_low.ingest_event(&ev).unwrap();
+    }
+    let s3_frames = sess_low.debug_v2_pending_frames();
+    assert!(!s3_frames.is_empty());
+    let _ = sess_low.decide_response(&eng_low).unwrap();
+    for (o, m) in &s3_frames {
+        let mut stamped = *o;
+        stamped.set_alpha(0.0012);
+        let _ = eng_low.v2_forward_with_ring(&mut ref_ring, &stamped, None, *m, cond, true);
+        let _ = eng_low.v2_forward_with_ring(&mut wrong_ring, o, None, *m, cond, true);
+    }
+    let next_tsumo: MjaiEvent =
+        serde_json::from_str(r#"{"type":"tsumo","actor":0,"pai":"9s"}"#).unwrap();
+    sess_low.ingest_event(&next_tsumo).unwrap();
+    let next_mask = sess_low.kyoku.as_ref().unwrap().legal_v2_actions(0);
+    let next_obs_list = sess_low.debug_v2_pending_frames();
+    assert!(!next_obs_list.is_empty());
+    let mut next_obs_ref = next_obs_list.last().unwrap().0;
+    next_obs_ref.set_alpha(0.0012);
+    let actual_next = sess_low
+        .evaluate_v2_custom_mask(&eng_low, next_mask)
+        .unwrap();
+    let expected_next =
+        eng_low.v2_forward_with_ring(&mut ref_ring, &next_obs_ref, None, next_mask, cond, true);
+    let wrong_next =
+        eng_low.v2_forward_with_ring(&mut wrong_ring, &next_obs_ref, None, next_mask, cond, true);
+    let mut diff_wrong = 0.0f32;
+    for a in next_mask.iter() {
+        let i = a.index();
+        assert_eq!(
+            actual_next.policy_logits[i].to_bits(),
+            expected_next.policy_logits[i].to_bits(),
+            "passive frame in v2_ring must have been stamped with 0.0012"
+        );
+        diff_wrong =
+            diff_wrong.max((actual_next.policy_logits[i] - wrong_next.policy_logits[i]).abs());
+    }
+    assert!(
+        diff_wrong > 1e-5,
+        "passive frame temperature must affect subsequent KV-cached logits (diff={diff_wrong})"
+    );
+}

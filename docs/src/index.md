@@ -27,7 +27,7 @@
 
 ### 4. 全 `684` 动作双重鲁棒 `VRPO` 与 `Muon + AdamW`
 - **双阶段训练**：Stage 1 `train-v2-sl` 在凤凰牌谱 `.jv2shard` 上预训练 `FTT` 与 `Q_oracle`；Stage 2 `train-v2-vrpo` 先冻结 Actor 预热 Critic（Stage B，默认 `48` 轮），再进入四赛制 + Dirichlet 联合自博弈与 `20%` PFSP 历史快照联赛池训练（Stage C）。
-- **低方差梯度与回溯**：Step 1 使用全 `684` 动作双重鲁棒 QRE 梯度，主项对当前所有合法动作同时求期望梯度，残差项纠正 `Q_oracle` 近似误差，并由仅依赖公开观测 $o_t$ 的 Pearson $\chi^2 \le 0.015$ 门控控制信赖域。整半庄回溯取 `lambda_kyoku = 1.0`、`gae_lambda = 0.99`。Step 2 在当轮新局与 `1,024` 场紧凑回放池（`JV2CRPL2`）上更新 Critic。
+- **低方差梯度与回溯**：Step 1 使用全 `684` 动作双重鲁棒逐帧多温度 QRE 梯度，主项对当前所有合法动作同时求期望梯度，残差项纠正 `Q_oracle` 近似误差，并由仅依赖公开观测 $o_t$ 的 Pearson $\chi^2 \le 0.015$ 门控控制信赖域。整半庄回溯取 `lambda_kyoku = 1.0`、`gae_lambda = 0.99`。Step 2 在当轮新局与 `1,024` 场紧凑回放池（`JV2CRPL3`）上更新 Critic。
 - **混合优化器**：禁用 `TF32` 的 IEEE `FP32` `Muon(match_rms_adamw, wd = 0.01)` 仅更新 Actor 6 层内部 `72` 个二维矩阵与 `Q_oracle` 6 层内部 `36` 个二维矩阵（`QKV` 按子块正交化）；嵌入、归一化、偏置、条件层与全部读出头使用 `AdamW(wd = 0.0)`，Actor 与 Critic 各自独立按范数 `1.0` 裁剪。
 
 ---
@@ -57,7 +57,7 @@ flowchart LR
             12 层 SuitCleanConv + 35×35 Attn"]
         N2["ModelGeneration::V2 (48.17M 部署)
             6 层二维 FTT (D=512) + W=128 RingHistory
-            cond_in[6] AdaRMSNorm + α=0.003 旋转"]
+            cond_in[6] AdaRMSNorm + Multi-α QRE 旋转"]
         CR["独立训练 Critic: 6 层 OD=512 Q_oracle[684][4][5]
             & ftt.critic_cond 驱动 pub_value / TableValueHead"]
         O2 --> CR

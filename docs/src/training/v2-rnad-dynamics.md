@@ -8,7 +8,7 @@ flowchart LR
         direction TB
         SH["凤凰牌谱 .jv2shard
             全桌 [4_rel, 5] 终局靶值 + V2OracleObs"]
-        JSL["JointSl 36,000 步 (96 席位小局/步, α = 0.003)
+        JSL["JointSl 36,000 步 (96 席位小局/步, α ∈ [0.0010, 0.0030])
             全局 (W_active, N_valid, B_tbl) 分母归一
             冷启动斜坡 EMA (0.9992 -> 0.9998)"]
         SH --> JSL
@@ -18,7 +18,7 @@ flowchart LR
         direction TB
         SP["Step 0: 128 桌并发 RingPool 自博弈
             80% 同策略 + 20% PFSP 历史快照
-            固定 α = 0.003 · 紧凑整半庄回放池"]
+            α ∈ [0.0010, 0.0030] · 紧凑整半庄回放池 (seat_alphas)"]
         ACT["Step 1: 更新 Actor (ActorOnly, 4 宏步)
             Pearson χ² ≤ 0.015 公开信任域门控
             全 684 动作稠密梯度 + 采样残差 + KL(π || Unif)"]
@@ -26,7 +26,7 @@ flowchart LR
             当轮新局 CriticWithPubAux
             1,024 场回放池 CriticOnlyNoAux"]
         EMA["Step 3: 每轮 1 次 EMA (0.996 / 尾段 0.9985)
-            FTT Eq.(C.3) 退火 + reg_alpha 降温"]
+            FTT Eq.(C.3) 学习率退火 (无温度坍缩)"]
         SP --> ACT --> CRT --> EMA
     end
 
@@ -47,7 +47,7 @@ flowchart LR
 
 ## 2. Stage 1：离线序列预训练 (`train-v2-sl`)
 
-- 重放 `.jv2shard` 时对活跃席位生成 `[4_rel, 5]` 终局靶值（前 4 列纯顺位概率残差，第 5 列终局素点差）和 `72` 通道 `V2OracleObs`，固定 $\alpha = 0.003$，开启 $S_3$（三麻 $S_2$）花色置换增广。
+- 重放 `.jv2shard` 时对活跃席位生成 `[4_rel, 5]` 终局靶值（前 4 列纯顺位概率残差，第 5 列终局素点差）和 `72` 通道 `V2OracleObs`，每小局从 `[alpha_min, alpha_max]`（默认 `[0.0010, 0.0030]`）对数均匀采样 $\alpha$ 并开启 $S_3$（三麻 $S_2$）花色置换增广；权重元数据保存几何中心 `v2_eval_alpha`。
 - 全局分母 `(W_active, N_valid, B_tbl)` 跨微批累加对齐；冷启动 `EMA` 衰减取 $\min(\text{decay}, (1 + 9\cdot\text{step})/(10 + 9\cdot\text{step}))$，热启动直接取 `decay`。最后 `25%` 步数按 `70:30` 从互斥精英池抽取 `2019+` 且 $\hat{\mu}_p \ge +1.0\text{pt}$ 的现代高水平子集。
 
 ---
@@ -83,11 +83,11 @@ g_{\text{tr}}(o_t) = \mathbb{I}\!\left[\sum_{a \in A_{\text{legal}}(o_t)} \frac{
 $$
 
 - **域内（$g_{\text{tr}}(o_t) = 1$）**：
-  $$\ell_t(\theta) = -\sum_{a \in A_{\text{legal}}(o_t)} \pi_\theta(a \mid o_t)\,\tilde{A}_Q(s_t, a) - \exp\!\bigl(\mathrm{clamp}(\ln\pi_\theta(a_t) - \ln\pi_{\text{old}}(a_t), -20, 8)\bigr)\cdot \text{beh\_corr}_t \cdot \tilde{R}_t + \frac{\alpha_{\text{reg}}}{\sigma_{\text{epoch}}}\,\mathrm{KL}\!\bigl(\pi_\theta \,\|\, \mathrm{Unif}(A_{\text{legal}})\bigr)$$
-  门控仅依赖 $o_t$，且对 $a_t \sim \pi_{\text{old}}$ 取期望时两项中的 $Q_\theta(s_t, a)$ 精确抵消，不引入对手暗手泄漏。
+  $$\ell_t(\theta) = -\sum_{a \in A_{\text{legal}}(o_t)} \pi_\theta(a \mid o_t)\,\tilde{A}_Q(s_t, a) - \exp\!\bigl(\mathrm{clamp}(\ln\pi_\theta(a_t) - \ln\pi_{\text{old}}(a_t), -20, 8)\bigr)\cdot \text{beh\_corr}_t \cdot \tilde{R}_t + \frac{\alpha_t}{\sigma_{\text{epoch}}}\,\mathrm{KL}\!\bigl(\pi_\theta \,\|\, \mathrm{Unif}(A_{\text{legal}})\bigr)$$
+  门控仅依赖 $o_t$，且对 $a_t \sim \pi_{\text{old}}$ 取期望时两项中的 $Q_\theta(s_t, a)$ 精确抵消，不引入对手暗手泄漏；正则项直接使用该帧自身观测温度 $\alpha_t$，单次优化同时对齐整个温度区间上的量化响应均衡。
 - **域外（$g_{\text{tr}}(o_t) = 0$）**：切换为平滑回拉项 $-0.25 \sum_{a \in A_{\text{legal}}(o_t)} \pi_{\text{old}}(a \mid o_t)\ln\pi_\theta(a \mid o_t)$，避免推向均匀分布引起熵膨胀。
 
 ### 3.4 训练日程、PFSP 联赛池与退火
 1. **Stage B（牌谱热启动默认 `48` 轮；从零直训传 `0`）**：冻结 Actor，全桌 4v0 预热 `Q_oracle`、`ftt.critic_cond`、`pub_value` 与 `TableValueHead`；末轮调用 `v2_update_ema(0.0, false)` 将预热权重同步至 `ema_params` 并归档 `stage_b_warmed_v3.safetensors`。若省略 `--init-weights` 从零开始纯自对弈，需将 `--warmup-critic-epochs` 设为 `0`，让 Actor 与 `Q_oracle` 从第 1 轮起同步演化。
 2. **Stage C（`80%` 同策略 + `20%` V2 历史快照池）**：`games_per_epoch = 128`、`actor_macro_steps = 4`、`critic_macro_steps = 16`、`critic_replay_games = 1024`。前 `12` 轮对 `actor_lr` 做 `0.1 -> 1.0` 线性预热。Step 2 先从旧回放池抽样再压入当轮新局，`aux_loss` 仅统计 `CriticWithPubAux` 步。
-3. **退火与 EMA**：全程固定输入观测温度 $\alpha_{\text{obs}} = 0.003$。记 `i = max(1, epoch - warmup)`，当 `i > T_stable` 时按 $f(i) = \min(1, T_{\text{stable}}/i)$ 缩放学习率（Actor $\propto f(i)$，Critic $\propto \sqrt{f(i)}$），并将损失正则系数按 $\alpha_{\text{reg}}(i) = \max(0.0012, 0.003\sqrt{T_{\text{stable}}/i})$ 平滑降温；每轮结束更新 1 次 EMA（高原期 `0.996`，退火尾段 `0.9985`），并周期性保存 `tail_epoch_*.safetensors` 供 `janri soup` 融合。
+3. **原生多温度采样、学习率退火与续训**：每场半庄的活跃学习者席位共享一次对数均匀采样的温度 $\alpha \in [\alpha_{\min}, \alpha_{\max}]$（保证同桌 `Q_oracle` 20 维靶值与回溯迹温度自洽），而混桌 PFSP 历史对手座位各自使用其快照持久化的 `v2_eval_alpha`，并统一以 `seat_alphas: [f32; 4]` 写入轨迹包。SL 热启动默认 `[0.0010, 0.0030]`（上界 `0.0030` 锚定牌谱门清牌效，`LogUniform` 天然有 `36.9%` 落在 `[0.0010, 0.0015]`、`50.0%` 落在 `[0.0010, 0.00173]`）；零牌谱从零直训建议放宽至 `[0.0010, 0.0100]` 以兼顾早期探索。模型持久化评估温度取低温内点 `v2_eval_alpha = min(1.2 * alpha_min, alpha_max)`（默认 `0.0012`）。记 `i = max(1, epoch - warmup)`，当 `i > T_stable` 时仅按 $f(i) = \min(1, T_{\text{stable}}/i)$ 缩放学习率（Actor $\propto f(i)$，Critic $\propto \sqrt{f(i)}$），不对熵温度做不可逆降温，因此高温主干与后续续训无需重设课程即可无缝延续；每轮结束更新 1 次 EMA（高原期 `0.996`，退火尾段 `0.9985`），并周期性保存 `tail_epoch_*.safetensors` 供 `janri soup` 融合。

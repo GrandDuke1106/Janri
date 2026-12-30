@@ -3,7 +3,7 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use janri_core::{
     DecisionPhase, KyokuOutcome, KyokuState, RulesetConfig, TieBreakPolicy, V2RewardCond, Wall,
 };
-use janri_nn::{InferenceGatingConfig, V2_DEFAULT_EVAL_ALPHA, V2InferenceOutput};
+use janri_nn::{InferenceGatingConfig, V2InferenceOutput};
 use janri_obs::{PublicObs, V2EntityObs};
 use janri_search::SearchConfig;
 use serde::{Deserialize, Serialize};
@@ -1014,6 +1014,7 @@ pub(crate) fn push_aivat_13tile_v2_obs_quad(
     wall: &Wall,
     cand_seat: u8,
     cand_cond: V2RewardCond,
+    aivat_eval_alpha: f32,
 ) {
     let p_cnt = rules.active_players();
     let p_u8 = rules.num_players;
@@ -1063,7 +1064,7 @@ pub(crate) fn push_aivat_13tile_v2_obs_quad(
             &ks,
             cand_seat,
             cand_cond,
-            V2_DEFAULT_EVAL_ALPHA,
+            aivat_eval_alpha,
             false,
         ));
     }

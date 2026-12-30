@@ -250,14 +250,8 @@ pub fn write_v2_shard_file(path: &Path, games: &[V2CompactGame]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) static TEST_V2_SHARD_READS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
 /// Read all [`V2CompactGame`]s from a `.jv2shard` file.
 pub fn read_v2_shard_file(path: &Path) -> Result<Vec<V2CompactGame>> {
-    #[cfg(test)]
-    TEST_V2_SHARD_READS.fetch_add(1, Ordering::Relaxed);
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let magic_peek = reader.fill_buf()?;
@@ -2112,6 +2106,7 @@ pub struct SampledV2SlKyoku {
 /// (`70%` modern high-EV `2019+` `eb_pt >= +1.0` + `30%` broad anti-forgetting) switches seamlessly.
 pub struct V2SlStreamControl {
     elite_mix_milli: AtomicUsize,
+    shard_reads: AtomicUsize,
     stop_flag: AtomicBool,
 }
 
@@ -2121,6 +2116,7 @@ impl V2SlStreamControl {
             elite_mix_milli: AtomicUsize::new(
                 (initial_elite_mix.clamp(0.0, 1.0) * 1000.0) as usize,
             ),
+            shard_reads: AtomicUsize::new(0),
             stop_flag: AtomicBool::new(false),
         })
     }
@@ -2133,6 +2129,11 @@ impl V2SlStreamControl {
     #[inline]
     pub fn elite_mix(&self) -> f32 {
         (self.elite_mix_milli.load(Ordering::Relaxed) as f32) * 0.001
+    }
+
+    #[inline]
+    pub fn shard_reads(&self) -> usize {
+        self.shard_reads.load(Ordering::Relaxed)
     }
 }
 
@@ -2209,6 +2210,9 @@ impl StreamingV2KyokuSampler {
                         }
                         let wave = (file_order.len() - file_cursor).clamp(1, 4);
                         let slice = &file_order[file_cursor..file_cursor + wave];
+                        ctrl_bg
+                            .shard_reads
+                            .fetch_add(slice.len(), Ordering::Relaxed);
                         let loaded_res: Result<Vec<Vec<V2CompactGame>>> = slice
                             .par_iter()
                             .map(|&idx| read_v2_shard_file(&files[idx]))
@@ -2330,7 +2334,7 @@ impl StreamingV2KyokuSampler {
                             [0, 1, 2]
                         };
                         let alpha = if (hi_ln - lo_ln).abs() <= 1e-9 {
-                            V2_DEFAULT_EVAL_ALPHA
+                            lo_ln.exp()
                         } else {
                             rng.random_range(lo_ln..=hi_ln).exp()
                         };

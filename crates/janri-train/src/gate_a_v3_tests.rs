@@ -1056,7 +1056,7 @@ fn gate_a_4_uniform_dueling_policy_invariance_and_all_false_padding_nan_lock() {
         V2TrainMode::CriticWithPubAux,
     ] {
         tr1.v2_zero_grad();
-        let m = tr1.v2_accum_seq_microbatch(&mb_pad, mode, denoms, 0.003, 1.0, 0.25);
+        let m = tr1.v2_accum_seq_microbatch(&mb_pad, mode, denoms, 1.0, 1.0, 0.25);
         assert!(
             m.policy_loss.is_finite()
                 && m.q_oracle_loss.is_finite()
@@ -1317,7 +1317,11 @@ fn gate_a_6_torch_cpp_vs_pure_cpu_and_sanma_mask_lock() {
             .for_each(|(i, v)| *v = ((i * 19) as f32 * 0.07).cos() * 0.12);
         seed_nonzero_v5_readouts(&mut w, if is_sanma { 7070 } else { 7071 });
 
-        let seq_frames = sample_frames(rules, cond, 3, if is_sanma { 8080 } else { 8081 });
+        let mut seq_frames = sample_frames(rules, cond, 3, if is_sanma { 8080 } else { 8081 });
+        let multi_alphas = [0.0010f32, 0.0015f32, 0.0030f32];
+        for (t, (obs, _, _, _)) in seq_frames.iter_mut().enumerate() {
+            obs.set_alpha(multi_alphas[t % multi_alphas.len()]);
+        }
         let t_len = seq_frames.len();
         let c_stride = V2_NUM_ENTITIES * V2_MAX_SLOTS;
         let f_stride = V2_NUM_ENTITIES * V2_CONT_DIM;
@@ -1401,7 +1405,7 @@ fn gate_a_6_torch_cpp_vs_pure_cpu_and_sanma_mask_lock() {
             cpu_ring_outs.push(o);
         }
 
-        // Prepare training microbatch with non-zero 4-term aux targets & independent `reg_alpha != alpha_obs`
+        // Prepare training microbatch with non-zero 4-term aux targets & heterogeneous frame alphas
         let mut target_g20 = vec![0.0f32; t_len * 20];
         let mut aux_wait = vec![0.0f32; t_len * a_stride];
         let mut aux_own = vec![0.0f32; t_len * a_stride];
@@ -1458,7 +1462,7 @@ fn gate_a_6_torch_cpp_vs_pure_cpu_and_sanma_mask_lock() {
             terminal_v5: term_v5.to_vec(),
         };
         let denoms = V2GlobalDenoms::from_single_microbatch(&train_mb);
-        let reg_alpha_test = 0.0012f32; // Strictly != alpha_obs (0.003)
+        let inv_sigma_test = 1.25f32;
         let mut cpu_losses = Vec::new();
         for mode in [
             V2TrainMode::JointSl,
@@ -1469,7 +1473,7 @@ fn gate_a_6_torch_cpp_vs_pure_cpu_and_sanma_mask_lock() {
             cpu_tr.v2_zero_grad();
             cpu_losses.push((
                 mode,
-                cpu_tr.v2_accum_seq_microbatch(&train_mb, mode, denoms, reg_alpha_test, 1.0, 0.25),
+                cpu_tr.v2_accum_seq_microbatch(&train_mb, mode, denoms, inv_sigma_test, 1.0, 0.25),
             ));
         }
 
@@ -1545,7 +1549,7 @@ fn gate_a_6_torch_cpp_vs_pure_cpu_and_sanma_mask_lock() {
                         &train_mb,
                         mode,
                         denoms,
-                        reg_alpha_test,
+                        inv_sigma_test,
                         1.0,
                         0.25,
                         true,
@@ -1571,7 +1575,7 @@ fn gate_a_6_torch_cpp_vs_pure_cpu_and_sanma_mask_lock() {
                             &train_mb,
                             mode,
                             denoms,
-                            reg_alpha_test,
+                            inv_sigma_test,
                             1.0,
                             0.25,
                             false,
@@ -1733,7 +1737,7 @@ fn run_gate_a_7_on_weights(w: &JanriWeights, label: &str) {
     let actor_h0 = hash_v2_actor_tensors(&eng_c.export_weights());
     eng_c.v2_zero_grad();
     let _ =
-        eng_c.v2_accum_seq_microbatch(&mb, V2TrainMode::CriticWithPubAux, denoms, 0.003, 1.0, 0.25);
+        eng_c.v2_accum_seq_microbatch(&mb, V2TrainMode::CriticWithPubAux, denoms, 0.0, 1.0, 0.25);
     let gc = eng_c.v2_export_grads();
     let _ = eng_c.v2_step_muon_adamw(&V2MuonAdamwConfig::vrpo_critic_only(2.5e-4));
     let actor_h1 = hash_v2_actor_tensors(&eng_c.export_weights());
@@ -1767,7 +1771,7 @@ fn run_gate_a_7_on_weights(w: &JanriWeights, label: &str) {
     let eng_a = TrainEngine::new(w, OptimGroupConfig::online_rl(), use_cuda, false, false).unwrap();
     let non_actor_h0 = hash_v2_non_actor_tensors(&eng_a.export_weights());
     eng_a.v2_zero_grad();
-    let _ = eng_a.v2_accum_seq_microbatch(&mb, V2TrainMode::ActorOnly, denoms, 0.003, 1.0, 0.25);
+    let _ = eng_a.v2_accum_seq_microbatch(&mb, V2TrainMode::ActorOnly, denoms, 1.0, 1.0, 0.25);
     let ga1 = eng_a.v2_export_grads();
     let _ = eng_a.v2_step_muon_adamw(&V2MuonAdamwConfig::vrpo_actor_only(1.5e-4));
     let non_actor_h1 = hash_v2_non_actor_tensors(&eng_a.export_weights());
@@ -1806,7 +1810,7 @@ fn run_gate_a_7_on_weights(w: &JanriWeights, label: &str) {
 
     // Step 2 backward: `ftt.cond.fc1.weight[:, 5]` Must wake up.
     eng_a.v2_zero_grad();
-    let _ = eng_a.v2_accum_seq_microbatch(&mb, V2TrainMode::ActorOnly, denoms, 0.003, 1.0, 0.25);
+    let _ = eng_a.v2_accum_seq_microbatch(&mb, V2TrainMode::ActorOnly, denoms, 1.0, 1.0, 0.25);
     let ga2 = eng_a.v2_export_grads();
     let a_c5_step2 = col_norm(&ga2, "ftt.cond.fc1.weight", 5, 6);
     assert!(
@@ -2133,4 +2137,111 @@ fn gate_r4_materialize_cache_and_double_buffer_zero_ulp_bit_identity_lock() {
     eprintln!(
         "[Gate R4] 311 tensors (ep2 + resumed ep3): master_max_diff={d_master:.3e}, ema_max_diff={d_ema:.3e}, output_max_diff={d_final:.3e}, metrics_bit_exact=true"
     );
+}
+
+#[test]
+fn test_v2_eval_alpha_persistence_anchor_isolation_soup_and_legacy_replay() {
+    use crate::checkpoint::{
+        try_load_rl_checkpoint, try_load_v2_critic_replay, v2_critic_replay_path,
+    };
+    use crate::v2_vrpo::{V2VrpoConfig, run_v2_vrpo};
+    use janri_arena::RulesetMixConfig;
+
+    // 1. Legacy ModelConfig JSON without `v2_eval_alpha` deserializes to 0.003.
+    let mut cfg_val = serde_json::to_value(ModelConfig::v2_default()).unwrap();
+    cfg_val.as_object_mut().unwrap().remove("v2_eval_alpha");
+    let decoded_cfg: ModelConfig = serde_json::from_value(cfg_val).unwrap();
+    assert!((decoded_cfg.v2_eval_alpha - V2_DEFAULT_EVAL_ALPHA).abs() < 1e-9);
+
+    // 2. `average_soup` keeps bit-exact same-alpha values and uses geometric mean on mixed alphas.
+    let mut w_a = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 9201);
+    let mut w_b = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 9202);
+    w_a.config.v2_eval_alpha = 0.0012;
+    w_b.config.v2_eval_alpha = 0.0012;
+    let soup_same = JanriWeights::average_soup(&[&w_a, &w_b]).unwrap();
+    assert_eq!(
+        soup_same.config.v2_eval_alpha.to_bits(),
+        0.0012f32.to_bits()
+    );
+
+    w_a.config.v2_eval_alpha = 0.0010;
+    w_b.config.v2_eval_alpha = 0.0040;
+    let soup_mixed = JanriWeights::average_soup(&[&w_a, &w_b]).unwrap();
+    assert!(
+        (soup_mixed.config.v2_eval_alpha - 0.0020).abs() < 1e-6,
+        "expected geometric mean 0.0020, got {}",
+        soup_mixed.config.v2_eval_alpha
+    );
+
+    // 3. `run_v2_vrpo` sets interior `v2_eval_alpha = min(1.2 * alpha_min, alpha_max)` (`0.0012`)
+    //    on live/EMA outputs while keeping fallback `t = 0` `eval_anchor` at `init_weights`'s `0.003`.
+    let tmp_root = std::env::temp_dir().join(format!(
+        "janri_multi_alpha_eval_anchor_and_replay_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let save_dir = tmp_root.join("run");
+    let out_path = tmp_root.join("out.safetensors");
+    let init_path = tmp_root.join("init.safetensors");
+    let mut init_w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 9203);
+    init_w.config.v2_eval_alpha = 0.0030;
+    init_w
+        .save_safetensors(&init_path, janri_nn::SafetensorsDtype::F32, false)
+        .unwrap();
+
+    let cfg = V2VrpoConfig {
+        init_weights_path: Some(init_path),
+        warmup_critic_epochs: 0,
+        t_stable: 4,
+        epochs: 1,
+        games_per_epoch: 1,
+        max_concurrent_tables: 1,
+        actor_macro_steps: 1,
+        critic_macro_steps: 1,
+        microbatch_kyokus: 4,
+        critic_passes: 1,
+        critic_replay_games: 0,
+        alpha_min: 0.0010,
+        alpha_max: 0.0030,
+        ruleset_mix: RulesetMixConfig::v1_tenhou_only(),
+        model_config: ModelConfig::tiny_smoke(ModelGeneration::V2),
+        use_cuda: false,
+        use_bf16: false,
+        allow_pure_cpu_smoke: true,
+        eval_interval: 0,
+        checkpoint_interval: 1,
+        save_dir: Some(save_dir.clone()),
+        output_path: out_path.clone(),
+        ..V2VrpoConfig::default()
+    };
+    let _ = run_v2_vrpo(&cfg).expect("tiny multi-alpha run_v2_vrpo should succeed");
+    let loaded_out = JanriWeights::load_safetensors(&out_path).unwrap();
+    assert!(
+        (loaded_out.config.v2_eval_alpha - 0.0012).abs() < 1e-7,
+        "expected trained v2_eval_alpha=0.0012, got {}",
+        loaded_out.config.v2_eval_alpha
+    );
+    let ckpt = try_load_rl_checkpoint(&save_dir).unwrap().unwrap();
+    assert!((ckpt.master_weights.config.v2_eval_alpha - 0.0012).abs() < 1e-7);
+    assert!((ckpt.ema_weights.config.v2_eval_alpha - 0.0012).abs() < 1e-7);
+    let anchor = ckpt
+        .eval_anchor_weights
+        .expect("fallback eval_anchor must be persisted");
+    assert!(
+        (anchor.config.v2_eval_alpha - 0.0030).abs() < 1e-7,
+        "fallback t=0 eval_anchor must retain original v2_eval_alpha=0.0030, got {}",
+        anchor.config.v2_eval_alpha
+    );
+
+    // 4. `try_load_v2_critic_replay` smoothly ignores legacy `JV2CRPL2` and rejects garbage bytes.
+    let replay_path = v2_critic_replay_path(&save_dir);
+    std::fs::write(&replay_path, b"JV2CRPL2\x00\x00\x00\x00").unwrap();
+    let empty = try_load_v2_critic_replay(&save_dir, 16).unwrap();
+    assert!(empty.is_empty());
+
+    std::fs::write(&replay_path, b"BADMAGIC\x00\x00\x00\x00").unwrap();
+    assert!(try_load_v2_critic_replay(&save_dir, 16).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }

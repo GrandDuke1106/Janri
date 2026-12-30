@@ -45,7 +45,7 @@ janri bot \
 
 ## 2. 多规则切换与 `V2RewardCond` 条件输入
 
-加载 `Janri v2` 权重时，`--ruleset` 同时切换底层状态机规则和 6 维条件向量 `cond_in = [Δw_0, Δw_1, Δw_2, Δw_3, ||Δw||_1, κ̃]`（其中 $\Delta w = w - (2, 1, 0, -3)$，$\tilde{\kappa}$ 为归一化素点占比；推理期固定温度 $\alpha = 0.003$）：
+加载 `Janri v2` 权重时，`--ruleset` 同时切换底层状态机规则和 6 维条件向量 `cond_in = [Δw_0, Δw_1, Δw_2, Δw_3, ||Δw||_1, κ̃]`（其中 $\Delta w = w - (2, 1, 0, -3)$，$\tilde{\kappa}$ 为归一化素点占比；推理温度自动读取模型元数据 `ModelConfig.v2_eval_alpha`）：
 
 | `--ruleset` 取值 | 引擎配置 (`RulesetConfig`) | 顺位权重 $w$ | 素点系数 $\kappa$ | 条件偏移 $\Delta w$ | 主要规则特征 |
 | :--- | :--- | :--- | :---: | :--- | :--- |

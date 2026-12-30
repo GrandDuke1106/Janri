@@ -291,6 +291,15 @@ impl Default for V2EntityObs {
 }
 
 impl V2EntityObs {
+    /// Update both the raw temperature scalar `self.alpha` and the centered register feature
+    /// `cont[38][14] = ln(alpha) - ln(V2_DEFAULT_ALPHA_OBS)`.
+    #[inline]
+    pub fn set_alpha(&mut self, alpha: f32) {
+        let safe = alpha.clamp(1e-5, 1.0);
+        self.alpha = safe;
+        self.cont[38][14] = safe.ln() - crate::spec::V2_DEFAULT_ALPHA_OBS.ln();
+    }
+
     #[inline]
     pub fn encode(
         kyoku: &KyokuState,

@@ -24,7 +24,7 @@ pub use crypto_delta::{
 pub use wire::{ActiveJobSpec, WEIGHT_CHUNK_BYTES};
 pub use worker::{WorkerClientConfig, run_worker};
 
-pub const DISTRIBUTED_PROTOCOL_VERSION: u32 = 3;
+pub const DISTRIBUTED_PROTOCOL_VERSION: u32 = 4;
 pub(super) const WORKER_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 

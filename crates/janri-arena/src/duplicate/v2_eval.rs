@@ -12,10 +12,7 @@ use janri_core::{
     Action, DecisionPhase, GameState, KyokuState, LegalActionMask, RankWeights, V2Action,
     V2LegalMask, V2RewardCond, V2TableStepper, Wall,
 };
-use janri_nn::{
-    InferenceEngine, ModelGeneration, V2_DEFAULT_EVAL_ALPHA, V2InferenceOutput,
-    select_v2_greedy_with_gating,
-};
+use janri_nn::{InferenceEngine, ModelGeneration, V2InferenceOutput, select_v2_greedy_with_gating};
 use janri_obs::{PublicObs, V2EntityObs};
 use janri_search::PosteriorSearchEngine;
 use rayon::prelude::*;
@@ -222,6 +219,8 @@ pub(super) fn play_duplicate_v2_or_crossgen_with_claim(
         .then(|| SharedV2DupProgress::new(est_games));
     let prog = shared_progress.or(local_prog.as_ref()).unwrap();
 
+    let cand_eval_alpha = cand_eng.config().v2_eval_alpha.clamp(1e-5, 1.0);
+    let base_eval_alpha = base_eng.config().v2_eval_alpha.clamp(1e-5, 1.0);
     let spawn_dup_table =
         |flat_idx: usize, ring_pool: &mut V2MultiEngineRingPool| -> ActiveV2DupTable {
             let set_idx = flat_idx / p_cnt;
@@ -266,6 +265,7 @@ pub(super) fn play_duplicate_v2_or_crossgen_with_claim(
                     &wall0,
                     cand_seat,
                     base_cond,
+                    base_eval_alpha,
                 );
             } else {
                 push_aivat_13tile_obs_quad(
@@ -377,6 +377,7 @@ pub(super) fn play_duplicate_v2_or_crossgen_with_claim(
                                 &synced_wall,
                                 tbl.cand_seat,
                                 base_cond,
+                                base_eval_alpha,
                             );
                         } else {
                             push_aivat_13tile_obs_quad(
@@ -465,7 +466,7 @@ pub(super) fn play_duplicate_v2_or_crossgen_with_claim(
         let mut cand_nf_inc: Vec<usize> = vec![0; slots.len()];
         let mut cand_st_inc: Vec<usize> = vec![0; slots.len()];
 
-        // Encode all pending V2 frames (`alpha = 0.003`, Challenger & Anchor alike) & V1 actions in parallel
+        // Encode all pending V2 frames using each engine's persisted `v2_eval_alpha` & V1 actions in parallel
         struct DupV2Req {
             table_idx: usize,
             seat: u8,
@@ -509,7 +510,11 @@ pub(super) fn play_duplicate_v2_or_crossgen_with_claim(
                             &tbl.game.kyoku,
                             seat,
                             cond,
-                            V2_DEFAULT_EVAL_ALPHA,
+                            if is_cand {
+                                cand_eval_alpha
+                            } else {
+                                base_eval_alpha
+                            },
                             awaiting_dmk,
                         );
                         v2_reqs.push((
@@ -635,7 +640,7 @@ pub(super) fn play_duplicate_v2_or_crossgen_with_claim(
                         r.mask,
                         r.awaiting_dmk,
                         r.cond,
-                        V2_DEFAULT_EVAL_ALPHA,
+                        cand_eval_alpha,
                         cfg.gating,
                         scfg,
                     );

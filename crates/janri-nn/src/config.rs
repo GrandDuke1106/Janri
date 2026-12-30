@@ -92,6 +92,9 @@ const fn default_oracle_ffn_dim() -> usize {
 const fn default_num_players_4() -> u8 {
     4
 }
+const fn default_v2_eval_alpha() -> f32 {
+    V2_DEFAULT_EVAL_ALPHA
+}
 
 /// Architectural configuration of `Janri v1` and `Janri v2` (`FTT`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -149,6 +152,10 @@ pub struct ModelConfig {
     pub wait_pos_weight: f32,
     #[serde(default)]
     pub eb_lambda_shrink: f32,
+    /// Persisted QRE evaluation and live-play conditioning temperature `\alpha` for `Janri v2`
+    /// (`0.003` fallback when loading checkpoints without this metadata field).
+    #[serde(default = "default_v2_eval_alpha")]
+    pub v2_eval_alpha: f32,
     pub has_oracle_critic: bool,
 }
 
@@ -186,6 +193,7 @@ impl ModelConfig {
             layer_scale_init: 0.1,
             wait_pos_weight: 6.0,
             eb_lambda_shrink: 4e-4,
+            v2_eval_alpha: V2_DEFAULT_EVAL_ALPHA,
             has_oracle_critic: false,
         }
     }
@@ -226,6 +234,7 @@ impl ModelConfig {
             layer_scale_init: 0.1,
             wait_pos_weight: 6.0,
             eb_lambda_shrink: 4e-4,
+            v2_eval_alpha: V2_DEFAULT_EVAL_ALPHA,
             has_oracle_critic: true,
         }
     }
@@ -281,6 +290,7 @@ impl ModelConfig {
                 layer_scale_init: 0.1,
                 wait_pos_weight: 6.0,
                 eb_lambda_shrink: 4e-4,
+                v2_eval_alpha: V2_DEFAULT_EVAL_ALPHA,
                 has_oracle_critic: false,
             },
             ModelGeneration::V2 => Self {
@@ -314,6 +324,7 @@ impl ModelConfig {
                 layer_scale_init: 0.1,
                 wait_pos_weight: 6.0,
                 eb_lambda_shrink: 4e-4,
+                v2_eval_alpha: V2_DEFAULT_EVAL_ALPHA,
                 has_oracle_critic: true,
             },
         }

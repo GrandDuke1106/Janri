@@ -798,13 +798,21 @@ impl LiveMjaiSession {
         let mut probe = ring.probe();
         let pending = self.v2_pending_frames.borrow();
         let prior_count = pending.len().saturating_sub(1);
+        let eval_alpha = engine.config().v2_eval_alpha.clamp(1e-5, 1.0);
         let cond = janri_core::V2RewardCond::new(self.rank_weights, self.rules.point_bonus_per_10k);
         for (f_obs, f_mask) in pending.iter().take(prior_count) {
-            let _ = engine.v2_probe_with_ring(&mut probe, f_obs, None, *f_mask, cond);
+            let mut stamped = *f_obs;
+            stamped.set_alpha(eval_alpha);
+            let _ = engine.v2_probe_with_ring(&mut probe, &stamped, None, *f_mask, cond);
         }
-        let obs = pending.last().map(|(o, _)| *o).unwrap_or_else(|| {
-            V2EntityObs::encode(ks, self.hero_seat, cond, V2_DEFAULT_EVAL_ALPHA, false)
-        });
+        let obs = pending
+            .last()
+            .map(|(o, _)| {
+                let mut stamped = *o;
+                stamped.set_alpha(eval_alpha);
+                stamped
+            })
+            .unwrap_or_else(|| V2EntityObs::encode(ks, self.hero_seat, cond, eval_alpha, false));
         let out = engine.v2_probe_with_ring(&mut probe, &obs, None, custom_mask, cond);
         Some(Box::new(out))
     }
@@ -855,7 +863,13 @@ impl LiveMjaiSession {
             return Ok(dahai_ev);
         }
 
-        let pending = std::mem::take(&mut *self.v2_pending_frames.borrow_mut());
+        let eval_alpha = engine.config().v2_eval_alpha.clamp(1e-5, 1.0);
+        let mut pending = std::mem::take(&mut *self.v2_pending_frames.borrow_mut());
+        // Stamp all buffered frames with the active engine's persisted evaluation alpha
+        // before any early return so the RingHistory KV cache stays at one consistent temperature.
+        for (f_obs, _) in &mut pending {
+            f_obs.set_alpha(eval_alpha);
+        }
         let actionable = self.is_hero_actionable(ks);
 
         let mut ring_guard = self.v2_ring.borrow_mut();
@@ -895,14 +909,14 @@ impl LiveMjaiSession {
                 legal,
                 false,
                 cond,
-                V2_DEFAULT_EVAL_ALPHA,
+                eval_alpha,
                 self.gating,
                 scfg,
             );
             (res.chosen_action, res.base_output)
         } else {
             let root_obs = pending.last().map(|(o, _)| *o).unwrap_or_else(|| {
-                V2EntityObs::encode(ks, self.hero_seat, cond, V2_DEFAULT_EVAL_ALPHA, false)
+                V2EntityObs::encode(ks, self.hero_seat, cond, eval_alpha, false)
             });
             let out = engine.v2_forward_with_ring(ring, &root_obs, None, legal, cond, true);
             let act = select_v2_greedy_with_gating(ks, self.hero_seat, legal, &out, self.gating);

@@ -1860,7 +1860,7 @@ fn test_v2_compact_distributed_self_play_distillation_and_crossgen_duplicate_aiv
         }
     }
 
-    assert_eq!(DISTRIBUTED_PROTOCOL_VERSION, 3);
+    assert_eq!(DISTRIBUTED_PROTOCOL_VERSION, 4);
     // Verify legacy protocol_version = 1 Worker handshake is deterministically rejected.
     {
         let (mut legacy_ws, _) = tungstenite::connect(&ws_url).expect("connect legacy ws");
@@ -1873,7 +1873,7 @@ fn test_v2_compact_distributed_self_play_distillation_and_crossgen_duplicate_aiv
         let reply = legacy_ws.read().expect("read reject reply");
         let txt = reply.into_text().expect("text reject reply");
         assert!(
-            txt.contains("protocol version mismatch") && txt.contains("coordinator=3"),
+            txt.contains("protocol version mismatch") && txt.contains("coordinator=4"),
             "expected protocol version mismatch rejection, got: {txt}"
         );
     }
@@ -1889,7 +1889,7 @@ fn test_v2_compact_distributed_self_play_distillation_and_crossgen_duplicate_aiv
         rank_weights: [2.0, 1.0, 0.0, -3.0],
         point_bonus_per_10k: 0.0,
         learner_mask: 0x0F,
-        table_alpha: 0.003,
+        seat_alphas: [0.003; 4],
         non_forced_actions: vec![123u16; 900],
         beh_log_probs: vec![-1.2f32; 700],
     };
@@ -2446,7 +2446,7 @@ fn test_v2_multi_engine_ring_pool_presize_and_league_determinism() {
     for (a, b) in h1.iter().zip(h2.iter()) {
         assert_eq!(a.game_id, b.game_id);
         assert_eq!(a.wall_seed, b.wall_seed);
-        assert_eq!(a.table_alpha, b.table_alpha);
+        assert_eq!(a.seat_alphas, b.seat_alphas);
         assert_eq!(a.opp_indices, b.opp_indices);
         assert_eq!(a.is_learner, b.is_learner);
         assert_eq!(a.final_ranks, b.final_ranks);
@@ -2677,4 +2677,90 @@ fn test_v2_sharded_duplicate_eval_exact_parity_with_single_shard() {
             "{label} challenger_stats mismatch"
         );
     }
+}
+
+#[test]
+fn test_v2_mixed_alpha_pfsp_preserves_seat_alphas() {
+    use crate::league::OpponentLeague;
+    use crate::v2_runner::{V2SelfPlayConfig, run_v2_self_play_compact_hanchans_updating_league};
+
+    let mut learner_w = make_tiny_ftt_v2_engine(9101)
+        .export_weights()
+        .strip_oracle_critic();
+    learner_w.config.v2_eval_alpha = 0.0012;
+    let learner_eng = Arc::new(InferenceEngine::new_pure_cpu(learner_w));
+
+    let mut opp_w = make_tiny_ftt_v2_engine(9102)
+        .export_weights()
+        .strip_oracle_critic();
+    opp_w.config.v2_eval_alpha = 0.0024;
+    let opp_eng = Arc::new(InferenceEngine::new_pure_cpu(opp_w));
+
+    let mut league = OpponentLeague::new(
+        2,
+        SeatAssignmentConfig {
+            self_play_seat_prob: 0.0,
+            pfsp_power: 1.0,
+            min_learner_seats: 1,
+            examiner_floor_prob: 1.0,
+            active_cohort_size: 2,
+        },
+    );
+    league.add_examiner_snapshot("older_alpha_snap", opp_eng);
+
+    let sp_cfg = V2SelfPlayConfig {
+        num_games: 4,
+        alpha_min: 0.0010,
+        alpha_max: 0.0030,
+        fixed_alpha: None,
+        temperature: 1.0,
+        ruleset_mix: RulesetMixConfig::v1_tenhou_only(),
+        base_seed: 42_4242,
+        max_concurrent_tables: 4,
+    };
+    let (hanchans, _) =
+        run_v2_self_play_compact_hanchans_updating_league(&learner_eng, Some(&mut league), &sp_cfg)
+            .expect("mixed-alpha PFSP self-play should succeed");
+
+    let mut saw_learner = false;
+    let mut saw_opp = false;
+    for hc in &hanchans {
+        let mut expected_learner_alpha = None;
+        for s in 0..4 {
+            if hc.is_learner[s] {
+                saw_learner = true;
+                let a = hc.seat_alpha(s);
+                assert!(
+                    (0.0010 - 1e-6..=0.0030 + 1e-6).contains(&a),
+                    "learner alpha {a} out of [0.0010, 0.0030]"
+                );
+                if let Some(prev) = expected_learner_alpha {
+                    assert_eq!(prev, a, "all learner seats must share one table alpha");
+                }
+                expected_learner_alpha = Some(a);
+            } else {
+                saw_opp = true;
+                assert!(
+                    (hc.seat_alpha(s) - 0.0024).abs() < 1e-6,
+                    "PFSP opponent seat must keep its snapshot v2_eval_alpha=0.0024, got {}",
+                    hc.seat_alpha(s)
+                );
+            }
+        }
+        let mat = hc.materialize_table_kyoku(0, false, false);
+        for (s, seat_ky) in mat.seat_kyokus.iter().enumerate() {
+            for fr in &seat_ky.frames {
+                assert!(
+                    (fr.obs.alpha - hc.seat_alpha(s)).abs() < 1e-6,
+                    "materialized frame alpha {} != seat_alpha {}",
+                    fr.obs.alpha,
+                    hc.seat_alpha(s)
+                );
+            }
+        }
+    }
+    assert!(
+        saw_learner && saw_opp,
+        "expected both learner and PFSP seats"
+    );
 }

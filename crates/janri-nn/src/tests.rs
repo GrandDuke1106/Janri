@@ -1881,7 +1881,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
         &train_mb,
         V2TrainMode::CriticWithPubAux,
         denoms,
-        0.003,
+        0.0,
         1.0,
         0.2,
     );
@@ -1954,7 +1954,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
             &train_mb,
             V2TrainMode::JointSl,
             denoms,
-            0.003,
+            0.0,
             1.0,
             0.2,
             true,
@@ -1964,7 +1964,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
             &train_mb,
             V2TrainMode::JointSl,
             denoms,
-            0.003,
+            0.0,
             1.0,
             0.2,
             false,
@@ -2088,7 +2088,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
                 &train_mb,
                 V2TrainMode::JointSl,
                 denoms,
-                0.003,
+                0.0,
                 1.0,
                 0.2,
             );
@@ -2099,7 +2099,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
                 &train_mb,
                 V2TrainMode::JointSl,
                 denoms,
-                0.003,
+                0.0,
                 100.0,
                 0.2,
             );
@@ -2124,7 +2124,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
             &dist_mb,
             V2TrainMode::JointSl,
             denoms,
-            0.003,
+            0.0,
             1.0,
             0.2,
         );
@@ -2144,7 +2144,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
                 &dist_mb,
                 V2TrainMode::JointSl,
                 denoms,
-                0.003,
+                0.0,
                 1.0,
                 0.2,
             );
@@ -2181,7 +2181,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
             &dist_mb,
             V2TrainMode::JointSl,
             denoms,
-            0.003,
+            0.0,
             1.0,
             0.2,
         );
@@ -2193,7 +2193,7 @@ fn test_gate1_and_gate3_v2_ftt_libtorch_cpu_cuda_parity_checkpointed_autograd_an
             &dist_mb,
             V2TrainMode::JointSl,
             denoms,
-            0.003,
+            0.0,
             1.0,
             0.2,
         );
@@ -2344,7 +2344,7 @@ fn test_hotfix_p0_1_dueling_q_oracle_active_off_policy_unbiased_fixed_point() {
     for _ in 0..160 {
         eng.v2_zero_grad();
         let _ =
-            eng.v2_accum_seq_microbatch(&mb, V2TrainMode::CriticOnlyNoAux, denoms, 0.003, 1.0, 0.0);
+            eng.v2_accum_seq_microbatch(&mb, V2TrainMode::CriticOnlyNoAux, denoms, 0.0, 1.0, 0.0);
         let _ = eng.v2_step_muon_adamw(&critic_cfg);
     }
 
@@ -2604,8 +2604,8 @@ fn test_hotfix_p0_3_cuda_bf16_fp32_6layer_residual_relu2_and_ring_pool_parity() 
     ] {
         tr_fp32.v2_zero_grad();
         tr_bf16.v2_zero_grad();
-        let mf = tr_fp32.v2_accum_seq_microbatch(&mb, mode, denoms, 0.003, 1.0, 0.05);
-        let mb16 = tr_bf16.v2_accum_seq_microbatch(&mb, mode, denoms, 0.003, 1.0, 0.05);
+        let mf = tr_fp32.v2_accum_seq_microbatch(&mb, mode, denoms, 1.0, 1.0, 0.05);
+        let mb16 = tr_bf16.v2_accum_seq_microbatch(&mb, mode, denoms, 1.0, 1.0, 0.05);
         assert!(
             (mf.policy_loss - mb16.policy_loss).abs() < 1e-2
                 && (mf.q_oracle_loss - mb16.q_oracle_loss).abs() < 1e-2,
@@ -3226,12 +3226,12 @@ fn test_audit_v2_exact_param_counts_3p_cond_zeroing_1d_fp32_bf16_rmsnorm_and_ffi
         tr_clean.v2_zero_grad();
         tr_poisoned.v2_zero_grad();
         let ac_c =
-            tr_clean.v2_accum_seq_microbatch(&mb_clean, V2TrainMode::JointSl, den, 0.003, 1.0, 1.0);
+            tr_clean.v2_accum_seq_microbatch(&mb_clean, V2TrainMode::JointSl, den, 0.0, 1.0, 1.0);
         let ac_p = tr_poisoned.v2_accum_seq_microbatch(
             &mb_poison,
             V2TrainMode::JointSl,
             den,
-            0.003,
+            0.0,
             1.0,
             1.0,
         );

@@ -1782,6 +1782,20 @@ impl JanriWeights {
             .collect();
 
         let mut out = normalized[0].as_ref().clone();
+        let first_alpha = normalized[0].config.v2_eval_alpha.clamp(1e-5, 1.0);
+        if normalized
+            .iter()
+            .all(|c| (c.config.v2_eval_alpha.clamp(1e-5, 1.0) - first_alpha).abs() <= 1e-9)
+        {
+            out.config.v2_eval_alpha = first_alpha;
+        } else {
+            let mean_ln = normalized
+                .iter()
+                .map(|c| (c.config.v2_eval_alpha.clamp(1e-5, 1.0) as f64).ln())
+                .sum::<f64>()
+                / (normalized.len() as f64);
+            out.config.v2_eval_alpha = mean_ln.exp() as f32;
+        }
         let n = normalized.len() as f32;
         for t in &mut out.tensors {
             t.data.fill(0.0);

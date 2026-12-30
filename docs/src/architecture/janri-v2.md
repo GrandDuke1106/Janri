@@ -14,7 +14,7 @@ flowchart LR
         direction TB
         IN["V2EntityObs (K = 39)
             cells [39,76] i16 + cont [39,24] f32
-            α = 0.003"]
+            α ∈ [alpha_min, alpha_max]"]
         KEY["共享序数 Key 嵌入 [21, 512]
             + in_norm + ln(α) 旋转"]
         ACND["Actor 条件: ftt.cond.fc1 [64,6]
@@ -76,8 +76,8 @@ flowchart LR
 - 相对席位实体 `k in 34..38`：索引第 `16..20` 行（本/下/对/上家）；
 - 全局寄存器实体 `k = 38`：索引第 `20` 行。
 
-### 2.2 固定温度旋转 ($\alpha = 0.003$)
-训练、评测与推理统一固定观测温度 $\alpha_{\text{obs}} = 0.003$（对应天凤四麻七段 $0.120\text{ pt}_{7\text{d}} / \text{nat}$），仅在训练尾段退火策略损失中的正则系数 $\alpha_{\text{reg}}$，避免输入旋转角偏移造成的训练-推理不一致。嵌入经 `in_norm` 后，对通道对 $(x_j, x_{j + D/2})$ 施加旋转：
+### 2.2 原生多温度旋转 ($\alpha \in [\alpha_{\min}, \alpha_{\max}]$)
+`Janri v2` 将 QRE 熵温度 $\alpha$ 直接作为逐帧输入条件编码：全局寄存器连续通道 `cont[38][14]` 写入 $\ln(\alpha) - \ln(0.003)$，同时嵌入经 `in_norm` 后对通道对 $(x_j, x_{j + D/2})$ 施加保范旋转：
 
 $$
 \theta_j = \ln(\alpha) \cdot 10000^{-2j / D}, \qquad
@@ -85,6 +85,9 @@ $$
 \begin{bmatrix} \cos\theta_j & -\sin\theta_j \\ \sin\theta_j & \cos\theta_j \end{bmatrix}
 \begin{bmatrix} x_j \\ x_{j + D/2} \end{bmatrix}
 $$
+
+- **训练期**：每小局（Stage 1 SL）或每半庄（Stage 2 VRPO 学习者席位）从 `[alpha_min, alpha_max]` 对数均匀采样一次 $\alpha$（默认 `[0.0010, 0.0030]`，对应天凤四麻七段 `0.040 ~ 0.120 pt_7d / nat`；零牌谱从零直训可放宽上界至 `0.0100`），策略损失严格使用该帧自身温度 $\alpha_t$ 对应的 QRE 正则项，保证输入条件与优化目标完全自洽。
+- **评测与实盘**：模型权重通过 `ModelConfig.v2_eval_alpha` 持久化评估温度（SL 取几何中心 $\sqrt{\alpha_{\min}\alpha_{\max}}$，RL 取低温内点 $\min(1.2\,\alpha_{\min}, \alpha_{\max})$，默认 `[0.0010, 0.0030]` 下为 `0.0012`）；所有推理端（复式评测、实盘 `bot`、牌谱复盘与盲后验搜索）统一读取该字段，无需手动传参。
 
 ### 2.3 `6` 维条件向量与 `ftt.critic_cond` 解耦
 `V2RewardCond` 构造 6 维向量 `cond_in = [Δw_0, Δw_1, Δw_2, Δw_3, ||Δw||_1, κ̃]`（天凤四麻精确为 `[0; 6]`），并拆为三个互不耦合的条件投影：

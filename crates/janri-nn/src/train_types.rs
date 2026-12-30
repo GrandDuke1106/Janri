@@ -884,7 +884,9 @@ impl PureCpuSmokeTrainer {
         if guard.ema_weights.tensors.len() != weights.tensors.len() {
             bail!("PureCpuSmokeTrainer EMA weight tensor count mismatch");
         }
+        let eval_alpha = guard.engine.weights.config.v2_eval_alpha;
         guard.ema_weights = weights.clone();
+        guard.ema_weights.config.v2_eval_alpha = eval_alpha;
         Ok(())
     }
 
@@ -1823,7 +1825,7 @@ impl PureCpuSmokeTrainer {
         batch: &V2SeqTrainMicroBatch,
         mode: V2TrainMode,
         denoms: V2GlobalDenoms,
-        reg_alpha: f32,
+        inv_sigma: f32,
         q_loss_coef: f32,
         aux_loss_coef: f32,
     ) -> V2TrainMetrics {
@@ -2010,15 +2012,16 @@ impl PureCpuSmokeTrainer {
                             let ratio = log_ratio.exp();
                             let res_term = -ratio * b_corr * t_res;
                             let kl_unif = (legal_cnt.max(1) as f32).ln() - ent_f;
+                            let reg_t = inv_sigma * batch.alphas_f32[idx];
                             pol_loss +=
-                                w_act * (dense_q + res_term + reg_alpha * kl_unif) / active_denom;
+                                w_act * (dense_q + res_term + reg_t * kl_unif) / active_denom;
                             let q_bar = -dense_q;
                             for la in mask.iter() {
                                 let a = la.index();
                                 let ind = if a == act { 1.0 } else { 0.0 };
                                 let mut g = -inf.probs[a] * (tq[a] - q_bar);
                                 g -= ratio * b_corr * t_res * (ind - inf.probs[a]);
-                                g += reg_alpha * inf.probs[a] * (inf.masked_log_probs[a] + ent_f);
+                                g += reg_t * inf.probs[a] * (inf.masked_log_probs[a] + ent_f);
                                 let g_scaled = w_act * g / active_denom;
                                 if a < 680 {
                                     guard.v2_g_tile20[a % 20] += g_scaled;

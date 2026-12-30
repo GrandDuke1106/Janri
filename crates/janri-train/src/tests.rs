@@ -3125,13 +3125,17 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
         )
         .unwrap();
 
+        let multi_alphas = [0.0010f32, 0.0017f32, alpha];
+        let alphas_f32: Vec<f32> = (0..bt)
+            .map(|i| multi_alphas[i % multi_alphas.len()])
+            .collect();
         let mb_loss = V2SeqTrainMicroBatch {
             batch_seqs: b_cnt,
             max_seq_len: t_cnt,
             seq_lens: num_steps,
             cells_i16: vec![V2_ABSENT_CELL; bt * V2_NUM_ENTITIES * V2_MAX_SLOTS],
             cont_f32: vec![0.0f32; bt * V2_NUM_ENTITIES * V2_CONT_DIM],
-            alphas_f32: vec![alpha; bt],
+            alphas_f32,
             cond6_f32: vec![0.0f32; b_cnt * 6],
             table_batch_size: 0,
             table_obs_f32: Vec::new(),
@@ -3155,14 +3159,14 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
             beh_corrs,
         };
         let denoms = V2GlobalDenoms::from_single_microbatch(&mb_loss);
-        let reg_alpha_eff = alpha / rust_sigma;
+        let inv_sigma = 1.0 / rust_sigma;
 
         eng_loss.v2_zero_grad();
         let m_dr = eng_loss.v2_accum_seq_microbatch(
             &mb_loss,
             V2TrainMode::ActorOnly,
             denoms,
-            reg_alpha_eff,
+            inv_sigma,
             1.0,
             0.25,
         );
@@ -3220,7 +3224,8 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
                 let ratio = log_ratio.exp();
                 let res_w = ratio * mb_loss.beh_corrs[idx] * mb_loss.tilde_residuals[idx];
                 let kl_unif = (m.count() as f32).ln() - ent;
-                ana_loss += (dense_q - res_w + reg_alpha_eff * kl_unif) / w_act_total;
+                let reg_t = inv_sigma * mb_loss.alphas_f32[idx];
+                ana_loss += (dense_q - res_w + reg_t * kl_unif) / w_act_total;
                 for a in m.iter() {
                     let ai = a.index();
                     let lp = raw_l[ai] - lse;
@@ -3233,7 +3238,7 @@ fn test_gate3_marvel_python_golden_vectors_cuda_bf16_fp32_muon_and_simultaneous_
                     } else {
                         0.0
                     };
-                    let d_kl = reg_alpha_eff * p * (lp + ent);
+                    let d_kl = reg_t * p * (lp + ent);
                     let g_val = (d_dense + d_res + d_kl) / w_act_total;
                     if ai < 680 {
                         ana_tb_g[ai % 20] += g_val;
@@ -4253,7 +4258,7 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
             &mbs_8[0],
             V2TrainMode::JointSl,
             V2GlobalDenoms::from_single_microbatch(&mbs_8[0]),
-            0.003,
+            0.0,
             1.0,
             0.35,
             true,
@@ -4263,7 +4268,7 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
             &mbs_8[0],
             V2TrainMode::JointSl,
             V2GlobalDenoms::from_single_microbatch(&mbs_8[0]),
-            0.003,
+            0.0,
             1.0,
             0.35,
             false,
@@ -4349,14 +4354,13 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
         V2TrainMode::CriticOnlyNoAux,
     ] {
         eng_single.v2_zero_grad();
-        let m_single =
-            eng_single.v2_accum_seq_microbatch(&mb_single, mode, denoms, 0.003, 1.0, 0.25);
+        let m_single = eng_single.v2_accum_seq_microbatch(&mb_single, mode, denoms, 1.0, 1.0, 0.25);
 
         eng_mb8.v2_zero_grad();
         let mut m_8 = V2TrainMetrics::default();
         for mb in &mbs_8 {
             m_8.add_assign_micro(
-                &eng_mb8.v2_accum_seq_microbatch(mb, mode, denoms, 0.003, 1.0, 0.25),
+                &eng_mb8.v2_accum_seq_microbatch(mb, mode, denoms, 1.0, 1.0, 0.25),
             );
         }
 
@@ -4364,16 +4368,16 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
         let mut m_14 = V2TrainMetrics::default();
         for mb in &mbs_14 {
             m_14.add_assign_micro(
-                &eng_mb14.v2_accum_seq_microbatch(mb, mode, denoms, 0.003, 1.0, 0.25),
+                &eng_mb14.v2_accum_seq_microbatch(mb, mode, denoms, 1.0, 1.0, 0.25),
             );
         }
 
         eng_dp0.v2_zero_grad();
         eng_dp1.v2_sync_weights_from(&eng_dp0);
         eng_dp1.v2_zero_grad();
-        let mut m_dp = eng_dp0.v2_accum_seq_microbatch(&mbs_8[0], mode, denoms, 0.003, 1.0, 0.25);
+        let mut m_dp = eng_dp0.v2_accum_seq_microbatch(&mbs_8[0], mode, denoms, 1.0, 1.0, 0.25);
         m_dp.add_assign_micro(
-            &eng_dp1.v2_accum_seq_microbatch(&mbs_8[1], mode, denoms, 0.003, 1.0, 0.25),
+            &eng_dp1.v2_accum_seq_microbatch(&mbs_8[1], mode, denoms, 1.0, 1.0, 0.25),
         );
         eng_dp0.v2_add_grads_from(&eng_dp1);
 
@@ -4472,7 +4476,7 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
             &mbs_8[0],
             V2TrainMode::JointSl,
             V2GlobalDenoms::from_single_microbatch(&mbs_8[0]),
-            0.003,
+            0.0,
             1.0,
             0.25,
         );
@@ -4483,7 +4487,7 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
             &mbs_8[0],
             V2TrainMode::JointSl,
             V2GlobalDenoms::from_single_microbatch(&mbs_8[0]),
-            0.003,
+            0.0,
             100.0, // 100x Critic loss
             0.25,
         );
@@ -4530,7 +4534,7 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
             &mbs_8[0],
             V2TrainMode::JointSl,
             V2GlobalDenoms::from_single_microbatch(&mbs_8[0]),
-            0.003,
+            0.0,
             1.0,
             0.35,
         );
@@ -4606,7 +4610,7 @@ fn test_gate4_mixed_8_96_0frame_decoupled_btbl_multi_gpu_all_4_modes_resume_and_
                 &mbs_8[1],
                 V2TrainMode::JointSl,
                 V2GlobalDenoms::from_single_microbatch(&mbs_8[1]),
-                0.003,
+                0.0,
                 1.0,
                 0.35,
             );
@@ -5068,7 +5072,7 @@ fn test_gate5_tenhou_pt7d_physical_units_and_probabilistic_baiman_dealin_qre_fix
             &mb,
             V2TrainMode::ActorOnly,
             denoms,
-            alpha / sigma_ep,
+            1.0 / sigma_ep,
             1.0,
             0.0,
         );
@@ -5421,8 +5425,6 @@ fn test_audit_v2_sl_ema_ramp_disjoint_elite_sampler_double_ron_bc_and_cross_dir_
         )
         .unwrap();
     }
-    let reads_before =
-        crate::v2_shard::TEST_V2_SHARD_READS.load(std::sync::atomic::Ordering::Relaxed);
     let no_el_sampler = StreamingV2KyokuSampler::spawn(
         std::slice::from_ref(&no_elite_dir),
         8,
@@ -5436,14 +5438,13 @@ fn test_audit_v2_sl_ema_ramp_disjoint_elite_sampler_double_ron_bc_and_cross_dir_
         20261224,
     )
     .unwrap();
+    let no_el_ctrl = std::sync::Arc::clone(no_el_sampler.control());
     for _ in 0..10 {
         let b = no_el_sampler.next_macro_batch().unwrap();
         assert_eq!(b.len(), 8);
     }
     drop(no_el_sampler);
-    let reads_delta = crate::v2_shard::TEST_V2_SHARD_READS
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .saturating_sub(reads_before);
+    let reads_delta = no_el_ctrl.shard_reads();
     assert!(
         reads_delta <= 16,
         "Zero-elite Phase 2 sampler rescanned shards excessively: {reads_delta} shard reads across 10 steps (old bug >= 80)"

@@ -23,7 +23,7 @@
 
 - **输入**：
   - `V2RingHistory`（或 `RingPool` `slot_id`）：窗口 `W = 128`，每小局 `start_kyoku` 重置，每发射一帧推进 1 步（`commit = true`）或零拷贝试算（`commit = false`）；
-  - `V2EntityObs`：`cells: [[i16; 76]; 39]`、`cont: [[f32; 24]; 39]`、`alpha: f32`（默认固定 `V2_DEFAULT_EVAL_ALPHA = 0.003`）；
+  - `V2EntityObs`：`cells: [[i16; 76]; 39]`、`cont: [[f32; 24]; 39]`、`alpha: f32`（默认读取模型配置 `ModelConfig.v2_eval_alpha`，旧权重缺省回退至 `0.003`）；
   - `V2LegalMask([u64; 11])`：`684` 维合法动作掩码；
   - `V2RewardCond { rank_weights, point_bonus_per_10k }`：生成 `6` 维条件向量 `[Δw_0..3, ||Δw||_1, κ̃]`。
 - **输出 (`V2InferenceOutput`)**：

@@ -821,9 +821,11 @@ pub struct TrainV2SlArgs {
     /// Disable `$S_3$` suit permutation augmentation.
     #[arg(long)]
     pub no_suit_augment: bool,
-    #[arg(long, default_value_t = 0.003)]
+    /// Minimum QRE temperature `\alpha` sampled log-uniformly per kyoku (`0.0010` default).
+    #[arg(long, default_value_t = 0.0010)]
     pub alpha_min: f32,
-    #[arg(long, default_value_t = 0.003)]
+    /// Maximum QRE temperature `\alpha` sampled log-uniformly per kyoku (`0.0030` default).
+    #[arg(long, default_value_t = 0.0030)]
     pub alpha_max: f32,
     #[arg(long, default_value_t = 1_500)]
     pub val_interval: usize,
@@ -908,11 +910,11 @@ pub struct TrainV2VrpoArgs {
     /// Actor optimization passes over Step 1 on-policy advantages (`1` default per `FTT` Appendix C).
     #[arg(long, default_value_t = 1)]
     pub ppo_epochs: usize,
-    /// Minimum observation QRE temperature `\alpha` (`0.003` default).
-    #[arg(long, default_value_t = 0.003)]
+    /// Minimum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.0010` default).
+    #[arg(long, default_value_t = 0.0010)]
     pub alpha_min: f32,
-    /// Maximum observation QRE temperature `\alpha` (`0.003` default).
-    #[arg(long, default_value_t = 0.003)]
+    /// Maximum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.0030` default).
+    #[arg(long, default_value_t = 0.0030)]
     pub alpha_max: f32,
     /// Fixed cross-kyoku scoreboard bootstrap parameter `\lambda_{kyoku}` (`1.0` default).
     #[arg(long, default_value_t = 1.0)]

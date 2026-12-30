@@ -142,7 +142,6 @@ constexpr int kV2GlobalActions = 4;
 constexpr int kNumV2Actions = 684;
 constexpr int kV2EndingClasses = 8;
 constexpr int kMaxRopePos = 2048;
-constexpr float kV2EvalAlpha = 0.003f;
 constexpr float kLnWaitPosWeight = 1.7917595f;
 
 static thread_local std::string g_last_ffi_error;

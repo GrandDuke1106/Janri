@@ -1923,6 +1923,9 @@ pub fn evaluate_duplicate_mixed(
             let mut aivat_v1_obs = Vec::new();
             let mut aivat_v2_obs = Vec::new();
             let wall0 = Wall::from_seed_for_players(wall_seed, 0, p_u8);
+            let aivat_eval_alpha = aivat_eng
+                .as_ref()
+                .map_or(V2_DEFAULT_EVAL_ALPHA, |e| e.config().v2_eval_alpha);
             if aivat_eng.is_some() {
                 if aivat_is_v2 {
                     push_aivat_13tile_v2_obs_quad(
@@ -1936,6 +1939,7 @@ pub fn evaluate_duplicate_mixed(
                         &wall0,
                         cand_seat,
                         base_cond,
+                        aivat_eval_alpha,
                     );
                 } else {
                     push_aivat_13tile_obs_quad(
@@ -2033,7 +2037,7 @@ pub fn evaluate_duplicate_mixed(
                         let kyoku_salt = ((nr as u64) << 16) | (nh as u64);
                         let synced_wall =
                             Wall::from_seed_for_players(tbl.wall_seed, kyoku_salt, p_u8);
-                        if aivat_eng.is_some() {
+                        if let Some(ref ae) = aivat_eng {
                             if aivat_is_v2 {
                                 push_aivat_13tile_v2_obs_quad(
                                     &mut tbl.aivat_v2_obs,
@@ -2046,6 +2050,7 @@ pub fn evaluate_duplicate_mixed(
                                     &synced_wall,
                                     tbl.cand_seat,
                                     base_cond,
+                                    ae.config().v2_eval_alpha,
                                 );
                             } else {
                                 push_aivat_13tile_obs_quad(
@@ -2248,7 +2253,7 @@ pub fn evaluate_duplicate_mixed(
                                 &tbl.game.kyoku,
                                 seat,
                                 cond,
-                                V2_DEFAULT_EVAL_ALPHA,
+                                eng.config().v2_eval_alpha,
                                 awaiting_dmk,
                             );
                             v2_reqs.push((
@@ -2382,7 +2387,7 @@ pub fn evaluate_duplicate_mixed(
                         r.mask,
                         r.awaiting_dmk,
                         r.cond,
-                        V2_DEFAULT_EVAL_ALPHA,
+                        cand_eng.config().v2_eval_alpha,
                         cfg.gating,
                         scfg,
                     );

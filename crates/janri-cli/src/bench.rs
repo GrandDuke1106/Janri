@@ -3,7 +3,6 @@ use anyhow::Result;
 use janri_core::{DecisionPhase, GameState, RulesetConfig};
 use janri_nn::{
     InferenceEngine, InferenceGatingConfig, JanriWeights, ModelConfig, ModelGeneration,
-    V2_DEFAULT_EVAL_ALPHA,
 };
 use janri_obs::{
     ORACLE_GLOBAL_DIM, ORACLE_SPATIAL_FLOATS, OracleHandsView, PUBLIC_GLOBAL_DIM,
@@ -97,7 +96,7 @@ pub(crate) fn run_bench(args: BenchArgs) -> Result<()> {
             &sample_gs.kyoku,
             sample_gs.kyoku.oya,
             cond,
-            V2_DEFAULT_EVAL_ALPHA,
+            engine.config().v2_eval_alpha,
             false,
         );
         let v2_mask = sample_gs.kyoku.legal_v2_actions(sample_gs.kyoku.oya);

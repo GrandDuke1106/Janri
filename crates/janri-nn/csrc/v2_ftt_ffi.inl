@@ -580,7 +580,7 @@ void janri_torch_v2_accum_seq_microbatch(
     float global_n_valid_critic,
     float global_n_valid_pub_aux,
     float global_b_table,
-    float reg_alpha,
+    float inv_sigma,
     float q_loss_coef,
     float aux_loss_coef,
     float* out_metrics8
@@ -754,7 +754,7 @@ void janri_torch_v2_accum_seq_microbatch(
 
                 auto legal_cnt = t_mask.to(torch::kFloat32).sum(-1).clamp_min(1.0f);
                 auto kl_unif_t = (ro.probs32 * safe_lp).sum(-1) + torch::log(legal_cnt);
-                auto in_loss = dense_q + res_term + reg_alpha * kl_unif_t;
+                auto in_loss = dense_q + res_term + (inv_sigma * t_alpha) * kl_unif_t;
 
                 auto ce_old = -(torch::where(t_mask, t_old_p * safe_lp, torch::zeros_like(ro.probs32))).sum(-1);
                 auto out_loss = 0.25f * ce_old;

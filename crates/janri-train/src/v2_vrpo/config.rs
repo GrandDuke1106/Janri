@@ -91,9 +91,9 @@ pub struct V2VrpoConfig {
     /// Host-RAM `V2CompactHanchanReplay` buffer capacity in full Hanchans (`1024` default).
     #[serde(default = "default_critic_replay_games")]
     pub critic_replay_games: usize,
-    /// Minimum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.003` default).
+    /// Minimum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.0010` default).
     pub alpha_min: f32,
-    /// Maximum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.003` default).
+    /// Maximum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.0030` default).
     pub alpha_max: f32,
     /// Cross-kyoku scoreboard bootstrap parameter $\lambda_{\text{kyoku}}$ (`1.0` default).
     #[serde(default = "default_lambda_kyoku")]
@@ -217,8 +217,8 @@ impl Default for V2VrpoConfig {
             ppo_epochs_per_rollout: 1,
             critic_passes: 2,
             critic_replay_games: 1_024,
-            alpha_min: 0.003,
-            alpha_max: 0.003,
+            alpha_min: 0.0010,
+            alpha_max: 0.0030,
             lambda_kyoku: 1.0,
             gamma: 1.0,
             gae_lambda: 0.99,

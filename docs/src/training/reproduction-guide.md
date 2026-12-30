@@ -201,8 +201,8 @@ mkdir -p checkpoints/v2_vrpo models
   --critic-lr 2.5e-4 \
   --muon-wd 0.01 \
   --max-grad-norm 1.0 \
-  --alpha-min 0.003 \
-  --alpha-max 0.003 \
+  --alpha-min 0.0010 \
+  --alpha-max 0.0030 \
   --lambda-kyoku 1.0 \
   --gamma 1.0 \
   --gae-lambda 0.99 \
@@ -230,9 +230,10 @@ mkdir -p checkpoints/v2_vrpo models
 `train-v2-vrpo` 不强制要求人类牌谱预训练。省略 `--init-weights` 时，训练器调用 `JanriWeights::init` 从零创建一个全新的 `v2_arch_version = 3` 模型（`311` 个张量、`69.91M` 参数；主干与 Actor 读出权重采用 Xavier 随机初始化，`pub_value.fc2`、`table_value.fc3` 与 `cond_gb` 零初始化），完全依赖自对弈终局奖励学习：
 
 - 必须显式传入 `--warmup-critic-epochs 0`（CLI 默认值为 `48`），跳过冻结 Actor 的 Critic 预热阶段，让 Actor 与 `Q_oracle` 从第 1 轮起同步演化；
+- **建议放宽温度区间至 `--alpha-min 0.0010 --alpha-max 0.0100`**：牌谱热启动默认 `[0.0010, 0.0030]` 旨在锚定人类牌效，而从零纯自对弈没有预设牌谱先验，把上界放宽到 `0.0100`（`0.40 pt_7d / nat`）可以让高 $\alpha$ 牌桌在早期维持充足的玻尔兹曼探索，尽快发现立直、役种与副露结构；同时低 $\alpha$ 牌桌同步收敛到精细博弈均衡，评估与部署仍自动取内点 `v2_eval_alpha = min(1.2 * 0.0010, 0.0100) = 0.0012`；
 - 从随机策略起步时建议适当加大每轮对局数与训练总步数（例如 `--games-per-epoch 256`、`--t-stable 3000 --epochs 6000`），多卡或配合 `janri worker` 可进一步提高吞吐；单张 24GB 显卡可保持 `--max-concurrent-tables 128` 以限制 KV 缓存显存；
 - 保留 `--pfsp-ratio 0.20`，使早期策略与历史快照池持续对弈避免循环遗忘；
-- `--eval-anchor` 可省略（默认以 `t = 0` 初始随机权重为复式评测锚点），也可传入已有权重路径作为固定标尺；
+- `--eval-anchor` 可省略（默认以 `t = 0` 初始随机权重为复式评测锚点，保持其原始 `v2_eval_alpha`），也可传入已有权重路径作为固定标尺；
 - 若要从零训练三人麻将，直接追加 `--sanma` 即可。
 
 ```bash
@@ -248,6 +249,8 @@ mkdir -p checkpoints/v2_zero models
   --actor-macro-steps 4 \
   --critic-macro-steps 16 \
   --microbatch-kyokus 16 \
+  --alpha-min 0.0010 \
+  --alpha-max 0.0100 \
   --pfsp-ratio 0.20 \
   --checkpoint-interval 20 \
   --tail-save-interval 50 \
@@ -262,7 +265,7 @@ mkdir -p checkpoints/v2_zero models
 
 ### 2.5 断点续训与退火窗口调整
 
-每 `--checkpoint-interval` 轮在 `<save_dir>/resume/` 原子保存 `master.safetensors`、`ema.safetensors`、`optim_exp_avg.safetensors`、`optim_exp_avg_sq.safetensors`、`critic_replay.bin`（魔数 `JV2CRPL2`）、`league/*.safetensors` 与 `resume_state.json`，同时更新 `<save_dir>/latest_ema.safetensors`（`FP32`）和 `latest_deploy_bf16.safetensors`（剥离 `ftt.q_oracle.*`）。
+每 `--checkpoint-interval` 轮在 `<save_dir>/resume/` 原子保存 `master.safetensors`、`ema.safetensors`、`optim_exp_avg.safetensors`、`optim_exp_avg_sq.safetensors`、`critic_replay.bin`（魔数 `JV2CRPL3`；读到旧格式 `JV2CRPL1` / `JV2CRPL2` 时会提示并平滑以空缓冲启动）、`league/*.safetensors` 与 `resume_state.json`，同时更新 `<save_dir>/latest_ema.safetensors`（`FP32`）和 `latest_deploy_bf16.safetensors`（剥离 `ftt.q_oracle.*`）。
 
 携带 `--resume` 重启时：
 - 当 `stage_c_idx <= t_stable` 时，$f(i) = 1.0$；在到达 `t_stable` 前调大 `--t-stable` 和 `--epochs` 不改变此前任何一轮的更新数值；
@@ -299,7 +302,7 @@ mkdir -p checkpoints/v2_zero models
 | :--- | :--- |
 | `sp` / `grad` | 自博弈采样耗时与序列评估/反向耗时（秒） |
 | `clip1` / `clip2+` | 大步 1 与大步 2..M 触发 Pearson $\chi^2 > 0.015$ 门控的活跃帧比例 |
-| `ent` | 活跃帧平均策略香农熵 |
+| `ent` / `ent_lo` / `ent_hi` | 活跃帧平均策略香农熵；当 `alpha_min < alpha_max` 时额外打印低/高温度子集熵（正常应满足 `ent_lo < ent_hi`） |
 | `q_ora` / `pub_v` / `tbl_v` | `Q_oracle`、`pub_value` 与 `TableValueHead` 的加权 L2 损失（第 5 列素点权重 `0.25`） |
 | `aux` | `detach` 旁路 `AuxHidden` 联合损失（仅在 `CriticWithPubAux` 步上求均值，用于观察主干表征是否稳定） |
 | `gn_a` / `gn_c` | Actor 与 Critic 独立裁剪前的 L2 梯度范数 |

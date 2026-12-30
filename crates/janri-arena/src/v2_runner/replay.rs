@@ -312,7 +312,7 @@ impl V2KyokuRecord {
 /// Ultra-compact (`~1.5 KB/game`, strictly `< 12 KB/game`) `Janri v2` distributed self-play replay packet.
 ///
 /// **Never** transmits expanded frame observation tensors over the network: carries only the
-/// deterministic seed/ruleset/`table_alpha` metadata, executed non-forced `u16` action ID stream,
+/// deterministic seed/ruleset/`seat_alphas` metadata, executed non-forced `u16` action ID stream,
 /// and V2 behavior `log_softmax` log-probabilities (`beh_log_probs`) so Master multi-core Rayon CPU
 /// reconstructs every `V2EntityObs` and `V2OracleObs` deterministically.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -326,8 +326,9 @@ pub struct CompactV2SelfPlayGame {
     pub rank_weights: [f32; 4],
     pub point_bonus_per_10k: f32,
     pub learner_mask: u8,
-    /// Shared QRE temperature `\alpha` sampled once at Hanchan start (`[0.0024, 0.0038]` log-uniform default).
-    pub table_alpha: f32,
+    /// Per-seat QRE temperature `\alpha`: learner seats share one log-uniform draw per Hanchan,
+    /// while league opponent seats record their snapshot's persisted `v2_eval_alpha`.
+    pub seat_alphas: [f32; 4],
     /// Non-forced actions (`u16`: `0..684` for V2 seats, `0..46` for any V1 league seat) in exact tick & seat order.
     pub non_forced_actions: Vec<u16>,
     /// Behavior `log_softmax` log-probabilities (`f32`) for all non-forced V2 frames on the table.
@@ -347,7 +348,9 @@ impl CompactV2SelfPlayGame {
         }
         w.write_f32::<LittleEndian>(self.point_bonus_per_10k)?;
         w.write_u8(self.learner_mask)?;
-        w.write_f32::<LittleEndian>(self.table_alpha)?;
+        for &a in &self.seat_alphas {
+            w.write_f32::<LittleEndian>(a)?;
+        }
 
         w.write_u32::<LittleEndian>(self.non_forced_actions.len() as u32)?;
         for &act in &self.non_forced_actions {
@@ -376,7 +379,12 @@ impl CompactV2SelfPlayGame {
         ];
         let point_bonus_per_10k = r.read_f32::<LittleEndian>()?;
         let learner_mask = r.read_u8()?;
-        let table_alpha = r.read_f32::<LittleEndian>()?;
+        let seat_alphas = [
+            r.read_f32::<LittleEndian>()?,
+            r.read_f32::<LittleEndian>()?,
+            r.read_f32::<LittleEndian>()?,
+            r.read_f32::<LittleEndian>()?,
+        ];
 
         let n_acts = r.read_u32::<LittleEndian>()? as usize;
         if n_acts > MAX_TICKS_PER_V2_GAME {
@@ -406,7 +414,7 @@ impl CompactV2SelfPlayGame {
             rank_weights,
             point_bonus_per_10k,
             learner_mask,
-            table_alpha,
+            seat_alphas,
             non_forced_actions,
             beh_log_probs,
         })
@@ -473,7 +481,7 @@ pub struct V2CompactHanchanReplay {
     pub game_id: u64,
     pub rules: RulesetConfig,
     pub wall_seed: u64,
-    pub table_alpha: f32,
+    pub seat_alphas: [f32; 4],
     pub is_v2_seat: [bool; 4],
     pub is_learner: [bool; 4],
     pub opp_indices: [Option<usize>; 4],
@@ -495,8 +503,8 @@ impl V2CompactHanchanReplay {
 
     #[inline]
     pub fn seat_alpha(&self, seat: usize) -> f32 {
-        if seat < 4 && self.is_learner[seat] {
-            self.table_alpha
+        if seat < 4 {
+            self.seat_alphas[seat]
         } else {
             V2_DEFAULT_EVAL_ALPHA
         }
@@ -509,7 +517,9 @@ impl V2CompactHanchanReplay {
         w.write_u32::<LittleEndian>(rules_bytes.len() as u32)?;
         w.write_all(&rules_bytes)?;
         w.write_u64::<LittleEndian>(self.wall_seed)?;
-        w.write_f32::<LittleEndian>(self.table_alpha)?;
+        for &a in &self.seat_alphas {
+            w.write_f32::<LittleEndian>(a)?;
+        }
         for s in 0..4 {
             w.write_u8(u8::from(self.is_v2_seat[s]))?;
         }
@@ -597,7 +607,12 @@ impl V2CompactHanchanReplay {
         r.read_exact(&mut rules_bytes)?;
         let rules: RulesetConfig = serde_json::from_slice(&rules_bytes)?;
         let wall_seed = r.read_u64::<LittleEndian>()?;
-        let table_alpha = r.read_f32::<LittleEndian>()?;
+        let seat_alphas = [
+            r.read_f32::<LittleEndian>()?,
+            r.read_f32::<LittleEndian>()?,
+            r.read_f32::<LittleEndian>()?,
+            r.read_f32::<LittleEndian>()?,
+        ];
         let mut is_v2_seat = [false; 4];
         for s in 0..4 {
             is_v2_seat[s] = r.read_u8()? != 0;
@@ -718,7 +733,7 @@ impl V2CompactHanchanReplay {
             game_id,
             rules,
             wall_seed,
-            table_alpha,
+            seat_alphas,
             is_v2_seat,
             is_learner,
             opp_indices,
@@ -732,9 +747,9 @@ impl V2CompactHanchanReplay {
     }
 }
 
-pub const V2_CRITIC_REPLAY_MAGIC: &[u8; 8] = b"JV2CRPL2";
+pub const V2_CRITIC_REPLAY_MAGIC: &[u8; 8] = b"JV2CRPL3";
 
-/// Write a sequence of [`V2CompactHanchanReplay`] trajectories with versioned `JV2CRPL2` header.
+/// Write a sequence of [`V2CompactHanchanReplay`] trajectories with versioned `JV2CRPL3` header.
 pub fn write_v2_critic_replay_stream<'a, I>(
     w: &mut impl Write,
     count: usize,
@@ -1245,13 +1260,16 @@ pub(crate) fn replay_compact_v2_self_play_game_hanchan(
             pkt.wall_seed
         );
     }
-    if (setup.table_alpha - pkt.table_alpha).abs() > 1e-6 {
-        bail!(
-            "CompactV2SelfPlayGame table_alpha mismatch on game_idx={}: expected {}, got {}",
-            pkt.game_idx,
-            setup.table_alpha,
-            pkt.table_alpha
-        );
+    let p_cnt = setup.game.rules.active_players();
+    for s in 0..p_cnt {
+        if setup.is_learner[s] && (setup.table_alpha - pkt.seat_alphas[s]).abs() > 1e-6 {
+            bail!(
+                "CompactV2SelfPlayGame seat_alphas[{s}] mismatch on game_idx={}: expected {}, got {}",
+                pkt.game_idx,
+                setup.table_alpha,
+                pkt.seat_alphas[s]
+            );
+        }
     }
     for r in 0..4 {
         if (setup.game.rules.rank_weights.0[r] - pkt.rank_weights[r]).abs() > 1e-4 {
@@ -1273,7 +1291,6 @@ pub(crate) fn replay_compact_v2_self_play_game_hanchan(
         );
     }
 
-    let p_cnt = setup.game.rules.active_players();
     let p_u8 = setup.game.rules.num_players;
     let is_v2_seat: [bool; 4] = std::array::from_fn(|s| {
         if s >= p_cnt {
@@ -1487,7 +1504,7 @@ pub(crate) fn replay_compact_v2_self_play_game_hanchan(
         game_id: setup.game_id,
         rules: game.rules,
         wall_seed: game.seed,
-        table_alpha: pkt.table_alpha,
+        seat_alphas: pkt.seat_alphas.map(|a| a.clamp(1e-5, 1.0)),
         is_v2_seat,
         is_learner: setup.is_learner,
         opp_indices: setup.opp_indices,

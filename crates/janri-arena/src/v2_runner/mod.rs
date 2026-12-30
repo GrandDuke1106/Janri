@@ -38,11 +38,11 @@ const fn default_max_concurrent_v2_tables() -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct V2SelfPlayConfig {
     pub num_games: usize,
-    /// Minimum observation QRE temperature `\alpha` (`0.003` default = fixed `alpha_obs`).
+    /// Minimum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.0010` default).
     pub alpha_min: f32,
-    /// Maximum observation QRE temperature `\alpha` (`0.003` default = fixed `alpha_obs`).
+    /// Maximum QRE temperature `\alpha` sampled log-uniformly once per Hanchan (`0.0030` default).
     pub alpha_max: f32,
-    /// Optional fixed `\alpha` override (`None` = log-uniform `[alpha_min, alpha_max]`; `Some(0.003)` in eval).
+    /// Optional fixed `\alpha` override (`None` = log-uniform `[alpha_min, alpha_max]`).
     pub fixed_alpha: Option<f32>,
     /// Sampling temperature on `policy_logits` (`1.0` default for standard QRE softmax policy sampling).
     pub temperature: f32,
@@ -57,8 +57,8 @@ impl Default for V2SelfPlayConfig {
     fn default() -> Self {
         Self {
             num_games: 128,
-            alpha_min: 0.003,
-            alpha_max: 0.003,
+            alpha_min: 0.0010,
+            alpha_max: 0.0030,
             fixed_alpha: None,
             temperature: 1.0,
             ruleset_mix: RulesetMixConfig::v2_multi_ruleset(),
@@ -70,7 +70,7 @@ impl Default for V2SelfPlayConfig {
 
 impl V2SelfPlayConfig {
     /// Sample a single shared table QRE temperature `\alpha` log-uniformly in `[alpha_min, alpha_max]`
-    /// **once at Hanchan start** (geometric center `0.0030` = `0.120 pt_7d / nat`).
+    /// **once at Hanchan start** (for active learner seats).
     #[inline]
     pub fn sample_table_alpha(&self, rng: &mut impl Rng) -> f32 {
         if let Some(fixed) = self.fixed_alpha {
@@ -316,7 +316,7 @@ pub(crate) struct ActiveV2RolloutSlot {
     pub(crate) ring_slots: [Option<u32>; 4],
     pub(crate) game: GameState,
     pub(crate) stepper: V2TableStepper,
-    pub(crate) table_alpha: f32,
+    pub(crate) seat_alphas: [f32; 4],
     pub(crate) non_forced_actions: Vec<u16>,
     pub(crate) beh_log_probs: Vec<f32>,
     pub(crate) safety_ticks: usize,
@@ -357,6 +357,15 @@ impl ActiveV2RolloutSlot {
             }
         });
         let stepper = V2TableStepper::new(&setup.game.kyoku, is_v2_seat);
+        let seat_alphas: [f32; 4] = std::array::from_fn(|s| {
+            if s >= p_cnt {
+                V2_DEFAULT_EVAL_ALPHA
+            } else if setup.is_learner[s] {
+                setup.table_alpha
+            } else {
+                seat_engines[s].config().v2_eval_alpha.clamp(1e-5, 1.0)
+            }
+        });
 
         Self {
             job_id,
@@ -375,7 +384,7 @@ impl ActiveV2RolloutSlot {
             ring_slots,
             game: setup.game,
             stepper,
-            table_alpha: setup.table_alpha,
+            seat_alphas,
             non_forced_actions: Vec::with_capacity(280),
             beh_log_probs: Vec::with_capacity(280),
             safety_ticks: 0,
@@ -411,7 +420,7 @@ impl ActiveV2RolloutSlot {
     }
 
     /// Settle any finished kyoku(s), resetting all V2 seats' `RingHistory` slots at kyoku boundaries.
-    /// Does not touch `self.rng` (keeping `table_alpha` fixed across the Hanchan and RNG stream strictly synchronized).
+    /// Does not touch `self.rng` (keeping `seat_alphas` fixed across the Hanchan and RNG stream strictly synchronized).
     pub(crate) fn settle_kyoku_boundaries(&mut self) -> bool {
         while !self.game.is_game_over
             && self.game.kyoku.phase == DecisionPhase::Finished
@@ -454,7 +463,7 @@ impl ActiveV2RolloutSlot {
             rank_weights: self.rank_weights.0,
             point_bonus_per_10k: self.cond.point_bonus_per_10k,
             learner_mask,
-            table_alpha: self.table_alpha,
+            seat_alphas: self.seat_alphas,
             non_forced_actions: self.non_forced_actions,
             beh_log_probs: self.beh_log_probs,
         }
@@ -519,11 +528,7 @@ pub(crate) fn step_active_v2_rollout_slots(
                 let s = seat as usize;
                 if sl.stepper.has_pending_v2_frame(seat) {
                     let mask = sl.stepper.pending_v2_legal_mask(&sl.game.kyoku, seat);
-                    let alpha = if sl.is_learner[s] {
-                        sl.table_alpha
-                    } else {
-                        V2_DEFAULT_EVAL_ALPHA
-                    };
+                    let alpha = sl.seat_alphas[s];
                     let obs =
                         V2EntityObs::encode(&sl.game.kyoku, seat, sl.cond, alpha, awaiting_dmk);
                     let eng = Arc::clone(&sl.seat_engines[s]);

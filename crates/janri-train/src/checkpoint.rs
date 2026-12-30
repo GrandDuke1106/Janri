@@ -136,7 +136,20 @@ pub fn try_load_v2_critic_replay(
     let file =
         fs::File::open(&path).with_context(|| format!("failed opening {}", path.display()))?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
-    let mut games = read_v2_critic_replay_stream(&mut reader)
+    let mut magic = [0u8; 8];
+    if let Err(e) = std::io::Read::read_exact(&mut reader, &mut magic) {
+        return Err(e).with_context(|| format!("failed reading header from {}", path.display()));
+    }
+    if &magic == b"JV2CRPL1" || &magic == b"JV2CRPL2" {
+        eprintln!(
+            "[checkpoint] Skipping {} with older replay header {:?}; starting with empty critic replay buffer.",
+            path.display(),
+            std::str::from_utf8(&magic).unwrap_or("legacy"),
+        );
+        return Ok(VecDeque::with_capacity(max_games.min(32_768)));
+    }
+    let mut chained = std::io::Read::chain(std::io::Cursor::new(magic), reader);
+    let mut games = read_v2_critic_replay_stream(&mut chained)
         .with_context(|| format!("failed decoding {}", path.display()))?;
     if games.len() > max_games {
         let drop_n = games.len() - max_games;

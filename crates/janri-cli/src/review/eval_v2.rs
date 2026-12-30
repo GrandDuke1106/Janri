@@ -10,8 +10,7 @@ use janri_core::{
     V2LegalMask, V2TileFamily, v2_action_to_mjai_response,
 };
 use janri_nn::{
-    InferenceEngine, InferenceGatingConfig, V2_DEFAULT_EVAL_ALPHA, V2RingHistory,
-    select_v2_greedy_with_gating,
+    InferenceEngine, InferenceGatingConfig, V2RingHistory, select_v2_greedy_with_gating,
 };
 use janri_obs::{V2EntityObs, V2OracleHandsView, V2OracleObs};
 use janri_search::{PosteriorSearchEngine, SearchConfig};
@@ -385,10 +384,11 @@ pub(super) fn evaluate_game_review_v2(
             && legal.count() >= 2
             && player_action_opt.is_some_and(|pa| legal.contains(pa));
 
+        let eval_alpha = engine.config().v2_eval_alpha.clamp(1e-5, 1.0);
         let cond = janri_core::V2RewardCond::from_rules(&rules);
         let p_u8 = rules.active_players() as u8;
         if !is_reviewable {
-            let obs = V2EntityObs::encode(ks, seat, cond, V2_DEFAULT_EVAL_ALPHA, awaiting_dmk);
+            let obs = V2EntityObs::encode(ks, seat, cond, eval_alpha, awaiting_dmk);
             let _ = engine.v2_forward_with_ring(
                 &mut rings[seat as usize],
                 &obs,
@@ -415,7 +415,7 @@ pub(super) fn evaluate_game_review_v2(
                 legal,
                 false,
                 cond,
-                V2_DEFAULT_EVAL_ALPHA,
+                eval_alpha,
                 gating,
                 scfg,
             );
@@ -426,7 +426,7 @@ pub(super) fn evaluate_game_review_v2(
             }
             *s_res.base_output
         } else {
-            let obs = V2EntityObs::encode(ks, seat, cond, V2_DEFAULT_EVAL_ALPHA, false);
+            let obs = V2EntityObs::encode(ks, seat, cond, eval_alpha, false);
             engine.v2_forward_with_ring(
                 &mut rings[seat as usize],
                 &obs,
@@ -463,7 +463,7 @@ pub(super) fn evaluate_game_review_v2(
             } else {
                 9.0 * s14 / 16.0
             };
-            let temp_scale = cond.rms_total(p_u8) * V2_DEFAULT_EVAL_ALPHA / mikiri_scale;
+            let temp_scale = cond.rms_total(p_u8) * eval_alpha / mikiri_scale;
             let mut center = 0.0f32;
             for &a in &legal_acts {
                 let p = out.probs[a.index()];

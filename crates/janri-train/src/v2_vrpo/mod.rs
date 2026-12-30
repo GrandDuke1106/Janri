@@ -79,7 +79,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     }
 
     let resume_root = cfg.resume_dir.as_deref().or(cfg.save_dir.as_deref());
-    let loaded_resume = if cfg.resume {
+    let mut loaded_resume = if cfg.resume {
         match resume_root {
             Some(dir) => try_load_rl_checkpoint(dir)?,
             None => bail!("--resume requires --save-dir or --resume-dir"),
@@ -97,7 +97,7 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     let mut effective_ruleset_mix = cfg.ruleset_mix;
     effective_ruleset_mix.is_sanma = is_sanma;
 
-    let init_weights = if let Some(ref ckpt) = loaded_resume {
+    let mut init_weights = if let Some(ref ckpt) = loaded_resume {
         if ckpt.master_weights.config.generation != ModelGeneration::V2 {
             bail!("resume checkpoint is not ModelGeneration::V2");
         }
@@ -155,6 +155,14 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     };
     let primary_gpu = gpu_ids[0];
 
+    let a_lo = cfg.alpha_min.clamp(1e-5, 1.0);
+    let a_hi = cfg.alpha_max.clamp(a_lo, 1.0);
+    // Evaluate at an interior low-temperature point (1.2 * alpha_min, clamped to alpha_max)
+    // to stay strictly inside the trained log-uniform support.
+    let rl_eval_alpha = (1.2 * a_lo).min(a_hi);
+    let orig_init_eval_alpha = init_weights.config.v2_eval_alpha;
+    init_weights.config.v2_eval_alpha = rl_eval_alpha;
+
     let trainer = TrainEngine::new_on_device(
         &init_weights,
         OptimGroupConfig::online_rl(),
@@ -163,7 +171,8 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         cfg.use_bf16,
         cfg.allow_pure_cpu_smoke,
     )?;
-    if let Some(ref ckpt) = loaded_resume {
+    if let Some(ref mut ckpt) = loaded_resume {
+        ckpt.ema_weights.config.v2_eval_alpha = rl_eval_alpha;
         trainer.import_ema_weights(&ckpt.ema_weights)?;
         trainer.import_optimizer_state(&ckpt.optim_state)?;
     }
@@ -222,7 +231,9 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
     } else if let Some(ref ckpt) = loaded_resume {
         fallback_t0_weights_from_checkpoint(ckpt).strip_oracle_critic()
     } else {
-        init_weights.strip_oracle_critic()
+        let mut aw = init_weights.strip_oracle_critic();
+        aw.config.v2_eval_alpha = orig_init_eval_alpha;
+        aw
     };
     let eval_on_gpu = cfg.use_cuda && cfg.eval_interval > 0;
     let eval_device_ids: &[usize] = if eval_on_gpu || (!cfg.use_cuda && gpu_ids.len() > 1) {
@@ -466,12 +477,6 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
         };
         let cur_actor_lr = cfg.actor_lr * f_anneal;
         let cur_critic_lr = cfg.critic_lr * f_anneal.sqrt();
-        // Keep `alpha_obs` fixed at `0.003`; anneal `reg_alpha` Only after `stage_c_idx > T_stable`.
-        let cur_reg_alpha = if is_critic_warmup || stage_c_idx <= t_stable_n {
-            0.003f32
-        } else {
-            (0.003f32 * ((t_stable_n as f32) / (stage_c_idx as f32)).sqrt()).max(0.0012f32)
-        };
 
         let sp_secs: f64;
         let grad_t0: Instant;
@@ -640,12 +645,12 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
                     max_grad_norm: cfg.max_grad_norm,
                     ..V2MuonAdamwConfig::vrpo_actor_only(cur_actor_lr)
                 };
-                let reg_alpha_eff = cur_reg_alpha / sigma_epoch.max(1e-4);
+                let inv_sigma = 1.0 / sigma_epoch.max(1e-4);
                 let (am, a_steps, clip1, clip_rest) = run_step1_actor_macro_steps(
                     &epoch_hanchans,
                     fresh_mat.as_ref(),
                     &actor_targets,
-                    reg_alpha_eff,
+                    inv_sigma,
                     &actor_opt_cfg,
                     &mut stage_c_actor_steps_done,
                     cfg,
@@ -933,8 +938,13 @@ pub fn run_v2_vrpo(cfg: &V2VrpoConfig) -> Result<V2VrpoReport> {
             "VRPO"
         };
 
+        let ent_range_str = if !is_critic_warmup && cfg.alpha_min + 1e-7 < cfg.alpha_max {
+            format!(" ent_lo={latest_low_alpha_ent:.3} ent_hi={latest_high_alpha_ent:.3}")
+        } else {
+            String::new()
+        };
         eprintln!(
-            "[v2-vrpo] ep {epoch}/{} ({stage_tag}, f={f_anneal:.3}) | sp={sp_secs:.2}s grad={grad_secs:.2}s | pol={:.4} q_ora={:.4} pub_v={:.4} tbl_v={:.4} aux={:.4} | ent={:.3} adv_std={:.4} (raw={:.4}) clip1={:.2}% clip2+={:.2}% gn_a={:.3} gn_c={:.3}",
+            "[v2-vrpo] ep {epoch}/{} ({stage_tag}, f={f_anneal:.3}) | sp={sp_secs:.2}s grad={grad_secs:.2}s | pol={:.4} q_ora={:.4} pub_v={:.4} tbl_v={:.4} aux={:.4} | ent={:.3}{ent_range_str} adv_std={:.4} (raw={:.4}) clip1={:.2}% clip2+={:.2}% gn_a={:.3} gn_c={:.3}",
             cfg.epochs,
             cur_metrics.policy_loss,
             cur_metrics.q_oracle_loss,
