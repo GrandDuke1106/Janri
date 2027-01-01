@@ -139,8 +139,8 @@ pub enum MjaiEvent {
         actor: u8,
         consumed: [String; 4],
     },
-    /// 3-player Sanma North extraction (`"type": "kita"` or `"type": "nuki"`, `"pai"` defaults to `"N"`).
-    #[serde(alias = "nuki")]
+    /// 3-player Sanma North extraction (`"kita"` / `"nuki"` / `"pei"` / `"nukidora"`, `"pai"` defaults to `"N"`).
+    #[serde(alias = "nuki", alias = "pei", alias = "nukidora")]
     Kita {
         actor: u8,
         #[serde(default = "default_kita_pai")]

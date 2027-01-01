@@ -127,7 +127,7 @@ fn compute_required_opponent_sizes(kyoku: &KyokuState, observer_seat: u8) -> [us
 /// Publicly known furiten masks for `opp_seat`: `(own_discarded_mask, full_post_riichi_genbutsu_mask)`.
 ///
 /// Excludes any currently pending unresolved `DecisionPhase::Claim` discard or Kita on the table.
-fn public_opponent_furiten_masks(kyoku: &KyokuState, opp_seat: u8) -> (u64, u64) {
+pub(crate) fn public_opponent_furiten_masks(kyoku: &KyokuState, opp_seat: u8) -> (u64, u64) {
     let p_cnt = kyoku.rules.active_players();
     let pl = &kyoku.players[opp_seat as usize];
     let mut own_mask = 0u64;
@@ -172,14 +172,15 @@ fn public_opponent_furiten_masks(kyoku: &KyokuState, opp_seat: u8) -> (u64, u64)
         };
 
         for (s, other) in kyoku.players[..p_cnt].iter().enumerate() {
-            if s == opp_seat as usize {
-                continue;
-            }
-            for d in &other.discards {
-                if d.turn_idx > riichi_turn && Some((s, d.turn_idx)) != pending_claim {
-                    full_mask |= 1u64 << d.tile.0;
+            if s != opp_seat as usize {
+                for d in &other.discards {
+                    if d.turn_idx > riichi_turn && Some((s, d.turn_idx)) != pending_claim {
+                        full_mask |= 1u64 << d.tile.0;
+                    }
                 }
             }
+            // Include `s == opp_seat`: post-riichi self-`Kita` is 100% Genbutsu against `opp_seat`
+            // (not tracked in `own_mask` river discards).
             for &kt in &other.kita_turns {
                 if kt > riichi_turn && Some((s, kt)) != pending_kita {
                     full_mask |= 1u64 << Tile34::N.0;
@@ -703,7 +704,13 @@ fn sample_worlds_internal(
         0
     };
     let max_rinshan = if is_sanma { 8 } else { 4 };
-    let rinshan_drawn = ((kyoku.total_kans as usize) + total_kita).min(max_rinshan);
+    // `execute_kita_without_auto_resolve` increments `kita_count` before opening the Rob-Kita
+    // claim window, whereas `wall.draw_rinshan()` runs only after opponents pass. Keep `seen`
+    // inclusive of the exposed North tile above, but subtract 1 here to match actual wall draws.
+    let pending_kita =
+        usize::from(is_sanma && matches!(kyoku.phase, DecisionPhase::Claim { is_kita: true, .. }));
+    let rinshan_drawn =
+        ((kyoku.total_kans as usize) + total_kita.saturating_sub(pending_kita)).min(max_rinshan);
     let target_dora_revealed = kyoku.dora_indicators.len().clamp(1, 5);
     let total_phys_tiles = if is_sanma { SANMA_TOTAL_TILES } else { 136 };
     let dora_base = total_phys_tiles - DEAD_WALL_TILES;

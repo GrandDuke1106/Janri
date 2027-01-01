@@ -602,12 +602,17 @@ impl KyokuState {
                             .any(|od| od.turn_idx < d.turn_idx && od.tile == dt);
                         if !is_gen {
                             for (p, player_p) in self.players.iter().enumerate().take(p_cnt) {
-                                if p == o {
-                                    continue;
-                                }
-                                if player_p.discards.iter().any(|pd| {
-                                    pd.turn_idx > ort && pd.turn_idx < d.turn_idx && pd.tile == dt
-                                }) {
+                                // `o`'s own river discards were already checked above, whereas
+                                // `Kita` (`4z`) does not enter `discards`; a post-riichi self-`Kita`
+                                // either misses `o`'s waits or triggers permanent `riichi_furiten`,
+                                // so `4z` is 100% Genbutsu against `o`.
+                                if p != o
+                                    && player_p.discards.iter().any(|pd| {
+                                        pd.turn_idx > ort
+                                            && pd.turn_idx < d.turn_idx
+                                            && pd.tile == dt
+                                    })
+                                {
                                     is_gen = true;
                                     break;
                                 }

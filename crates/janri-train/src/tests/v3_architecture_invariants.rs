@@ -1,451 +1,11 @@
-//! Mathematical invariant and zero-OOD verification tests for `Janri v2-Apex` (`v2_arch_version = 3`).
-//!
-//! No tolerances are relaxed anywhere in this module. Every test prints its exact
-//! measured error / calibration numbers to stderr when run with `--nocapture`.
-
-#![allow(
-    clippy::field_reassign_with_default,
-    clippy::needless_range_loop,
-    clippy::too_many_arguments,
-    clippy::type_complexity
-)]
-
-use crate::v2_shard::{permute_v2_action_s3, permute_v2_legal_mask_s3};
-#[cfg(feature = "libtorch")]
-use crate::v2_vrpo::hash_v2_non_actor_tensors;
-use janri_arena::compute_terminal_v5;
-#[cfg(feature = "libtorch")]
-use janri_arena::sha256_hex;
-use janri_core::{
-    GameState, KyokuState, NUM_V2_ACTIONS, PlayerState, RulesetConfig, V2Action, V2LegalMask,
-    V2RewardCond, V2TableStepper,
-};
-#[cfg(feature = "libtorch")]
-use janri_nn::V2MuonAdamwConfig;
-use janri_nn::{
-    InferenceEngine, JanriWeights, ModelConfig, ModelGeneration, OptimGroupConfig, ParamTensor,
-    PureCpuEngine, PureCpuSmokeTrainer, TrainEngine, V2_DEFAULT_EVAL_ALPHA, V2_LEGACY_CONT_DIM,
-    V2GlobalDenoms, V2RingHistory, V2SeqEvalMicroBatch, V2SeqTrainMicroBatch, V2TrainMode,
-    V3_CELL_CLONE_PAIRS, V3_CELL_ZERO_IDS,
-};
-use janri_obs::{
-    NUM_TILE_TOKENS, TABLE_OBS_DIM, V2_ABSENT_CELL, V2_CONT_DIM, V2_MAX_SLOTS, V2_NUM_ENTITIES,
-    V2_ORACLE_GLOBAL_DIM, V2_ORACLE_SPATIAL_FLOATS, V2EntityObs, V2OracleHandsView, V2OracleObs,
-    encode_table_obs, permute_v2_entity_obs, permute_v2_oracle_obs_s3,
-    suit_permutations_for_players,
-};
-use janri_shanten::{HandCounts, Tile34};
-use rand::prelude::*;
-use rand_chacha::ChaCha8Rng;
-use std::collections::BTreeSet;
-use std::path::PathBuf;
-
-const REAL_V2_SL_CKPT_REL: &str =
-    "../../checkpoints/openbayes_v2_backup/janri_v2_sl_ckpt/v2_sl_best.safetensors";
-
-fn real_v2_sl_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(REAL_V2_SL_CKPT_REL)
-}
-
-#[cfg(feature = "libtorch")]
-fn hash_v2_actor_tensors(weights: &JanriWeights) -> String {
-    let mut raw_bytes: Vec<u8> = Vec::with_capacity(1024 * 1024);
-    for pt in &weights.tensors {
-        if !JanriWeights::is_v2_actor_param(&pt.name) {
-            continue;
-        }
-        raw_bytes.extend_from_slice(pt.name.as_bytes());
-        raw_bytes.push(0);
-        for &d in &pt.shape {
-            raw_bytes.extend_from_slice(&(d as u64).to_le_bytes());
-        }
-        for &v in &pt.data {
-            raw_bytes.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    sha256_hex(&raw_bytes)
-}
-
-/// Build an exact un-upgraded zero-padded shape bridge around a raw `v2_arch_version = 2`
-/// checkpoint (`310` tensors -> `311` tensors) with zero bias absorption, zero cell cloning,
-/// zero column clearing, and zero random re-init.
-/// At `cond_in = [0; 6]` and `obs_v2.cont[38][8] = sqrt(3.5)`, every output of `PureCpuEngine`
-/// on this bridge equals the original pre-upgrade `v2` forward pass bit-for-bit.
-fn raw_v2_to_shape_bridge(raw: &JanriWeights) -> JanriWeights {
-    assert_eq!(raw.config.v2_arch_version, 2);
-    let mut out = raw.clone();
-    out.config.v2_arch_version = 3;
-
-    let d = out.config.d_model;
-    let cd = out.config.cond_dim;
-    let od = out.config.oracle_dim;
-    let mid_d = (d / 2).max(32);
-
-    // 1. Zero-pad `cont_{tile,seat,reg}.weight` from [rows, 16] -> [rows, 24] without modifying 0..16.
-    for pfx in ["ftt.embed", "ftt.q_oracle.embed"] {
-        for sub in ["cont_tile", "cont_seat", "cont_reg"] {
-            let wn = format!("{pfx}.{sub}.weight");
-            let wt = out.get_mut(&wn).unwrap();
-            let rows = wt.shape[0];
-            assert_eq!(wt.shape, vec![rows, V2_LEGACY_CONT_DIM]);
-            let mut nw = vec![0.0f32; rows * V2_CONT_DIM];
-            for r in 0..rows {
-                nw[r * V2_CONT_DIM..r * V2_CONT_DIM + V2_LEGACY_CONT_DIM].copy_from_slice(
-                    &wt.data[r * V2_LEGACY_CONT_DIM..(r + 1) * V2_LEGACY_CONT_DIM],
-                );
-            }
-            wt.shape = vec![rows, V2_CONT_DIM];
-            wt.data = nw;
-        }
-    }
-
-    // 2. Zero-pad `cond.fc1.weight` [cd, 5] -> [cd, 6] and clone padded Actor cond into `critic_cond`.
-    let mut actor_cond_padded = Vec::new();
-    for wn in ["ftt.cond.fc1.weight", "ftt.q_oracle.cond.fc1.weight"] {
-        let wt = out.get_mut(wn).unwrap();
-        assert_eq!(wt.shape, vec![cd, 5]);
-        let mut nw = vec![0.0f32; cd * 6];
-        for r in 0..cd {
-            nw[r * 6..r * 6 + 5].copy_from_slice(&wt.data[r * 5..(r + 1) * 5]);
-        }
-        wt.shape = vec![cd, 6];
-        wt.data = nw.clone();
-        if wn == "ftt.cond.fc1.weight" {
-            actor_cond_padded = nw;
-        }
-    }
-    let pos = out
-        .tensors
-        .iter()
-        .position(|t| t.name == "ftt.cond.fc1.weight")
-        .unwrap();
-    out.tensors.insert(
-        pos + 1,
-        ParamTensor {
-            name: "ftt.critic_cond.fc1.weight".to_string(),
-            shape: vec![cd, 6],
-            data: actor_cond_padded,
-        },
-    );
-    let mut out = JanriWeights::from_tensors(out.config, out.tensors).unwrap();
-
-    // 3. Zero-pad readout heads' 5th value channel (row 4).
-    let pad_4_to_5 = |w: &mut JanriWeights, wn: &str, bn: &str, cols: usize| {
-        let wt = w.get_mut(wn).unwrap();
-        assert_eq!(wt.shape, vec![4, cols]);
-        let mut nw = vec![0.0f32; 5 * cols];
-        nw[..4 * cols].copy_from_slice(&wt.data);
-        wt.shape = vec![5, cols];
-        wt.data = nw;
-
-        let bt = w.get_mut(bn).unwrap();
-        assert_eq!(bt.shape, vec![4]);
-        bt.shape = vec![5];
-        bt.data.push(0.0);
-    };
-    pad_4_to_5(
-        &mut out,
-        "ftt.pub_value.fc2.weight",
-        "ftt.pub_value.fc2.bias",
-        mid_d,
-    );
-    pad_4_to_5(
-        &mut out,
-        "ftt.table_value.fc3.weight",
-        "ftt.table_value.fc3.bias",
-        mid_d,
-    );
-    pad_4_to_5(
-        &mut out,
-        "ftt.q_oracle.v_fc2.weight",
-        "ftt.q_oracle.v_fc2.bias",
-        od,
-    );
-
-    let pad_a_4_to_5 = |w: &mut JanriWeights, wn: &str, bn: &str, actions: usize| {
-        let wt = w.get_mut(wn).unwrap();
-        assert_eq!(wt.shape, vec![actions * 16, od]);
-        let mut nw = vec![0.0f32; actions * 20 * od];
-        for a in 0..actions {
-            for rel in 0..4 {
-                for r in 0..4 {
-                    let src_row = a * 16 + rel * 4 + r;
-                    let dst_row = a * 20 + rel * 5 + r;
-                    nw[dst_row * od..(dst_row + 1) * od]
-                        .copy_from_slice(&wt.data[src_row * od..(src_row + 1) * od]);
-                }
-            }
-        }
-        wt.shape = vec![actions * 20, od];
-        wt.data = nw;
-
-        let bt = w.get_mut(bn).unwrap();
-        assert_eq!(bt.shape, vec![actions * 16]);
-        let mut nb = vec![0.0f32; actions * 20];
-        for a in 0..actions {
-            for rel in 0..4 {
-                for r in 0..4 {
-                    nb[a * 20 + rel * 5 + r] = bt.data[a * 16 + rel * 4 + r];
-                }
-            }
-        }
-        bt.shape = vec![actions * 20];
-        bt.data = nb;
-    };
-    pad_a_4_to_5(
-        &mut out,
-        "ftt.q_oracle.a_tile.weight",
-        "ftt.q_oracle.a_tile.bias",
-        20,
-    );
-    pad_a_4_to_5(
-        &mut out,
-        "ftt.q_oracle.a_global.weight",
-        "ftt.q_oracle.a_global.bias",
-        4,
-    );
-
-    out
-}
-
-/// Generate `count` valid random frames (mix of 14-tile discard & 13-tile claim/passive frames).
-fn sample_frames(
-    rules: RulesetConfig,
-    cond: V2RewardCond,
-    count: usize,
-    seed: u64,
-) -> Vec<(V2EntityObs, V2OracleObs, V2LegalMask, [f32; TABLE_OBS_DIM])> {
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let p_cnt = rules.active_players();
-    let mut out = Vec::with_capacity(count);
-    let mut game_idx = 0u64;
-    while out.len() < count {
-        let mut gs = GameState::new(rules, seed.wrapping_add(game_idx * 997));
-        game_idx += 1;
-        let tbl_obs = encode_table_obs(
-            &rules,
-            gs.kyoku.round_wind,
-            gs.kyoku.kyoku_idx,
-            gs.kyoku.honba,
-            gs.kyoku.kyotaku,
-            gs.kyoku.scores,
-            gs.kyoku.oya,
-        );
-        let mut stepper = V2TableStepper::new_all_v2(&gs.kyoku);
-        for _step in 0..48 {
-            if out.len() >= count || gs.kyoku.outcome.is_some() {
-                break;
-            }
-            let mut pending: Vec<(u8, V2LegalMask)> = Vec::new();
-            for s in 0..p_cnt {
-                if stepper.has_pending_v2_frame(s as u8) {
-                    let mask = stepper.pending_v2_legal_mask(&gs.kyoku, s as u8);
-                    if !mask.is_empty() {
-                        pending.push((s as u8, mask));
-                    }
-                }
-            }
-            if pending.is_empty() {
-                break;
-            }
-            // Submit passive `NOOP_ONLY` seats before the acting seat (required by `V2TableStepper`).
-            pending.sort_by_key(|(_, m)| if m.is_noop_only() { 0u8 } else { 1u8 });
-            let mut progressed = false;
-            for (s, mask) in pending {
-                let acts: Vec<V2Action> = mask.iter().collect();
-                if out.len() < count {
-                    let obs = V2EntityObs::encode(&gs.kyoku, s, cond, V2_DEFAULT_EVAL_ALPHA, false);
-                    let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&gs.kyoku, s));
-                    out.push((obs, ora, mask, tbl_obs));
-                }
-                let chosen = acts[rng.random_range(0..acts.len())];
-                stepper.submit_v2_action(&mut gs.kyoku, s, chosen);
-                progressed = true;
-            }
-            if !progressed {
-                break;
-            }
-        }
-    }
-    out
-}
-
-/// Build one 14-tile discard frame & one 13-tile claim frame with non-zero Matagi/Ura-suji (`tc[16..19]`),
-/// tedashi proximity (`tc[19..22]`), and reversal tiers (`tc[22..24]`).
-fn build_rich_s3_frames(
-    rules: RulesetConfig,
-    suit_perm: [usize; 3],
-) -> (
-    (V2EntityObs, V2OracleObs, V2LegalMask),
-    (V2EntityObs, V2OracleObs, V2LegalMask),
-) {
-    let pt = |t: Tile34| Tile34(janri_obs::permute_tile34(t.index(), suit_perm) as u8);
-    let ph = |h: &HandCounts| -> HandCounts {
-        let mut out = HandCounts::default();
-        for t in 0..34 {
-            out.counts[janri_obs::permute_tile34(t, suit_perm)] = h.counts[t];
-        }
-        for s in 0..3 {
-            out.aka[suit_perm[s]] = h.aka[s];
-        }
-        out
-    };
-    let make_discard_frame = |is_14: bool| -> (V2EntityObs, V2OracleObs, V2LegalMask) {
-        let mut p0 = PlayerState::default();
-        let h0 = if is_14 {
-            HandCounts::from_tenhou_str("23456m234p234s11z0m").unwrap()
-        } else {
-            HandCounts::from_tenhou_str("23456m234p234s11z").unwrap()
-        };
-        p0.hand = ph(&h0);
-        if is_14 {
-            p0.last_drawn = Some((pt(Tile34(4)), true));
-        }
-
-        let mut p1 = PlayerState::default();
-        p1.hand = ph(&HandCounts::from_tenhou_str("123456789m1234p").unwrap());
-        p1.is_riichi = true;
-        p1.reach_declared = true;
-        p1.discards.push(janri_core::DiscardRecord {
-            tile: pt(Tile34(3)), // 4m tedashi before riichi
-            is_aka: false,
-            tsumogiri: false,
-            is_riichi_declare: false,
-            was_called: false,
-            turn_idx: 0,
-            meld_count_at_discard: 0,
-        });
-        p1.discards.push(janri_core::DiscardRecord {
-            tile: pt(Tile34(5)), // 6m riichi declaration tedashi
-            is_aka: false,
-            tsumogiri: false,
-            is_riichi_declare: true,
-            was_called: false,
-            turn_idx: 1,
-            meld_count_at_discard: 0,
-        });
-
-        let mut p2 = PlayerState::default();
-        p2.hand = ph(&HandCounts::from_tenhou_str("123456789p1234s").unwrap());
-        p2.discards.push(janri_core::DiscardRecord {
-            tile: pt(Tile34(13)), // 5p tedashi
-            is_aka: false,
-            tsumogiri: false,
-            is_riichi_declare: false,
-            was_called: false,
-            turn_idx: 0,
-            meld_count_at_discard: 0,
-        });
-
-        let mut p3 = PlayerState::default();
-        p3.hand = ph(&HandCounts::from_tenhou_str("1m123456789s123z").unwrap());
-        p3.last_drawn = Some((pt(Tile34(0)), false));
-        p3.discards.push(janri_core::DiscardRecord {
-            tile: pt(Tile34(21)), // 4s tedashi
-            is_aka: false,
-            tsumogiri: false,
-            is_riichi_declare: false,
-            was_called: false,
-            turn_idx: 0,
-            meld_count_at_discard: 0,
-        });
-
-        let mut ks = KyokuState::new_from_stream(
-            rules,
-            1, // South
-            3, // South 4
-            0,
-            1,
-            0,
-            [18_000, 32_000, 26_000, 23_000],
-            pt(Tile34(27)),
-            [p0, p1, p2, p3],
-        );
-        ks.live_remaining = 36;
-        ks.dora_indicators = vec![pt(Tile34(1))].into();
-        if !is_14 {
-            ks.execute_discard_without_auto_resolve(3, pt(Tile34(0)), false, false, Some(true));
-        }
-        let cond = V2RewardCond::from_rules(&rules);
-        let obs = V2EntityObs::encode(&ks, 0, cond, V2_DEFAULT_EVAL_ALPHA, false);
-        let ora = V2OracleObs::encode(V2OracleHandsView::from_kyoku(&ks, 0));
-        let mut mask = ks.legal_v2_actions(0);
-        if mask.is_empty() {
-            // Ensure a valid 13-tile claim mask even if no yaku call exists on 1m
-            mask.set(V2Action::PASS);
-            mask.set(V2Action::from_tile_family(
-                pt(Tile34(1)),
-                janri_core::V2TileFamily::ChiLow,
-            ));
-        }
-        (obs, ora, mask)
-    };
-    (make_discard_frame(true), make_discard_frame(false))
-}
-
-/// Perturb newly-added `row 4` value weights to non-zero values so col-4 equivariance,
-/// Sanma masking, and `PureCpu` vs `LibTorch` parity are all exercised non-trivially.
-fn seed_nonzero_v5_readouts(w: &mut JanriWeights, seed: u64) {
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let od = w.config.oracle_dim;
-    let mid_d = (w.config.d_model / 2).max(32);
-    for (wn, cols) in [
-        ("ftt.pub_value.fc2.weight", mid_d),
-        ("ftt.table_value.fc3.weight", mid_d),
-        ("ftt.q_oracle.v_fc2.weight", od),
-    ] {
-        if let Some(t) = w.get_mut(wn) {
-            for c in 0..cols {
-                t.data[4 * cols + c] = rng.random_range(-0.08..0.08);
-            }
-        }
-    }
-    for (bn, len) in [
-        ("ftt.pub_value.fc2.bias", 5usize),
-        ("ftt.table_value.fc3.bias", 5usize),
-        ("ftt.q_oracle.v_fc2.bias", 5usize),
-    ] {
-        if let Some(t) = w.get_mut(bn)
-            && len == 5
-        {
-            t.data[4] = rng.random_range(-0.15..0.15);
-        }
-    }
-    for (wn, actions) in [
-        ("ftt.q_oracle.a_tile.weight", 20usize),
-        ("ftt.q_oracle.a_global.weight", 4usize),
-    ] {
-        if let Some(t) = w.get_mut(wn) {
-            for a in 0..actions {
-                for rel in 0..4 {
-                    let row = a * 20 + rel * 5 + 4;
-                    for c in 0..od {
-                        t.data[row * od + c] = rng.random_range(-0.05..0.05);
-                    }
-                }
-            }
-        }
-    }
-    for (bn, actions) in [
-        ("ftt.q_oracle.a_tile.bias", 20usize),
-        ("ftt.q_oracle.a_global.bias", 4usize),
-    ] {
-        if let Some(t) = w.get_mut(bn) {
-            for a in 0..actions {
-                for rel in 0..4 {
-                    t.data[a * 20 + rel * 5 + 4] = rng.random_range(-0.10..0.10);
-                }
-            }
-        }
-    }
-}
+use super::*;
 
 #[test]
-fn gate_a_1_tenhou_ep0_identity_lock() {
+fn test_v3_upgrade_tenhou_origin_bit_identity() {
     let path = real_v2_sl_path();
     if !path.is_file() {
         eprintln!(
-            "[gate_a_1] skipping real SL checkpoint upgrade lock (file absent in checkout: {})",
+            "[v3_upgrade] skipping real SL checkpoint upgrade lock (file absent in checkout: {})",
             path.display()
         );
         return;
@@ -552,7 +112,7 @@ fn gate_a_1_tenhou_ep0_identity_lock() {
 }
 
 #[test]
-fn gate_a_2_plus_100_untouched_slice_poisoning_zero_sensitivity_lock() {
+fn test_v3_untouched_slice_poisoning_zero_sensitivity() {
     // Structural sanity check on static closed tables.
     assert_eq!(V3_CELL_CLONE_PAIRS.len(), 87);
     assert_eq!(V3_CELL_ZERO_IDS.len(), 69);
@@ -573,7 +133,7 @@ fn gate_a_2_plus_100_untouched_slice_poisoning_zero_sensitivity_lock() {
     let path = real_v2_sl_path();
     if !path.is_file() {
         eprintln!(
-            "[gate_a_2] static closed tables verified; skipping real SL checkpoint poisoning check (file absent in checkout: {})",
+            "[v3_poisoning] static closed tables verified; skipping real SL checkpoint poisoning check (file absent in checkout: {})",
             path.display()
         );
         return;
@@ -754,7 +314,7 @@ fn gate_a_2_plus_100_untouched_slice_poisoning_zero_sensitivity_lock() {
 }
 
 #[test]
-fn gate_a_3_s3_all6_permutations_equivariance_and_pub_col4_zero_bias() {
+fn test_v3_s3_all6_suit_permutations_equivariance_and_score_head() {
     let rules = RulesetConfig::m_league();
     let cond = V2RewardCond::from_rules(&rules);
     let mut w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 314159);
@@ -885,7 +445,7 @@ fn gate_a_3_s3_all6_permutations_equivariance_and_pub_col4_zero_bias() {
 }
 
 #[test]
-fn gate_a_4_uniform_dueling_policy_invariance_and_all_false_padding_nan_lock() {
+fn test_v3_dueling_centering_invariance_and_padding_nan_safety() {
     let rules = RulesetConfig::m_league();
     let cond = V2RewardCond::from_rules(&rules);
     let mut w1 = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 40404);
@@ -1088,7 +648,7 @@ fn gate_a_4_uniform_dueling_policy_invariance_and_all_false_padding_nan_lock() {
 }
 
 #[test]
-fn gate_a_5_pearson_chi2_dr_zero_oracle_leakage_lock() {
+fn test_v3_pearson_chi2_dr_zero_oracle_leakage() {
     const K: usize = 6;
     const N_MC: usize = 50_000;
     let softmax = |z: &[f64; K]| -> [f64; K] {
@@ -1282,7 +842,7 @@ fn gate_a_5_pearson_chi2_dr_zero_oracle_leakage_lock() {
 }
 
 #[test]
-fn gate_a_6_torch_cpp_vs_pure_cpu_and_sanma_mask_lock() {
+fn test_v3_libtorch_vs_pure_cpu_parity_and_sanma_mask() {
     let configs = [
         ("m_league_4p", RulesetConfig::m_league(), false),
         (
@@ -1619,7 +1179,7 @@ fn gate_a_6_torch_cpp_vs_pure_cpu_and_sanma_mask_lock() {
 }
 
 #[cfg(feature = "libtorch")]
-fn run_gate_a_7_on_weights(w: &JanriWeights, label: &str) {
+fn verify_actor_critic_freeze_and_grad_connectivity(w: &JanriWeights, label: &str) {
     let rules = RulesetConfig::m_league(); // tilde_kappa = 0.29471 > 0
     let cond = V2RewardCond::from_rules(&rules);
     let c6 = cond.cond_in6(4);
@@ -1825,7 +1385,7 @@ fn run_gate_a_7_on_weights(w: &JanriWeights, label: &str) {
 
 #[cfg(feature = "libtorch")]
 #[test]
-fn gate_a_7_freeze_isolation_sha256_and_two_step_grad_connectivity_on_real_v2_sl_best() {
+fn test_v3_actor_critic_freeze_isolation_and_grad_connectivity() {
     let mut syn = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 20261225);
     assert_eq!(syn.config.v2_arch_version, 3);
     assert_eq!(syn.tensors.len(), 143);
@@ -1843,21 +1403,21 @@ fn gate_a_7_freeze_isolation_sha256_and_two_step_grad_connectivity_on_real_v2_sl
             *v = 0.02 * ((i as f32) * 0.37).sin();
         }
     }
-    run_gate_a_7_on_weights(&syn, "synthetic tiny_smoke v3");
+    verify_actor_critic_freeze_and_grad_connectivity(&syn, "synthetic tiny_smoke v3");
 
     let path = real_v2_sl_path();
     if path.is_file() {
         let loaded = JanriWeights::load_safetensors(&path).unwrap();
         assert_eq!(loaded.config.v2_arch_version, 3);
         assert_eq!(loaded.tensors.len(), 311);
-        run_gate_a_7_on_weights(&loaded, "real v2_sl_best");
+        verify_actor_critic_freeze_and_grad_connectivity(&loaded, "real v2_sl_best");
     } else {
-        eprintln!("[gate_a_7] real SL checkpoint absent; verified synthetic tiny_smoke v3");
+        eprintln!("[v3_freeze] real SL checkpoint absent; verified synthetic tiny_smoke v3");
     }
 }
 
 #[test]
-fn gate_a_8_four_ruleset_settlement_identity_and_rms_total_std_calibration() {
+fn test_v3_four_ruleset_settlement_and_rms_total_calibration() {
     let rulesets = [
         ("tenhou_hanchan", RulesetConfig::tenhou_hanchan()),
         (
@@ -1952,296 +1512,4 @@ fn gate_a_8_four_ruleset_settlement_identity_and_rms_total_std_calibration() {
             "{name} Std(U / rms_total) = {std:.4} outside [0.90, 1.10]"
         );
     }
-}
-
-#[cfg(feature = "libtorch")]
-#[test]
-fn gate_r4_materialize_cache_and_double_buffer_zero_ulp_bit_identity_lock() {
-    use crate::checkpoint::try_load_rl_checkpoint;
-    use crate::shard::save_safetensors_atomic;
-    use crate::v2_vrpo::{V2VrpoConfig, run_v2_vrpo};
-    use janri_nn::SafetensorsDtype;
-
-    let mut cfg = ModelConfig::v2_default();
-    cfg.num_layers = 6;
-    cfg.d_model = 64;
-    cfg.cond_dim = 64;
-    cfg.num_heads = 4;
-    cfg.ftt_temporal_heads = 4;
-    cfg.ftt_temporal_kv_heads = 2;
-    cfg.ffn_dim = 128;
-    cfg.oracle_layers = 6;
-    cfg.oracle_dim = 64;
-    cfg.oracle_heads = 4;
-    cfg.oracle_temporal_heads = 4;
-    cfg.oracle_temporal_kv_heads = 2;
-    cfg.oracle_ffn_dim = 128;
-    cfg.has_oracle_critic = true;
-
-    let mut init_w = JanriWeights::init(cfg.clone(), 20261225);
-    seed_nonzero_v5_readouts(&mut init_w, 20261226);
-    assert_eq!(
-        init_w.tensors.len(),
-        311,
-        "Gate R4 miniature 6+6 v3 model must have exactly 311 tensors"
-    );
-
-    let tmp_root = PathBuf::from(format!(
-        "/tmp/janri_gate_r4_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_root);
-    let init_path = tmp_root.join("init_311.safetensors");
-    std::fs::create_dir_all(&tmp_root).unwrap();
-    save_safetensors_atomic(&init_w, &init_path, SafetensorsDtype::F32, false).unwrap();
-
-    let run_pair = |tag: &str, cache_max_games: usize| {
-        let dir = tmp_root.join(tag);
-        let save_dir = dir.join("ckpt");
-        let out_path = dir.join("final.safetensors");
-        let mut vrpo = V2VrpoConfig {
-            init_weights_path: Some(init_path.clone()),
-            warmup_critic_epochs: 1,
-            epochs: 2,
-            games_per_epoch: 2,
-            max_concurrent_tables: 2,
-            actor_macro_steps: 4,
-            critic_macro_steps: 8,
-            critic_passes: 2,
-            critic_replay_games: 64,
-            microbatch_kyokus: 2,
-            model_config: cfg.clone(),
-            use_cuda: false,
-            use_bf16: false,
-            allow_pure_cpu_smoke: false,
-            seed: 20261225,
-            eval_interval: 0,
-            checkpoint_interval: 1,
-            resume: false,
-            save_dir: Some(save_dir.clone()),
-            output_dtype: SafetensorsDtype::F32,
-            strip_oracle_critic_on_output: false,
-            output_path: out_path.clone(),
-            verify_epoch_state_locks: true,
-            materialize_cache_max_games: cache_max_games,
-            max_uncheckpointed_bt: 480,
-            ..V2VrpoConfig::default()
-        };
-        let rep2 = run_v2_vrpo(&vrpo).expect("Gate R4 epochs 1..=2");
-        vrpo.resume = true;
-        vrpo.epochs = 3;
-        let rep3 = run_v2_vrpo(&vrpo).expect("Gate R4 resumed epoch 3");
-        let ckpt = try_load_rl_checkpoint(&save_dir)
-            .expect("load ckpt")
-            .expect("ckpt exists");
-        let final_w = JanriWeights::load_safetensors(&out_path).expect("load final weights");
-        (rep2, rep3, ckpt, final_w)
-    };
-
-    let (rep2_a, rep3_a, ckpt_a, final_a) = run_pair("stream_0", 0);
-    let (rep2_b, rep3_b, ckpt_b, final_b) = run_pair("cache_256", 256);
-
-    let assert_metrics_eq =
-        |tag: &str, a: &janri_nn::V2TrainMetrics, b: &janri_nn::V2TrainMetrics| {
-            let pairs = [
-                ("policy_loss", a.policy_loss, b.policy_loss),
-                ("q_oracle_loss", a.q_oracle_loss, b.q_oracle_loss),
-                ("pub_value_loss", a.pub_value_loss, b.pub_value_loss),
-                ("table_value_loss", a.table_value_loss, b.table_value_loss),
-                ("aux_loss", a.aux_loss, b.aux_loss),
-                ("policy_entropy", a.policy_entropy, b.policy_entropy),
-                ("clip_fraction", a.clip_fraction, b.clip_fraction),
-                ("top1_acc", a.top1_acc, b.top1_acc),
-                ("grad_norm", a.grad_norm, b.grad_norm),
-                ("critic_grad_norm", a.critic_grad_norm, b.critic_grad_norm),
-            ];
-            for (name, va, vb) in pairs {
-                assert_eq!(
-                    va.to_bits(),
-                    vb.to_bits(),
-                    "[Gate R4] {tag} metric {name} mismatch: {va:.9e} vs {vb:.9e}"
-                );
-            }
-        };
-
-    let assert_reports_eq =
-        |tag: &str, a: &crate::v2_vrpo::V2VrpoReport, b: &crate::v2_vrpo::V2VrpoReport| {
-            assert_metrics_eq(
-                &format!("{tag}.initial"),
-                &a.initial_metrics,
-                &b.initial_metrics,
-            );
-            assert_metrics_eq(&format!("{tag}.final"), &a.final_metrics, &b.final_metrics);
-            assert_eq!(a.last_adv_std_raw.to_bits(), b.last_adv_std_raw.to_bits());
-            assert_eq!(a.last_adv_std_norm.to_bits(), b.last_adv_std_norm.to_bits());
-            assert_eq!(
-                a.last_macro_step1_clip_frac.to_bits(),
-                b.last_macro_step1_clip_frac.to_bits()
-            );
-            assert_eq!(
-                a.last_macro_steps_2_to_m_clip_frac.to_bits(),
-                b.last_macro_steps_2_to_m_clip_frac.to_bits()
-            );
-            assert_eq!(a.low_alpha_entropy.to_bits(), b.low_alpha_entropy.to_bits());
-            assert_eq!(
-                a.high_alpha_entropy.to_bits(),
-                b.high_alpha_entropy.to_bits()
-            );
-            assert_eq!(
-                a.last_pre_step1_q_oracle_hash,
-                b.last_pre_step1_q_oracle_hash
-            );
-            assert_eq!(
-                a.last_post_step1_q_oracle_hash,
-                b.last_post_step1_q_oracle_hash
-            );
-        };
-
-    assert_reports_eq("ep2", &rep2_a, &rep2_b);
-    assert_reports_eq("ep3_resume", &rep3_a, &rep3_b);
-
-    let max_weights_diff = |label: &str, a: &JanriWeights, b: &JanriWeights| -> f32 {
-        assert_eq!(a.tensors.len(), 311, "{label}: expected 311 tensors (a)");
-        assert_eq!(b.tensors.len(), 311, "{label}: expected 311 tensors (b)");
-        let mut mx = 0.0f32;
-        for (ta, tb) in a.tensors.iter().zip(b.tensors.iter()) {
-            assert_eq!(ta.name, tb.name);
-            assert_eq!(ta.shape, tb.shape);
-            for (i, (&va, &vb)) in ta.data.iter().zip(tb.data.iter()).enumerate() {
-                let d = (va - vb).abs();
-                if d != 0.0 || va.to_bits() != vb.to_bits() {
-                    panic!(
-                        "[Gate R4] {label} tensor {}[{i}] bit mismatch: {va:.9e} vs {vb:.9e} (diff={d:.3e})",
-                        ta.name
-                    );
-                }
-                mx = mx.max(d);
-            }
-        }
-        mx
-    };
-
-    let d_master = max_weights_diff(
-        "master_weights",
-        &ckpt_a.master_weights,
-        &ckpt_b.master_weights,
-    );
-    let d_ema = max_weights_diff("ema_weights", &ckpt_a.ema_weights, &ckpt_b.ema_weights);
-    let d_final = max_weights_diff("output_safetensors", &final_a, &final_b);
-    let _ = std::fs::remove_dir_all(&tmp_root);
-
-    eprintln!(
-        "[Gate R4] 311 tensors (ep2 + resumed ep3): master_max_diff={d_master:.3e}, ema_max_diff={d_ema:.3e}, output_max_diff={d_final:.3e}, metrics_bit_exact=true"
-    );
-}
-
-#[test]
-fn test_v2_eval_alpha_persistence_anchor_isolation_soup_and_legacy_replay() {
-    use crate::checkpoint::{
-        try_load_rl_checkpoint, try_load_v2_critic_replay, v2_critic_replay_path,
-    };
-    use crate::v2_vrpo::{V2VrpoConfig, run_v2_vrpo};
-    use janri_arena::RulesetMixConfig;
-
-    // 1. Legacy ModelConfig JSON without `v2_eval_alpha` deserializes to 0.003.
-    let mut cfg_val = serde_json::to_value(ModelConfig::v2_default()).unwrap();
-    cfg_val.as_object_mut().unwrap().remove("v2_eval_alpha");
-    let decoded_cfg: ModelConfig = serde_json::from_value(cfg_val).unwrap();
-    assert!((decoded_cfg.v2_eval_alpha - V2_DEFAULT_EVAL_ALPHA).abs() < 1e-9);
-
-    // 2. `average_soup` keeps bit-exact same-alpha values and uses geometric mean on mixed alphas.
-    let mut w_a = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 9201);
-    let mut w_b = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 9202);
-    w_a.config.v2_eval_alpha = 0.0012;
-    w_b.config.v2_eval_alpha = 0.0012;
-    let soup_same = JanriWeights::average_soup(&[&w_a, &w_b]).unwrap();
-    assert_eq!(
-        soup_same.config.v2_eval_alpha.to_bits(),
-        0.0012f32.to_bits()
-    );
-
-    w_a.config.v2_eval_alpha = 0.0010;
-    w_b.config.v2_eval_alpha = 0.0040;
-    let soup_mixed = JanriWeights::average_soup(&[&w_a, &w_b]).unwrap();
-    assert!(
-        (soup_mixed.config.v2_eval_alpha - 0.0020).abs() < 1e-6,
-        "expected geometric mean 0.0020, got {}",
-        soup_mixed.config.v2_eval_alpha
-    );
-
-    // 3. `run_v2_vrpo` sets interior `v2_eval_alpha = min(1.2 * alpha_min, alpha_max)` (`0.0012`)
-    //    on live/EMA outputs while keeping fallback `t = 0` `eval_anchor` at `init_weights`'s `0.003`.
-    let tmp_root = std::env::temp_dir().join(format!(
-        "janri_multi_alpha_eval_anchor_and_replay_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_root);
-    std::fs::create_dir_all(&tmp_root).unwrap();
-    let save_dir = tmp_root.join("run");
-    let out_path = tmp_root.join("out.safetensors");
-    let init_path = tmp_root.join("init.safetensors");
-    let mut init_w = JanriWeights::init(ModelConfig::tiny_smoke(ModelGeneration::V2), 9203);
-    init_w.config.v2_eval_alpha = 0.0030;
-    init_w
-        .save_safetensors(&init_path, janri_nn::SafetensorsDtype::F32, false)
-        .unwrap();
-
-    let cfg = V2VrpoConfig {
-        init_weights_path: Some(init_path),
-        warmup_critic_epochs: 0,
-        t_stable: 4,
-        epochs: 1,
-        games_per_epoch: 1,
-        max_concurrent_tables: 1,
-        actor_macro_steps: 1,
-        critic_macro_steps: 1,
-        microbatch_kyokus: 4,
-        critic_passes: 1,
-        critic_replay_games: 0,
-        alpha_min: 0.0010,
-        alpha_max: 0.0030,
-        ruleset_mix: RulesetMixConfig::v1_tenhou_only(),
-        model_config: ModelConfig::tiny_smoke(ModelGeneration::V2),
-        use_cuda: false,
-        use_bf16: false,
-        allow_pure_cpu_smoke: true,
-        eval_interval: 0,
-        checkpoint_interval: 1,
-        save_dir: Some(save_dir.clone()),
-        output_path: out_path.clone(),
-        ..V2VrpoConfig::default()
-    };
-    let _ = run_v2_vrpo(&cfg).expect("tiny multi-alpha run_v2_vrpo should succeed");
-    let loaded_out = JanriWeights::load_safetensors(&out_path).unwrap();
-    assert!(
-        (loaded_out.config.v2_eval_alpha - 0.0012).abs() < 1e-7,
-        "expected trained v2_eval_alpha=0.0012, got {}",
-        loaded_out.config.v2_eval_alpha
-    );
-    let ckpt = try_load_rl_checkpoint(&save_dir).unwrap().unwrap();
-    assert!((ckpt.master_weights.config.v2_eval_alpha - 0.0012).abs() < 1e-7);
-    assert!((ckpt.ema_weights.config.v2_eval_alpha - 0.0012).abs() < 1e-7);
-    let anchor = ckpt
-        .eval_anchor_weights
-        .expect("fallback eval_anchor must be persisted");
-    assert!(
-        (anchor.config.v2_eval_alpha - 0.0030).abs() < 1e-7,
-        "fallback t=0 eval_anchor must retain original v2_eval_alpha=0.0030, got {}",
-        anchor.config.v2_eval_alpha
-    );
-
-    // 4. `try_load_v2_critic_replay` smoothly ignores legacy `JV2CRPL2` and rejects garbage bytes.
-    let replay_path = v2_critic_replay_path(&save_dir);
-    std::fs::write(&replay_path, b"JV2CRPL2\x00\x00\x00\x00").unwrap();
-    let empty = try_load_v2_critic_replay(&save_dir, 16).unwrap();
-    assert!(empty.is_empty());
-
-    std::fs::write(&replay_path, b"BADMAGIC\x00\x00\x00\x00").unwrap();
-    assert!(try_load_v2_critic_replay(&save_dir, 16).is_err());
-
-    let _ = std::fs::remove_dir_all(&tmp_root);
 }

@@ -1137,9 +1137,15 @@ impl PureCpuEngine {
                 wait_logits[opp][t] = out9[opp];
                 own_logits[opp][t] = out9[3 + opp];
                 danger_logits[opp][t] = out9[6 + opp];
-                opp_wait_probs[opp][t] = sigmoid(out9[opp] - ln_wait_pw);
-                opp_owns_probs[opp][t] = sigmoid(out9[3 + opp]);
-                opp_danger_probs[opp][t] = sigmoid(out9[6 + opp] - ln_wait_pw);
+                if self.weights.config.num_players == 3 && (opp >= 2 || (1..=7).contains(&t)) {
+                    opp_wait_probs[opp][t] = 0.0;
+                    opp_owns_probs[opp][t] = 0.0;
+                    opp_danger_probs[opp][t] = 0.0;
+                } else {
+                    opp_wait_probs[opp][t] = sigmoid(out9[opp] - ln_wait_pw);
+                    opp_owns_probs[opp][t] = sigmoid(out9[3 + opp]);
+                    opp_danger_probs[opp][t] = sigmoid(out9[6 + opp] - ln_wait_pw);
+                }
             }
         }
 

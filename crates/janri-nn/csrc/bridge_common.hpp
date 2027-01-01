@@ -271,6 +271,8 @@ void build_ftt_static_indices(
     torch::Tensor& out_aux_valid_mask,
     float& out_aux_active_elems,
     torch::Tensor& out_sanma_spatial_mask,
+    torch::Tensor& out_sanma_action_mask,
+    float& out_sanma_active_actions,
     torch::Tensor& out_rope_cos,
     torch::Tensor& out_rope_sin,
     torch::Tensor& out_ora_rope_cos,
@@ -340,8 +342,28 @@ void build_ftt_static_indices(
         }
         out_sanma_spatial_mask =
             torch::from_blob(sp_m, {1, 1, 1, kV2Entities}, torch::kFloat32).clone().to(dev);
+
+        // Exclude `2m..8m` (`tile in 1..=7`) and `Chi` families (`fam in 14..20`), keeping
+        // `27 * 14 = 378` tile actions plus the `4` global actions `680..684` (`382` total).
+        float act_m[kNumV2Actions];
+        int act_cnt = 0;
+        for (int a = 0; a < kNumV2Actions; ++a) {
+            bool valid = true;
+            if (a < kV2TileActions) {
+                const int tile = a / 20;
+                const int fam = a % 20;
+                valid = !(tile >= 1 && tile <= 7) && (fam < 14);
+            }
+            act_m[a] = valid ? 1.0f : 0.0f;
+            if (valid) ++act_cnt;
+        }
+        out_sanma_action_mask =
+            torch::from_blob(act_m, {1, kNumV2Actions, 1, 1}, torch::kFloat32).clone().to(dev);
+        out_sanma_active_actions = static_cast<float>(std::max(1, act_cnt));
     } else {
         out_sanma_spatial_mask = torch::Tensor();
+        out_sanma_action_mask = torch::Tensor();
+        out_sanma_active_actions = static_cast<float>(kNumV2Actions);
     }
 
     auto make_rope = [&](int hd_cur, torch::Tensor& dst_cos, torch::Tensor& dst_sin) {
@@ -484,6 +506,8 @@ struct TorchEngineImpl {
     torch::Tensor ftt_aux_valid_mask;
     float ftt_aux_active_elems = 102.0f;
     torch::Tensor ftt_sanma_spatial_mask;
+    torch::Tensor ftt_sanma_action_mask;
+    float ftt_sanma_active_actions = 684.0f;
     torch::Tensor ftt_rope_cos;
     torch::Tensor ftt_rope_sin;
     torch::Tensor ftt_ora_rope_cos;
@@ -1090,6 +1114,8 @@ std::unique_ptr<TorchEngineImpl> create_single_device_impl(
             eng->ftt_aux_valid_mask,
             eng->ftt_aux_active_elems,
             eng->ftt_sanma_spatial_mask,
+            eng->ftt_sanma_action_mask,
+            eng->ftt_sanma_active_actions,
             eng->ftt_rope_cos,
             eng->ftt_rope_sin,
             eng->ftt_ora_rope_cos,

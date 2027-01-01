@@ -2,6 +2,15 @@ use super::*;
 use janri_core::{Action, DecisionPhase, GameState, KyokuState, PlayerState, RulesetConfig};
 use janri_shanten::{HandCounts, Tile34};
 
+fn make_stream_kyoku(
+    rules: RulesetConfig,
+    scores: [i32; 4],
+    dora_ind: Tile34,
+    players: [PlayerState; 4],
+) -> KyokuState {
+    KyokuState::new_from_stream(rules, 0, 0, 0, 0, 0, scores, dora_ind, players)
+}
+
 #[test]
 fn test_suit_permutation_equivariance_of_public_and_oracle_obs() {
     // Construct a kyoku and permute Manzu <-> Pinzu (`[1, 0, 2]`) across all hands, dora, and discards,
@@ -132,13 +141,8 @@ fn test_oracle_wall_non_spoiler_invariance_and_kan_select_flag() {
         last_drawn: Some((Tile34(21), false)),
         ..Default::default()
     };
-    let mut ks = KyokuState::new_from_stream(
+    let mut ks = make_stream_kyoku(
         RulesetConfig::tenhou_hanchan(),
-        0,
-        0,
-        0,
-        0,
-        0,
         [25000; 4],
         Tile34(0),
         [
@@ -372,13 +376,8 @@ fn test_sanma_v2_obs_isomorphism_s2_equivariance_oracle_table_and_defense() {
     });
     p_0aka[1].hand = HandCounts::from_tenhou_str("19m1234678p1234s").unwrap();
     p_0aka[2].hand = HandCounts::from_tenhou_str("19m2346789p6789s").unwrap();
-    let ks_0aka = KyokuState::new_from_stream(
+    let ks_0aka = make_stream_kyoku(
         rules_0aka,
-        0,
-        0,
-        0,
-        0,
-        0,
         [35_000, 35_000, 35_000, 0],
         Tile34(0), // 1m indicator -> 9m dora (so 5p is not dora)
         p_0aka,
@@ -391,20 +390,73 @@ fn test_sanma_v2_obs_isomorphism_s2_equivariance_oracle_table_and_defense() {
         false,
     );
     // Seat 0 (`entity 34`), slot 16 (`seat_m_dora`) must be strictly `0` (not `1`!)
-    assert_eq!(obs_0aka.cells[34][16], janri_obs_seat_offset_16());
+    assert_eq!(obs_0aka.cells[34][16], crate::v2_obs::V2_SEAT_OFFSETS[16]);
     // Tile `5p` (`entity 13`), slot 60 (`not_public`) must be `0` (`V2_TILE_OFFSETS[60] + 0`)
     assert_eq!(obs_0aka.cells[13][60], V2_TILE_OFFSETS[60]);
-}
 
-fn janri_obs_seat_offset_16() -> i16 {
-    crate::v2_obs::V2_SEAT_OFFSETS[16]
+    // Verify post-riichi self-extracted Kita marks `4z` as Genbutsu against the riichi player,
+    // and `TENHOU_SANMA_ORIGIN` maps `cont[38][4..9]` cleanly to `0.0`.
+    let make_self_kita_state = |with_self_kita: bool| {
+        let mut ks = make_stream_kyoku(
+            RulesetConfig::tenhou_sanma_hanchan(),
+            [35_000, 35_000, 35_000, 0],
+            Tile34(0),
+            [
+                PlayerState::default(),
+                PlayerState::default(),
+                PlayerState::default(),
+                PlayerState::default(),
+            ],
+        );
+        ks.players[0].is_riichi = true;
+        ks.players[0].discards.push(DiscardRecord {
+            tile: Tile34(0),
+            is_aka: false,
+            tsumogiri: false,
+            is_riichi_declare: true,
+            turn_idx: 0,
+            was_called: false,
+            meld_count_at_discard: 0,
+        });
+        if with_self_kita {
+            ks.players[0].kita_count = 1;
+            ks.players[0].kita_turns.push(2);
+        }
+        ks
+    };
+    let ks_no_kita = make_self_kita_state(false);
+    let ks_kita = make_self_kita_state(true);
+    assert_eq!(
+        defense::compute_genbutsu_mask(&ks_no_kita, 0) & (1u64 << 30),
+        0
+    );
+    assert_ne!(
+        defense::compute_genbutsu_mask(&ks_kita, 0) & (1u64 << 30),
+        0,
+        "post-riichi self-extracted Kita must mark 4z as Genbutsu against seat 0"
+    );
+    let obs_kita = V2EntityObs::encode(
+        &ks_kita,
+        1,
+        janri_core::V2RewardCond::TENHOU_SANMA_ORIGIN,
+        0.003,
+        false,
+    );
+    // Relative to viewer seat 1 in 3P Sanma, seat 0 is `opp = 1` (`rel = 2`) -> `cont[30][1]` is Genbutsu.
+    assert_eq!(obs_kita.cont[30][1], 1.0);
+    for (c, &val) in obs_kita.cont[38].iter().enumerate().take(9).skip(4) {
+        assert!(
+            val.abs() < 1e-6,
+            "TENHOU_SANMA_ORIGIN register cont[38][{c}] must sit at 0.0, got {val}"
+        );
+    }
 }
 
 #[test]
-fn test_audit_exhausted_wait_discard_furiten_dama_post_discard_furiten_and_4p_zero_aka() {
+fn test_v2_obs_exhausted_wait_furiten_dama_post_discard_and_zero_aka() {
     use janri_core::DiscardRecord;
 
-    // 1. `[HIGH-01]` Exhausted 4th-copy wait in own river must still trigger discard furiten
+    // 1. Exhausted 4th-copy wait in own river must still trigger discard furiten.
     //    Viewer (Seat 0) holds `11123m 456p 789s 11z` (structural waits `1m` & `4m`), and previously
     //    discarded the 4th copy of `1m` (`0` remaining unseen copies of `1m`, so public-capped
     //    `dist.waits_current` has bit `0` cleared, while `dist.raw_waits_current` retains bit `0`!).
@@ -423,13 +475,8 @@ fn test_audit_exhausted_wait_discard_furiten_dama_post_discard_furiten_and_4p_ze
     });
     p0.furiten.record_own_discard(Tile34(0));
 
-    let mut ks = KyokuState::new_from_stream(
+    let mut ks = make_stream_kyoku(
         RulesetConfig::tenhou_hanchan(),
-        0,
-        0,
-        0,
-        0,
-        0,
         [25_000; 4],
         Tile34(27), // 1z dora indicator (does not consume 1m)
         [
@@ -484,22 +531,17 @@ fn test_audit_exhausted_wait_discard_furiten_dama_post_discard_furiten_and_4p_ze
         "14-tile post-discard viewer_furiten after discarding 9p MUST be 3 (furiten) due to exhausted 1m in river, got {vf_after_9p}"
     );
 
-    // 2. `[HIGH-02]` On `v_kind == 1` (`14` tiles), non-riichi `temp_furiten` Must not poison
+    // 2. On `v_kind == 1` (`14` tiles), non-riichi `temp_furiten` must not poison
     //    post-discard `viewer_furiten[t]` (`2` = non-furiten), whereas Riichi permanent furiten
-    //    encodes `3` (furiten)
+    //    encodes `3` (furiten).
     let mut p0_dama = PlayerState {
         hand: HandCounts::from_tenhou_str("123m4569p23789s33z").unwrap(), // 14 tiles, discarding 9p waits on 1s/4s (clean river)
         last_drawn: Some((Tile34(17), false)),
         ..Default::default()
     };
     p0_dama.furiten.temp_furiten = true;
-    let mut ks_dama = KyokuState::new_from_stream(
+    let mut ks_dama = make_stream_kyoku(
         RulesetConfig::tenhou_hanchan(),
-        0,
-        0,
-        0,
-        0,
-        0,
         [25_000; 4],
         Tile34(27),
         [
@@ -536,15 +578,10 @@ fn test_audit_exhausted_wait_discard_furiten_dama_post_discard_furiten_and_4p_ze
         "Riichi pass-furiten is permanent -> post-discard viewer_furiten[9p] must be 3"
     );
 
-    // 3. `[LOW-02]` 4P `with_red_fives(0)` encodes `not_public[5p] == 4` (4 normal copies, 0 red copies)
-    //    instead of `9` (`4 + 5*1`):
-    let ks_4p_no_aka = KyokuState::new_from_stream(
+    // 3. 4P `with_red_fives(0)` encodes `not_public[5p] == 4` (4 normal copies, 0 red copies)
+    //    instead of `9` (`4 + 5*1`).
+    let ks_4p_no_aka = make_stream_kyoku(
         RulesetConfig::tenhou_hanchan().with_red_fives(0),
-        0,
-        0,
-        0,
-        0,
-        0,
         [25_000; 4],
         Tile34(0),
         Default::default(),

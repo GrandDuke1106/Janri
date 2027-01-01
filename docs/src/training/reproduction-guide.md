@@ -261,7 +261,7 @@ mkdir -p checkpoints/v2_zero models
 
 ### 2.4 三人麻将迁移（四麻权重热启动）
 
-同时传入 `--sanma --init-weights <4P 权重>`，加载器自动调用 `adapt_4p_to_3p_sanma()` 切换到 `num_players = 3` 并初始化 `682: KITA` 槽位；也可先用 `make-v2-shards --sanma` 打包天凤三麻 `00b9` 牌谱跑 `train-v2-sl --sanma`。
+同时传入 `--sanma --init-weights <未剥离 Q_oracle 的 4P 权重>`（例如四麻 `<save_dir>/latest_ema.safetensors` 或 `janri soup --keep-oracle-critic` 导出的全量权重，避免 `Q_oracle` 被随机重置），加载器自动调用 `adapt_4p_to_3p_sanma()` 切换到 `num_players = 3`、克隆 33 对未训词向量（`kita_count = 1..=8` 与 `east_only = 1`）、折叠四麻基准并清零价值头条件切片、初始化 `682: KITA` 相对偏置；也可先用 `make-v2-shards --sanma` 打包天凤三麻 `00b9` 牌谱跑 `train-v2-sl --sanma`。
 
 ### 2.5 断点续训与退火窗口调整
 
@@ -274,6 +274,8 @@ mkdir -p checkpoints/v2_zero models
 ---
 
 ## Step 3：模型汤融合与部署导出 (`janri soup`)
+
+*(三麻汤融合需额外传入 `--sanma` 并省略四麻 V1 `--anchor`，或传入四麻 `v2` `--anchor`；若需保留 6 层 `ftt.q_oracle.*` 供下游迁移续训，请显式加上 `--keep-oracle-critic`。)*
 
 ```bash
 ./target/release/janri soup \

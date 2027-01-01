@@ -445,7 +445,7 @@ pub(super) fn play_duplicate_v2_or_crossgen_with_claim(
                     reconstruct_seat_rank_probs(all_v_dp[done.cand_seat as usize], is_sanma);
                 let rank_i = probs[0] * 1.0 + probs[1] * 2.0 + probs[2] * 3.0 + probs[3] * 4.0;
                 let th7d_i = if is_sanma {
-                    90.0 * probs[0] - 90.0 * probs[2]
+                    90.0 * probs[0] + 22.5 * probs[1] - 112.5 * probs[2]
                 } else {
                     90.0 * probs[0] + 45.0 * probs[1] - 135.0 * probs[3]
                 };

@@ -574,17 +574,18 @@ pub fn encode_v2_entity_obs_with_dp_into(
                     continue;
                 }
                 for other in 0..p_cnt {
-                    if other != s {
-                        if let Some(rt) = riichi_turn[other]
-                            && kt > rt
-                        {
-                            after_riichi[other][30] = true;
-                        }
-                        if let Some(lt) = last_own_discard_turn[other]
-                            && kt > lt
-                        {
-                            since_discard[other][30] = true;
-                        }
+                    // Include `other == s` for `after_riichi`: post-riichi self-`Kita` is 100% Genbutsu
+                    // against `s` (not covered by `discards`). Keep `since_discard` strictly `other != s`.
+                    if let Some(rt) = riichi_turn[other]
+                        && kt > rt
+                    {
+                        after_riichi[other][30] = true;
+                    }
+                    if other != s
+                        && let Some(lt) = last_own_discard_turn[other]
+                        && kt > lt
+                    {
+                        since_discard[other][30] = true;
                     }
                 }
             }
@@ -1556,7 +1557,11 @@ pub fn encode_v2_entity_obs_with_dp_into(
         );
     }
 
-    let dw = rank_weights.delta_from_tenhou();
+    let dw = if is_sanma {
+        rank_weights.delta_from_tenhou_sanma()
+    } else {
+        rank_weights.delta_from_tenhou()
+    };
     let rc = &mut out.cont[V2_REG_ENTITY];
     for r in 0..4 {
         rc[r] = rank_weights.0[r] / rms_total;
@@ -1565,7 +1570,13 @@ pub fn encode_v2_entity_obs_with_dp_into(
     rc[5] = dw[1];
     rc[6] = dw[2];
     rc[7] = cond.tilde_kappa(kyoku.rules.num_players);
-    rc[8] = rms_total - 3.5_f32.sqrt();
+    // Center `rms_total` at Tenhou origin: 4P `sqrt(3.5)` vs 3P Sanma `sqrt(2.835)`.
+    let origin_rms = if is_sanma {
+        2.835_f32.sqrt()
+    } else {
+        3.5_f32.sqrt()
+    };
+    rc[8] = rms_total - origin_rms;
     rc[9] = (kyoku.live_remaining as f32) / if is_sanma { 55.0 } else { 70.0 };
     rc[10] = (kyoku.honba as f32) / 5.0;
     rc[11] = (kyoku.kyotaku as f32) / 4.0;

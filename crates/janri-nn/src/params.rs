@@ -303,6 +303,49 @@ pub enum MuonParamKind {
     },
 }
 
+/// Only the 33 cell-embedding `(dst, src)` clone pairs that remain untrained in 4-player
+/// multi-ruleset `v3` VRPO checkpoints yet become active in 3-player Sanma:
+/// - `(1357, 1356)`: `REG` slot 12 `east_only=1 <- east_only=0` (`5%` Sanma Tonpu);
+/// - 32 Sanma `kita_count` slots `53..56` (`596..=630` <- active 4P `cat 0` IDs `595, 604, 613, 622`).
+///
+/// Other entries in `V3_CELL_CLONE_PAIRS` (e.g. `bust_ends_game=0`, `is_split_tie=1`) are already
+/// trained in 4P VRPO and must NOT be overwritten during 4P -> 3P transfer.
+const SANMA_TRANSFER_CELL_CLONE_PAIRS: &[(usize, usize)] = &[
+    (1357, 1356),
+    (596, 595),
+    (597, 595),
+    (598, 595),
+    (599, 595),
+    (600, 595),
+    (601, 595),
+    (602, 595),
+    (603, 595),
+    (605, 604),
+    (606, 604),
+    (607, 604),
+    (608, 604),
+    (609, 604),
+    (610, 604),
+    (611, 604),
+    (612, 604),
+    (614, 613),
+    (615, 613),
+    (616, 613),
+    (617, 613),
+    (618, 613),
+    (619, 613),
+    (620, 613),
+    (621, 613),
+    (623, 622),
+    (624, 622),
+    (625, 622),
+    (626, 622),
+    (627, 622),
+    (628, 622),
+    (629, 622),
+    (630, 622),
+];
+
 impl JanriWeights {
     /// Initialize a fresh `Janri v1` or `Janri v2` (`FTT`) parameter set deterministically from `seed`.
     pub fn init(config: ModelConfig, seed: u64) -> Self {
@@ -1557,7 +1600,41 @@ impl JanriWeights {
             return Ok(false);
         }
         let d = self.config.d_model;
+        let cd = self.config.cond_dim;
+        let mid_d = (d / 2).max(32);
         let od = self.config.oracle_dim;
+
+        // Clone only the 33 Sanma-active cell tokens that are never visited in 4P VRPO
+        // (`kita_count = 1..=8` and `east_only = 1`), preserving all trained 4P embeddings.
+        for cell_name in ["ftt.embed.cell", "ftt.q_oracle.embed.cell"] {
+            let Some(cell_t) = self.get_mut(cell_name) else {
+                continue;
+            };
+            let cols = cell_t.shape[1];
+            if cell_t.shape != vec![V2_CELL_VOCAB, cols] {
+                bail!("unexpected shape {:?} on {cell_name}", cell_t.shape);
+            }
+            for &(dst, src) in SANMA_TRANSFER_CELL_CLONE_PAIRS {
+                let (src_off, dst_off) = (src * cols, dst * cols);
+                let tmp = cell_t.data[src_off..src_off + cols].to_vec();
+                cell_t.data[dst_off..dst_off + cols].copy_from_slice(&tmp);
+            }
+        }
+
+        // Anchor `682: KITA` relative to the trained discard-family bias mean so transfer does
+        // not depend on the arbitrary softmax translation gauge of the source 4P checkpoint.
+        let b_disc = {
+            let tb = self
+                .get("ftt.readout.tile.bias")
+                .ok_or_else(|| anyhow::anyhow!("missing ftt.readout.tile.bias"))?;
+            if tb.data.len() < 4 {
+                bail!(
+                    "unexpected ftt.readout.tile.bias length {} (expected >= 4)",
+                    tb.data.len()
+                );
+            }
+            0.25 * (tb.data[0] + tb.data[1] + tb.data[2] + tb.data[3])
+        };
 
         {
             let gw = self
@@ -1582,7 +1659,7 @@ impl JanriWeights {
                     gb.data.len()
                 );
             }
-            gb.data[2] = 2.5;
+            gb.data[2] = b_disc + 2.5;
         }
         if self.config.has_oracle_critic || self.get("ftt.q_oracle.a_global.weight").is_some() {
             let q_gw = self
@@ -1609,7 +1686,11 @@ impl JanriWeights {
             q_gb.data[40..60].fill(0.0);
         }
 
-        // Absorb 4P constant `cont_reg[:, 15] * 1.0` into bias and zero `col 15` before switching to 3P Sanma.
+        // Fold the 4P Tenhou baseline (`w = [2, 1, 0, -3] / sqrt(3.5)` and `cont_reg[15] = 1.0`)
+        // into `cont_reg.bias` and zero only `cols 0..9` (4P reward coordinates) and `col 15`
+        // (4P vs Sanma tsumo_loss/marudori mode). Preserve `cols 9..15` (including `col 14`
+        // Multi-alpha `ln(alpha / 0.003)`) and `cols 16..24` (8 trained ruleset switches).
+        let s4 = 3.5_f32.sqrt();
         for pfx in ["ftt.embed", "ftt.q_oracle.embed"] {
             let wn = format!("{pfx}.cont_reg.weight");
             let bn = format!("{pfx}.cont_reg.bias");
@@ -1617,17 +1698,48 @@ impl JanriWeights {
                 continue;
             };
             let rows = w_old.shape[0];
-            let mut col15 = vec![0.0f32; rows];
-            for (r, c15) in col15.iter_mut().enumerate().take(rows) {
-                let idx = r * V2_CONT_DIM + 15;
-                *c15 = w_old.data[idx];
-                w_old.data[idx] = 0.0;
+            if w_old.shape != vec![rows, V2_CONT_DIM] {
+                bail!("unexpected shape {:?} on {}", w_old.shape, wn);
+            }
+            let mut fold = vec![0.0f32; rows];
+            for (r, f_dst) in fold.iter_mut().enumerate().take(rows) {
+                let row = &mut w_old.data[r * V2_CONT_DIM..(r + 1) * V2_CONT_DIM];
+                *f_dst = row[0] * (2.0 / s4) + row[1] * (1.0 / s4) + row[3] * (-3.0 / s4) + row[15];
+                row[0..9].fill(0.0);
+                row[15] = 0.0;
             }
             if let Some(b) = self.get_mut(&bn) {
-                for (dst, &v) in b.data.iter_mut().zip(col15.iter()) {
+                for (dst, &v) in b.data.iter_mut().zip(fold.iter()) {
                     *dst += v;
                 }
             }
+        }
+
+        // Zero trailing `cond_dim` conditioning slices on all 3 Critic value heads so Sanma starts
+        // at reward-conditioning neutrality. Leave `ftt.critic_cond.fc1.weight` and
+        // `ftt.q_oracle.cond.fc1.weight` (bias-free) non-zero so step-1 gradients flow immediately.
+        let zero_trailing_cond_cols =
+            |w: &mut JanriWeights, name: &str, rows: usize, feat_cols: usize| -> Result<()> {
+                let t = w
+                    .get_mut(name)
+                    .ok_or_else(|| anyhow::anyhow!("missing {name}"))?;
+                let total_cols = feat_cols + cd;
+                if t.shape != vec![rows, total_cols] {
+                    bail!(
+                        "unexpected shape {:?} on {name} (expected [{rows}, {total_cols}])",
+                        t.shape
+                    );
+                }
+                for r in 0..rows {
+                    let row_start = r * total_cols + feat_cols;
+                    t.data[row_start..row_start + cd].fill(0.0);
+                }
+                Ok(())
+            };
+        zero_trailing_cond_cols(self, "ftt.pub_value.fc1.weight", mid_d, 2 * d)?;
+        zero_trailing_cond_cols(self, "ftt.table_value.fc1.weight", mid_d, TABLE_OBS_DIM)?;
+        if self.config.has_oracle_critic || self.get("ftt.q_oracle.v_fc1.weight").is_some() {
+            zero_trailing_cond_cols(self, "ftt.q_oracle.v_fc1.weight", od, 2 * od)?;
         }
 
         // Zero `AdaRMSNorm(\Delta w)` conditioning projections across Actor & `Q_oracle` so

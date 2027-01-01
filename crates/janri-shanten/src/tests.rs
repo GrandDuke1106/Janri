@@ -471,6 +471,29 @@ fn test_full_yaku_catalog_and_ruleset_caps() {
     let s_green = score_agari(&ctx_green).unwrap();
     assert_eq!(s_green.yakuman_multiplier, 1);
     assert_eq!(s_green.hand_points, 48_000); // Dealer Ron Yakuman
+
+    // 4. Tanyao DP 4-copy physical cap monotonicity:
+    //    Hand `22225m 456p 456s 68s` holds all 4 copies of `2m`. Revealing `1m` (`dead[0] = 1`)
+    //    must never cause Tanyao DP distance (`family = 2`) to jump upward (+1).
+    let h_tanyao = HandCounts::from_tenhou_str("22225m456p45668s").unwrap();
+    let dead_before = [0u8; 34];
+    let mut dead_after_1m = [0u8; 34];
+    dead_after_1m[0] = 1; // 1m discarded publicly
+    let d_before =
+        compute_private_distances_public_capped(&h_tanyao.counts, &[], &dead_before, 0, 0);
+    let d_after =
+        compute_private_distances_public_capped(&h_tanyao.counts, &[], &dead_after_1m, 0, 0);
+    assert_eq!(
+        d_before.seat_yaku[2], d_after.seat_yaku[2],
+        "Tanyao seat_yaku[2] must not jump when non-Tanyao terminal 1m is revealed ({} vs {})",
+        d_before.seat_yaku[2], d_after.seat_yaku[2]
+    );
+    for t in 1..8 {
+        assert_eq!(
+            d_before.tile_struct[t][2], d_after.tile_struct[t][2],
+            "Tanyao tile_struct[{t}][2] must remain invariant to 1m reveal"
+        );
+    }
 }
 
 #[test]
@@ -585,37 +608,11 @@ fn test_sanma_shanten_dp_dora_jump_kita_stacking_and_tsumo_loss() {
     assert_eq!(s_ron.hand_points, 24_000);
     let deltas_ron = settle_hora_deltas_for_table(&s_ron, 0, 1, 2, 2, 0, None, 3, 200, true);
     assert_eq!(deltas_ron, [0, 24_400, -24_400, 0]);
-}
 
-#[test]
-fn test_audit_tanyao_physical_4copy_cap_monotonicity_and_sanma_pao_tsumo_loss() {
-    // 1. `[MED-10.2]` Tanyao DP 4-copy physical cap monotonicity:
-    //    Hand `22225m 456p 456s 68s` holds all 4 copies of `2m`. Revealing `1m` (`dead[0] = 1`)
-    //    Must never cause Tanyao DP distance (`family = 2`) to jump upward (+1).
-    let h_tanyao = HandCounts::from_tenhou_str("22225m456p45668s").unwrap();
-    let dead_before = [0u8; 34];
-    let mut dead_after_1m = [0u8; 34];
-    dead_after_1m[0] = 1; // 1m discarded publicly
-    let d_before =
-        compute_private_distances_public_capped(&h_tanyao.counts, &[], &dead_before, 0, 0);
-    let d_after =
-        compute_private_distances_public_capped(&h_tanyao.counts, &[], &dead_after_1m, 0, 0);
-    assert_eq!(
-        d_before.seat_yaku[2], d_after.seat_yaku[2],
-        "Tanyao seat_yaku[2] must not jump when non-Tanyao terminal 1m is revealed ({} vs {})",
-        d_before.seat_yaku[2], d_after.seat_yaku[2]
-    );
-    for t in 1..8 {
-        assert_eq!(
-            d_before.tile_struct[t][2], d_after.tile_struct[t][2],
-            "Tanyao tile_struct[{t}][2] must remain invariant to 1m reveal"
-        );
-    }
-
-    // 2. `[MED-05.1]` 3P Sanma (`tsumo_loss = true`) Daisangen Pao Tsumo:
+    // 5. 3P Sanma (`tsumo_loss = true`) Daisangen Pao Tsumo:
     //    Under Tenhou `00b9` Tsumo-Loss, non-dealer Yakuman Tsumo is `24,000` (`16,000 + 8,000`)
     //    and dealer Yakuman Tsumo is `32,000` (`16,000 * 2`), paid 100% by the Pao-liable player
-    //    (plus full table Tsumo honba `2 * 200 * honba`), not 4P Ron `32,000 / 48,000`
+    //    (plus full table Tsumo honba `2 * 200 * honba`), not 4P Ron `32,000 / 48,000`.
     let closed_daisangen = HandCounts::from_tenhou_str("11m234p").unwrap();
     let melds_daisangen = [
         MeldInfo {
@@ -643,7 +640,6 @@ fn test_audit_tanyao_physical_4copy_cap_monotonicity_and_sanma_pao_tsumo_loss() 
             called_is_aka: false,
         },
     ];
-    // Non-dealer winner = 1, dealer = 0, pao = Some(2), 1 honba (+100 * 2 = +200), 1 kyotaku (+1000)
     let ctx_ko = AgariContext {
         closed_counts: &closed_daisangen.counts,
         melds: &melds_daisangen,
@@ -679,7 +675,6 @@ fn test_audit_tanyao_physical_4copy_cap_monotonicity_and_sanma_pao_tsumo_loss() 
         "3P Sanma Tsumo-Loss non-dealer Pao Tsumo must charge liable player 24,000 + 200 honba"
     );
 
-    // Dealer winner = 0, dealer = 0, pao = Some(2), 1 honba (+200), 0 kyotaku
     let mut ctx_oya = ctx_ko;
     ctx_oya.seat_wind = 0;
     let sc_oya = score_agari(&ctx_oya).unwrap();

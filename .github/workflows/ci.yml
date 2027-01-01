@@ -48,12 +48,11 @@ jobs:
             --skip test_v2_compact_distributed_self_play_distillation_and_crossgen_duplicate_aivat \
             --skip test_v2_duplicate_gpu_resident_challenger_search_parallel_determinism
           cargo test -p janri-train -- \
-            --skip test_4_end_to_end_v1_ppo_to_v2_vrpo_distill_resume_and_greedy_model_soup_deploy \
-            --skip test_gate1_obs_spec_version_and_real_v1_ppo_duplicate_eval \
+            --skip test_end_to_end_v1_to_v2_vrpo_distill_resume_and_model_soup \
+            --skip test_obs_spec_version_and_real_v1_ppo_duplicate_eval \
             --skip test_paper_aligned_whole_table_qboost_retrace_raw_score_bonus_and_legacy_v2_rejection \
             --skip test_sanma_v2_shard_s2_sl_4p_to_3p_transfer_vrpo_and_soup \
             --skip test_v2_compact_kyoku_streaming_replay_bit_exact_4p_and_sanma \
-            --skip test_v2_mjson_sequence_bc_and_tabula_rasa_vrpo \
             --skip test_v2_shard_pack_eb_ranking_and_sl_to_vrpo_handoff
           cargo test -p janri-cli -- \
             --skip test_sanma_v2_cli_auto_routing_bot_kita_riichi_dev_review_and_train

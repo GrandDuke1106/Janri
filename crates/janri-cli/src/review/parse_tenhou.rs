@@ -588,7 +588,7 @@ pub fn parse_tenhou_xml_to_mjai(xml: &str) -> Result<Vec<MjaiEvent>> {
                 .to_string();
                 let oya = get_xml_attr(&attrs, "oya")
                     .and_then(|s| s.parse::<u8>().ok())
-                    .unwrap_or(round_num % (n_players as u8));
+                    .unwrap_or((round_num % 4) % (n_players as u8));
                 let kyoku = if is_sanma_xml {
                     (oya % 3) + 1
                 } else {
@@ -1201,10 +1201,25 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                     unreachable!()
                 };
                 last_drawn_str[cur_seat] = None;
+                let ankan_pai = consumed[0].clone();
                 events.push(MjaiEvent::Ankan {
                     actor: cur_seat as u8,
                     consumed,
                 });
+                last_discard = Some((cur_seat as u8, ankan_pai));
+                // If robbed by Kokushi Musou Chankan, no further draws follow and no kan-dora flips.
+                if draw_idx[cur_seat] >= draws[cur_seat].len() {
+                    break;
+                }
+                while pending_kandora > 0 {
+                    pending_kandora -= 1;
+                    if dora_cursor < doras.len() {
+                        events.push(MjaiEvent::Dora {
+                            dora_marker: doras[dora_cursor].clone(),
+                        });
+                        dora_cursor += 1;
+                    }
+                }
                 if dora_cursor < doras.len() {
                     events.push(MjaiEvent::Dora {
                         dora_marker: doras[dora_cursor].clone(),
@@ -1226,8 +1241,20 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                     pai: pai.clone(),
                 });
                 last_discard = Some((cur_seat as u8, pai));
+                // Stop before flipping prior `pending_kandora` if this Kita was robbed into Ron.
                 if draw_idx[cur_seat] >= draws[cur_seat].len() {
                     break;
+                }
+                // Emit prior `Daiminkan` / `Kakan` kan-dora AFTER `Kita` so self-turn matching sees
+                // `[Tsumo("N"), Kita("N"), Dora(...)]` and Rob-Kita claim frames stay spoiler-free.
+                while pending_kandora > 0 {
+                    pending_kandora -= 1;
+                    if dora_cursor < doras.len() {
+                        events.push(MjaiEvent::Dora {
+                            dora_marker: doras[dora_cursor].clone(),
+                        });
+                        dora_cursor += 1;
+                    }
                 }
                 continue;
             }
@@ -1247,6 +1274,15 @@ fn parse_tenhou_net6_json_to_mjai(root: &Value) -> Result<Vec<MjaiEvent>> {
                 last_discard = Some((cur_seat as u8, pai));
                 if draw_idx[cur_seat] >= draws[cur_seat].len() {
                     break;
+                }
+                while pending_kandora > 0 {
+                    pending_kandora -= 1;
+                    if dora_cursor < doras.len() {
+                        events.push(MjaiEvent::Dora {
+                            dora_marker: doras[dora_cursor].clone(),
+                        });
+                        dora_cursor += 1;
+                    }
                 }
                 pending_kandora += 1;
                 continue;

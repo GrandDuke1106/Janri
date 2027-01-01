@@ -5,7 +5,7 @@ mod coord_v1_sp;
 mod coord_v2_sp;
 mod coordinator;
 mod crypto_delta;
-mod wire;
+pub(crate) mod wire;
 mod worker;
 
 pub use coord_dup::{

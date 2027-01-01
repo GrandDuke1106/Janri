@@ -150,6 +150,11 @@ pub(crate) fn run_eval_duplicate(args: EvalDuplicateArgs) -> Result<()> {
                     bail!("3-player Sanma --aivat-weights must be ModelGeneration::V2");
                 }
                 aw.adapt_4p_to_3p_sanma()?;
+            } else if aw.config.is_sanma() {
+                bail!(
+                    "--aivat-weights '{}' is a 3-player Sanma checkpoint (num_players=3), cannot run on 4-player ruleset",
+                    p.display()
+                );
             }
             Some(Arc::new(InferenceEngine::from_weights_on_device(
                 aw, use_cuda, gpu_ids[0], args.bf16,
@@ -554,12 +559,34 @@ pub(crate) fn run_train_pack_v2_shards(args: TrainPackV2ShardsArgs) -> Result<()
 
 pub(crate) fn run_train_v2_sl(args: TrainV2SlArgs) -> Result<()> {
     configure_rayon_threads(args.threads);
+    let resumed_is_sanma = if args.resume {
+        args.save_dir
+            .as_ref()
+            .and_then(|d| {
+                let master_p = d.join("resume").join("master.safetensors");
+                JanriWeights::load_safetensors(&master_p)
+                    .ok()
+                    .map(|w| w.config.is_sanma())
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let init_is_sanma = if !args.sanma && !resumed_is_sanma {
+        args.init_weights
+            .as_ref()
+            .and_then(|p| JanriWeights::load_safetensors(p).ok())
+            .is_some_and(|w| w.config.is_sanma())
+    } else {
+        false
+    };
+    let effective_sanma = args.sanma || resumed_is_sanma || init_is_sanma;
     let rules = match args.ruleset.as_deref() {
         Some(rs) => parse_ruleset_name(rs)?,
-        None if args.sanma => RulesetConfig::tenhou_sanma_hanchan(),
+        None if effective_sanma => RulesetConfig::tenhou_sanma_hanchan(),
         None => RulesetConfig::tenhou_hanchan(),
     };
-    let is_sanma = args.sanma || rules.is_sanma();
+    let is_sanma = effective_sanma || rules.is_sanma();
     let model_config = match (is_sanma, args.tiny_smoke) {
         (true, true) => ModelConfig::tiny_sanma_smoke(),
         (true, false) => ModelConfig::v2_sanma_default(),
@@ -666,12 +693,35 @@ pub(crate) fn parse_eval_rulesets_with_wall_sets(
 
 pub(crate) fn run_train_v2_vrpo(args: TrainV2VrpoArgs) -> Result<()> {
     configure_rayon_threads(args.threads);
+    // Auto-detect Sanma before constructing `ruleset_mix` and `eval_rulesets` so `--resume`
+    // (or passing a 3P `--init-weights`) without `--sanma` never falls back to 4P defaults.
+    let resumed_is_sanma = if args.resume {
+        let rdir = args.resume_dir.as_ref().or(args.save_dir.as_ref());
+        rdir.and_then(|d| {
+            let master_p = d.join("resume").join("master.safetensors");
+            JanriWeights::load_safetensors(&master_p)
+                .ok()
+                .map(|w| w.config.is_sanma())
+        })
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    let init_is_sanma = if !args.sanma && !resumed_is_sanma {
+        args.init_weights
+            .as_ref()
+            .and_then(|p| JanriWeights::load_safetensors(p).ok())
+            .is_some_and(|w| w.config.is_sanma())
+    } else {
+        false
+    };
+    let effective_sanma = args.sanma || resumed_is_sanma || init_is_sanma;
     let ruleset_mix = parse_ruleset_mix(
         args.rulesets.as_deref(),
         args.ruleset_probs.as_deref(),
-        args.sanma,
+        effective_sanma,
     )?;
-    let is_sanma = args.sanma || ruleset_mix.is_sanma;
+    let is_sanma = effective_sanma || ruleset_mix.is_sanma;
     let model_config = match (is_sanma, args.tiny_smoke) {
         (true, true) => ModelConfig::tiny_sanma_smoke(),
         (true, false) => ModelConfig::v2_sanma_default(),
@@ -831,16 +881,17 @@ pub(crate) fn run_train_v2_vrpo(args: TrainV2VrpoArgs) -> Result<()> {
 
 pub(crate) fn run_soup(args: SoupArgs) -> Result<()> {
     configure_rayon_threads(args.threads);
+    // Probe candidates before `--anchor` so a 3P Sanma soup with a 4P V2 `--anchor`
+    // still selects Sanma evaluation rulesets and adapts the anchor cleanly.
     let detected_sanma = if args.sanma {
         true
-    } else if let Some(ref ap) = args.anchor {
-        JanriWeights::load_safetensors(ap)
-            .map(|w| w.config.is_sanma())
-            .unwrap_or(false)
     } else if let Ok(cands) = discover_soup_candidates(&args.candidates_dir, &args.pattern)
         && let Some(first) = cands.first()
+        && let Ok(w) = JanriWeights::load_safetensors(first)
     {
-        JanriWeights::load_safetensors(first)
+        w.config.is_sanma()
+    } else if let Some(ref ap) = args.anchor {
+        JanriWeights::load_safetensors(ap)
             .map(|w| w.config.is_sanma())
             .unwrap_or(false)
     } else {

@@ -99,13 +99,7 @@ pub fn pack_v2_sparse_sl_microbatch(items: &[&SampledV2SlKyoku]) -> V2SeqTrainMi
         let ky = &item.record;
         let w_sl = item.w_sl.max(0.0);
         let slen = ky.frames.len().min(t_max);
-        let p_u8 = if ky
-            .frames
-            .first()
-            .is_some_and(|fr| fr.obs.cont[37][1] == 0.0 && fr.obs.cont[37][0] == 0.0)
-            && ky.rank_weights.0[3] == 0.0
-            && ky.terminal_g20_rel[3] == [0.0; 5]
-        {
+        let p_u8 = if ky.rank_weights.is_sanma_weights() {
             3u8
         } else {
             4u8

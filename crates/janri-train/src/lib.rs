@@ -4,8 +4,6 @@
 //! `EMA(0.9999)` 4-Seat Symmetric Duplicate Greedy Model Soup library.
 
 pub mod checkpoint;
-#[cfg(test)]
-mod gate_a_v3_tests;
 pub mod optim;
 pub mod shard;
 pub mod soup;

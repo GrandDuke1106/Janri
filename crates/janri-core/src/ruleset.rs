@@ -180,10 +180,15 @@ impl V2RewardCond {
     }
 
     /// 6-dimensional conditioning vector `[dw0, dw1, dw2, dw3, |dw|_1, tilde_kappa]`.
-    /// Tenhou 4P maps exactly to `[0.0; 6]`.
+    /// Origins: 4P Tenhou `(2, 1, 0, -3)` and 3P Tenhou Sanma `(1.80, 0.45, -2.25, 0.0)`
+    /// both map exactly to `[0.0; 6]`.
     #[inline]
     pub fn cond_in6(&self, num_players: u8) -> [f32; 6] {
-        let dw = self.rank_weights.delta_from_tenhou();
+        let dw = if num_players == 3 {
+            self.rank_weights.delta_from_tenhou_sanma()
+        } else {
+            self.rank_weights.delta_from_tenhou()
+        };
         let l1 = dw[0].abs() + dw[1].abs() + dw[2].abs() + dw[3].abs();
         [
             dw[0],
@@ -482,7 +487,9 @@ impl RulesetConfig {
             suukantsu_pao: false,
             tie_break: TieBreakPolicy::InitialSeatOrder,
             rank_weights: RankWeights::MAHJONG_SOUL_SANMA,
-            point_bonus_per_10k: 0.0,
+            // `(score - 35_000) / 1_000` pt scaled by `1 / 125` to match `MAHJONG_SOUL_SANMA`
+            // (`tilde_kappa(3) ≈ 0.0777`, aligned with 4P Mahjong Soul `tilde_kappa(4) ≈ 0.0756`).
+            point_bonus_per_10k: 0.08,
             scoring: ScoringRules::mahjong_soul_sanma(),
         }
     }

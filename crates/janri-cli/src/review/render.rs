@@ -117,6 +117,8 @@ pub fn render_review_text(report: &ReviewReport) -> String {
         .collect();
 
     if !top_n.is_empty() {
+        let is_sanma = janri_core::RankWeights(report.rank_weights).is_sanma_weights();
+        let active_opps = if is_sanma { 2 } else { 3 };
         let _ = writeln!(
             out,
             "------------------------------------------------------------------------"
@@ -126,6 +128,7 @@ pub fn render_review_text(report: &ReviewReport) -> String {
             let max_wait = d
                 .opp_wait_probs
                 .iter()
+                .take(active_opps)
                 .flat_map(|row| row.iter().copied())
                 .fold(0.0f32, f32::max);
             let _ = writeln!(
@@ -186,7 +189,14 @@ pub fn render_review_html(report: &ReviewReport) -> String {
         "7p", "8p", "9p", "1s", "2s", "3s", "4s", "5s", "6s", "7s", "8s", "9s", "E", "S", "W", "N",
         "P", "F", "C",
     ];
-    const OPP_LABELS: [&str; 3] = ["Shimocha (+1)", "Toimen (+2)", "Kamicha (+3)"];
+    const OPP_LABELS_4P: [&str; 3] = ["Shimocha (+1)", "Toimen (+2)", "Kamicha (+3)"];
+    const OPP_LABELS_3P: [&str; 2] = ["Shimocha (+1)", "Kamicha (+2)"];
+    let is_sanma = janri_core::RankWeights(report.rank_weights).is_sanma_weights();
+    let opp_labels: &[&str] = if is_sanma {
+        &OPP_LABELS_3P
+    } else {
+        &OPP_LABELS_4P
+    };
 
     let mut html = String::with_capacity(32 * 1024 + report.decisions.len() * 2048);
     let seat_title = match report.reviewed_seat {
@@ -402,18 +412,39 @@ h1 { margin: 0 0 6px 0; font-size: 22px; color: var(--accent); }
 
     for d in &report.decisions {
         let sev_str = d.severity.as_str();
+        let ranks_str = if is_sanma {
+            format!(
+                "[{:.0}% / {:.0}% / {:.0}%]",
+                d.rank_probs[0] * 100.0,
+                d.rank_probs[1] * 100.0,
+                d.rank_probs[2] * 100.0,
+            )
+        } else {
+            format!(
+                "[{:.0}% / {:.0}% / {:.0}% / {:.0}%]",
+                d.rank_probs[0] * 100.0,
+                d.rank_probs[1] * 100.0,
+                d.rank_probs[2] * 100.0,
+                d.rank_probs[3] * 100.0,
+            )
+        };
+        let scores_str = if is_sanma {
+            format!("{:?}", &d.scores[..3])
+        } else {
+            format!("{:?}", d.scores)
+        };
         let _ = write!(
             html,
             r#"<div class="decision-card" data-kyoku="k{}" data-sev="{}">
   <div class="dec-header">
     <div><b>#{} &bull; {} &bull; Turn {} &bull; Seat {}</b> <span style="color:var(--muted)">({})</span></div>
     <div>
-      <span style="margin-right:10px;font-size:12px;">V(s) = <b>{:+.3}</b> &bull; Ranks: [{:.0}% / {:.0}% / {:.0}% / {:.0}%] &bull; ΔQ = <b>{:.4}</b></span>
+      <span style="margin-right:10px;font-size:12px;">V(s) = <b>{:+.3}</b> &bull; Ranks: {} &bull; ΔQ = <b>{:.4}</b></span>
       <span class="badge badge-{}">{}</span>
     </div>
   </div>
   <div class="hand-box">
-    <b>Hand:</b> <code>{}</code> &nbsp;|&nbsp; <b>Dora Ind:</b> <code>{}</code> &nbsp;|&nbsp; <b>Scores:</b> <code>{:?}</code><br>
+    <b>Hand:</b> <code>{}</code> &nbsp;|&nbsp; <b>Dora Ind:</b> <code>{}</code> &nbsp;|&nbsp; <b>Scores:</b> <code>{}</code><br>
     <b>Played:</b> <code>{}</code> ({:.1}%) &nbsp;vs&nbsp; <b>AI Best:</b> <code>{}</code> ({:.1}%)
   </div>
   <div class="candidates">
@@ -426,16 +457,13 @@ h1 { margin: 0 0 6px 0; font-size: 22px; color: var(--accent); }
             d.seat,
             escape_html(&d.phase_kind),
             d.expected_utility,
-            d.rank_probs[0] * 100.0,
-            d.rank_probs[1] * 100.0,
-            d.rank_probs[2] * 100.0,
-            d.rank_probs[3] * 100.0,
+            ranks_str,
             d.ev_loss,
             sev_str,
             sev_str,
             escape_html(&d.hand_str),
             escape_html(&d.dora_indicators.join(", ")),
-            d.scores,
+            scores_str,
             escape_html(&d.player_action_label),
             d.player_prob * 100.0,
             escape_html(&d.top_ai_action_label),
@@ -490,7 +518,7 @@ h1 { margin: 0 0 6px 0; font-size: 22px; color: var(--accent); }
             let _ = write!(html, "<th>{tn}</th>");
         }
         html.push_str("</tr></thead><tbody>");
-        for (opp_i, opp_name) in OPP_LABELS.iter().enumerate() {
+        for (opp_i, opp_name) in opp_labels.iter().enumerate() {
             let _ = write!(
                 html,
                 "<tr><th style=\"text-align:left;padding-left:6px\">{opp_name}</th>"

@@ -667,7 +667,7 @@ impl SideStatsAccum {
         self.south4_leading_dealer_call_count += other.south4_leading_dealer_call_count;
     }
 
-    pub(super) fn finalize_for_players(&self, is_sanma: bool) -> TacticalStats {
+    pub(crate) fn finalize_for_players(&self, is_sanma: bool) -> TacticalStats {
         let div = |num: f64, den: usize| -> f64 { if den > 0 { num / (den as f64) } else { 0.0 } };
         let avg_game_delta_score = div(self.game_delta_score_sum, self.games);
         let (rank_rates, mean_rank, tenhou_7dan_pt_ev, majsoul_pt_ev, m_league_pt_ev) = if is_sanma
@@ -684,7 +684,9 @@ impl SideStatsAccum {
             };
             let mr = 1.0 * rr[0] + 2.0 * rr[1] + 3.0 * rr[2];
             let th = 90.0 * rr[0] + 22.5 * rr[1] - 112.5 * rr[2];
-            let ms = 105.0 * rr[0] - 105.0 * rr[2] + avg_game_delta_score / 1_000.0;
+            // `125 * MAHJONG_SOUL_SANMA` + `(score - 35_000) / 1_000` (matches `point_bonus_per_10k = 0.08`).
+            let ms =
+                206.25 * rr[0] + 56.25 * rr[1] - 262.5 * rr[2] + avg_game_delta_score / 1_000.0;
             let ml = 75.0 * rr[0] - 75.0 * rr[2];
             (rr, mr, th, ms, ml)
         } else {
@@ -1389,7 +1391,8 @@ pub(crate) fn aggregate_duplicate_outcomes(
                 (
                     90.0 * g.cand_rank_probs[0] + 22.5 * g.cand_rank_probs[1]
                         - 112.5 * g.cand_rank_probs[2],
-                    105.0 * g.cand_rank_probs[0] - 105.0 * g.cand_rank_probs[2]
+                    206.25 * g.cand_rank_probs[0] + 56.25 * g.cand_rank_probs[1]
+                        - 262.5 * g.cand_rank_probs[2]
                         + g.cand_accum.game_delta_score_sum / 1_000.0,
                     75.0 * g.cand_rank_probs[0] - 75.0 * g.cand_rank_probs[2],
                 )

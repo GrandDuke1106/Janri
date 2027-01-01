@@ -63,6 +63,12 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                     "Janri v1 supports 4-player Riichi only; pass a Janri v2 checkpoint for 3-player Sanma"
                 );
             }
+            if rules.is_sanma() && !engine.config().is_sanma() {
+                bail!(
+                    "checkpoint '{}' is a 4-player model (num_players=4), cannot run on 3-player Sanma ruleset; pass a 3-player Sanma checkpoint",
+                    args.weights.display()
+                );
+            }
             if !rules.is_sanma() && engine.config().is_sanma() {
                 bail!(
                     "checkpoint '{}' is a 3-player Sanma model (num_players=3), cannot run on 4-player ruleset",
@@ -119,6 +125,12 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
             if rules.is_sanma() && engine.generation() == ModelGeneration::V1 {
                 bail!(
                     "Janri v1 supports 4-player Riichi only; pass a Janri v2 checkpoint for 3-player Sanma"
+                );
+            }
+            if rules.is_sanma() && !engine.config().is_sanma() {
+                bail!(
+                    "checkpoint '{}' is a 4-player model (num_players=4), cannot run on 3-player Sanma ruleset; pass a 3-player Sanma checkpoint",
+                    args.weights.display()
                 );
             }
             if !rules.is_sanma() && engine.config().is_sanma() {
@@ -188,9 +200,10 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                 }
                 _ => false,
             });
+            // Infer the replay's player count strictly from CLI flags or log contents (never from the loaded model).
             let (ruleset_label, rules) = match args.ruleset.as_deref() {
                 Some(rs) => (rs.to_string(), parse_ruleset_name(rs)?),
-                None if args.sanma || engine.config().is_sanma() || log_looks_sanma => (
+                None if args.sanma || log_looks_sanma => (
                     "tenhou-sanma-hanchan".to_string(),
                     RulesetConfig::tenhou_sanma_hanchan(),
                 ),
@@ -199,6 +212,12 @@ pub fn execute_cli(cli: Cli) -> Result<()> {
                     RulesetConfig::tenhou_hanchan(),
                 ),
             };
+            if rules.is_sanma() && !engine.config().is_sanma() {
+                bail!(
+                    "checkpoint '{}' is a 4-player model (num_players=4), cannot review a 3-player Sanma game; pass a 3-player Sanma checkpoint via --weights",
+                    args.weights.display()
+                );
+            }
             if !rules.is_sanma() && engine.config().is_sanma() {
                 bail!(
                     "checkpoint '{}' is a 3-player Sanma model (num_players=3), cannot review a 4-player ruleset",

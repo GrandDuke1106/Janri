@@ -1192,7 +1192,14 @@ TorchEngineImpl::FttOracleQTakenTensors TorchEngineImpl::ftt_readout_q_oracle_ta
 
         torch::Tensor a_l2;
         if (need_a_l2) {
-            a_l2 = a_raw32.pow(2).sum({1, 2, 3}) / static_cast<float>(kNumV2Actions * active_p * (active_p + 1));
+            // In 3P Sanma, mask out `2m..8m` and `Chi` actions so `1e-4 * a_l2` never pushes
+            // gradients through inactive query rows `1..=7` into `ftt.q_oracle`.
+            const bool mask_sanma_a = (num_players == 3 && ftt_sanma_action_mask.defined());
+            auto a_for_l2 = mask_sanma_a ? (a_raw32 * ftt_sanma_action_mask) : a_raw32;
+            const float act_den = mask_sanma_a
+                ? ftt_sanma_active_actions
+                : static_cast<float>(kNumV2Actions);
+            a_l2 = a_for_l2.pow(2).sum({1, 2, 3}) / (act_den * static_cast<float>(active_p * (active_p + 1)));
         }
         return FttOracleQTakenTensors{v_base32, q_taken32, legal_cnt_raw, a_l2};
     }

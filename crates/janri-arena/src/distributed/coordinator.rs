@@ -1490,16 +1490,21 @@ fn handle_worker_binary_frame(
             Ok(())
         }
         BIN_TAG_DUPLICATE_BATCH => {
-            let games_per_ws = {
+            let (expected_job_id, games_per_ws) = {
                 let st = shared.0.lock();
                 match &st.active_job {
-                    ActiveJobSpec::DuplicateEval { dup_cfg, .. } => {
-                        dup_cfg.ruleset.active_players()
+                    ActiveJobSpec::DuplicateEval { dup_cfg, .. } if st.dup_job_id != 0 => {
+                        (st.dup_job_id, dup_cfg.ruleset.active_players())
                     }
-                    _ => 4,
+                    // No active duplicate eval (e.g. `Idle`): silently drop stale tail frames.
+                    _ => return Ok(()),
                 }
             };
-            let (job_id, lease_id, items) = decode_duplicate_batch_frame(bin, games_per_ws)?;
+            let Some((job_id, lease_id, items)) =
+                decode_duplicate_batch_frame(bin, games_per_ws, expected_job_id)?
+            else {
+                return Ok(());
+            };
             let (lock, cvar) = &**shared;
             let mut st = lock.lock();
             if job_id != st.dup_job_id {

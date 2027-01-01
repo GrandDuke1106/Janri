@@ -236,7 +236,7 @@ pub(super) fn decode_v2_self_play_batch_frame(frame: &[u8]) -> Result<Vec<Compac
     Ok(out)
 }
 
-pub(super) fn encode_duplicate_batch_frame(
+pub(crate) fn encode_duplicate_batch_frame(
     job_id: u64,
     lease_id: u64,
     items: &[(u32, Vec<SingleDuplicateGameResult>)],
@@ -258,17 +258,24 @@ pub(super) fn encode_duplicate_batch_frame(
     Ok(frame)
 }
 
+/// Decode a `BIN_TAG_DUPLICATE_BATCH` frame when its uncompressed header `job_id` matches
+/// `expected_job_id`; returns `Ok(None)` early on stale tail frames from a prior job so
+/// a 3-player Sanma tail cluster is never mis-decoded with a 4-player stride.
 #[allow(clippy::type_complexity)]
-pub(super) fn decode_duplicate_batch_frame(
+pub(crate) fn decode_duplicate_batch_frame(
     frame: &[u8],
     games_per_ws: usize,
-) -> Result<(u64, u64, Vec<(u32, Vec<SingleDuplicateGameResult>)>)> {
+    expected_job_id: u64,
+) -> Result<Option<(u64, u64, Vec<(u32, Vec<SingleDuplicateGameResult>)>)>> {
     if frame.first().copied() != Some(BIN_TAG_DUPLICATE_BATCH) {
         bail!("invalid BIN_TAG_DUPLICATE_BATCH header");
     }
     let raw = gzip_decompress(&frame[1..])?;
     let mut cur = Cursor::new(raw.as_slice());
     let job_id = cur.read_u64::<LittleEndian>()?;
+    if job_id != expected_job_id {
+        return Ok(None);
+    }
     let lease_id = cur.read_u64::<LittleEndian>()?;
     let count = cur.read_u32::<LittleEndian>()? as usize;
     if count > 65_536 {
@@ -284,5 +291,5 @@ pub(super) fn decode_duplicate_batch_frame(
         }
         out.push((ws_idx, cluster));
     }
-    Ok((job_id, lease_id, out))
+    Ok(Some((job_id, lease_id, out)))
 }

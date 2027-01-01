@@ -152,7 +152,7 @@ fn derive_public_rng_seed(base_seed: u64, kyoku: &KyokuState, observer_seat: u8)
 ///
 /// Never reads `kyoku.players[opp].furiten.{temp_furiten, riichi_furiten}`, preventing any subtle
 /// omniscient state leakage while enforcing exact furiten rules in the simulated world.
-fn recompute_sampled_opponent_furiten(sim: &KyokuState, opp: u8) -> FuritenState {
+pub(crate) fn recompute_sampled_opponent_furiten(sim: &KyokuState, opp: u8) -> FuritenState {
     let p_cnt = sim.rules.active_players();
     let opp_idx = opp as usize;
     let pl = &sim.players[opp_idx];
@@ -212,15 +212,15 @@ fn recompute_sampled_opponent_furiten(sim: &KyokuState, opp: u8) -> FuritenState
                     break 'riichi_scan;
                 }
             }
-            if s != opp_idx {
-                for &kt in &other.kita_turns {
-                    if kt > r_turn
-                        && Some((s, kt)) != pending_kita
-                        && (waits & (1u64 << Tile34::N.0)) != 0
-                    {
-                        riichi_furiten = true;
-                        break 'riichi_scan;
-                    }
+            // Include `s == opp_idx`: post-riichi self-`Kita` on `4z` triggers permanent
+            // `riichi_furiten` when `opp_idx` waits on `4z`.
+            for &kt in &other.kita_turns {
+                if kt > r_turn
+                    && Some((s, kt)) != pending_kita
+                    && (waits & (1u64 << Tile34::N.0)) != 0
+                {
+                    riichi_furiten = true;
+                    break 'riichi_scan;
                 }
             }
         }
@@ -243,6 +243,13 @@ fn recompute_sampled_opponent_furiten(sim: &KyokuState, opp: u8) -> FuritenState
                 break 'temp_scan;
             }
         }
+        for &kt in &other.kita_turns {
+            let after_own = last_own_turn.is_none_or(|lt| kt > lt);
+            if after_own && Some((s, kt)) != pending_kita && (waits & (1u64 << Tile34::N.0)) != 0 {
+                temp_furiten = true;
+                break 'temp_scan;
+            }
+        }
     }
 
     FuritenState {
@@ -255,7 +262,7 @@ fn recompute_sampled_opponent_furiten(sim: &KyokuState, opp: u8) -> FuritenState
 /// Clone `kyoku` and install `world`, sanitizing all opponent hidden-dependent fields (`hand`, `wall`,
 /// `furiten`, `last_drawn`, and `claim_responses`) so the simulation depends 100% strictly on
 /// public state + `observer_seat`'s hand + `world`.
-fn build_sanitized_world_sim(
+pub(crate) fn build_sanitized_world_sim(
     kyoku: &KyokuState,
     observer_seat: u8,
     world: &SampledWorld,

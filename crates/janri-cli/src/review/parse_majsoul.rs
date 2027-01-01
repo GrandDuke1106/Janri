@@ -111,7 +111,11 @@ pub(super) fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<Mja
     let mut seat_pon_aka = [[false; 3]; 4];
     let mut last_discard: Option<(u8, String)> = None;
     let mut pending_reach_seat: Option<u8> = None;
-    let mut tracked_scores = [25_000i32; 4];
+    let mut tracked_scores = if inferred_majsoul_players == 3 {
+        [35_000i32, 35_000, 35_000, 0]
+    } else {
+        [25_000i32; 4]
+    };
 
     for rec in records {
         let name = rec
@@ -383,9 +387,9 @@ pub(super) fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<Mja
                             t34.to_mjai_str(false).to_string(),
                         ],
                     });
-                    // Immediate Ankan Kan-dora in raw `liqi.proto` `RecordAnGangAddGang.doras`:
-                    emit_incremental_majsoul_doras(data, &mut revealed_dora_count, &mut events)?;
                 }
+                // Emit immediate `Ankan` or chained-Kan `Kakan` kan-dora after the event itself.
+                emit_incremental_majsoul_doras(data, &mut revealed_dora_count, &mut events)?;
                 last_discard = Some((actor, pai));
             }
             "RecordBaBei" => {
@@ -399,6 +403,7 @@ pub(super) fn parse_majsoul_records_json_to_mjai(root: &Value) -> Result<Vec<Mja
                     actor,
                     pai: "N".to_string(),
                 });
+                emit_incremental_majsoul_doras(data, &mut revealed_dora_count, &mut events)?;
                 last_discard = Some((actor, "N".to_string()));
             }
             "RecordHule" => {

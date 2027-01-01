@@ -226,6 +226,14 @@ impl LiveMjaiSession {
             self.rank_weights = rw;
             self.rules.rank_weights = rw;
         }
+        let active_players = self.rules.active_players();
+        if matches!(names.len(), 3 | 4) && names.len() != active_players {
+            bail!(
+                "start_game player count ({}) mismatches configured ruleset active_players ({})",
+                names.len(),
+                active_players
+            );
+        }
         if !names.is_empty() {
             self.player_names = names;
         }

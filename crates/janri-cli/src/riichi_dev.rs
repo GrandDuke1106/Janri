@@ -239,7 +239,11 @@ fn decode_riichienv_tile(v: &Value) -> Option<String> {
     None
 }
 
-fn decode_single_embedded_action(elem: &Value, default_actor: u8) -> Option<Value> {
+fn decode_single_embedded_action(
+    elem: &Value,
+    default_actor: u8,
+    num_players: u8,
+) -> Option<Value> {
     let obj = elem.as_object()?;
     if let Some(kind) = obj.get("type").and_then(Value::as_str) {
         if !is_known_mjai_event_type(kind) {
@@ -262,12 +266,13 @@ fn decode_single_embedded_action(elem: &Value, default_actor: u8) -> Option<Valu
         .and_then(Value::as_u64)
         .and_then(|n| u8::try_from(n).ok())
         .unwrap_or(default_actor);
+    let np = if num_players == 3 { 3u8 } else { 4u8 };
     let target = obj
         .get("target")
         .or_else(|| obj.get("from_who"))
         .and_then(Value::as_u64)
         .and_then(|n| u8::try_from(n).ok())
-        .unwrap_or((actor + 3) % 4);
+        .unwrap_or((actor + np - 1) % np);
     let tile_opt = obj
         .get("tile")
         .or_else(|| obj.get("pai"))
@@ -396,7 +401,11 @@ fn decode_single_embedded_action(elem: &Value, default_actor: u8) -> Option<Valu
     }
 }
 
-fn decode_embedded_legal_actions(obs_val: &Value, actor: u8) -> Option<Vec<Value>> {
+fn decode_embedded_legal_actions(
+    obs_val: &Value,
+    actor: u8,
+    num_players: u8,
+) -> Option<Vec<Value>> {
     let arr = obs_val
         .get("possible_actions")
         .or_else(|| obs_val.get("legal_actions"))
@@ -407,7 +416,7 @@ fn decode_embedded_legal_actions(obs_val: &Value, actor: u8) -> Option<Vec<Value
     let mut out = Vec::with_capacity(arr.len());
     for elem in arr {
         // Require 100% unambiguous decoding of every single candidate; never treat a partial list as complete.
-        out.push(decode_single_embedded_action(elem, actor)?);
+        out.push(decode_single_embedded_action(elem, actor, num_players)?);
     }
     Some(out)
 }
@@ -415,10 +424,20 @@ fn decode_embedded_legal_actions(obs_val: &Value, actor: u8) -> Option<Vec<Value
 /// Decoded `(player_id, events, embedded_legal_actions)` tuple from a Base64 `"observation"` frame.
 pub type DecodedObservationBundle = (Option<u8>, Vec<MjaiEvent>, Option<Vec<Value>>);
 
-/// Decode a Base64-encoded `"observation"` field into `(player_id, events, embedded_legal_actions)`.
+/// Decode a Base64-encoded `"observation"` field into `(player_id, events, embedded_legal_actions)`
+/// using the default 4-player table modulus for omitted `target` fields.
 pub fn decode_observation_bundle(
     observation_b64: &str,
     default_actor: u8,
+) -> Result<DecodedObservationBundle> {
+    decode_observation_bundle_for_players(observation_b64, default_actor, 4)
+}
+
+/// Decode a Base64-encoded `"observation"` field for `num_players` (`3` for Sanma, `4` for 4P Riichi).
+pub fn decode_observation_bundle_for_players(
+    observation_b64: &str,
+    default_actor: u8,
+    num_players: u8,
 ) -> Result<DecodedObservationBundle> {
     if observation_b64.trim().is_empty() {
         return Ok((None, Vec::new(), None));
@@ -450,7 +469,7 @@ pub fn decode_observation_bundle(
             .and_then(Value::as_u64)
             .and_then(|n| u8::try_from(n).ok());
         let eff_actor = player_id.filter(|&p| p < 4).unwrap_or(default_actor);
-        let embedded_actions = decode_embedded_legal_actions(&val, eff_actor);
+        let embedded_actions = decode_embedded_legal_actions(&val, eff_actor, num_players);
 
         let mut events = Vec::with_capacity(events_arr.len());
         for (idx, item) in events_arr.iter().enumerate() {
@@ -1446,6 +1465,16 @@ fn handle_downlink_json_frame(
                         .collect()
                 })
                 .unwrap_or_default();
+            if names.len() == 3 && !engine.config().is_sanma() {
+                bail!(
+                    "received 3-player Sanma start_game from server, but loaded checkpoint has num_players=4; launch with a 3-player Sanma checkpoint"
+                );
+            }
+            if names.len() == 4 && engine.config().is_sanma() {
+                bail!(
+                    "received 4-player start_game from server, but loaded checkpoint has num_players=3; launch with a 4-player checkpoint"
+                );
+            }
             let mut start_rw = active_rw;
             if !cfg.explicit_ruleset_override
                 && names.len() == 3
@@ -1477,8 +1506,11 @@ fn handle_downlink_json_frame(
                 .and_then(Value::as_array)
                 .filter(|arr| !arr.is_empty());
 
-            let (obs_player_id, events, embedded_actions) =
-                decode_observation_bundle(observation_b64, session.hero_seat)?;
+            let (obs_player_id, events, embedded_actions) = decode_observation_bundle_for_players(
+                observation_b64,
+                session.hero_seat,
+                session.rules.active_players() as u8,
+            )?;
             if let Some(pid) = obs_player_id
                 && pid < 4
             {

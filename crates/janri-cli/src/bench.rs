@@ -30,6 +30,15 @@ pub(crate) fn run_bench(args: BenchArgs) -> Result<()> {
         None if args.sanma || weights_is_sanma => RulesetConfig::tenhou_sanma_hanchan(),
         None => RulesetConfig::tenhou_hanchan(),
     };
+    if let Some(ref w) = loaded_weights
+        && rules.is_sanma() != w.config.is_sanma()
+    {
+        anyhow::bail!(
+            "benchmark ruleset num_players ({}) mismatches checkpoint num_players ({})",
+            rules.active_players(),
+            w.config.active_players()
+        );
+    }
     let p_u8 = rules.active_players() as u8;
 
     // 1. Single-core primitive microbenchmarks (`ns/call` & `µs/call`).

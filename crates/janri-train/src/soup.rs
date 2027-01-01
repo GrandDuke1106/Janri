@@ -339,11 +339,36 @@ pub fn run_greedy_model_soup(cfg: &SoupConfig) -> Result<SoupReport> {
         None => None,
     };
 
+    let cand0_is_sanma = JanriWeights::load_safetensors(&cand_paths[0])?
+        .config
+        .is_sanma();
     let anchor_weights = match &cfg.anchor_path {
-        Some(ap) => JanriWeights::load_safetensors(ap)?,
+        Some(ap) => {
+            let mut aw = JanriWeights::load_safetensors(ap)?;
+            if cand0_is_sanma && !aw.config.is_sanma() {
+                if aw.config.generation != janri_nn::ModelGeneration::V2 {
+                    bail!(
+                        "3-player Sanma soup requires a Janri v2 --anchor (or omit --anchor to use the first candidate); got {:?} at {}",
+                        aw.config.generation,
+                        ap.display()
+                    );
+                }
+                aw.adapt_4p_to_3p_sanma()?;
+            }
+            aw
+        }
         None => JanriWeights::load_safetensors(&cand_paths[0])?,
     };
     let anchor_num_players = anchor_weights.config.num_players;
+    for rs in &cfg.eval_rulesets {
+        if rs.num_players != anchor_num_players {
+            bail!(
+                "soup evaluation ruleset num_players ({}) mismatches checkpoint num_players ({})",
+                rs.num_players,
+                anchor_num_players
+            );
+        }
+    }
     let gpu_ids = resolve_soup_gpu_ids(cfg);
     let mut anchor_clients: Vec<BatchClient> = Vec::with_capacity(gpu_ids.len());
     for &dev_id in &gpu_ids {

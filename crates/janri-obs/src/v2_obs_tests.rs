@@ -192,7 +192,7 @@ fn test_v2_entity_obs_s3_equivariance_negative_scores_and_flush_projection() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn test_gate1_mikiri_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
+fn test_mikiri_c_ffi_parity_16_yaku_dp_reversal_table_and_684_legal_mask() {
     use core::ffi::{c_char, c_int, c_void};
     use janri_core::{
         GameState, MjaiEvent, NUM_V2_ACTIONS, V2Action, V2DecodedAction, V2TableStepper,

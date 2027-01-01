@@ -292,9 +292,17 @@ void janri_torch_v2_pool_forward_batch(
     auto x_top = eng->ftt_forward_ring_blocks(x0, e_cond, slot_ids, B, commit != 0);
     auto ro = eng->ftt_forward_readouts(x_top, e_cond, critic_ec, t_mask);
 
-    auto wait_p   = torch::sigmoid(ro.wait_logits32 - eng->ln_wait_pos_weight).reshape({B, 102});
-    auto own_p    = torch::sigmoid(ro.own_logits32).reshape({B, 102});
-    auto danger_p = torch::sigmoid(ro.danger_logits32 - eng->ln_wait_pos_weight).reshape({B, 102});
+    auto wait_p3   = torch::sigmoid(ro.wait_logits32 - eng->ln_wait_pos_weight);
+    auto own_p3    = torch::sigmoid(ro.own_logits32);
+    auto danger_p3 = torch::sigmoid(ro.danger_logits32 - eng->ln_wait_pos_weight);
+    if (eng->num_players == 3 && eng->ftt_aux_valid_mask.defined()) {
+        wait_p3   = wait_p3 * eng->ftt_aux_valid_mask;
+        own_p3    = own_p3 * eng->ftt_aux_valid_mask;
+        danger_p3 = danger_p3 * eng->ftt_aux_valid_mask;
+    }
+    auto wait_p   = wait_p3.reshape({B, 102});
+    auto own_p    = own_p3.reshape({B, 102});
+    auto danger_p = danger_p3.reshape({B, 102});
     auto end_p    = torch::softmax(ro.ending_logits32, -1);
 
     const bool eval_ora = eng->has_oracle_critic

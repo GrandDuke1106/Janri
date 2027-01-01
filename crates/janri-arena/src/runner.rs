@@ -98,7 +98,7 @@ impl RulesetMixConfig {
                 ),
                 (
                     self.m_league_prob,
-                    RulesetConfig::sanma_openskill().with_tsumo_loss(false),
+                    RulesetConfig::tenhou_sanma_hanchan().with_tsumo_loss(false),
                 ),
             ];
             return candidates
@@ -215,11 +215,12 @@ impl RulesetMixConfig {
             } else if draw < c4 {
                 RulesetConfig::mahjong_soul_sanma_hanchan()
             } else if draw < c5 {
-                RulesetConfig::sanma_openskill().with_tsumo_loss(false)
+                RulesetConfig::tenhou_sanma_hanchan().with_tsumo_loss(false)
             } else {
                 let use_tsumo_loss = rng.random::<bool>();
                 let mut cfg = RulesetConfig::tenhou_sanma_hanchan().with_tsumo_loss(use_tsumo_loss);
                 cfg.rank_weights = Self::sample_sanma_dirichlet_rank_weights(rng);
+                cfg.point_bonus_per_10k = rng.random_range(0.04_f32..=0.50_f32);
                 cfg
             };
         }

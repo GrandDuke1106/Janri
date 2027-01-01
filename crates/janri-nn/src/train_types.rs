@@ -2312,7 +2312,8 @@ impl PureCpuSmokeTrainer {
         let valid_denom = denoms.n_valid_pub_aux.max(1.0);
         let active_denom = denoms.w_active.max(1e-6);
         let tbl_denom = denoms.b_table_samples.max(1.0);
-        let aux_tile_denom = valid_denom * (((p_cnt - 1) * NUM_TILE_TOKENS) as f32);
+        let active_tiles_per_opp = if p_cnt == 3 { 27 } else { NUM_TILE_TOKENS };
+        let aux_tile_denom = valid_denom * (((p_cnt - 1) * active_tiles_per_opp) as f32);
 
         let mut pol_loss = 0.0f32;
         let mut q_loss = 0.0f32;

@@ -1261,8 +1261,11 @@ pub fn parse_ruleset_name(s: &str) -> Result<RulesetConfig> {
         "sanma-marudori" | "tenhou-sanma-marudori" => {
             Ok(RulesetConfig::tenhou_sanma_hanchan().with_tsumo_loss(false))
         }
+        "mahjong-soul-sanma-marudori" | "majsoul-sanma-marudori" => {
+            Ok(RulesetConfig::mahjong_soul_sanma_marudori())
+        }
         _ => bail!(
-            "unknown ruleset '{s}': expected 4P (`tenhou-hanchan`, `tenhou-tonpu`, `mahjong-soul`, `mahjong-soul-tournament`, `riichi-dev-openskill`, `m-league`) or 3P Sanma (`tenhou-sanma-hanchan`, `tenhou-sanma-tonpu`, `majsoul-sanma`, `sanma-openskill`, `sanma-marudori`)"
+            "unknown ruleset '{s}': expected 4P (`tenhou-hanchan`, `tenhou-tonpu`, `mahjong-soul`, `mahjong-soul-tournament`, `riichi-dev-openskill`, `m-league`) or 3P Sanma (`tenhou-sanma-hanchan`, `tenhou-sanma-tonpu`, `majsoul-sanma`, `majsoul-sanma-marudori`, `sanma-openskill`, `sanma-marudori`)"
         ),
     }
 }
